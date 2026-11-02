@@ -1,0 +1,13 @@
+# Only if you cannot use Tailscale. Restrict who can reach it.
+relay.example.com {
+	@outside not remote_ip 203.0.113.10/32 198.51.100.0/24
+	respond @outside 403
+
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+		transport http {
+			read_timeout 20m
+			write_timeout 20m
+		}
+	}
+}

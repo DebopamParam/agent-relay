@@ -1,0 +1,18 @@
+[Unit]
+Description=Codex Relay gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=codex-relay
+EnvironmentFile=/etc/codex-relay.env
+ExecStart=/usr/bin/python3 /opt/codex-relay/gateway/server.py
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/codex-relay
+
+[Install]
+WantedBy=multi-user.target
