@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Codex Relay</title>
+<meta name="theme-color" content="#0b0c0e">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/app.css">
+<script src="/assets/login.js" defer></script>
+</head>
+<body data-page="login">
+<main class="login">
+  <div class="login-card">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6" stroke-width="2.6" stroke-linecap="round"/>
+        <path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4" stroke-width="2.6" stroke-linecap="round"/>
+      </svg>
+      <span class="name">Codex Relay</span>
+    </div>
+    <h1>Sign in</h1>
+    <p class="lede">Use the gateway’s admin token.</p>
+    <form id="login" novalidate>
+      <div class="field">
+        <label for="token">Admin token</label>
+        <input class="input mono" id="token" name="token" type="password" autocomplete="current-password" spellcheck="false" required>
+        <p class="hint err" id="err" role="alert" hidden></p>
+      </div>
+      <button class="btn btn-primary" type="submit" id="go">Sign in</button>
+    </form>
+  </div>
+</main>
+</body>
+</html>

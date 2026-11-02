@@ -675,13 +675,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def commands(self, role: str, token: str) -> list:
         url = self.relay.public_url
+        repo = os.environ.get("RELAY_REPO_URL")
+        lines = [f"git clone {repo} codex-relay && cd codex-relay"] if repo else ["cd codex-relay"]
         if role == "donor":
-            return ["git clone <this repo> codex-relay && cd codex-relay",
-                    f"python3 donor/donor.py enroll --gateway {url} --token {token}",
-                    "python3 donor/donor.py"]
-        return ["git clone <this repo> codex-relay && cd codex-relay",
-                f"python3 consumer/consumer.py setup --gateway {url} --token {token}",
-                "python3 consumer/consumer.py run"]
+            return lines + [f"python3 donor/donor.py enroll --gateway {url} --token {token}",
+                            "python3 donor/donor.py"]
+        return lines + [f"python3 consumer/consumer.py setup --gateway {url} --token {token}",
+                        "python3 consumer/consumer.py run"]
 
     def create_donor(self):
         data = self.json_body()

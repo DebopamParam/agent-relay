@@ -107,7 +107,7 @@ All need the admin cookie, except `/login`, `POST /api/login` and `/health`.
 `token` is shown once and never returned again. `commands` is a list of shell lines to paste on the device, for example:
 
 ```json
-["git clone <repo> codex-relay && cd codex-relay",
+["git clone <RELAY_REPO_URL> codex-relay && cd codex-relay",
  "python3 donor/donor.py enroll --gateway https://relay.example --token dnr_…",
  "python3 donor/donor.py"]
 ```

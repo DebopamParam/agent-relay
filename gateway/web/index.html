@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex Relay</title>
+<meta name="theme-color" content="#0b0c0e">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/app.css">
+<script src="/assets/dashboard.js" defer></script>
+</head>
+<body data-page="dashboard">
+<div class="app">
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Codex Relay">
+      <svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6" stroke-width="2.6" stroke-linecap="round"/>
+        <path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4" stroke-width="2.6" stroke-linecap="round"/>
+      </svg>
+      <h1 class="name">Codex Relay</h1>
+    </a>
+    <div class="gw-live" id="live" role="status" aria-live="polite">
+      <span class="dot"></span><span class="state">Connecting</span>
+      <span class="sep" aria-hidden="true">·</span><span id="gw-host" class="host">—</span>
+      <span class="sep" aria-hidden="true">·</span><span id="gw-up" class="num">—</span>
+    </div>
+    <div class="spacer"></div>
+    <nav class="actions">
+      <a class="btn btn-quiet" href="/present">Present</a>
+      <button class="btn" type="button" id="add-consumer">Add consumer</button>
+      <button class="btn btn-primary" type="button" id="add-donor">Add donor</button>
+    </nav>
+  </header>
+
+  <main class="canvas">
+    <section class="panel flow-panel" aria-labelledby="flow-h">
+      <div class="panel-head">
+        <h2 id="flow-h">Live flow</h2>
+        <div class="legend" aria-hidden="true">
+          <span class="req"><span class="dot"></span><em>Request</em></span>
+          <span class="res"><span class="dot"></span><em>Response</em></span>
+        </div>
+        <div class="right">
+          <span class="meta num" id="inflight">0 in flight</span>
+          <button class="btn btn-sm" type="button" id="explain">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5v9l7-4.5z" fill="currentColor"/></svg>
+            Explain
+          </button>
+        </div>
+      </div>
+      <div class="flow" id="flow"></div>
+    </section>
+
+    <section class="kpis" aria-label="Totals">
+      <div class="kpi"><div class="label">Requests</div><div class="value" id="k-req"><span class="dash">—</span></div><div class="sub" id="k-req-sub">&nbsp;</div></div>
+      <div class="kpi"><div class="label">Tokens relayed</div><div class="value" id="k-tok"><span class="dash">—</span></div><div class="sub" id="k-tok-sub">&nbsp;</div></div>
+      <div class="kpi"><div class="label">Cache hit rate</div><div class="value res" id="k-hit"><span class="dash">—</span></div><div class="sub" id="k-hit-sub">&nbsp;</div></div>
+      <div class="kpi"><div class="label">First token p50</div><div class="value" id="k-fb"><span class="dash">—</span></div><div class="sub" id="k-fb-sub">&nbsp;</div></div>
+    </section>
+
+    <div class="lower">
+      <section class="panel" aria-labelledby="donors-h">
+        <div class="panel-head"><h2 id="donors-h">Donors</h2><span class="meta num" id="donors-meta"></span></div>
+        <div class="panel-body donors" id="donors"></div>
+      </section>
+      <section class="panel" aria-labelledby="sessions-h">
+        <div class="panel-head"><h2 id="sessions-h">Sticky sessions</h2><span class="meta num" id="sessions-meta"></span></div>
+        <div class="panel-body" id="sessions"></div>
+      </section>
+      <section class="panel" aria-labelledby="activity-h">
+        <div class="panel-head"><h2 id="activity-h">Activity</h2><span class="meta num" id="activity-meta"></span></div>
+        <div class="panel-body" id="activity"></div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<dialog class="wizard" id="donor-wizard" aria-labelledby="dw-title">
+  <div class="wz">
+    <div class="wz-top">
+      <h2 id="dw-title">Add donor</h2>
+      <ol class="steps" aria-label="Steps"><li data-step="0">Name</li><li data-step="1">Limit</li><li data-step="2">Connect</li></ol>
+    </div>
+
+    <div class="wz-body" data-pane="0">
+      <p class="lede">A donor serves relay requests with its own Codex login.</p>
+      <div class="field">
+        <label for="dw-name">Device name</label>
+        <input class="input" id="dw-name" maxlength="40" autocomplete="off" placeholder="Studio MacBook">
+        <p class="hint err" id="dw-name-err" hidden>Give the device a name.</p>
+      </div>
+    </div>
+
+    <div class="wz-body" data-pane="1" hidden>
+      <p class="lede">Tokens this device donates. Its sessions move to another donor when the limit is reached.</p>
+      <div class="presets" role="radiogroup" aria-label="Donation limit">
+        <button type="button" class="preset" role="radio" aria-checked="false" data-cap="500000"><div class="p-val">500k</div><div class="p-sub">A light week</div></button>
+        <button type="button" class="preset" role="radio" aria-checked="true" data-cap="2000000"><div class="p-val">2M</div><div class="p-sub">Steady daily use</div></button>
+        <button type="button" class="preset" role="radio" aria-checked="false" data-cap="5000000"><div class="p-val">5M</div><div class="p-sub">Heavy agent work</div></button>
+      </div>
+      <div class="custom">
+        <input class="input num" id="dw-cap" inputmode="numeric" aria-label="Custom token limit" value="2,000,000">
+        <span>tokens</span>
+      </div>
+      <p class="hint err" id="dw-cap-err" hidden>Enter a token limit above zero.</p>
+    </div>
+
+    <div class="wz-body" data-pane="2" hidden>
+      <div id="dw-connect"></div>
+    </div>
+
+    <div class="wz-foot">
+      <span class="left" id="dw-status"></span>
+      <button class="btn btn-quiet" type="button" data-act="back">Back</button>
+      <button class="btn btn-quiet" type="button" data-act="cancel">Cancel</button>
+      <button class="btn btn-primary" type="button" data-act="next">Continue</button>
+    </div>
+    <div class="pool" id="dw-pool" hidden>
+      <div class="pool-card" role="alertdialog" aria-labelledby="pool-h" aria-describedby="pool-p">
+        <div class="ring" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.8"/><path d="M10 6.2v4.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="10" cy="13.6" r="1.05" fill="currentColor"/></svg></div>
+        <h3 id="pool-h">The pool is full</h3>
+        <p id="pool-p">For this demo, the pool is limited to one donor account.</p>
+        <div class="meter-row">
+          <div class="meter-label"><span>Donors</span><span class="pct num" id="pool-count">1 of 1</span></div>
+          <div class="track"><i id="pool-fill"></i></div>
+        </div>
+        <div class="row"><button class="btn btn-primary" type="button" data-act="pool-ok">Got it</button></div>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="wizard" id="consumer-wizard" aria-labelledby="cw-title">
+  <div class="wz">
+    <div class="wz-top">
+      <h2 id="cw-title">Add consumer</h2>
+      <ol class="steps" aria-label="Steps"><li data-step="0">Name</li><li data-step="1">Connect</li></ol>
+    </div>
+    <div class="wz-body" data-pane="0">
+      <p class="lede">A consumer runs Codex through the relay.</p>
+      <div class="field">
+        <label for="cw-name">Device name</label>
+        <input class="input" id="cw-name" maxlength="40" autocomplete="off" placeholder="Desk PC">
+        <p class="hint err" id="cw-name-err" hidden>Give the device a name.</p>
+      </div>
+    </div>
+    <div class="wz-body" data-pane="1" hidden>
+      <div id="cw-connect"></div>
+    </div>
+    <div class="wz-foot">
+      <span class="left" id="cw-status"></span>
+      <button class="btn btn-quiet" type="button" data-act="cancel">Cancel</button>
+      <button class="btn btn-primary" type="button" data-act="next">Continue</button>
+    </div>
+  </div>
+</dialog>
+</body>
+</html>
