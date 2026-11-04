@@ -81,7 +81,7 @@
   <div class="wz">
     <div class="wz-top">
       <h2 id="dw-title">Add donor</h2>
-      <ol class="steps" aria-label="Steps"><li data-step="0">Name</li><li data-step="1">Limit</li><li data-step="2">Connect</li></ol>
+      <ol class="steps" aria-label="Steps"><li data-step="0">Name</li><li data-step="1">Share</li><li data-step="2">Connect</li></ol>
     </div>
 
     <div class="wz-body" data-pane="0">
@@ -94,17 +94,19 @@
     </div>
 
     <div class="wz-body" data-pane="1" hidden>
-      <p class="lede">Tokens this device donates. Its sessions move to another donor when the limit is reached.</p>
-      <div class="presets" role="radiogroup" aria-label="Donation limit">
-        <button type="button" class="preset" role="radio" aria-checked="false" data-cap="500000"><div class="p-val">500k</div><div class="p-sub">A light week</div></button>
-        <button type="button" class="preset" role="radio" aria-checked="true" data-cap="2000000"><div class="p-val">2M</div><div class="p-sub">Steady daily use</div></button>
-        <button type="button" class="preset" role="radio" aria-checked="false" data-cap="5000000"><div class="p-val">5M</div><div class="p-sub">Heavy agent work</div></button>
+      <p class="lede">Share of this account's Codex limits the relay may use. Sessions move to another donor once either share is used.</p>
+      <div class="presets" role="radiogroup" aria-label="Donation share">
+        <button type="button" class="preset" role="radio" aria-checked="false" data-h="10" data-w="5"><div class="p-val">10<span class="p-unit">%</span></div><div class="p-sub">of 5h · 5% weekly</div></button>
+        <button type="button" class="preset" role="radio" aria-checked="true" data-h="20" data-w="10"><div class="p-val">20<span class="p-unit">%</span></div><div class="p-sub">of 5h · 10% weekly</div></button>
+        <button type="button" class="preset" role="radio" aria-checked="false" data-h="40" data-w="20"><div class="p-val">40<span class="p-unit">%</span></div><div class="p-sub">of 5h · 20% weekly</div></button>
       </div>
       <div class="custom">
-        <input class="input num" id="dw-cap" inputmode="numeric" aria-label="Custom token limit" value="2,000,000">
-        <span>tokens</span>
+        <input class="input num share" id="dw-5h" inputmode="decimal" aria-label="Share of the 5-hour limit" value="20">
+        <span>% of 5h</span>
+        <input class="input num share" id="dw-week" inputmode="decimal" aria-label="Share of the weekly limit" value="10">
+        <span>% weekly</span>
       </div>
-      <p class="hint err" id="dw-cap-err" hidden>Enter a token limit above zero.</p>
+      <p class="hint err" id="dw-cap-err" hidden>Enter shares between 1 and 100%.</p>
     </div>
 
     <div class="wz-body" data-pane="2" hidden>

@@ -88,10 +88,13 @@ def main():
         check("forms without JSON are refused",
               call("POST", "/api/consumers", b"name=x", {**admin, "Content-Type": "application/x-www-form-urlencoded"})[0] == 415)
 
-        status, body, _ = call("POST", "/api/donors", {"name": "Studio MacBook", "cap_tokens": 6000}, admin)
+        check("share outside 1-100% refused",
+              call("POST", "/api/donors", {"name": "X", "share_5h": 0, "share_week": 10}, admin)[0] == 400
+              and call("POST", "/api/donors", {"name": "X", "share_5h": 20, "share_week": 150}, admin)[0] == 400)
+        status, body, _ = call("POST", "/api/donors", {"name": "Studio MacBook", "share_5h": 10, "share_week": 50}, admin)
         donor = json.loads(body)
         check("donor created", status == 201 and donor["token"].startswith("dnr_"))
-        status, body, _ = call("POST", "/api/donors", {"name": "Second", "cap_tokens": 1000}, admin)
+        status, body, _ = call("POST", "/api/donors", {"name": "Second", "share_5h": 10, "share_week": 10}, admin)
         check("second donor blocked by pool limit", status == 409 and json.loads(body)["error"] == "pool_limit")
         status, body, _ = call("POST", "/api/consumers", {"name": "Desk PC"}, admin)
         consumer = json.loads(body)
@@ -158,7 +161,7 @@ def main():
         while responses(key, "session-D")[0] == 200:
             pass
         d = json.loads(call("GET", "/api/state", headers=admin)[1])["donors"][0]
-        check("donation cap stops routing", d["state"] == "exhausted" and d["used_tokens"] >= d["cap_tokens"])
+        check("5-hour share stops routing", d["state"] == "exhausted" and d["donation"]["5h"]["donated"] >= 10, d)
 
         status, body, _ = call("GET", "/api/state", headers=admin)
         check("no secrets in the snapshot", DONOR_ACCESS not in body.decode() and donor["token"] not in body.decode())

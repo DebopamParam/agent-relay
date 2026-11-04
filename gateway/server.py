@@ -61,48 +61,86 @@ def log(**data):
 
 # --- Domain -----------------------------------------------------------------
 
+# Codex reports usage for two rolling windows. Each donor gives the relay a share of each.
+WINDOWS = {"5h": "primary", "week": "secondary"}
+
+
 @dataclass
 class Donor:
     id: str
     name: str
     token_sha: str
-    cap_tokens: int
     created_at: float
+    share_5h: float = 20.0    # percent of the 5-hour limit the relay may use
+    share_week: float = 10.0  # percent of the weekly limit the relay may use
     used_tokens: int = 0
     requests: int = 0
     paused: bool = False
     limited_until: float = 0.0
+    # Per window: account usage when the relay first used it ("base"), latest usage, reset time.
+    windows: dict = field(default_factory=dict)
     last_seen: float = 0.0
     quota: Optional[dict] = None
     active_jobs: int = 0
     jobs: deque = field(default_factory=deque)
+
+    def share(self, window: str) -> float:
+        return self.share_5h if window == "5h" else self.share_week
+
+    def donated(self, window: str, t: float) -> float:
+        """Points of this window's limit used since the relay started using it.
+
+        The provider reports usage for the whole account, so the owner's own Codex use
+        in the same window counts too. The relay can take less than its share, never more.
+        """
+        w = self.current(window, t)
+        return max(0.0, w["pct"] - w["base"]) if w else 0.0
+
+    def current(self, window: str, t: float) -> Optional[dict]:
+        w = self.windows.get(window)
+        return None if not w or (w.get("reset_at") and t >= w["reset_at"]) else w
+
+    def headroom(self, t: float) -> float:
+        return min(self.share(w) - self.donated(w, t) for w in WINDOWS)
+
+    def note_quota(self, quota: dict, t: float):
+        for window, key in WINDOWS.items():
+            pct = quota.get(key + "_pct")
+            if pct is None:
+                continue
+            reset = quota.get(key + "_reset_at")
+            w = self.current(window, t)
+            if w is None or pct < w["pct"] - 1:
+                self.windows[window] = {"base": pct, "pct": pct, "reset_at": reset}
+            else:
+                w["pct"] = max(w["pct"], pct)
+                w["reset_at"] = reset or w.get("reset_at")
 
     def state(self, t: float) -> str:
         if self.paused:
             return "paused"
         if t - self.last_seen > DONOR_STALE_SECONDS:
             return "offline"
-        if self.used_tokens >= self.cap_tokens or self.limited_until > t:
+        if self.headroom(t) <= 0 or self.limited_until > t:
             return "exhausted"
         return "busy" if self.active_jobs else "ready"
 
     def eligible(self, t: float) -> bool:
         return self.state(t) in ("ready", "busy")
 
-    def remaining(self) -> int:
-        return self.cap_tokens - self.used_tokens
-
     def public(self, t: float) -> dict:
+        donation = {w: {"share": self.share(w), "donated": round(self.donated(w, t), 2),
+                        "base": (self.current(w, t) or {}).get("base")} for w in WINDOWS}
         return {"id": self.id, "name": self.name, "state": self.state(t),
-                "cap_tokens": self.cap_tokens, "used_tokens": self.used_tokens,
+                "donation": donation, "used_tokens": self.used_tokens,
                 "quota": self.quota, "last_seen": self.last_seen or None,
                 "active_jobs": self.active_jobs, "requests": self.requests}
 
     def saved(self) -> dict:
         return {"id": self.id, "name": self.name, "token_sha": self.token_sha,
-                "cap_tokens": self.cap_tokens, "created_at": self.created_at,
+                "created_at": self.created_at, "share_5h": self.share_5h, "share_week": self.share_week,
                 "used_tokens": self.used_tokens, "requests": self.requests,
-                "paused": self.paused, "limited_until": self.limited_until}
+                "paused": self.paused, "limited_until": self.limited_until, "windows": self.windows}
 
 
 @dataclass
@@ -171,7 +209,7 @@ def route(donors: list, pinned: Optional[Donor], t: float):
     candidates = [d for d in donors if d.eligible(t)]
     if not candidates:
         return None, None
-    chosen = max(candidates, key=lambda d: (d.remaining(), -d.active_jobs))
+    chosen = max(candidates, key=lambda d: (d.headroom(t), -d.active_jobs))
     return chosen, ("switched" if pinned is not None else "new")
 
 
@@ -271,8 +309,9 @@ class Relay:
         if not self.path.exists():
             return
         data = json.loads(self.path.read_text())
+        known = set(Donor.__dataclass_fields__)
         for d in data.get("donors", []):
-            self.donors[d["id"]] = Donor(**d)
+            self.donors[d["id"]] = Donor(**{k: v for k, v in d.items() if k in known})
         for c in data.get("consumers", []):
             self.consumers[c["id"]] = Consumer(**c)
         self.totals.update(data.get("totals", {}))
@@ -325,12 +364,12 @@ class Relay:
                     return item
         return None
 
-    def add_donor(self, name: str, cap_tokens: int):
+    def add_donor(self, name: str, share_5h: float, share_week: float):
         token = "dnr_" + secrets.token_urlsafe(32)
         with self.lock:
             if len(self.donors) >= MAX_DONORS:
                 return None, None
-            donor = Donor(new_id("dnr"), name, digest(token), cap_tokens, now())
+            donor = Donor(new_id("dnr"), name, digest(token), now(), share_5h, share_week)
             self.donors[donor.id] = donor
             self.save()
         self.state_dirty.set()
@@ -691,13 +730,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         name = str(data.get("name", "")).strip()[:40]
         try:
-            cap = int(data.get("cap_tokens", 0))
+            shares = [float(data.get(k, 0)) for k in ("share_5h", "share_week")]
         except (TypeError, ValueError):
-            cap = 0
-        if not name or cap <= 0:
-            self.api_error(400, "Name and a positive token cap are required")
+            shares = [0, 0]
+        if not name or not all(0 < x <= 100 for x in shares):
+            self.api_error(400, "Name and shares between 1 and 100 percent are required")
             return
-        donor, token = self.relay.add_donor(name, cap)
+        donor, token = self.relay.add_donor(name, *shares)
         if donor is None:
             self.send_json(409, {"error": "pool_limit",
                                  "message": "For this demo, the pool is limited to one donor account."})
@@ -842,6 +881,7 @@ class Handler(BaseHTTPRequestHandler):
         if quota:
             with relay.lock:
                 job.donor.quota = quota
+                job.donor.note_quota(quota, now())
         ok = job.status == 200
         self.send_response(job.status)
         self.send_header("Content-Type", job.meta.get("content-type", "text/event-stream" if ok else "application/json"))

@@ -293,6 +293,12 @@ a { color: inherit; }
 .track.thin > i { background: #8d939b; }
 .track.warn > i { background: var(--warning); }
 .track.full > i { background: var(--negative); }
+.track.donation { overflow: visible; }
+.track.donation > i.own { background: var(--control); border-radius: 999px 0 0 999px; }
+.track.donation > i.given { background: var(--res); border-radius: 0; transition: left 600ms var(--ease-out), width 600ms var(--ease-out); }
+.track.donation.warn > i.given { background: var(--warning); }
+.track.donation.full > i.given { background: var(--negative); }
+.track.donation > .ceiling { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--text); transition: left 600ms var(--ease-out); }
 .windows { display: grid; grid-template-columns: 1fr; gap: 0; }
 .windows .meter-row { margin-top: 0.7rem; }
 .meter-label .reset { margin-left: 0.5rem; }
@@ -371,6 +377,9 @@ dialog.wizard[open] { animation: dlg-in 260ms var(--ease-out); }
 .custom { display: flex; align-items: center; gap: 0.7rem; margin-top: 0.9rem; }
 .custom .input { height: 2.6rem; width: 11rem; font-size: 1rem; font-variant-numeric: tabular-nums; }
 .custom span { color: var(--faint); font-size: 0.93rem; }
+.custom .input.share { width: 5.2rem; text-align: right; }
+.custom .input.share + span { margin-right: 0.6rem; }
+.preset .p-unit { font-size: 0.6em; color: var(--faint); margin-left: 0.08em; }
 .wz-foot { display: flex; align-items: center; justify-content: flex-end; gap: 0.6rem; margin-top: 1.5rem; }
 .wz-foot .left { margin-right: auto; color: var(--faint); font-size: 0.93rem; display: flex; align-items: center; gap: 0.5rem; }
 .wz-foot .left .dot { color: var(--warning); }

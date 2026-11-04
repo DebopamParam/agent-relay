@@ -11,7 +11,10 @@ The dashboard, the deck, the donor agent and the consumer profile all talk to on
   "id": "dnr_3f2a9c",
   "name": "Studio MacBook",
   "state": "ready",
-  "cap_tokens": 2000000,
+  "donation": {
+    "5h": {"share": 20, "donated": 3.5, "base": 8.0},
+    "week": {"share": 10, "donated": 1.2, "base": 29.8}
+  },
   "used_tokens": 184220,
   "quota": {
     "primary_pct": 12.0,
@@ -26,6 +29,8 @@ The dashboard, the deck, the donor agent and the consumer profile all talk to on
 ```
 
 `state` is one of `ready`, `busy`, `exhausted`, `paused`, `offline`. `quota` is `null` until the donor has served a request that returned provider rate-limit headers. Percentages are 0 to 100.
+
+`donation` has one entry per Codex usage window. `share` is the percent of that window's limit the relay may use. `base` is the account's usage when the relay first used the window, or `null` before then. `donated` is how far usage has risen since. The provider reports usage for the whole account, so the owner's own Codex use in the same window counts too: the relay can take less than its share, never more. The donor is `exhausted` once `donated` reaches `share` in either window, until that window resets. `used_tokens` counts tokens served through the relay.
 
 **Consumer.** A Codex profile on some device that sends requests to the gateway.
 
@@ -98,7 +103,7 @@ All need the admin cookie, except `/login`, `POST /api/login` and `/health`.
 | `POST /api/logout` | Clears the cookie. 204. |
 | `GET /api/state` | Snapshot, described below. |
 | `GET /api/events` | Server-sent events, described below. |
-| `POST /api/donors` | Body `{"name": "...", "cap_tokens": 2000000}`. 201 `{donor, token, commands}`, or 409 `{"error": "pool_limit", "message": "..."}` when the pool is full. |
+| `POST /api/donors` | Body `{"name": "...", "share_5h": 20, "share_week": 10}`, shares in percent, above 0 and at most 100. 201 `{donor, token, commands}`, or 409 `{"error": "pool_limit", "message": "..."}` when the pool is full. |
 | `POST /api/donors/<id>/pause` and `/resume` | 200 `{donor}`. |
 | `DELETE /api/donors/<id>` | 204. |
 | `POST /api/consumers` | Body `{"name": "..."}`. 201 `{consumer, token, commands}`. |

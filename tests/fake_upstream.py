@@ -1,7 +1,8 @@
 """Stands in for the provider's Codex Responses endpoint in tests.
 
 Records which credential each request carried, answers with a short streamed
-message, and returns rate-limit headers like the real backend. Send
+message, and returns rate-limit headers like the real backend. The 5-hour usage rises by one point per
+request so donation shares run out. Send
 metadata.relay_test = "limit" in the body to get a usage-limit 429.
 """
 from __future__ import annotations
@@ -36,7 +37,7 @@ class Handler(BaseHTTPRequestHandler):
                      "session_id": self.headers.get("session_id"),
                      "all_headers": " ".join(f"{k}:{v}" for k, v in self.headers.items()),
                      "model": data.get("model")})
-        limits = {"x-codex-primary-used-percent": "14.0", "x-codex-secondary-used-percent": "37.0",
+        limits = {"x-codex-primary-used-percent": f"{14.0 + len(SEEN) - 1:.1f}", "x-codex-secondary-used-percent": "37.0",
                   "x-codex-primary-reset-at": str(int(time.time()) + 3600),
                   "x-codex-secondary-reset-at": str(int(time.time()) + 86400)}
         if (data.get("metadata") or {}).get("relay_test") == "limit":

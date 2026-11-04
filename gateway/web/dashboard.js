@@ -24,7 +24,6 @@
       return (n / 1e9).toFixed(1).replace(/\.0$/, '') + 'B';
     },
     pct(x, d = 0) { return x == null || !isFinite(x) ? DASH : x.toFixed(d) + '%'; },
-    ratio(part, whole, d = 0) { return whole > 0 && part != null ? Fmt.pct((part / whole) * 100, d) : DASH; },
     ms(ms) {
       if (ms == null || !isFinite(ms)) return DASH;
       return ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + ' s';
@@ -620,7 +619,7 @@
       consumers: s.consumers.map((c) => ({ id: c.id, name: c.name, sub: c.last_seen ? `<span class="num">${Fmt.int(c.requests)}</span> requests` : 'Waiting for first request' })),
       donors: s.donors.map((d) => ({
         id: d.id, name: d.name, state: d.state,
-        sub: `<span class="dot"></span>${esc(STATE_TEXT[d.state] || d.state)} · <span class="num">${Fmt.ratio(d.used_tokens, d.cap_tokens)}</span> donated`,
+        sub: `<span class="dot"></span>${esc(STATE_TEXT[d.state] || d.state)} · <span class="num">${Fmt.pct(d.donation['5h'].share)}</span> of 5h`,
       })),
       gatewaySub: Fmt.host(s.gateway.public_url),
       openaiSub: last ? last.model : 'Responses API',
@@ -646,19 +645,20 @@
     } else setKpi('k-fb', '<span class="dash">—</span>', 'No completed requests yet');
   }
 
-  function meter(label, used, cap, opts = {}) {
-    const ratio = cap > 0 ? used / cap : 0;
-    const cls = ratio >= 1 ? 'full' : ratio >= 0.85 ? 'warn' : '';
-    return `<div class="meter-row">
-      <div class="meter-label"><span>${label}</span><span class="pct num">${opts.right ?? Fmt.ratio(used, cap, 1)}</span></div>
-      <div class="track ${opts.thin ? 'thin' : ''} ${cls}"><i style="width:${(clamp(ratio, 0, 1) * 100).toFixed(2)}%"></i></div>
-    </div>`;
-  }
-  function windowMeter(label, pct, resetAt) {
-    if (pct == null) return `<div class="meter-row"><div class="meter-label"><span>${label}</span><span class="faint">—</span></div><div class="track thin"></div></div>`;
+  // One bar per Codex window: the account's own use, the relay's donated part, and the share's ceiling.
+  function donationMeter(label, don, pct, resetAt) {
     const reset = resetAt ? `<span class="faint reset" data-reset="${resetAt}"></span>` : '';
-    return `<div class="meter-row"><div class="meter-label"><span>${label}${reset}</span><span class="pct num">${Fmt.pct(pct)}</span></div>
-      <div class="track thin ${pct >= 100 ? 'full' : pct >= 85 ? 'warn' : ''}"><i style="width:${clamp(pct, 0, 100)}%"></i></div></div>`;
+    const base = don.base ?? pct ?? 0;
+    const used = don.donated || 0;
+    const full = used >= don.share;
+    const cap = clamp(base + don.share, 0, 100);
+    return `<div class="meter-row"><div class="meter-label"><span>${label}${reset}</span>
+        <span class="pct"><b class="num">${Fmt.pct(used, used > 0 && used < 10 ? 1 : 0)}</b> <span class="faint">of</span> <span class="num">${Fmt.pct(don.share)}</span></span></div>
+      <div class="track donation ${full ? 'full' : used >= don.share * 0.85 ? 'warn' : ''}">
+        <i class="own" style="width:${clamp(base, 0, 100)}%"></i>
+        <i class="given" style="left:${clamp(base, 0, 100)}%;width:${clamp(used, 0, 100 - base)}%"></i>
+        <b class="ceiling" style="left:${cap}%"></b>
+      </div></div>`;
   }
   function renderDonors() {
     const s = D.snap, box = $('#donors');
@@ -682,16 +682,15 @@
           <span class="pill ${esc(d.state)}">${esc(STATE_TEXT[d.state] || d.state)}</span>
           <button class="btn btn-sm" type="button" data-toggle="${esc(d.id)}" data-action="${paused ? 'resume' : 'pause'}">${paused ? 'Resume' : 'Pause'}</button>
         </div>
-        ${meter(`Donated <b class="num">${Fmt.compact(d.used_tokens)}</b> of <span class="num">${Fmt.compact(d.cap_tokens)}</span>`, d.used_tokens, d.cap_tokens)}
         <div class="windows">
-          ${windowMeter('5h window', q ? q.primary_pct : null, q && q.primary_reset_at)}
-          ${windowMeter('Weekly', q ? q.secondary_pct : null, q && q.secondary_reset_at)}
+          ${donationMeter('5h window', d.donation['5h'], q ? q.primary_pct : null, q && q.primary_reset_at)}
+          ${donationMeter('Weekly', d.donation.week, q ? q.secondary_pct : null, q && q.secondary_reset_at)}
         </div>
         <dl class="donor-foot">
           <div><dt>Requests</dt><dd class="num">${Fmt.int(d.requests)}</dd></div>
           <div><dt>Active</dt><dd class="num">${Fmt.int(d.active_jobs)}</dd></div>
           <div><dt>Sessions</dt><dd class="num">${Fmt.int(pinned)}</dd></div>
-          <div><dt>Left</dt><dd class="num">${Fmt.compact(Math.max(0, d.cap_tokens - d.used_tokens))}</dd></div>
+          <div><dt>Donated</dt><dd class="num">${Fmt.compact(d.used_tokens)}</dd></div>
           <div><dt>Cached</dt><dd class="num ${hit != null && hit >= 50 ? 'hit' : ''}">${hit == null ? DASH : Fmt.pct(hit)}</dd></div>
           <div><dt>Seen</dt><dd data-ago="${d.last_seen ?? ''}"></dd></div>
         </dl>
@@ -925,15 +924,18 @@
   }
 
   /* add donor */
-  const capInput = $('#dw-cap');
-  const parseCap = (v) => Number(String(v).replace(/[^\d]/g, ''));
+  const hInput = $('#dw-5h'), wInput = $('#dw-week');
+  const parseShare = (v) => Number(String(v).replace(/[^\d.]/g, ''));
+  const validShare = (v) => v > 0 && v <= 100;
+  const markPreset = () => $$('.preset').forEach((q) => q.setAttribute('aria-checked',
+    String(Number(q.dataset.h) === parseShare(hInput.value) && Number(q.dataset.w) === parseShare(wInput.value))));
   const donorWizard = wizard($('#donor-wizard'), 3, {
     reset(W) {
-      W.name = ''; W.cap = 2000000; W.result = null; W.full = false;
+      W.name = ''; W.share = { h: 20, w: 10 }; W.result = null; W.full = false;
       $('#dw-name').value = '';
       $('#dw-name-err').hidden = true; $('#dw-cap-err').hidden = true;
-      capInput.value = Fmt.int(W.cap);
-      $$('.preset').forEach((p) => p.setAttribute('aria-checked', String(Number(p.dataset.cap) === W.cap)));
+      hInput.value = W.share.h; wInput.value = W.share.w;
+      markPreset();
       $('#dw-connect').textContent = '';
       $('#dw-pool').hidden = true;
       $('#dw-status').textContent = '';
@@ -954,14 +956,14 @@
         return;
       }
       if (W.step === 1) {
-        W.cap = parseCap(capInput.value);
-        if (!(W.cap > 0)) { $('#dw-cap-err').hidden = false; return; }
+        W.share = { h: parseShare(hInput.value), w: parseShare(wInput.value) };
+        if (!validShare(W.share.h) || !validShare(W.share.w)) { $('#dw-cap-err').hidden = false; return; }
         $('#dw-cap-err').hidden = true;
         const s = D.snap;
         if (s && s.donors.length >= s.gateway.max_donors) { W.show(2); showPool(W, s.donors.length, s.gateway.max_donors); return; }
         setBusy(W, true, 'Creating');
         let r;
-        try { r = await api('POST', '/api/donors', { name: W.name, cap_tokens: W.cap }); } catch { setBusy(W, false); W.show(1); return; }
+        try { r = await api('POST', '/api/donors', { name: W.name, share_5h: W.share.h, share_week: W.share.w }); } catch { setBusy(W, false); W.show(1); return; }
         setBusy(W, false);
         W.show(2);
         if (r.status === 409) { const max = s ? s.gateway.max_donors : 1; showPool(W, Math.max(max, s ? s.donors.length : max), max); return; }
@@ -1009,14 +1011,10 @@
   $('#donor-wizard').addEventListener('close', () => { donorWizard.btn('next').hidden = false; $('#dw-pool').hidden = true; $('#donor-wizard .wz').classList.remove('pooled'); });
   $$('.preset').forEach((p) => p.addEventListener('click', () => {
     $$('.preset').forEach((q) => q.setAttribute('aria-checked', String(q === p)));
-    capInput.value = Fmt.int(Number(p.dataset.cap));
+    hInput.value = p.dataset.h; wInput.value = p.dataset.w;
     $('#dw-cap-err').hidden = true;
   }));
-  capInput.addEventListener('input', () => {
-    const v = parseCap(capInput.value);
-    $$('.preset').forEach((q) => q.setAttribute('aria-checked', String(Number(q.dataset.cap) === v)));
-  });
-  capInput.addEventListener('blur', () => { const v = parseCap(capInput.value); if (v > 0) capInput.value = Fmt.int(v); });
+  [hInput, wInput].forEach((el) => el.addEventListener('input', markPreset));
 
   /* add consumer */
   const consumerWizard = wizard($('#consumer-wizard'), 2, {

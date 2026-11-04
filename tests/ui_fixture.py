@@ -61,8 +61,7 @@ class Sim:
         self.state_pending = False
         if not args.empty:
             for i in range(args.donors):
-                self.donors.append(self.new_donor(DONOR_NAMES[i % len(DONOR_NAMES)],
-                                                  [5_000_000, 2_000_000, 500_000, 2_000_000][i % 4]))
+                self.donors.append(self.new_donor(DONOR_NAMES[i % len(DONOR_NAMES)], *[(20, 10), (40, 20), (10, 5)][i % 3]))
             for i in range(args.consumers):
                 c = self.new_consumer(CONSUMER_NAMES[i % len(CONSUMER_NAMES)])
                 c["created_at"] = int(now - 86400 + i * 3600)
@@ -71,9 +70,15 @@ class Sim:
 
     # objects
 
-    def new_donor(self, name, cap):
-        return {"id": rid("dnr_"), "name": name, "state": "ready", "cap_tokens": cap, "used_tokens": 0,
+    def new_donor(self, name, share_5h, share_week):
+        return {"id": rid("dnr_"), "name": name, "state": "ready", "used_tokens": 0,
+                "donation": {"5h": {"share": share_5h, "donated": 0.0, "base": None},
+                             "week": {"share": share_week, "donated": 0.0, "base": None}},
                 "quota": None, "last_seen": time.time(), "active_jobs": 0, "requests": 0}
+
+    @staticmethod
+    def share_left(d):
+        return min(w["share"] - w["donated"] for w in d["donation"].values())
 
     def new_consumer(self, name):
         return {"id": rid("csm_"), "name": name, "created_at": int(time.time()),
@@ -102,13 +107,13 @@ class Sim:
     # traffic
 
     def pick_donor(self, session):
-        live = [d for d in self.donors if d["state"] in ("ready", "busy") and d["used_tokens"] < d["cap_tokens"]]
+        live = [d for d in self.donors if d["state"] in ("ready", "busy") and self.share_left(d) > 0]
         if session is not None:
             pinned = next((d for d in self.donors if d["id"] == session["donor_id"]), None)
             if pinned in live:
                 return pinned, "pinned"
             if live:
-                return min(live, key=lambda d: d["used_tokens"] / d["cap_tokens"]), "switched"
+                return max(live, key=self.share_left), "switched"
             return None, None
         if live:
             return min(live, key=lambda d: d["active_jobs"]), "new"
@@ -189,13 +194,18 @@ class Sim:
                     self.fb = self.fb[-200:]
                     self.totals["first_byte_ms_p50"] = int(statistics.median(self.fb))
                     if donor:
-                        donor["used_tokens"] = min(donor["cap_tokens"], donor["used_tokens"] + ev["input_tokens"] + ev["output_tokens"])
+                        donor["used_tokens"] += ev["input_tokens"] + ev["output_tokens"]
                         q = donor["quota"] or {"primary_pct": 3.0, "secondary_pct": 11.0,
                                                "primary_reset_at": int(at + 4 * 3600), "secondary_reset_at": int(at + 5 * 86400)}
-                        q["primary_pct"] = round(min(100.0, q["primary_pct"] + random.uniform(0.3, 1.1)), 1)
-                        q["secondary_pct"] = round(min(100.0, q["secondary_pct"] + random.uniform(0.05, 0.3)), 1)
+                        q["primary_pct"] = round(min(100.0, q["primary_pct"] + random.uniform(0.04, 0.12)), 2)
+                        q["secondary_pct"] = round(min(100.0, q["secondary_pct"] + random.uniform(0.005, 0.02)), 2)
                         donor["quota"] = q
-                        if donor["used_tokens"] >= donor["cap_tokens"]:
+                        for w, key in (("5h", "primary_pct"), ("week", "secondary_pct")):
+                            don = donor["donation"][w]
+                            if don["base"] is None:
+                                don["base"] = q[key]
+                            don["donated"] = round(q[key] - don["base"], 2)
+                        if self.share_left(donor) <= 0:
                             donor["state"] = "exhausted"
                     s = next((s for s in self.sessions if s["key"] == ev["session"]), None)
                     if s is None:
@@ -388,17 +398,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/donors":
             name = str(data.get("name", "")).strip()[:40]
             try:
-                cap = int(data.get("cap_tokens", 0))
+                shares = [float(data.get(k, 0)) for k in ("share_5h", "share_week")]
             except (TypeError, ValueError):
-                cap = 0
-            if not name or cap <= 0:
-                return self.error(400, "Name and a positive token cap are required")
+                shares = [0, 0]
+            if not name or not all(0 < x <= 100 for x in shares):
+                return self.error(400, "Name and shares between 1 and 100 percent are required")
             time.sleep(0.5)
             with sim.lock:
                 if len(sim.donors) >= sim.gateway["max_donors"]:
                     return self.json(409, {"error": "pool_limit",
                                            "message": "For this demo, the pool is limited to one donor account."})
-                d = sim.new_donor(name, cap)
+                d = sim.new_donor(name, *shares)
                 d["state"] = "offline"
                 d["last_seen"] = None
                 sim.donors.append(d)
@@ -431,7 +441,7 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "pause":
                     d["state"] = "paused"
                 else:
-                    d["state"] = "exhausted" if d["used_tokens"] >= d["cap_tokens"] else ("busy" if d["active_jobs"] else "ready")
+                    d["state"] = "exhausted" if self.sim.share_left(d) <= 0 else ("busy" if d["active_jobs"] else "ready")
                 out = dict(d)
             sim.state_changed()
             return self.json(200, {"donor": out})

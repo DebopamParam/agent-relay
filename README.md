@@ -14,7 +14,7 @@ Codex Relay lets a Codex CLI on one device use the Codex login of another device
 - The donor dials out to the gateway, so it works behind home or office NAT.
 - The donor's login never leaves the donor device. The gateway never holds a provider credential.
 - The consumer gets a separate Codex profile. Its own `~/.codex` login and settings are not touched.
-- A session switches donors only when its donor reaches its donation limit or the provider's usage limit.
+- Each donor gives the relay a share of its Codex limits, for example 20% of the 5-hour window and 10% of the week. A session switches donors only when its donor uses up a share or hits the provider's usage limit.
 - This demo pool takes one donor account. The routing code handles several, and `tests/test_routing.py` covers that.
 
 Standard library Python 3.9+ only. No packages to install.
@@ -49,7 +49,7 @@ RELAY_ADMIN_TOKEN=local-admin-token-123 python3 gateway/server.py   # http://127
 
 ### 2. Donor device
 
-In the dashboard, select **Add donor**, choose a name and a donation limit, and copy the commands it shows. They look like this:
+In the dashboard, select **Add donor**, choose a name and how much of the account's 5-hour and weekly limits to share, and copy the commands it shows. They look like this:
 
 ```bash
 git clone <this repo> codex-relay && cd codex-relay
@@ -102,4 +102,4 @@ python3 tests/e2e.py                    # real Codex CLI through gateway and don
 python3 -m unittest tests/test_routing.py
 ```
 
-`e2e.py` runs every role as its own process with throwaway homes. It checks that the provider sees only the donor's login, that relay and personal keys never reach it, that the consumer's own `~/.codex` is unchanged, that sessions stay pinned, and that donation caps and provider limits stop routing.
+`e2e.py` runs every role as its own process with throwaway homes. It checks that the provider sees only the donor's login, that relay and personal keys never reach it, that the consumer's own `~/.codex` is unchanged, that sessions stay pinned, and that donation shares and provider limits stop routing.
