@@ -14,5 +14,6 @@ if [ ! -f /etc/codex-relay.env ]; then
 fi
 install -m 644 deploy/codex-relay.service /etc/systemd/system/codex-relay.service
 systemctl daemon-reload
-systemctl enable --now codex-relay
+systemctl enable codex-relay
+systemctl restart codex-relay
 systemctl --no-pager status codex-relay | head -5
