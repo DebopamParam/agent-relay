@@ -93,17 +93,45 @@ class Donor:
         return json.loads(body)
 
     def post_result(self, job_id: str, status: int, meta: dict, body):
+        """Sends the result as short POSTs in order, one per piece of the provider stream.
+
+        Proxies such as Cloudflare hold a streamed request body until it ends, so one
+        long chunked POST would deliver the whole answer at once.
+        """
         conn = connect(self.gateway, timeout=60)
+        path = path_of(self.gateway, f"/donor/result/{job_id}")
+        base = {**self.auth(), "X-Upstream-Status": str(status),
+                "X-Upstream-Meta": json.dumps(meta), "Content-Type": "application/octet-stream"}
+        part = 0
+
+        def send(data: bytes, more: bool = False, abort: bool = False) -> bool:
+            nonlocal part
+            headers = {**base, "X-Result-Part": str(part)}
+            if more:
+                headers["X-Result-More"] = "1"
+            if abort:
+                headers["X-Result-Abort"] = "1"
+            conn.request("POST", path, body=data, headers=headers)
+            resp = conn.getresponse()
+            resp.read()
+            part += 1
+            return resp.status == 204
         try:
-            headers = {**self.auth(), "X-Upstream-Status": str(status),
-                       "X-Upstream-Meta": json.dumps(meta), "Content-Type": "application/octet-stream"}
             if isinstance(body, bytes):
-                conn.request("POST", path_of(self.gateway, f"/donor/result/{job_id}"), body=body, headers=headers)
-            else:
-                headers["Transfer-Encoding"] = "chunked"
-                conn.request("POST", path_of(self.gateway, f"/donor/result/{job_id}"), body=body,
-                             headers=headers, encode_chunked=True)
-            conn.getresponse().read()
+                send(body)
+                return
+            pieces = iter(body)
+            while True:
+                try:
+                    chunk = next(pieces)
+                except StopIteration:
+                    send(b"")
+                    return
+                except (OSError, http.client.HTTPException):
+                    send(b"", abort=True)
+                    raise
+                if not send(chunk, more=True):
+                    return  # The consumer went away.
         finally:
             conn.close()
 
@@ -131,6 +159,7 @@ class Donor:
             headers["ChatGPT-Account-ID"] = account_id
         body = base64.b64decode(job["body_b64"])
         started = time.monotonic()
+        stats = {"bytes": 0, "first": None}
         upstream = connect(UPSTREAM, timeout=120)
         try:
             upstream.request("POST", path_of(UPSTREAM, "/responses"), body=body, headers=headers)
@@ -150,8 +179,6 @@ class Donor:
                     say(AMBER, "!", f"provider answered {resp.status}")
                 self.post_result(job_id, resp.status, meta, raw)
                 return
-            stats = {"bytes": 0, "first": None}
-
             def stream():
                 while True:
                     chunk = resp.read1(16384)
@@ -168,6 +195,8 @@ class Donor:
                             f"  {stats['bytes'] / 1024:.0f} KB{weekly}")
         except (OSError, http.client.HTTPException) as error:
             say(RED, "✗", f"{job_id} transport error: {type(error).__name__}")
+            if stats["bytes"]:
+                return  # The gateway already has part of the answer and was told it broke.
             try:
                 self.post_result(job_id, 502, {}, json.dumps({"error": {"message": "Donor could not reach the provider", "type": "server_error"}}).encode())
             except (OSError, http.client.HTTPException):

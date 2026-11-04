@@ -35,6 +35,7 @@ PICKUP_SECONDS = 20
 DONOR_STALE_SECONDS = 45
 EXHAUSTED_FALLBACK_SECONDS = 3600
 STREAM_LIMIT_SECONDS = 15 * 60
+STREAM_IDLE_SECONDS = 5 * 60
 FORWARD_HEADERS = ("user-agent", "openai-beta", "originator", "version", "session_id",
                    "conversation_id", "x-client-request-id", "content-encoding", "accept")
 WEB = Path(__file__).resolve().parent / "web"
@@ -156,6 +157,7 @@ class Job:
         self.status = 0
         self.meta: dict = {}
         self.chunks: queue.Queue = queue.Queue(maxsize=256)
+        self.next_part = 0
         self.cancelled = threading.Event()
 
 
@@ -439,7 +441,7 @@ class Relay:
     def claimed_by(self, donor: Donor, job_id: str) -> Optional[Job]:
         with self.lock:
             job = self.claimed.get(job_id)
-        if job is None or job.donor is not donor or job.started.is_set():
+        if job is None or job.donor is not donor:
             return None
         return job
 
@@ -817,7 +819,7 @@ class Handler(BaseHTTPRequestHandler):
                 relay.release(job)
                 job.started = threading.Event()
                 job.chunks = queue.Queue(maxsize=256)
-                job.meta, job.status = {}, 0
+                job.meta, job.status, job.next_part = {}, 0, 0
                 continue
             break
         if not job.started.is_set():
@@ -851,9 +853,10 @@ class Handler(BaseHTTPRequestHandler):
         scanner = UsageScanner()
         first_byte_ms = None
         complete = False
+        deadline = time.monotonic() + STREAM_LIMIT_SECONDS
         try:
             while True:
-                chunk = job.chunks.get(timeout=STREAM_LIMIT_SECONDS)
+                chunk = job.chunks.get(timeout=max(0.0, min(STREAM_IDLE_SECONDS, deadline - time.monotonic())))
                 if chunk is None:
                     complete = True
                     break
@@ -892,12 +895,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         job = relay.poll(donor)
         if job is None:
-            self.send_json(204)
+            try:
+                self.send_json(204)
+            except OSError:
+                pass  # The donor stopped waiting.
             return
         self.send_json(200, {"id": job.id, "headers": job.headers,
                              "body_b64": base64.b64encode(job.body).decode()})
 
     def donor_result(self, job_id: str):
+        """Takes one part of a donor's result. Parts arrive in order on one connection.
+
+        Proxies such as Cloudflare hold a streamed request body until it ends, so the
+        donor sends each piece of the provider stream as its own short POST.
+        """
         relay = self.relay
         donor = relay.authenticate(relay.donors, self.headers.get("Authorization", ""), "dnr_")
         if donor is None:
@@ -908,25 +919,38 @@ class Handler(BaseHTTPRequestHandler):
             self.api_error(404, "Unknown request")
             return
         try:
-            job.status = int(self.headers.get("X-Upstream-Status", "502"))
-            job.meta = {k.lower(): v for k, v in json.loads(self.headers.get("X-Upstream-Meta", "{}")).items()}
+            part = int(self.headers.get("X-Result-Part", "0"))
         except ValueError:
-            job.status, job.meta = 502, {}
-        job.started.set()
-        delivered = False
+            part = -1
+        if part != job.next_part:
+            self.api_error(409, "Result part out of order")
+            return
+        job.next_part += 1
+        if part == 0:
+            try:
+                job.status = int(self.headers.get("X-Upstream-Status", "502"))
+                job.meta = {k.lower(): v for k, v in json.loads(self.headers.get("X-Upstream-Meta", "{}")).items()}
+            except ValueError:
+                job.status, job.meta = 502, {}
+            job.started.set()
+        more = self.headers.get("X-Result-More") == "1"
+        intact = self.headers.get("X-Result-Abort") != "1"
         try:
             for chunk in self.iter_body():
-                if job.cancelled.is_set():
-                    break
-                job.chunks.put(chunk, timeout=60)
-            else:
-                delivered = True
+                if not job.cancelled.is_set():
+                    job.chunks.put(chunk, timeout=60)
         except (OSError, ValueError, queue.Full):
-            pass
-        job.chunks.put(None if delivered else False)
-        self.send_json(204)
-        self.close_connection = True
-
+            intact, more = False, False
+        if not intact:
+            job.chunks.put(False)
+        elif not more:
+            job.chunks.put(None)
+        if not intact or job.cancelled.is_set():
+            # Tells the donor to stop sending.
+            self.send_json(410)
+            self.close_connection = True
+        else:
+            self.send_json(204)
 
 def state_pusher(relay: Relay):
     """Push snapshots after changes, and every 5 s so offline donors show up."""
