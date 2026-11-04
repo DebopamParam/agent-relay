@@ -896,9 +896,9 @@
     if (D.es) D.es.close();
     const es = new EventSource('/api/events');
     D.es = es;
-    es.addEventListener('hello', (e) => { D.retry = 0; setLive(true); apply(JSON.parse(e.data)); });
-    es.addEventListener('state', (e) => { setLive(true); apply(JSON.parse(e.data)); });
-    es.addEventListener('request', (e) => { setLive(true); onRequest(JSON.parse(e.data)); });
+    es.addEventListener('hello', (e) => { D.retry = 0; D.heard = Date.now(); setLive(true); apply(JSON.parse(e.data)); });
+    es.addEventListener('state', (e) => { D.heard = Date.now(); setLive(true); apply(JSON.parse(e.data)); });
+    es.addEventListener('request', (e) => { D.heard = Date.now(); setLive(true); onRequest(JSON.parse(e.data)); });
     es.onopen = () => setLive(true);
     es.onerror = () => {
       setLive(false);
@@ -1289,6 +1289,16 @@
   $('#add-consumer').addEventListener('click', () => consumerWizard.open());
   let resizeT = 0;
   addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (D.snap) { $('#sessions')._html = ''; $('#activity')._html = ''; renderSessions(); renderActivity(); } }, 120); });
+
+  // The gateway pushes state at least every 5 s. Some proxies (Cloudflare quick tunnels) hold the
+  // stream back, so when it goes quiet, fetch the state instead.
+  setInterval(async () => {
+    if (document.hidden || Date.now() - (D.heard || 0) < 8000) return;
+    try {
+      const r = await api('GET', '/api/state');
+      if (r.ok) apply(r.data);
+    } catch (err) { /* login redirect or network; the next tick retries */ }
+  }, 4000);
 
   /* boot */
   (async () => {
