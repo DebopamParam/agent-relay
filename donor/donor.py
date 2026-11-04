@@ -354,7 +354,8 @@ def enroll(args):
         json.dump({"gateway": gateway, "token": args.token}, f)
     print(f"Enrolled with {gateway}.")
     describe_logins()
-    print("Start donating with: python3 donor/donor.py")
+    print(f"Start donating with: python3 {sys.argv[0]}")
+    print("If a login is missing, set CODEX_HOME or CLAUDE_CONFIG_DIR to the folder that holds it.")
 
 
 def describe_logins() -> list:
