@@ -1,4 +1,4 @@
-/* Codex Relay: shared styles for the dashboard, the deck and the login page.
+/* Agent Relay: shared styles for the dashboard, the deck and the login page.
    One palette, one family (Bricolage Grotesque) with JetBrains Mono for keys, IDs and commands only.
    Style: true-black flat, cool near-black ground, elevation by lightness, colour on data only.
    Two data hues: --req for the outbound request, --res for the response stream coming back. */
@@ -197,7 +197,7 @@ a { color: inherit; }
 .node.is-exhausted .n-sub .dot { color: var(--warning); }
 .node.is-paused .n-sub .dot, .node.is-offline .n-sub .dot { color: var(--faint); }
 .node.gateway { background: var(--raised-2); }
-.node.openai .n-name { letter-spacing: -0.02em; }
+.node.provider .n-name { letter-spacing: -0.02em; }
 .node.hot-req { border-color: var(--req); }
 .node.hot-res { border-color: var(--res); }
 .node.hot-fail { border-color: var(--negative); }
@@ -540,3 +540,39 @@ dialog.wizard:has(.wz.pooled) { width: min(27rem, calc(100vw - 2rem)); }
   table.rows tr.fresh td { animation: none; }
   dialog.wizard[open], .pool-card { animation: none; }
 }
+
+/* agents: one row per agent in the donor wizard, a chip wherever an agent is named */
+.agents { margin-top: 0.9rem; display: grid; gap: 0.55rem; }
+.agents .custom { margin-top: 0; }
+.agent-row .a-name { width: 6.6rem; color: var(--text); font-size: 0.97rem; }
+.agent-row.off .a-name, .agent-row.off span { color: var(--faint); }
+.agent-row.off .input { opacity: 0.4; }
+.switch {
+  position: relative; width: 2.3rem; height: 1.35rem; flex: none; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--raised-2); cursor: pointer; padding: 0; transition: background 160ms var(--ease-out), border-color 160ms var(--ease-out);
+}
+.switch::after {
+  content: ""; position: absolute; top: 0.15rem; left: 0.15rem; width: 0.95rem; height: 0.95rem; border-radius: 50%;
+  background: var(--muted); transition: transform 200ms var(--ease-out), background 160ms var(--ease-out);
+}
+.switch[aria-checked="true"] { background: var(--res-bg); border-color: var(--res); }
+.switch[aria-checked="true"]::after { transform: translateX(0.95rem); background: var(--res); }
+.agent-chip {
+  display: inline-flex; align-items: center; height: 1.3rem; padding: 0 0.45rem; margin-right: 0.5rem; border-radius: 0.3rem;
+  font-size: 0.8rem; font-weight: 500; vertical-align: 0.06rem; color: var(--muted); background: var(--neutral-bg);
+}
+.agent-chip.claude { color: #f0b48a; background: #2a1d14; }
+.agent-chip.codex { color: #b9c1ff; background: #181b2e; }
+.agent-share { margin-top: 0.95rem; }
+.agent-head { display: flex; align-items: center; gap: 0.5rem; font-size: 0.9rem; }
+.agent-head .agent-chip { margin-right: 0; }
+.agent-head .faint { margin-left: auto; }
+.agent-share .windows { grid-template-columns: 1fr 1fr; column-gap: 1rem; }
+.agent-share .windows .meter-row { margin-top: 0.45rem; }
+.agent-share .meter-label .reset { display: block; margin: 0; font-size: 0.8rem; }
+.agent-share .meter-label { align-items: flex-end; }
+.pill.no_login { background: var(--warn-bg); color: var(--warning); }
+.node.is-no_login .n-sub .dot { color: var(--warning); }
+.agent-share .meter-label .reset { display: none; }
+.agent-share .meter-label { align-items: baseline; }
+.donor-foot { grid-template-columns: repeat(4, 1fr); margin-top: 0.95rem; padding-top: 0.75rem; }

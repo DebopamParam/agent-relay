@@ -1,0 +1,12 @@
+[Unit]
+Description=Agent Relay public tunnel (Cloudflare quick tunnel)
+After=network-online.target agent-relay.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/agent-relay-tunnel
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

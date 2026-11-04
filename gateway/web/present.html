@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Codex Relay</title>
+<title>Agent Relay</title>
 <meta name="theme-color" content="#0b0c0e">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -15,16 +15,16 @@
 <body data-page="present">
 <main class="deck" id="deck" aria-roledescription="slide deck">
 
-  <section class="slide s-title" aria-label="Codex Relay">
+  <section class="slide s-title" aria-label="Agent Relay">
     <div class="title-wrap stagger">
       <h1 class="big" style="--i:0">
         <svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6" stroke-width="2.4" stroke-linecap="round"/>
           <path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4" stroke-width="2.4" stroke-linecap="round"/>
         </svg>
-        Codex Relay
+        Agent Relay
       </h1>
-      <p class="line" style="--i:1">Spare Codex capacity, relayed where it’s needed.</p>
+      <p class="line" style="--i:1">Spare Codex and Claude Code capacity, relayed where it’s needed.</p>
     </div>
     <div class="flow" id="title-flow" aria-hidden="true"></div>
   </section>
@@ -34,7 +34,7 @@
     <div class="how">
       <div class="flow" id="how-flow" aria-hidden="true"></div>
       <ol id="how-steps">
-        <li>Codex sends a request with a relay key</li>
+        <li>The agent sends a request with a relay key</li>
         <li>Gateway keeps the session on the same donor</li>
         <li>Donor swaps in its own login</li>
         <li class="back">The answer streams back</li>
@@ -89,12 +89,13 @@
   <section class="slide s-comply" aria-label="Compliance">
     <div class="stagger"><h2 style="--i:0">Compliance</h2></div>
     <ul class="clist stagger">
-      <li style="--i:1"><b>Credential sharing</b><span>OpenAI Terms forbid sharing account credentials or using a subscription for others</span></li>
-      <li style="--i:2"><b>Usage limits</b><span>Pooling accounts circumvents per-account limits</span></li>
-      <li style="--i:3"><b>Personal plans</b><span>Plus and Pro are personal; company use needs business seats</span></li>
+      <li style="--i:1"><b>Credential sharing</b><span>OpenAI and Anthropic consumer terms forbid sharing account credentials or letting others use a subscription</span></li>
+      <li style="--i:2"><b>Usage limits</b><span>Pooling accounts circumvents per-account limits on both services</span></li>
+      <li style="--i:3"><b>Personal plans</b><span>ChatGPT Plus/Pro and Claude Pro/Max are personal; company use needs business seats</span></li>
       <li style="--i:4"><b>Data handling</b><span>Company code reaches a third device; needs policy and a DPA</span></li>
       <li style="--i:5"><b>Audit and retention</b><span>No audit trail, no retention controls</span></li>
-      <li style="--i:6"><b>Export and regional rules</b><span>Traffic can cross regions without review</span></li>
+      <li style="--i:6"><b>Subscription login outside its app</b><span>Claude subscription logins are meant for Claude Code itself; relaying them is outside the supported path</span></li>
+      <li style="--i:7"><b>Export and regional rules</b><span>Traffic can cross regions without review</span></li>
     </ul>
   </section>
 
@@ -107,12 +108,12 @@
       </div>
       <div class="path rec" style="--i:2">
         <span class="pill rec-pill">Recommended</span>
-        <h3>Pilot on the company OpenAI API org</h3>
-        <ul><li>Per-user API keys</li><li>Same gateway</li><li>Sticky routing keeps the cache warm</li></ul>
+        <h3>Pilot on company API accounts</h3>
+        <ul><li>Per-user OpenAI and Anthropic API keys</li><li>Same gateway</li><li>Sticky routing keeps the cache warm</li></ul>
       </div>
       <div class="path" style="--i:3">
         <h3>Pursue pooled subscriptions</h3>
-        <p class="gate">Only with OpenAI’s written approval</p>
+        <p class="gate">Only with OpenAI’s and Anthropic’s written approval</p>
       </div>
     </div>
   </section>
@@ -124,7 +125,7 @@
       <path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6" stroke-width="2.6" stroke-linecap="round"/>
       <path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4" stroke-width="2.6" stroke-linecap="round"/>
     </svg>
-    <span class="name">Codex Relay</span>
+    <span class="name">Agent Relay</span>
   </span>
   <span class="count" id="count" aria-live="polite">1 / 7</span>
   <span class="progress" aria-hidden="true"><i id="progress"></i></span>

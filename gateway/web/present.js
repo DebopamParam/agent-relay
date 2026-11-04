@@ -1,4 +1,4 @@
-/* Codex Relay deck. Arrow keys, space, page keys or a click advance; the hash keeps the slide (#3).
+/* Agent Relay deck. Arrow keys, space, page keys or a click advance; the hash keeps the slide (#3).
    Reuses window.RelayFlow from dashboard.js for the title loop and the how-it-works explainer. */
 (() => {
   'use strict';
@@ -10,10 +10,9 @@
 
   /* ---------- flows ---------- */
   const topo = {
-    consumers: [{ id: 'cli', name: 'Codex CLI', sub: 'Relay key' }],
-    donors: [{ id: 'dev', name: 'Donor device', sub: 'Codex login' }],
+    consumers: [{ id: 'cli', name: 'Codex or Claude Code', sub: 'Relay key' }],
+    donors: [{ id: 'dev', name: 'Donor device', sub: 'Its own logins' }],
     gatewaySub: 'Sticky routing',
-    openaiSub: 'Responses API',
   };
   const titleFlow = window.RelayFlow.create($('#title-flow'), { notes: false });
   titleFlow.setTopology(topo);

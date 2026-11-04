@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dev-only fixture for the Codex Relay web UI.
+"""Dev-only fixture for the Agent Relay web UI.
 
 Serves gateway/web at the gateway's routes and fakes the dashboard API from
 docs/API.md (snapshot, SSE stream, donors, consumers, login) with a small
@@ -38,7 +38,8 @@ CSP = ("default-src 'self'; script-src 'self'; "
 
 DONOR_NAMES = ["Studio MacBook", "Render box", "Mini at home", "Spare ThinkPad"]
 CONSUMER_NAMES = ["Desk PC", "Office iMac", "Travel Air", "Build server"]
-MODEL = "gpt-6.1-sol"
+MODELS = {"codex": "gpt-6.1-sol", "claude": "claude-opus-5-5"}
+AGENTS = {"codex": "Codex", "claude": "Claude Code"}
 
 
 def rid(prefix):
@@ -50,8 +51,9 @@ class Sim:
         self.lock = threading.RLock()
         self.args = args
         now = time.time()
-        self.gateway = {"name": "Codex Relay", "started_at": int(now - 3 * 3600 - 640),
-                        "max_donors": args.max_donors, "public_url": "https://relay.example"}
+        self.gateway = {"name": "Agent Relay", "started_at": int(now - 3 * 3600 - 640),
+                        "max_donors": args.max_donors, "public_url": "https://relay.example",
+                        "providers": dict(AGENTS)}
         self.donors, self.consumers, self.sessions, self.recent = [], [], [], []
         self.fb = []
         self.totals = {"requests": 0, "failed": 0, "input_tokens": 0, "cached_tokens": 0,
@@ -61,7 +63,9 @@ class Sim:
         self.state_pending = False
         if not args.empty:
             for i in range(args.donors):
-                self.donors.append(self.new_donor(DONOR_NAMES[i % len(DONOR_NAMES)], *[(20, 10), (40, 20), (10, 5)][i % 3]))
+                h, w = [(20, 10), (40, 20), (10, 5)][i % 3]
+                self.donors.append(self.new_donor(DONOR_NAMES[i % len(DONOR_NAMES)],
+                                                  {p: {"5h": h, "week": w} for p in AGENTS}))
             for i in range(args.consumers):
                 c = self.new_consumer(CONSUMER_NAMES[i % len(CONSUMER_NAMES)])
                 c["created_at"] = int(now - 86400 + i * 3600)
@@ -70,15 +74,27 @@ class Sim:
 
     # objects
 
-    def new_donor(self, name, share_5h, share_week):
-        return {"id": rid("dnr_"), "name": name, "state": "ready", "used_tokens": 0,
-                "donation": {"5h": {"share": share_5h, "donated": 0.0, "base": None},
-                             "week": {"share": share_week, "donated": 0.0, "base": None}},
-                "quota": None, "last_seen": time.time(), "active_jobs": 0, "requests": 0}
+    def new_donor(self, name, shares):
+        providers = {p: {"name": AGENTS[p], "state": "ok", "used_tokens": 0, "quota": None,
+                         "donation": {w: {"share": share[w], "donated": 0.0, "base": None} for w in ("5h", "week")}}
+                     for p, share in shares.items()}
+        return {"id": rid("dnr_"), "name": name, "state": "ready", "used_tokens": 0, "providers": providers,
+                "logins": sorted(shares), "last_seen": time.time(), "active_jobs": 0, "requests": 0}
 
     @staticmethod
-    def share_left(d):
-        return min(w["share"] - w["donated"] for w in d["donation"].values())
+    def share_left(d, p):
+        a = d["providers"].get(p)
+        return min(w["share"] - w["donated"] for w in a["donation"].values()) if a else 0
+
+    @staticmethod
+    def settle(d):
+        """Overall donor state from its agents, like the gateway's Donor.state."""
+        if d["state"] in ("paused", "offline"):
+            return
+        if all(a["state"] != "ok" for a in d["providers"].values()):
+            d["state"] = "exhausted"
+        else:
+            d["state"] = "busy" if d["active_jobs"] else "ready"
 
     def new_consumer(self, name):
         return {"id": rid("csm_"), "name": name, "created_at": int(time.time()),
@@ -106,14 +122,14 @@ class Sim:
 
     # traffic
 
-    def pick_donor(self, session):
-        live = [d for d in self.donors if d["state"] in ("ready", "busy") and self.share_left(d) > 0]
+    def pick_donor(self, session, p):
+        live = [d for d in self.donors if d["state"] in ("ready", "busy") and self.share_left(d, p) > 0]
         if session is not None:
             pinned = next((d for d in self.donors if d["id"] == session["donor_id"]), None)
             if pinned in live:
                 return pinned, "pinned"
             if live:
-                return max(live, key=self.share_left), "switched"
+                return max(live, key=lambda d: self.share_left(d, p)), "switched"
             return None, None
         if live:
             return min(live, key=lambda d: d["active_jobs"]), "new"
@@ -124,11 +140,13 @@ class Sim:
             if not self.consumers:
                 return None
             consumer = random.choice(self.consumers)
-            mine = [s for s in self.sessions if s["consumer_id"] == consumer["id"]]
+            offered = sorted({p for d in self.donors for p in d["providers"]}) or ["codex"]
+            provider = random.choice(offered)
+            mine = [s for s in self.sessions if s["consumer_id"] == consumer["id"] and s["provider"] == provider]
             session = None
             if mine and random.random() < 0.82:
                 session = random.choice(mine[:2])
-            donor, route = self.pick_donor(session)
+            donor, route = self.pick_donor(session, provider)
             key = session["key"] if session else hashlib.sha256(secrets.token_bytes(8)).hexdigest()[:8]
             turns = session["turns"] if session else 0
             fresh = random.randint(500, 2600)
@@ -137,8 +155,8 @@ class Sim:
             if route == "switched":
                 cached = 0
             output = random.randint(140, 1400)
-            base = {"id": rid("req_"), "consumer_id": consumer["id"], "donor_id": None, "session": key,
-                    "route": None, "model": MODEL, "input_tokens": None, "cached_tokens": None,
+            base = {"id": rid("req_"), "consumer_id": consumer["id"], "provider": provider, "donor_id": None,
+                    "session": key, "route": None, "model": MODELS[provider], "input_tokens": None, "cached_tokens": None,
                     "output_tokens": None, "first_byte_ms": None, "ms": None, "status": None, "reason": None}
             phases = [("received", t0, {})]
             if donor is None:
@@ -193,23 +211,29 @@ class Sim:
                     self.fb.append(ev["first_byte_ms"])
                     self.fb = self.fb[-200:]
                     self.totals["first_byte_ms_p50"] = int(statistics.median(self.fb))
-                    if donor:
-                        donor["used_tokens"] += ev["input_tokens"] + ev["output_tokens"]
-                        q = donor["quota"] or {"primary_pct": 3.0, "secondary_pct": 11.0,
+                    agent = donor and donor["providers"].get(ev["provider"])
+                    if agent:
+                        tok = ev["input_tokens"] + ev["output_tokens"]
+                        donor["used_tokens"] += tok
+                        agent["used_tokens"] += tok
+                        start = (3.0, 11.0) if ev["provider"] == "codex" else (6.0, 18.0)
+                        q = agent["quota"] or {"primary_pct": start[0], "secondary_pct": start[1],
                                                "primary_reset_at": int(at + 4 * 3600), "secondary_reset_at": int(at + 5 * 86400)}
                         q["primary_pct"] = round(min(100.0, q["primary_pct"] + random.uniform(0.04, 0.12)), 2)
                         q["secondary_pct"] = round(min(100.0, q["secondary_pct"] + random.uniform(0.005, 0.02)), 2)
-                        donor["quota"] = q
+                        agent["quota"] = q
                         for w, key in (("5h", "primary_pct"), ("week", "secondary_pct")):
-                            don = donor["donation"][w]
+                            don = agent["donation"][w]
                             if don["base"] is None:
                                 don["base"] = q[key]
                             don["donated"] = round(q[key] - don["base"], 2)
-                        if self.share_left(donor) <= 0:
-                            donor["state"] = "exhausted"
+                        if self.share_left(donor, ev["provider"]) <= 0:
+                            agent["state"] = "exhausted"
+                            self.settle(donor)
                     s = next((s for s in self.sessions if s["key"] == ev["session"]), None)
                     if s is None:
                         s = {"key": ev["session"], "consumer_id": ev["consumer_id"], "donor_id": ev["donor_id"],
+                             "provider": ev["provider"],
                              "turns": 0, "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "last_at": int(at)}
                     else:
                         self.sessions.remove(s)
@@ -397,25 +421,26 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(204, headers={"Set-Cookie": "relay_admin=; Path=/; Max-Age=0"})
         if path == "/api/donors":
             name = str(data.get("name", "")).strip()[:40]
+            raw = data.get("shares") if isinstance(data.get("shares"), dict) else {}
             try:
-                shares = [float(data.get(k, 0)) for k in ("share_5h", "share_week")]
-            except (TypeError, ValueError):
-                shares = [0, 0]
-            if not name or not all(0 < x <= 100 for x in shares):
-                return self.error(400, "Name and shares between 1 and 100 percent are required")
+                shares = {p: {w: float(v[w]) for w in ("5h", "week")} for p, v in raw.items() if p in AGENTS}
+            except (KeyError, TypeError, ValueError):
+                shares = {}
+            if not name or not shares or not all(0 < x <= 100 for v in shares.values() for x in v.values()):
+                return self.error(400, "A name, at least one provider, and shares between 1 and 100 percent are required")
             time.sleep(0.5)
             with sim.lock:
                 if len(sim.donors) >= sim.gateway["max_donors"]:
                     return self.json(409, {"error": "pool_limit",
                                            "message": "For this demo, the pool is limited to one donor account."})
-                d = sim.new_donor(name, *shares)
+                d = sim.new_donor(name, shares)
                 d["state"] = "offline"
                 d["last_seen"] = None
                 sim.donors.append(d)
             token = "dnr_" + secrets.token_urlsafe(24)
             sim.state_changed()
             return self.json(201, {"donor": d, "token": token, "commands": [
-                "git clone <this repo> codex-relay && cd codex-relay",
+                "git clone <this repo> agent-relay && cd agent-relay",
                 f"python3 donor/donor.py enroll --gateway {sim.gateway['public_url']} --token {token}",
                 "python3 donor/donor.py"]})
         if path == "/api/consumers":
@@ -429,9 +454,9 @@ class Handler(BaseHTTPRequestHandler):
             token = "csm_" + secrets.token_urlsafe(24)
             sim.state_changed()
             return self.json(201, {"consumer": c, "token": token, "commands": [
-                "git clone <this repo> codex-relay && cd codex-relay",
+                "git clone <this repo> agent-relay && cd agent-relay",
                 f"python3 consumer/consumer.py setup --gateway {sim.gateway['public_url']} --token {token}",
-                "python3 consumer/consumer.py run"]})
+                "python3 consumer/consumer.py codex   # or: claude"]})
         if path.startswith("/api/donors/") and path.endswith(("/pause", "/resume")):
             donor_id, _, action = path[len("/api/donors/"):].partition("/")
             with sim.lock:
@@ -441,7 +466,10 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "pause":
                     d["state"] = "paused"
                 else:
-                    d["state"] = "exhausted" if self.sim.share_left(d) <= 0 else ("busy" if d["active_jobs"] else "ready")
+                    for p, a in d["providers"].items():
+                        a["state"] = "exhausted" if self.sim.share_left(d, p) <= 0 else "ok"
+                    d["state"] = "ready"
+                    self.sim.settle(d)
                 out = dict(d)
             sim.state_changed()
             return self.json(200, {"donor": out})
@@ -488,7 +516,7 @@ def main():
         threading.Thread(target=sim.loop, daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
-    print(f"Codex Relay UI fixture on http://{args.host}:{args.port}  (admin token: {args.token})", flush=True)
+    print(f"Agent Relay UI fixture on http://{args.host}:{args.port}  (admin token: {args.token})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

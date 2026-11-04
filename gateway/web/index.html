@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Codex Relay</title>
+<title>Agent Relay</title>
 <meta name="theme-color" content="#0b0c0e">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -14,12 +14,12 @@
 <body data-page="dashboard">
 <div class="app">
   <header class="topbar">
-    <a class="brand" href="/" aria-label="Codex Relay">
+    <a class="brand" href="/" aria-label="Agent Relay">
       <svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6" stroke-width="2.6" stroke-linecap="round"/>
         <path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4" stroke-width="2.6" stroke-linecap="round"/>
       </svg>
-      <h1 class="name">Codex Relay</h1>
+      <h1 class="name">Agent Relay</h1>
     </a>
     <div class="gw-live" id="live" role="status" aria-live="polite">
       <span class="dot"></span><span class="state">Connecting</span>
@@ -85,7 +85,7 @@
     </div>
 
     <div class="wz-body" data-pane="0">
-      <p class="lede">A donor serves relay requests with its own Codex login.</p>
+      <p class="lede">A donor serves relay requests with its own Codex or Claude Code login.</p>
       <div class="field">
         <label for="dw-name">Device name</label>
         <input class="input" id="dw-name" maxlength="40" autocomplete="off" placeholder="Studio MacBook">
@@ -94,19 +94,31 @@
     </div>
 
     <div class="wz-body" data-pane="1" hidden>
-      <p class="lede">Share of this account's Codex limits the relay may use. Sessions move to another donor once either share is used.</p>
+      <p class="lede">The share of each limit the relay may use. Sessions move to another donor once a share is used.</p>
       <div class="presets" role="radiogroup" aria-label="Donation share">
         <button type="button" class="preset" role="radio" aria-checked="false" data-h="10" data-w="5"><div class="p-val">10<span class="p-unit">%</span></div><div class="p-sub">of 5h · 5% weekly</div></button>
         <button type="button" class="preset" role="radio" aria-checked="true" data-h="20" data-w="10"><div class="p-val">20<span class="p-unit">%</span></div><div class="p-sub">of 5h · 10% weekly</div></button>
         <button type="button" class="preset" role="radio" aria-checked="false" data-h="40" data-w="20"><div class="p-val">40<span class="p-unit">%</span></div><div class="p-sub">of 5h · 20% weekly</div></button>
       </div>
-      <div class="custom">
-        <input class="input num share" id="dw-5h" inputmode="decimal" aria-label="Share of the 5-hour limit" value="20">
-        <span>% of 5h</span>
-        <input class="input num share" id="dw-week" inputmode="decimal" aria-label="Share of the weekly limit" value="10">
-        <span>% weekly</span>
+      <div class="agents">
+        <div class="custom agent-row" data-agent="codex">
+          <button type="button" class="switch" role="switch" aria-checked="true" aria-label="Share Codex"></button>
+          <span class="a-name">Codex</span>
+          <input class="input num share" data-w="5h" inputmode="decimal" aria-label="Codex share of the 5-hour limit" value="20">
+          <span>% of 5h</span>
+          <input class="input num share" data-w="week" inputmode="decimal" aria-label="Codex share of the weekly limit" value="10">
+          <span>% weekly</span>
+        </div>
+        <div class="custom agent-row" data-agent="claude">
+          <button type="button" class="switch" role="switch" aria-checked="true" aria-label="Share Claude Code"></button>
+          <span class="a-name">Claude Code</span>
+          <input class="input num share" data-w="5h" inputmode="decimal" aria-label="Claude Code share of the 5-hour limit" value="20">
+          <span>% of 5h</span>
+          <input class="input num share" data-w="week" inputmode="decimal" aria-label="Claude Code share of the weekly limit" value="10">
+          <span>% weekly</span>
+        </div>
       </div>
-      <p class="hint err" id="dw-cap-err" hidden>Enter shares between 1 and 100%.</p>
+      <p class="hint err" id="dw-cap-err" hidden>Share at least one agent, with shares between 1 and 100%.</p>
     </div>
 
     <div class="wz-body" data-pane="2" hidden>
@@ -141,7 +153,7 @@
       <ol class="steps" aria-label="Steps"><li data-step="0">Name</li><li data-step="1">Connect</li></ol>
     </div>
     <div class="wz-body" data-pane="0">
-      <p class="lede">A consumer runs Codex through the relay.</p>
+      <p class="lede">A consumer runs Codex or Claude Code through the relay.</p>
       <div class="field">
         <label for="cw-name">Device name</label>
         <input class="input" id="cw-name" maxlength="40" autocomplete="off" placeholder="Desk PC">

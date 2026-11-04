@@ -1,0 +1,19 @@
+#!/bin/sh
+# Runs a Cloudflare quick tunnel to the gateway and writes its URL into the gateway config.
+# A quick tunnel gets a new URL each time it starts; donors and consumers then need it again.
+log=/run/agent-relay-tunnel.log
+: > "$log"
+/usr/local/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8787 >"$log" 2>&1 &
+pid=$!
+for i in $(seq 60); do
+  url=$(grep -o "https://[a-z0-9-]*\.trycloudflare\.com" "$log" | head -1)
+  [ -n "$url" ] && break
+  sleep 1
+done
+if [ -n "$url" ]; then
+  sed -i "s#^RELAY_PUBLIC_URL=.*#RELAY_PUBLIC_URL=$url#" /etc/agent-relay.env
+  echo "$url" > /run/agent-relay-url
+  systemctl restart agent-relay
+  echo "Public URL: $url"
+fi
+wait $pid

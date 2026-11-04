@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Codex Relay donor agent.
+"""Agent Relay donor agent.
 
-Runs on a device that is signed in to Codex. It dials out to the gateway,
-takes queued requests, replaces the relay key with this device's own Codex
-login, forwards each request to the provider, and streams the answer back.
+Runs on a device that is signed in to Codex, Claude Code, or both. It dials out
+to the gateway, takes queued requests, replaces the relay key with this
+device's own login for that agent, forwards each request to the provider, and
+streams the answer back. It never runs prompts or tools itself.
 
-The login is read from Codex's auth.json on every request and never written,
-copied, or sent to the gateway. Standard library only. Python 3.9+.
+Logins are read on every request and never written, copied, or sent to the
+gateway: Codex from $CODEX_HOME/auth.json, Claude Code from
+~/.claude/.credentials.json or the macOS keychain. Standard library only. Python 3.9+.
 
     python3 donor/donor.py enroll --gateway https://relay.example --token dnr_...
     python3 donor/donor.py [--stop-at 80] [--concurrency 2]
@@ -18,18 +20,34 @@ import base64
 import http.client
 import json
 import os
+import re
 import ssl
+import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-CONFIG = Path(os.environ.get("CODEX_RELAY_DONOR_HOME", Path.home() / ".codex-relay-donor")) / "config.json"
-UPSTREAM = os.environ.get("CODEX_RELAY_UPSTREAM", "https://chatgpt.com/backend-api/codex")
+CONFIG = Path(os.environ.get("AGENT_RELAY_DONOR_HOME", Path.home() / ".agent-relay-donor")) / "config.json"
+NAMES = {"codex": "Codex", "claude": "Claude Code"}
+UPSTREAM = {"codex": os.environ.get("AGENT_RELAY_CODEX_UPSTREAM", "https://chatgpt.com/backend-api/codex"),
+            "claude": os.environ.get("AGENT_RELAY_CLAUDE_UPSTREAM", "https://api.anthropic.com")}
+# The provider paths a job may ask for. Anything else is refused.
+PATHS = {"codex": {"/responses": ("",)},
+         "claude": {"/v1/messages": ("", "beta=true"), "/v1/messages/count_tokens": ("", "beta=true")}}
 # Only these request headers reach the provider. The relay key never does.
-PASS_HEADERS = ("user-agent", "openai-beta", "originator", "version", "session_id",
-                "conversation_id", "x-client-request-id", "content-encoding", "accept")
+PASS_HEADERS = {"codex": ("user-agent", "openai-beta", "originator", "version", "session_id", "session-id",
+                          "thread-id", "conversation_id", "x-client-request-id", "x-codex-window-id",
+                          "x-codex-beta-features", "x-openai-internal-codex-responses-lite", "accept"),
+                "claude": ("user-agent", "anthropic-version", "anthropic-beta", "x-app",
+                           "x-claude-code-session-id", "accept")}
+# Response headers passed back: the usage windows the gateway measures shares against.
+META_PREFIX = {"codex": ("x-codex-",), "claude": ("anthropic-ratelimit-unified-", "retry-after")}
+WEEKLY = {"codex": ("x-codex-secondary-used-percent", 1), "claude": ("anthropic-ratelimit-unified-7d-utilization", 100)}
+CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
+# Each login serves only its own provider's models. The gateway checks this too.
+MODELS = {"codex": re.compile(r"(gpt-|o\d|codex-)[\w.\-]*"), "claude": re.compile(r"claude-[\w.\-]*")}
 DIM, BOLD, GREEN, AMBER, RED, RESET = ("\033[2m", "\033[1m", "\033[32m", "\033[33m", "\033[31m", "\033[0m") \
     if sys.stdout.isatty() else ("",) * 6
 
@@ -38,19 +56,62 @@ def say(colour: str, mark: str, text: str):
     print(f"{DIM}{time.strftime('%H:%M:%S')}{RESET} {colour}{mark}{RESET} {text}", flush=True)
 
 
-def codex_auth_path() -> Path:
-    return Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
-
-
-def read_login():
-    """Return (access_token, account_id, every secret string to redact)."""
-    data = json.loads(codex_auth_path().read_text())
-    tokens = data.get("tokens") or {}
+def codex_login():
+    """Return (provider headers, every secret string to redact)."""
+    path = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
+    tokens = json.loads(path.read_text()).get("tokens") or {}
     access = tokens.get("access_token")
     if not isinstance(access, str) or not access:
         raise ValueError("Codex is not signed in with ChatGPT on this device. Run `codex login`.")
-    secrets = [v for v in tokens.values() if isinstance(v, str) and len(v) > 8]
-    return access, tokens.get("account_id"), secrets
+    headers = {"Authorization": "Bearer " + access}
+    if tokens.get("account_id"):
+        headers["ChatGPT-Account-ID"] = tokens["account_id"]
+    return headers, [v for v in tokens.values() if isinstance(v, str) and len(v) > 8]
+
+
+def claude_credentials() -> dict:
+    path = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / ".credentials.json"
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        if sys.platform != "darwin":
+            raise
+    # Claude Code on macOS keeps the login in the keychain.
+    out = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+                         capture_output=True, text=True, timeout=10)
+    if out.returncode != 0:
+        raise FileNotFoundError("no Claude Code login in the keychain")
+    return json.loads(out.stdout)
+
+
+def claude_login():
+    oauth = claude_credentials().get("claudeAiOauth") or {}
+    access = oauth.get("accessToken")
+    if not isinstance(access, str) or not access:
+        raise ValueError("Claude Code is not signed in with a Claude account on this device. Run `claude` and /login.")
+    if oauth.get("expiresAt") and oauth["expiresAt"] / 1000 < time.time():
+        raise ValueError("The Claude Code login has expired. Open Claude Code on this device once to refresh it.")
+    return {"Authorization": "Bearer " + access}, [v for v in oauth.values() if isinstance(v, str) and len(v) > 8]
+
+
+LOGINS = {"codex": codex_login, "claude": claude_login}
+
+
+def unique_keys(pairs):
+    if len({k for k, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def available_logins() -> list:
+    found = []
+    for provider, read in LOGINS.items():
+        try:
+            read()
+            found.append(provider)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return found
 
 
 def connect(url: str, timeout: float):
@@ -70,16 +131,27 @@ class Donor:
         self.gateway = gateway.rstrip("/")
         self.token = token
         self.stop_at = stop_at
-        self.weekly_pct = None
+        self.weekly_pct: dict = {}
+        self.logins = (0.0, [])
         self.lock = threading.Lock()
 
     def auth(self) -> dict:
         return {"Authorization": "Bearer " + self.token}
 
+    def current_logins(self) -> list:
+        with self.lock:
+            checked, found = self.logins
+        if time.monotonic() - checked > 30:
+            found = available_logins()
+            with self.lock:
+                self.logins = (time.monotonic(), found)
+        return found
+
     def poll(self):
         conn = connect(self.gateway, timeout=40)
         try:
-            conn.request("GET", path_of(self.gateway, "/donor/poll"), headers=self.auth())
+            headers = {**self.auth(), "X-Donor-Logins": ",".join(self.current_logins())}
+            conn.request("GET", path_of(self.gateway, "/donor/poll"), headers=headers)
             resp = conn.getresponse()
             body = resp.read()
         finally:
@@ -135,38 +207,62 @@ class Donor:
         finally:
             conn.close()
 
-    def limited_locally(self) -> bool:
+    def limited_locally(self, provider: str) -> bool:
         with self.lock:
-            return self.stop_at < 100 and self.weekly_pct is not None and self.weekly_pct >= self.stop_at
+            pct = self.weekly_pct.get(provider)
+        return self.stop_at < 100 and pct is not None and pct >= self.stop_at
+
+    def refuse(self, job_id: str, status: int, meta: dict, message: str, kind: str):
+        body = json.dumps({"type": "error", "error": {"message": message, "type": kind}}).encode()
+        self.post_result(job_id, status, meta, body)
 
     def serve(self, job: dict):
         job_id = job["id"]
-        if self.limited_locally():
-            say(AMBER, "■", f"weekly usage at {self.weekly_pct:.0f}%, past --stop-at {self.stop_at:.0f}%. Declining.")
-            self.post_result(job_id, 429, {"relay-reason": "donor_limit"},
-                             json.dumps({"error": {"message": "Donor limit reached", "type": "usage_limit_reached"}}).encode())
+        provider = job.get("provider", "codex")
+        path = job.get("path", "/responses")
+        base, _, query = path.partition("?")
+        if provider not in LOGINS or query not in PATHS[provider].get(base, ()):
+            say(RED, "✗", f"{job_id} refused: {provider} {path} is not a relayed endpoint")
+            self.refuse(job_id, 400, {}, "Endpoint not relayed", "invalid_request_error")
+            return
+        name = NAMES[provider]
+        if self.limited_locally(provider):
+            say(AMBER, "■", f"weekly {name} usage at {self.weekly_pct[provider]:.0f}%, "
+                            f"past --stop-at {self.stop_at:.0f}%. Declining.")
+            self.refuse(job_id, 429, {"relay-reason": "donor_limit"}, "Donor limit reached", "rate_limit_error")
             return
         try:
-            access, account_id, secrets = read_login()
-        except (OSError, ValueError) as error:
-            say(RED, "✗", f"cannot read the Codex login: {error}")
-            self.post_result(job_id, 503, {}, json.dumps({"error": {"message": "Donor login unavailable", "type": "server_error"}}).encode())
+            login, secrets = LOGINS[provider]()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            say(RED, "✗", f"cannot read the {name} login: {error}")
+            self.refuse(job_id, 503, {}, "Donor login unavailable", "api_error")
             return
-        headers = {k: v for k, v in job["headers"].items() if k.lower() in PASS_HEADERS}
+        headers = {k: v for k, v in job["headers"].items() if k.lower() in PASS_HEADERS[provider]}
         headers["Content-Type"] = "application/json"
-        headers["Authorization"] = "Bearer " + access
-        if account_id:
-            headers["ChatGPT-Account-ID"] = account_id
+        headers.update(login)
+        if provider == "claude":
+            # Claude subscription logins are OAuth tokens, which the API accepts with this beta flag.
+            betas = [b.strip() for b in headers.get("anthropic-beta", "").split(",") if b.strip()]
+            headers["anthropic-beta"] = ",".join(betas + [CLAUDE_OAUTH_BETA] * (CLAUDE_OAUTH_BETA not in betas))
+            headers.setdefault("anthropic-version", "2023-06-01")
         body = base64.b64decode(job["body_b64"])
+        try:
+            model = json.loads(body, object_pairs_hook=unique_keys).get("model")
+        except (ValueError, AttributeError, RecursionError):
+            model = None
+        if not isinstance(model, str) or not MODELS[provider].fullmatch(model):
+            say(RED, "✗", f"{job_id} refused: model {str(model)[:40]!r} is not a {name} model")
+            self.refuse(job_id, 400, {}, f"{name} can only use its own provider's models", "invalid_request_error")
+            return
         started = time.monotonic()
         stats = {"bytes": 0, "first": None}
-        upstream = connect(UPSTREAM, timeout=120)
+        upstream = connect(UPSTREAM[provider], timeout=120)
         try:
-            upstream.request("POST", path_of(UPSTREAM, "/responses"), body=body, headers=headers)
+            upstream.request("POST", path_of(UPSTREAM[provider], path), body=body, headers=headers)
             resp = upstream.getresponse()
-            meta = {k.lower(): v for k, v in resp.getheaders() if k.lower().startswith("x-codex-")}
+            meta = {k.lower(): v for k, v in resp.getheaders() if k.lower().startswith(META_PREFIX[provider])}
             meta["content-type"] = resp.getheader("Content-Type", "")
-            self.note_quota(meta)
+            self.note_quota(provider, meta)
             if resp.status != 200:
                 raw = resp.read(65536)
                 for secret in secrets:
@@ -174,11 +270,12 @@ class Donor:
                 if resp.status == 429:
                     meta["relay-reason"] = "upstream_limit"
                 if resp.status == 401:
-                    say(RED, "✗", "provider rejected the login. Open Codex once on this device to refresh it.")
+                    say(RED, "✗", f"provider rejected the {name} login. Open {name} once on this device to refresh it.")
                 else:
-                    say(AMBER, "!", f"provider answered {resp.status}")
+                    say(AMBER, "!", f"{name} provider answered {resp.status}")
                 self.post_result(job_id, resp.status, meta, raw)
                 return
+
             def stream():
                 while True:
                     chunk = resp.read1(16384)
@@ -190,27 +287,29 @@ class Donor:
                     yield chunk
             self.post_result(job_id, 200, meta, stream())
             first = f"{stats['first']:.1f}s" if stats["first"] is not None else "-"
-            weekly = f"  weekly {self.weekly_pct:.0f}%" if self.weekly_pct is not None else ""
-            say(GREEN, "✓", f"{job_id}  first token {first}  total {time.monotonic() - started:.1f}s"
+            pct = self.weekly_pct.get(provider)
+            weekly = f"  weekly {pct:.0f}%" if pct is not None else ""
+            say(GREEN, "✓", f"{job_id}  {name}  first token {first}  total {time.monotonic() - started:.1f}s"
                             f"  {stats['bytes'] / 1024:.0f} KB{weekly}")
         except (OSError, http.client.HTTPException) as error:
             say(RED, "✗", f"{job_id} transport error: {type(error).__name__}")
             if stats["bytes"]:
                 return  # The gateway already has part of the answer and was told it broke.
             try:
-                self.post_result(job_id, 502, {}, json.dumps({"error": {"message": "Donor could not reach the provider", "type": "server_error"}}).encode())
+                self.refuse(job_id, 502, {}, "Donor could not reach the provider", "api_error")
             except (OSError, http.client.HTTPException):
                 pass
         finally:
             upstream.close()
 
-    def note_quota(self, meta: dict):
+    def note_quota(self, provider: str, meta: dict):
+        header, scale = WEEKLY[provider]
         try:
-            pct = float(meta["x-codex-secondary-used-percent"])
+            pct = float(meta[header]) * scale
         except (KeyError, ValueError):
             return
         with self.lock:
-            self.weekly_pct = pct
+            self.weekly_pct[provider] = pct
 
     def worker(self):
         backoff = 1
@@ -219,7 +318,8 @@ class Donor:
                 job = self.poll()
                 backoff = 1
                 if job is not None:
-                    say(BOLD, "→", f"{job['id']}  request received, using this device's Codex login")
+                    name = NAMES.get(job.get("provider", "codex"), "?")
+                    say(BOLD, "→", f"{job['id']}  {name} request received, using this device's {name} login")
                     self.serve(job)
             except PermissionError as error:
                 say(RED, "✗", str(error))
@@ -240,13 +340,21 @@ def enroll(args):
     fd = os.open(CONFIG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump({"gateway": gateway, "token": args.token}, f)
-    try:
-        read_login()
-        login = "found"
-    except (OSError, ValueError):
-        login = "missing. Run `codex login` before starting the donor"
-    print(f"Enrolled with {gateway}. Codex login on this device: {login}.")
+    print(f"Enrolled with {gateway}.")
+    describe_logins()
     print("Start donating with: python3 donor/donor.py")
+
+
+def describe_logins() -> list:
+    found = []
+    for provider, read in LOGINS.items():
+        try:
+            read()
+            found.append(provider)
+            print(f"  {NAMES[provider]} login on this device: found")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"  {NAMES[provider]} login on this device: missing ({error})")
+    return found
 
 
 def run(args):
@@ -254,12 +362,12 @@ def run(args):
         config = json.loads(CONFIG.read_text())
     except OSError:
         sys.exit("Not enrolled. Run: python3 donor/donor.py enroll --gateway URL --token dnr_...")
-    try:
-        read_login()
-    except (OSError, ValueError) as error:
-        sys.exit(str(error))
+    found = describe_logins()
+    if not found:
+        sys.exit("No Codex or Claude Code login on this device. Sign in to at least one first.")
     donor = Donor(config["gateway"], config["token"], args.stop_at)
-    say(GREEN, "●", f"donating through {config['gateway']}  ({args.concurrency} slots"
+    names = " + ".join(NAMES[p] for p in found)
+    say(GREEN, "●", f"donating {names} through {config['gateway']}  ({args.concurrency} slots"
                     + (f", stops at {args.stop_at:.0f}% weekly usage)" if args.stop_at < 100 else ")"))
     threads = [threading.Thread(target=donor.worker, daemon=True) for _ in range(args.concurrency)]
     for t in threads:
@@ -272,13 +380,13 @@ def run(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Donate Codex capacity to a Codex Relay gateway.")
+    parser = argparse.ArgumentParser(description="Donate Codex or Claude Code capacity to an Agent Relay gateway.")
     sub = parser.add_subparsers(dest="command")
     e = sub.add_parser("enroll", help="save the gateway address and donor key")
     e.add_argument("--gateway", required=True)
     e.add_argument("--token", required=True)
     parser.add_argument("--stop-at", type=float, default=100,
-                        help="stop serving when this device's weekly Codex usage reaches this percent")
+                        help="stop serving an agent when this device's weekly usage for it reaches this percent")
     parser.add_argument("--concurrency", type=int, default=2)
     args = parser.parse_args()
     enroll(args) if args.command == "enroll" else run(args)

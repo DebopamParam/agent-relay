@@ -1,4 +1,4 @@
-"""End-to-end check: real Codex CLI -> gateway -> donor -> fake provider.
+"""End-to-end check: real Codex and Claude Code CLIs -> gateway -> donor -> fake providers.
 
 Runs every role as a separate process on loopback with throwaway homes, then
 asserts the behaviour the demo depends on. Exit code 0 means every check passed.
@@ -22,6 +22,10 @@ ROOT = Path(__file__).resolve().parent.parent
 GW, UP = 18787, 18900
 ADMIN = "test-admin-token-0123456789"
 DONOR_ACCESS = "donor-access-token-abcdefghijklmnop"
+DONOR_CLAUDE = "sk-ant-oat-donor-claude-login-0123456789"
+CODEX_CLIENT = {"originator": "codex_exec", "User-Agent": "codex_exec/0.164.0 (test)"}
+CLAUDE_CLIENT = {"User-Agent": "claude-cli/2.1.310 (external, cli)", "x-app": "cli"}
+SHARES = {"codex": {"5h": 10, "week": 50}, "claude": {"5h": 10, "week": 50}}
 results = []
 
 
@@ -53,9 +57,17 @@ def wait_for(fn, seconds=15):
     return False
 
 
-def responses(key, session, test=None):
-    body = {"model": "gpt-6.1-sol", "stream": True, "input": [], "metadata": {"relay_test": test} if test else {}}
-    return call("POST", "/v1/responses", body, {"Authorization": "Bearer " + key, "session_id": session})
+def responses(key, session, test=None, model="gpt-6.1-sol"):
+    body = {"model": model, "stream": True, "input": [], "metadata": {"relay_test": test} if test else {}}
+    return call("POST", "/v1/responses", body, {"Authorization": "Bearer " + key, "session_id": session, **CODEX_CLIENT})
+
+
+def messages(key, session, test=None, model="claude-opus-5-5"):
+    body = {"model": model, "stream": True, "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}], "metadata": {"relay_test": test} if test else {}}
+    return call("POST", "/anthropic/v1/messages?beta=true", body,
+                {"Authorization": "Bearer " + key, "X-Claude-Code-Session-Id": session,
+                 "anthropic-version": "2023-06-01", "anthropic-beta": "claude-code-20250219", **CLAUDE_CLIENT})
 
 
 def main():
@@ -67,11 +79,20 @@ def main():
         (donor_home / ".codex").mkdir(parents=True)
         (donor_home / ".codex" / "auth.json").write_text(json.dumps(
             {"tokens": {"access_token": DONOR_ACCESS, "account_id": "acct-donor", "refresh_token": "refresh-secret-xyz"}}))
+        (donor_home / ".claude").mkdir()
+        (donor_home / ".claude" / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": DONOR_CLAUDE, "refreshToken": "sk-ant-ort-refresh-secret",
+            "expiresAt": int(time.time() + 3600) * 1000}}))
         consumer_home = tmp / "consumer"
         (consumer_home / ".codex").mkdir(parents=True)
-        own = consumer_home / ".codex" / "auth.json"
-        own.write_text(json.dumps({"tokens": {"access_token": "consumer-own-personal-login"}}))
-        own_before = hashlib.sha256(own.read_bytes()).hexdigest()
+        (consumer_home / ".claude").mkdir()
+        own = [consumer_home / ".codex" / "auth.json", consumer_home / ".claude" / ".credentials.json"]
+        own[0].write_text(json.dumps({"tokens": {"access_token": "consumer-own-personal-login"}}))
+        own[1].write_text(json.dumps({"claudeAiOauth": {"accessToken": "consumer-own-claude-login"}}))
+
+        def own_digest():
+            return [hashlib.sha256(f.read_bytes()).hexdigest() for f in own]
+        own_before = own_digest()
 
         procs.append(subprocess.Popen([sys.executable, str(ROOT / "tests/fake_upstream.py"), str(UP)], env=env))
         procs.append(subprocess.Popen([sys.executable, str(ROOT / "gateway/server.py")], env={
@@ -88,32 +109,44 @@ def main():
         check("forms without JSON are refused",
               call("POST", "/api/consumers", b"name=x", {**admin, "Content-Type": "application/x-www-form-urlencoded"})[0] == 415)
 
-        check("share outside 1-100% refused",
-              call("POST", "/api/donors", {"name": "X", "share_5h": 0, "share_week": 10}, admin)[0] == 400
-              and call("POST", "/api/donors", {"name": "X", "share_5h": 20, "share_week": 150}, admin)[0] == 400)
-        status, body, _ = call("POST", "/api/donors", {"name": "Studio MacBook", "share_5h": 10, "share_week": 50}, admin)
+        def bad(shares):
+            return call("POST", "/api/donors", {"name": "X", "shares": shares}, admin)[0] == 400
+        check("share outside 1-100% refused", bad({"codex": {"5h": 0, "week": 10}})
+              and bad({"claude": {"5h": 20, "week": 150}}))
+        check("donor needs a known provider", bad({}) and bad({"gemini": {"5h": 10, "week": 10}}))
+        status, body, _ = call("POST", "/api/donors", {"name": "Studio MacBook", "shares": SHARES}, admin)
         donor = json.loads(body)
         check("donor created", status == 201 and donor["token"].startswith("dnr_"))
-        status, body, _ = call("POST", "/api/donors", {"name": "Second", "share_5h": 10, "share_week": 10}, admin)
+        status, body, _ = call("POST", "/api/donors", {"name": "Second", "shares": SHARES}, admin)
         check("second donor blocked by pool limit", status == 409 and json.loads(body)["error"] == "pool_limit")
         status, body, _ = call("POST", "/api/consumers", {"name": "Desk PC"}, admin)
         consumer = json.loads(body)
         check("consumer created", status == 201)
 
         denv = {**env, "HOME": str(donor_home), "CODEX_HOME": str(donor_home / ".codex"),
-                "CODEX_RELAY_DONOR_HOME": str(donor_home / ".relay"),
-                "CODEX_RELAY_UPSTREAM": f"http://127.0.0.1:{UP}"}
+                "CLAUDE_CONFIG_DIR": str(donor_home / ".claude"),
+                "AGENT_RELAY_DONOR_HOME": str(donor_home / ".relay"),
+                "AGENT_RELAY_CODEX_UPSTREAM": f"http://127.0.0.1:{UP}",
+                "AGENT_RELAY_CLAUDE_UPSTREAM": f"http://127.0.0.1:{UP}"}
         subprocess.run([sys.executable, str(ROOT / "donor/donor.py"), "enroll", "--gateway",
                         f"http://127.0.0.1:{GW}", "--token", donor["token"]], env=denv, check=True,
                        stdout=subprocess.DEVNULL)
         procs.append(subprocess.Popen([sys.executable, str(ROOT / "donor/donor.py")], env=denv,
                                       stdout=open(tmp / "donor.log", "w")))
 
-        def donor_state():
-            return json.loads(call("GET", "/api/state", headers=admin)[1])["donors"][0]["state"]
-        check("donor comes online", wait_for(lambda: donor_state() == "ready"))
+        def donor_now():
+            return json.loads(call("GET", "/api/state", headers=admin)[1])["donors"][0]
 
-        cenv = {**env, "HOME": str(consumer_home), "OPENAI_API_KEY": "sk-personal-should-not-leak"}
+        def donor_state(provider=None):
+            d = donor_now()
+            return d["providers"][provider]["state"] if provider else d["state"]
+        check("donor comes online", wait_for(lambda: donor_state() == "ready"))
+        check("donor reports both logins", donor_now()["logins"] == ["claude", "codex"], donor_now()["logins"])
+
+        cenv = {**env, "HOME": str(consumer_home), "OPENAI_API_KEY": "sk-personal-should-not-leak",
+                "ANTHROPIC_API_KEY": "sk-ant-personal-should-not-leak"}
+        for k in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"):
+            cenv.pop(k, None)
         out = subprocess.run([sys.executable, str(ROOT / "consumer/consumer.py"), "setup", "--gateway",
                               f"http://127.0.0.1:{GW}", "--token", consumer["token"]], env=cenv,
                              capture_output=True, text=True)
@@ -128,14 +161,31 @@ def main():
             check("real Codex CLI answers through the relay", "RELAY_OK" in out.stdout, out.stdout[-600:] + out.stderr[-1500:])
         else:
             check("real Codex CLI answers through the relay", False, "codex not installed")
+        if shutil.which("claude"):
+            out = subprocess.run([sys.executable, str(ROOT / "consumer/consumer.py"), "claude", "-p", "Say hello"],
+                                 env=cenv, capture_output=True, text=True, timeout=120, cwd=tmp,
+                                 stdin=subprocess.DEVNULL)
+            check("real Claude Code CLI answers through the relay", "RELAY_OK" in out.stdout,
+                  out.stdout[-600:] + out.stderr[-1500:])
+        else:
+            check("real Claude Code CLI answers through the relay", False, "claude not installed")
 
         seen = json.loads(call("GET", "/", port=UP)[1])
-        check("provider saw the donor login", bool(seen) and all(s["authorization"] == "Bearer " + DONOR_ACCESS for s in seen))
-        check("provider saw the donor account id", bool(seen) and all(s["account"] == "acct-donor" for s in seen))
-        leaked = [s for s in seen if "csm_" in s["all_headers"] or "sk-personal" in s["all_headers"]]
+        codex_seen = [s for s in seen if s["path"] == "/responses"]
+        claude_seen = [s for s in seen if s["path"].startswith("/v1/messages")]
+        check("Codex provider saw the donor login", bool(codex_seen)
+              and all(s["authorization"] == "Bearer " + DONOR_ACCESS and s["account"] == "acct-donor" for s in codex_seen))
+        check("Claude provider saw the donor login", bool(claude_seen)
+              and all(s["authorization"] == "Bearer " + DONOR_CLAUDE for s in claude_seen))
+        check("Claude requests carry the OAuth beta", bool(claude_seen)
+              and all("oauth-2025-04-20" in (s["beta"] or "") for s in claude_seen))
+        check("Claude path and query preserved", bool(claude_seen) and all(s["path"] == "/v1/messages?beta=true" for s in claude_seen),
+              [s["path"] for s in claude_seen])
+        leaked = [s for s in seen if "csm_" in s["all_headers"] or "personal" in s["all_headers"]]
         check("relay key and personal keys never reach the provider", not leaked)
-        check("consumer's own ~/.codex untouched", hashlib.sha256(own.read_bytes()).hexdigest() == own_before)
-        check("relay profile is separate", (consumer_home / ".codex-relay" / "config.toml").exists()
+        check("consumer's own ~/.codex and ~/.claude untouched", own_digest() == own_before)
+        check("relay profiles are separate", (consumer_home / ".agent-relay" / "codex" / "config.toml").exists()
+              and (consumer_home / ".agent-relay" / "claude" / ".claude.json").exists()
               and not (consumer_home / ".codex" / "config.toml").exists())
 
         key = consumer["token"]
@@ -148,23 +198,67 @@ def main():
         a_routes = [e["route"] for e in reversed(state["recent"]) if e["session"] == sess[0]["key"]] if sess else []
         check("session is pinned across turns", second[0] == 200 and a_routes[:2] == ["new", "pinned"], a_routes)
         check("cached tokens are counted", state["totals"]["cached_tokens"] >= 2048)
-        check("donor quota comes from provider headers", state["donors"][0]["quota"]["secondary_pct"] == 37.0)
+        check("Codex quota comes from provider headers",
+              state["donors"][0]["providers"]["codex"]["quota"]["secondary_pct"] == 37.0)
         check("recent activity recorded", len(routes) >= 2)
+
+        before = len(json.loads(call("GET", "/", port=UP)[1]))
+        status, body, _ = responses(key, "cross-1", model="claude-opus-5-5")
+        check("Codex route refuses Claude models", status == 400 and b"OpenAI models" in body, body[:200])
+        status, body, _ = messages(key, "cross-2", model="gpt-6.1-sol")
+        check("Claude Code route refuses OpenAI models", status == 400 and b"Claude models" in body, body[:200])
+        check("Codex route refuses a request with no model", responses(key, "cross-3", model=None)[0] == 400)
+        auth = {"Authorization": "Bearer " + key}
+        two_models = b'{"model":"gpt-6.1-sol","stream":true,"input":[],"model":"claude-opus-5-5"}'
+        check("duplicate model keys are refused",
+              call("POST", "/v1/responses", two_models, {**auth, **CODEX_CLIENT})[0] == 400)
+        check("non-finite numbers are refused",
+              call("POST", "/v1/responses", b'{"model":"gpt-6.1-sol","temperature":NaN}', {**auth, **CODEX_CLIENT})[0] == 400)
+        check("compressed bodies are refused", call("POST", "/v1/responses", b"\x1f\x8b",
+              {**auth, **CODEX_CLIENT, "Content-Encoding": "gzip"})[0] == 415)
+        claude_body = {"model": "claude-opus-5-5", "max_tokens": 8, "messages": []}
+        check("other Anthropic endpoints and query strings are refused",
+              call("POST", "/anthropic/v1/messages?beta=true&x=1", claude_body, {**auth, **CLAUDE_CLIENT})[0] == 404
+              and call("POST", "/anthropic/v1/complete", claude_body, {**auth, **CLAUDE_CLIENT})[0] == 404)
+        check("Codex route refuses a client that is not Codex",
+              call("POST", "/v1/responses", {"model": "gpt-6.1-sol", "input": []}, {**auth, "User-Agent": "curl/8"})[0] == 403)
+        check("Claude route refuses a client that is not Claude Code",
+              call("POST", "/anthropic/v1/messages", claude_body, {**auth, "User-Agent": "python-requests"})[0] == 403
+              and call("POST", "/anthropic/v1/messages", claude_body, {**auth, **CODEX_CLIENT})[0] == 403)
+        check("refused requests never reach a provider", len(json.loads(call("GET", "/", port=UP)[1])) == before)
+        first = messages(key, "claude-A")
+        second = messages(key, "claude-A")
+        check("Claude stream reaches consumer", first[0] == 200 and b'"_OK"' in first[1] and b"message_stop" in first[1])
+        state = json.loads(call("GET", "/api/state", headers=admin)[1])
+        claude_events = [e for e in reversed(state["recent"]) if e["provider"] == "claude" and e["phase"] == "done"]
+        check("Claude session is pinned across turns", second[0] == 200
+              and [e["route"] for e in claude_events][-2:] == ["new", "pinned"], [e["route"] for e in claude_events])
+        check("Claude usage counts cache reads", claude_events and claude_events[-1]["cached_tokens"] == 1800
+              and claude_events[-1]["input_tokens"] == 2012 and claude_events[-1]["output_tokens"] == 25)
+        check("Claude quota comes from unified rate-limit headers",
+              state["donors"][0]["providers"]["claude"]["quota"]["secondary_pct"] == 21.0)
 
         status, body, _ = responses(key, "session-B", test="limit")
         check("provider limit returns 429 to consumer", status == 429, body[:200])
-        check("donor marked exhausted after provider limit", donor_state() == "exhausted")
-        check("exhausted pool refuses new work", responses(key, "session-C")[0] == 429)
+        check("only the limited agent is marked exhausted", donor_state("codex") == "exhausted"
+              and donor_state("claude") == "ok" and donor_state() == "ready")
+        check("exhausted agent refuses new work", responses(key, "session-C")[0] == 429)
+        check("other agent keeps serving", messages(key, "claude-B")[0] == 200)
+        status, body, _ = messages(key, "claude-C", test="limit")
+        check("Claude limit returns an Anthropic-style 429", status == 429 and json.loads(body)["type"] == "error")
+        check("donor exhausted when every agent is limited", donor_state() == "exhausted")
         check("resume clears the limit", call("POST", f"/api/donors/{donor['donor']['id']}/resume", {}, admin)[0] == 200
               and donor_state() == "ready")
 
         while responses(key, "session-D")[0] == 200:
             pass
-        d = json.loads(call("GET", "/api/state", headers=admin)[1])["donors"][0]
-        check("5-hour share stops routing", d["state"] == "exhausted" and d["donation"]["5h"]["donated"] >= 10, d)
+        d = donor_now()
+        check("5-hour share stops routing", d["providers"]["codex"]["state"] == "exhausted"
+              and d["providers"]["codex"]["donation"]["5h"]["donated"] >= 10, d)
 
         status, body, _ = call("GET", "/api/state", headers=admin)
-        check("no secrets in the snapshot", DONOR_ACCESS not in body.decode() and donor["token"] not in body.decode())
+        check("no secrets in the snapshot", DONOR_ACCESS not in body.decode() and DONOR_CLAUDE not in body.decode()
+              and donor["token"] not in body.decode())
         saved = (tmp / "data" / "state.json").read_text()
         check("gateway stores only key hashes", donor["token"] not in saved and key not in saved)
         status = call("DELETE", f"/api/donors/{donor['donor']['id']}", {}, admin)[0]

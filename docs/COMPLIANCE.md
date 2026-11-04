@@ -4,13 +4,13 @@ This is the list for the manager and CTO decision. It is not legal advice. Check
 
 ## The issues
 
-1. **Account sharing.** OpenAI's terms say you may not share your account credentials or make your account available to anyone else. A donor's login answering another person's requests is that, even when the login itself never leaves the donor device.
+1. **Account sharing.** OpenAI's terms say you may not share your account credentials or make your account available to anyone else. Anthropic's consumer terms for Claude Pro and Max say the same. A donor's login answering another person's requests is that, even when the login itself never leaves the donor device.
 
 2. **Usage-limit circumvention.** The terms forbid circumventing rate limits or restrictions. Moving a session to the next donor when one runs out is a way to get more usage than one seat allows.
 
-3. **Personal plans used for company work.** ChatGPT Plus and Pro are individual plans. Business and Enterprise seats come with admin controls, data-use commitments, and terms written for organizations. Company code sent through someone's personal plan gets none of those.
+3. **Personal plans used for company work.** ChatGPT Plus and Pro, and Claude Pro and Max, are individual plans. Business and Enterprise seats come with admin controls, data-use commitments, and terms written for organizations. Company code sent through someone's personal plan gets none of those.
 
-4. **Private backend, not a public API.** The donor calls the endpoint that the Codex CLI uses with a ChatGPT login. It is not a documented public API, carries no compatibility promise, and its terms of use are the consumer ones.
+4. **Subscription logins used outside their own app.** For Codex, the donor calls the endpoint the Codex CLI uses with a ChatGPT login. It is not a documented public API, carries no compatibility promise, and its terms of use are the consumer ones. For Claude Code, the donor sends Claude Code's own requests to the Anthropic API with the Claude subscription's OAuth token. Anthropic offers that login for Claude Code itself; using it to serve requests for someone else is outside the supported path. Developers building on Claude are expected to use API keys. The relay only accepts requests from the two real CLIs, each limited to its own provider's models, but that does not change the terms question.
 
 5. **Company data flows through third devices.** Prompts, source code, and tool output pass through the gateway and the donor's machine. That needs to fit the company's data-handling policy, any customer contracts or DPAs that restrict where code goes, and the provider data-use settings of the donor's account, which the company does not control.
 
@@ -25,5 +25,5 @@ This is the list for the manager and CTO decision. It is not legal advice. Check
 | Path | Fits the terms | Notes |
 | --- | --- | --- |
 | **Stop at the demo.** | Yes | Nothing runs past the meeting. |
-| **Pilot on the company's OpenAI API organization.** | Yes | Same gateway, same sticky routing and per-user budgets, but each request is billed to the company's own API key with business data terms. Codex supports API keys and custom providers, so consumers keep a separate profile. |
-| **Pursue pooled ChatGPT subscriptions.** | No, unless OpenAI agrees in writing | Needs explicit written permission from OpenAI before any real use. Without it, every point above applies. |
+| **Pilot on company API accounts.** | Yes | Same gateway, same sticky routing and per-user budgets, but each request is billed to the company's own OpenAI or Anthropic API key with business data terms. Codex and Claude Code both support API keys and custom endpoints, so consumers keep separate profiles. |
+| **Pursue pooled subscriptions.** | No, unless OpenAI and Anthropic agree in writing | Needs explicit written permission from each provider before any real use. Without it, every point above applies. |

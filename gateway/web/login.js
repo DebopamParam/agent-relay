@@ -1,4 +1,4 @@
-/* Codex Relay: admin token login. POST /api/login, then go to the dashboard. */
+/* Agent Relay: admin token login. POST /api/login, then go to the dashboard. */
 (() => {
   'use strict';
   const form = document.getElementById('login');

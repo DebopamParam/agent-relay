@@ -1,4 +1,4 @@
-/* Codex Relay dashboard.
+/* Agent Relay dashboard.
    Also exposes window.RelayFlow (the flow diagram) and window.RelayFmt (number formats) for the deck,
    which loads this file before present.js. The dashboard itself boots only on <body data-page="dashboard">. */
 (() => {
@@ -59,6 +59,11 @@
     const S = { TO_G: 0, AT_G: 1, TO_D: 2, SWAP: 3, TO_O: 4, AT_O: 5, STREAM: 6, DRAIN: 7 };
     const STEP_RANK = [0, 1, 1, 2, 2, 3, 3, 4];
     const ROUTE_TEXT = { pinned: 'Pinned', new: 'New session', switched: 'Switched' };
+    const LOGIN = { codex: 'Codex login', claude: 'Claude login' };
+    const PROVIDERS = [
+      { id: 'codex', name: 'OpenAI', sub: 'Responses API' },
+      { id: 'claude', name: 'Anthropic', sub: 'Messages API' },
+    ];
 
     function create(root, opts = {}) {
       const o = Object.assign({ speed: 1, slots: false, onSlot: null, notes: true, maxLive: 8 }, opts);
@@ -78,14 +83,14 @@
       caption.innerHTML = '<span class="txt"></span><span class="count num"></span>';
       root.append(svg, layer, dotsSvg, caption);
 
-      let topo = { consumers: [], donors: [], gatewaySub: '', openaiSub: '' };
+      let topo = { consumers: [], donors: [], providers: PROVIDERS, gatewaySub: '' };
       const nodes = new Map();
       const edges = new Map();
       const reqs = new Map();
       const dots = new Set();
       const flash = new Map();
       let W = 0, H = 0, NW = 180, NH = 60;
-      let raf = 0, explaining = null, loopTimer = 0;
+      let raf = 0, explaining = null, loopTimer = 0, synN = 0;
 
       /* nodes */
       function nodeEl(key, kind) {
@@ -96,7 +101,7 @@
         el.className = 'node ' + kind;
         if (kind === 'slot') el.type = 'button';
         el.innerHTML = '<div class="n-name"></div><div class="n-sub"></div><div class="n-flash" aria-hidden="true"></div>';
-        if (key.startsWith('d:')) el.insertAdjacentHTML('beforeend', '<div class="swap" aria-hidden="true"><span class="k-relay">Relay key</span><span class="k-login">Codex login</span></div>');
+        if (key.startsWith('d:')) el.insertAdjacentHTML('beforeend', '<div class="swap" aria-hidden="true"><span class="k-relay">Relay key</span><span class="k-login">Login</span></div>');
         layer.append(el);
         n = { key, kind, el, x: 0, y: 0, name: '', sub: '' };
         nodes.set(key, n);
@@ -110,8 +115,8 @@
       }
 
       function setTopology(t) {
-        topo = Object.assign({ consumers: [], donors: [], gatewaySub: '', openaiSub: '' }, t);
-        const keep = new Set(['g', 'o']);
+        topo = Object.assign({ consumers: [], donors: [], providers: PROVIDERS, gatewaySub: '' }, t);
+        const keep = new Set(['g']);
         const col = (list, prefix, kind, slotName, slotSub) => {
           const keys = [];
           if (!list.length) {
@@ -144,10 +149,22 @@
         cKeys.forEach((k) => keep.add(k));
         dKeys.forEach((k) => keep.add(k));
         fill(nodeEl('g', 'gateway'), 'Gateway', esc(topo.gatewaySub || 'Routing'));
-        fill(nodeEl('o', 'openai'), 'OpenAI', esc(topo.openaiSub || 'Responses API'));
+        const pKeys = topo.providers.map((p) => {
+          const k = 'o:' + p.id;
+          fill(nodeEl(k, 'provider'), p.name, esc(p.sub));
+          keep.add(k);
+          return k;
+        });
+        // Which provider nodes each donor node links to: the agents it shares, or all of them.
+        topo.links = new Map(dKeys.map((k) => {
+          const d = topo.donors.find((x) => 'd:' + x.id === k);
+          const offered = d && d.providers ? pKeys.filter((pk) => d.providers.includes(pk.slice(2))) : pKeys;
+          return [k, offered.length ? offered : pKeys];
+        }));
         for (const [k, n] of nodes) if (!keep.has(k)) { n.el.remove(); nodes.delete(k); }
         topo.cKeys = cKeys;
         topo.dKeys = dKeys;
+        topo.pKeys = pKeys;
         layout();
       }
 
@@ -175,7 +192,7 @@
         place(topo.cKeys || [], xs[0]);
         place(['g'], xs[1]);
         place(topo.dKeys || [], xs[2]);
-        place(['o'], xs[3]);
+        place(topo.pKeys || [], xs[3]);
         drawEdges();
       }
 
@@ -186,9 +203,12 @@
       }
       function drawEdges() {
         const want = new Map();
-        const g = nodes.get('g'), oo = nodes.get('o');
+        const g = nodes.get('g');
         for (const k of topo.cKeys || []) want.set('cg:' + k, [nodes.get(k), g, k.endsWith('_slot')]);
-        for (const k of topo.dKeys || []) { want.set('gd:' + k, [g, nodes.get(k), k.endsWith('_slot')]); want.set('do:' + k, [nodes.get(k), oo, k.endsWith('_slot')]); }
+        for (const k of topo.dKeys || []) {
+          want.set('gd:' + k, [g, nodes.get(k), k.endsWith('_slot')]);
+          for (const pk of topo.links.get(k) || []) want.set(`do:${k}>${pk}`, [nodes.get(k), nodes.get(pk), k.endsWith('_slot')]);
+        }
         for (const [k, e] of edges) if (!want.has(k)) { e.path.remove(); edges.delete(k); }
         for (const [k, [a, b, ghost]] of want) {
           let e = edges.get(k);
@@ -263,9 +283,15 @@
         if (keys && keys.length && !keys[0].endsWith('_more')) return keys.find((k) => !k.endsWith('_more')) || null;
         return null;
       }
+      function providerKey(id) {
+        const keys = topo.pKeys || [];
+        return keys.includes('o:' + id) ? 'o:' + id : keys[0] || null;
+      }
       function newReq(ev, extra = {}) {
         const tag = overlay('tag t-relay', 'Relay key', extra.explain);
+        const pKey = providerKey(extra.provider || ev.provider || 'codex');
         const r = Object.assign({
+          pKey, login: LOGIN[pKey ? pKey.slice(2) : 'codex'] || 'Login',
           id: ev.id, ev, rank: -1, prevRank: -1, done: false, failed: false, failStep: null,
           cKey: keyFor('c:', ev.consumer_id), dKey: ev.donor_id ? keyFor('d:', ev.donor_id) : null,
           step: S.TO_G, t0: performance.now(), holdUntil: 0, tag, route: ev.route, lastDot: 0, streamStart: 0, swapStarted: 0,
@@ -347,7 +373,7 @@
       }
 
       function spawnDot(r, now) {
-        const segs = ['do:' + r.dKey, 'gd:' + r.dKey, 'cg:' + r.cKey];
+        const segs = [`do:${r.dKey}>${r.pKey}`, 'gd:' + r.dKey, 'cg:' + r.cKey];
         if (!segs.every((k) => edges.has(k))) return;
         const lens = segs.map((k) => edges.get(k).len);
         const total = lens.reduce((a, b) => a + b, 0);
@@ -422,6 +448,7 @@
               if (n && n.el.querySelector('.swap')) {
                 n.el.classList.add('swapping');
                 const relay = n.el.querySelector('.k-relay'), login = n.el.querySelector('.k-login');
+                login.textContent = r.login;
                 relay.animate([
                   { opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none', offset: 0.2 },
                   { opacity: 1, transform: 'none', offset: 0.45 }, { opacity: 0, transform: 'translateY(8px) scale(0.92)', offset: 0.65 }, { opacity: 0 },
@@ -437,24 +464,24 @@
             if (now - r.swapStarted >= r.swapDur) {
               if (r.swapEl) r.swapEl.classList.remove('swapping');
               r.tag.className = 'tag t-login' + (r.explain ? ' explain' : '');
-              r.tag.textContent = 'Codex login';
+              r.tag.textContent = r.login;
               go(r, S.TO_O, now);
             }
             break;
           }
           case S.TO_O:
-            travel(r, 'do:' + r.dKey, now, S.AT_O);
+            travel(r, `do:${r.dKey}>${r.pKey}`, now, S.AT_O);
             break;
           case S.AT_O:
-            setHot('o', 'hot-req');
+            setHot(r.pKey, 'hot-req');
             if (r.tag) r.tag.style.opacity = '0';
-            if (r.failed && (r.failStep === S.AT_O || r.failStep === S.STREAM)) { failAt(r, 'o', now); return; }
+            if (r.failed && (r.failStep === S.AT_O || r.failStep === S.STREAM)) { failAt(r, r.pKey, now); return; }
             if (!r.holdUntil) r.holdUntil = now + (r.auto ? 420 : 120) / o.speed;
             if (now >= r.holdUntil && ready(r, 3)) { go(r, S.STREAM, now); r.streamStart = now; if (r.explain) say(3); }
             break;
           case S.STREAM: {
-            setHot('o', 'hot-res');
-            if (r.failed) { failAt(r, 'o', now); return; }
+            setHot(r.pKey, 'hot-res');
+            if (r.failed) { failAt(r, r.pKey, now); return; }
             const gapMs = reduced ? 320 : 95;
             if (now - r.lastDot > gapMs / o.speed) { spawnDot(r, now); r.lastDot = now; }
             const minStream = (r.explain ? 2800 : r.auto ? 1700 : 900) / o.speed;
@@ -506,7 +533,7 @@
 
       /* captions for the explainer */
       const CAPTIONS = [
-        'Codex sends a request with a relay key',
+        'The agent sends a request with a relay key',
         'Gateway keeps the session on the same donor',
         'Donor swaps in its own login',
         'The answer streams back',
@@ -525,6 +552,9 @@
         const cKey = keyFor('c:', null), dKey = keyFor('d:', null);
         if (!cKey || !dKey) return null;
         const id = 'syn_' + Math.random().toString(36).slice(2, 8);
+        // Explain uses the first agent; the idle loop alternates between agents the donor shares.
+        const offered = topo.links.get(dKey) || topo.pKeys || [];
+        if (!extra.provider && offered.length) extra.provider = offered[extra.explain ? 0 : synN++ % offered.length].slice(2);
         const r = newReq({ id, consumer_id: null, donor_id: null, session: extra.explain ? '8c1e' : null, route: 'pinned' }, Object.assign({ auto: true, rank: 4, cKey, dKey, route: 'pinned' }, extra));
         return r;
       }
@@ -535,7 +565,7 @@
         const promise = new Promise((res) => { resolve = res; });
         const r = synthetic({ explain: true, speed: 0.72 });
         if (!r) return Promise.resolve();
-        explaining = { promise, keys: new Set([r.cKey, 'g', r.dKey, 'o']) };
+        explaining = { promise, keys: new Set([r.cKey, 'g', r.dKey, r.pKey]) };
         root.classList.add('explaining');
         r.onEnd = () => {
           setTimeout(() => {
@@ -597,7 +627,10 @@
   const donorById = (id) => D.snap && D.snap.donors.find((d) => d.id === id);
   const consumerById = (id) => D.snap && D.snap.consumers.find((c) => c.id === id);
   const nameOf = (list, id) => { const x = list && list.find((v) => v.id === id); return x ? x.name : DASH; };
-  const STATE_TEXT = { ready: 'Ready', busy: 'Serving', exhausted: 'Limit reached', paused: 'Paused', offline: 'Offline' };
+  const STATE_TEXT = { ready: 'Ready', busy: 'Serving', exhausted: 'Limit reached', paused: 'Paused', offline: 'Offline', no_login: 'Not signed in' };
+  const AGENTS = { codex: 'Codex', claude: 'Claude Code' };
+  const SHORT = { codex: 'Codex', claude: 'Claude' };
+  const chip = (p) => `<span class="agent-chip ${esc(p)}">${esc(SHORT[p] || p)}</span>`;
 
   function apply(snap) {
     if (!snap) return;
@@ -614,15 +647,21 @@
 
   function renderTopology() {
     const s = D.snap;
-    const last = s.recent && s.recent.find((e) => e.model);
+    // Show the providers the donors share; with no donor yet, show both.
+    const offered = new Set(s.donors.flatMap((d) => Object.keys(d.providers || {})));
+    const ids = Object.keys(AGENTS).filter((p) => !offered.size || offered.has(p));
+    const API = { codex: ['OpenAI', 'Responses API'], claude: ['Anthropic', 'Messages API'] };
     flow.setTopology({
       consumers: s.consumers.map((c) => ({ id: c.id, name: c.name, sub: c.last_seen ? `<span class="num">${Fmt.int(c.requests)}</span> requests` : 'Waiting for first request' })),
       donors: s.donors.map((d) => ({
-        id: d.id, name: d.name, state: d.state,
-        sub: `<span class="dot"></span>${esc(STATE_TEXT[d.state] || d.state)} · <span class="num">${Fmt.pct(d.donation['5h'].share)}</span> of 5h`,
+        id: d.id, name: d.name, state: d.state, providers: Object.keys(d.providers || {}),
+        sub: `<span class="dot"></span>${esc(STATE_TEXT[d.state] || d.state)} · ${Object.keys(d.providers || {}).map((p) => esc(SHORT[p] || p)).join(' + ')}`,
       })),
+      providers: ids.map((p) => {
+        const last = s.recent && s.recent.find((e) => e.model && e.provider === p);
+        return { id: p, name: API[p][0], sub: last ? last.model : API[p][1] };
+      }),
       gatewaySub: Fmt.host(s.gateway.public_url),
-      openaiSub: last ? last.model : 'Responses API',
     });
   }
 
@@ -645,14 +684,15 @@
     } else setKpi('k-fb', '<span class="dash">—</span>', 'No completed requests yet');
   }
 
-  // One bar per Codex window: the account's own use, the relay's donated part, and the share's ceiling.
+  // One bar per usage window: the account's own use, the relay's donated part, and the share's ceiling.
   function donationMeter(label, don, pct, resetAt) {
     const reset = resetAt ? `<span class="faint reset" data-reset="${resetAt}"></span>` : '';
     const base = don.base ?? pct ?? 0;
     const used = don.donated || 0;
     const full = used >= don.share;
     const cap = clamp(base + don.share, 0, 100);
-    return `<div class="meter-row"><div class="meter-label"><span>${label}${reset}</span>
+    const tip = resetAt ? ` title="Window resets ${new Date(resetAt * 1000).toLocaleString()}"` : '';
+    return `<div class="meter-row"${tip}><div class="meter-label"><span>${label}${reset}</span>
         <span class="pct"><b class="num">${Fmt.pct(used, used > 0 && used < 10 ? 1 : 0)}</b> <span class="faint">of</span> <span class="num">${Fmt.pct(don.share)}</span></span></div>
       <div class="track donation ${full ? 'full' : used >= don.share * 0.85 ? 'warn' : ''}">
         <i class="own" style="width:${clamp(base, 0, 100)}%"></i>
@@ -670,7 +710,6 @@
       return;
     }
     const html = s.donors.map((d) => {
-      const q = d.quota;
       const paused = d.state === 'paused';
       const mine = s.sessions.filter((x) => x.donor_id === d.id);
       const pinned = mine.length;
@@ -685,15 +724,19 @@
             ? `<button class="btn btn-sm btn-danger" type="button" data-remove="${esc(d.id)}">Remove?</button>`
             : `<button class="btn btn-sm btn-icon" type="button" data-remove="${esc(d.id)}" aria-label="Remove ${esc(d.name)}" title="Remove donor"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`}
         </div>
-        <div class="windows">
-          ${donationMeter('5h window', d.donation['5h'], q ? q.primary_pct : null, q && q.primary_reset_at)}
-          ${donationMeter('Weekly', d.donation.week, q ? q.secondary_pct : null, q && q.secondary_reset_at)}
-        </div>
+        ${Object.entries(d.providers || {}).map(([p, a]) => {
+          const q = a.quota;
+          const note = a.state === 'ok' ? '' : `<span class="pill ${esc(a.state)}">${esc(STATE_TEXT[a.state] || a.state)}</span>`;
+          return `<div class="agent-share">
+            <div class="agent-head">${chip(p)}${note}<span class="faint num">${Fmt.compact(a.used_tokens)} tokens</span></div>
+            <div class="windows">
+              ${donationMeter('5h', a.donation['5h'], q ? q.primary_pct : null, q && q.primary_reset_at)}
+              ${donationMeter('Weekly', a.donation.week, q ? q.secondary_pct : null, q && q.secondary_reset_at)}
+            </div></div>`;
+        }).join('')}
         <dl class="donor-foot">
           <div><dt>Requests</dt><dd class="num">${Fmt.int(d.requests)}</dd></div>
-          <div><dt>Active</dt><dd class="num">${Fmt.int(d.active_jobs)}</dd></div>
           <div><dt>Sessions</dt><dd class="num">${Fmt.int(pinned)}</dd></div>
-          <div><dt>Donated</dt><dd class="num">${Fmt.compact(d.used_tokens)}</dd></div>
           <div><dt>Cached</dt><dd class="num ${hit != null && hit >= 50 ? 'hit' : ''}">${hit == null ? DASH : Fmt.pct(hit)}</dd></div>
           <div><dt>Seen</dt><dd data-ago="${d.last_seen ?? ''}"></dd></div>
         </dl>
@@ -722,7 +765,7 @@
       const hit = x.input_tokens > 0 ? (x.cached_tokens / x.input_tokens) * 100 : null;
       return `<tr class="${liveSessions.has(x.key) ? 'live' : ''}">
         <td class="mono">${esc(String(x.key).slice(0, 8))}</td>
-        <td>${esc(nameOf(s.consumers, x.consumer_id))}<span class="arrow">→</span>${esc(nameOf(s.donors, x.donor_id))}</td>
+        <td>${chip(x.provider)}${esc(nameOf(s.consumers, x.consumer_id))}<span class="arrow">→</span>${esc(nameOf(s.donors, x.donor_id))}</td>
         <td class="r">${Fmt.int(x.turns)}</td>
         <td class="r ${hit != null && hit >= 50 ? 'hit' : ''}">${hit == null ? DASH : Fmt.pct(hit)}</td></tr>`;
     }).join('');
@@ -750,7 +793,7 @@
         : `<span class="pill ${esc(e.route || '')}">${esc({ pinned: 'Pinned', new: 'New', switched: 'Switched' }[e.route] || DASH)}</span>`;
       return `<tr class="${fresh ? 'fresh' : ''}">
         <td class="dim num">${Fmt.clock(e.at)}</td>
-        <td>${esc(nameOf(s.consumers, e.consumer_id))}</td>
+        <td>${chip(e.provider)}${esc(nameOf(s.consumers, e.consumer_id))}</td>
         <td>${badge}</td>
         <td class="r">${tok == null ? `<span class="faint">${DASH}</span>` : Fmt.int(tok)}</td>
         <td class="r ${hit != null && hit >= 50 ? 'hit' : ''}">${hit == null ? `<span class="faint">${DASH}</span>` : Fmt.pct(hit)}</td>
@@ -949,17 +992,33 @@
   }
 
   /* add donor */
-  const hInput = $('#dw-5h'), wInput = $('#dw-week');
+  const agentRows = $$('#donor-wizard .agent-row');
   const parseShare = (v) => Number(String(v).replace(/[^\d.]/g, ''));
   const validShare = (v) => v > 0 && v <= 100;
-  const markPreset = () => $$('.preset').forEach((q) => q.setAttribute('aria-checked',
-    String(Number(q.dataset.h) === parseShare(hInput.value) && Number(q.dataset.w) === parseShare(wInput.value))));
+  const rowOn = (row) => row.querySelector('.switch').getAttribute('aria-checked') === 'true';
+  const rowShare = (row) => ({ '5h': parseShare(row.querySelector('[data-w="5h"]').value), week: parseShare(row.querySelector('[data-w="week"]').value) });
+  function setRow(row, on) {
+    row.querySelector('.switch').setAttribute('aria-checked', String(on));
+    row.classList.toggle('off', !on);
+    row.querySelectorAll('input').forEach((i) => { i.disabled = !on; });
+  }
+  const markPreset = () => {
+    const on = agentRows.filter(rowOn);
+    $$('.preset').forEach((q) => q.setAttribute('aria-checked', String(on.length > 0 && on.every((row) => {
+      const v = rowShare(row);
+      return Number(q.dataset.h) === v['5h'] && Number(q.dataset.w) === v.week;
+    }))));
+  };
   const donorWizard = wizard($('#donor-wizard'), 3, {
     reset(W) {
-      W.name = ''; W.share = { h: 20, w: 10 }; W.result = null; W.full = false;
+      W.name = ''; W.shares = null; W.result = null; W.full = false;
       $('#dw-name').value = '';
       $('#dw-name-err').hidden = true; $('#dw-cap-err').hidden = true;
-      hInput.value = W.share.h; wInput.value = W.share.w;
+      for (const row of agentRows) {
+        row.querySelector('[data-w="5h"]').value = 20;
+        row.querySelector('[data-w="week"]').value = 10;
+        setRow(row, true);
+      }
       markPreset();
       $('#dw-connect').textContent = '';
       $('#dw-pool').hidden = true;
@@ -981,14 +1040,15 @@
         return;
       }
       if (W.step === 1) {
-        W.share = { h: parseShare(hInput.value), w: parseShare(wInput.value) };
-        if (!validShare(W.share.h) || !validShare(W.share.w)) { $('#dw-cap-err').hidden = false; return; }
+        const on = agentRows.filter(rowOn);
+        W.shares = Object.fromEntries(on.map((row) => [row.dataset.agent, rowShare(row)]));
+        if (!on.length || !Object.values(W.shares).every((v) => validShare(v['5h']) && validShare(v.week))) { $('#dw-cap-err').hidden = false; return; }
         $('#dw-cap-err').hidden = true;
         const s = D.snap;
         if (s && s.donors.length >= s.gateway.max_donors) { W.show(2); showPool(W, s.donors.length, s.gateway.max_donors); return; }
         setBusy(W, true, 'Creating');
         let r;
-        try { r = await api('POST', '/api/donors', { name: W.name, share_5h: W.share.h, share_week: W.share.w }); } catch { setBusy(W, false); W.show(1); return; }
+        try { r = await api('POST', '/api/donors', { name: W.name, shares: W.shares }); } catch { setBusy(W, false); W.show(1); return; }
         setBusy(W, false);
         W.show(2);
         if (r.status === 409) { const max = s ? s.gateway.max_donors : 1; showPool(W, Math.max(max, s ? s.donors.length : max), max); return; }
@@ -1002,7 +1062,8 @@
         box.textContent = '';
         const lede = document.createElement('p');
         lede.className = 'oneline';
-        lede.innerHTML = `Run these on <b>${esc(W.name)}</b>, signed in to Codex.`;
+        const names = Object.keys(W.shares).map((p) => AGENTS[p]);
+        lede.innerHTML = `Run these on <b>${esc(W.name)}</b>, signed in to ${esc(names.join(' and '))}.`;
         box.append(lede, commandList(r.data.commands, r.data.token, 'Donor token'));
         const st = $('#dw-status');
         st.className = 'left';
@@ -1035,11 +1096,17 @@
   $('[data-act="pool-ok"]').addEventListener('click', () => donorWizard.close());
   $('#donor-wizard').addEventListener('close', () => { donorWizard.btn('next').hidden = false; $('#dw-pool').hidden = true; $('#donor-wizard .wz').classList.remove('pooled'); });
   $$('.preset').forEach((p) => p.addEventListener('click', () => {
-    $$('.preset').forEach((q) => q.setAttribute('aria-checked', String(q === p)));
-    hInput.value = p.dataset.h; wInput.value = p.dataset.w;
+    for (const row of agentRows.filter(rowOn)) {
+      row.querySelector('[data-w="5h"]').value = p.dataset.h;
+      row.querySelector('[data-w="week"]').value = p.dataset.w;
+    }
+    markPreset();
     $('#dw-cap-err').hidden = true;
   }));
-  [hInput, wInput].forEach((el) => el.addEventListener('input', markPreset));
+  for (const row of agentRows) {
+    row.querySelector('.switch').addEventListener('click', () => { setRow(row, !rowOn(row)); markPreset(); $('#dw-cap-err').hidden = true; });
+    row.querySelectorAll('input').forEach((el) => el.addEventListener('input', markPreset));
+  }
 
   /* add consumer */
   const consumerWizard = wizard($('#consumer-wizard'), 2, {
@@ -1072,7 +1139,7 @@
         W.result = r.data;
         const lede = document.createElement('p');
         lede.className = 'oneline';
-        lede.textContent = 'Creates a separate Codex profile. The device’s own Codex login stays untouched.';
+        lede.textContent = 'Creates separate Codex and Claude Code profiles. The device’s own logins stay untouched.';
         box.append(lede, commandList(r.data.commands, r.data.token, 'Relay key'));
         const st = $('#cw-status');
         st.innerHTML = '<span class="dot"></span>Waiting for first request';

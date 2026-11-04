@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Codex Relay gateway.
+"""Agent Relay gateway.
 
-Consumers send Codex Responses requests here with a relay key. The gateway
-pins each Codex session to one donor, queues the request for that donor, and
-streams the donor's provider response back. Donors dial out to the gateway, so
+Consumers send Codex (Responses) or Claude Code (Messages) requests here with a
+relay key. The gateway pins each agent session to one donor, queues the request
+for that donor, and streams the donor's provider response back. Donors dial out to the gateway, so
 they can sit behind NAT. The gateway never holds a provider credential.
 
 Standard library only. See docs/API.md for the wire contract.
@@ -17,6 +17,7 @@ import json
 import mimetypes
 import os
 import queue
+import re
 import secrets
 import sys
 import threading
@@ -36,10 +37,44 @@ DONOR_STALE_SECONDS = 45
 EXHAUSTED_FALLBACK_SECONDS = 3600
 STREAM_LIMIT_SECONDS = 15 * 60
 STREAM_IDLE_SECONDS = 5 * 60
-FORWARD_HEADERS = ("user-agent", "openai-beta", "originator", "version", "session_id",
-                   "conversation_id", "x-client-request-id", "content-encoding", "accept")
 WEB = Path(__file__).resolve().parent / "web"
 PAGES = {"/": "index.html", "/present": "present.html", "/login": "login.html"}
+
+# Each provider reports usage for two rolling windows. A donor gives the relay a share of each.
+WINDOWS = {"5h": "primary", "week": "secondary"}
+PROVIDERS = {
+    "codex": {
+        "name": "Codex",
+        # Only these consumer headers travel to the donor.
+        "headers": ("user-agent", "openai-beta", "originator", "version", "session_id", "session-id",
+                    "thread-id", "conversation_id", "x-client-request-id", "x-codex-window-id",
+                    "x-codex-beta-features", "x-openai-internal-codex-responses-lite", "accept"),
+        # quota field -> (response header, multiplier to percent)
+        "quota": {"primary_pct": ("x-codex-primary-used-percent", 1),
+                  "secondary_pct": ("x-codex-secondary-used-percent", 1),
+                  "primary_reset_at": ("x-codex-primary-reset-at", 1),
+                  "secondary_reset_at": ("x-codex-secondary-reset-at", 1)},
+        "errors": {"limit": "usage_limit_reached", "auth": "invalid_api_key", "server": "server_error"},
+        # Each agent may only use its own provider's models: no Claude models through Codex.
+        "models": re.compile(r"(gpt-|o\d|codex-)[\w.\-]*"),
+        "family": "OpenAI",
+        # The provider paths this agent may reach, with the query strings it may send.
+        "paths": {"/responses": ("",)},
+    },
+    "claude": {
+        "name": "Claude Code",
+        "headers": ("user-agent", "anthropic-version", "anthropic-beta", "x-app",
+                    "x-claude-code-session-id", "accept"),
+        "quota": {"primary_pct": ("anthropic-ratelimit-unified-5h-utilization", 100),
+                  "secondary_pct": ("anthropic-ratelimit-unified-7d-utilization", 100),
+                  "primary_reset_at": ("anthropic-ratelimit-unified-5h-reset", 1),
+                  "secondary_reset_at": ("anthropic-ratelimit-unified-7d-reset", 1)},
+        "errors": {"limit": "rate_limit_error", "auth": "authentication_error", "server": "api_error"},
+        "models": re.compile(r"claude-[\w.\-]*"),
+        "family": "Claude",
+        "paths": {"/v1/messages": ("", "beta=true"), "/v1/messages/count_tokens": ("", "beta=true")},
+    },
+}
 
 
 def now() -> float:
@@ -61,86 +96,100 @@ def log(**data):
 
 # --- Domain -----------------------------------------------------------------
 
-# Codex reports usage for two rolling windows. Each donor gives the relay a share of each.
-WINDOWS = {"5h": "primary", "week": "secondary"}
-
-
 @dataclass
 class Donor:
     id: str
     name: str
     token_sha: str
     created_at: float
-    share_5h: float = 20.0    # percent of the 5-hour limit the relay may use
-    share_week: float = 10.0  # percent of the weekly limit the relay may use
+    # Per provider, the percent of each window the relay may use: {"codex": {"5h": 20, "week": 10}}.
+    shares: dict = field(default_factory=dict)
     used_tokens: int = 0
     requests: int = 0
     paused: bool = False
-    limited_until: float = 0.0
-    # Per window: account usage when the relay first used it ("base"), latest usage, reset time.
+    limited_until: dict = field(default_factory=dict)  # provider -> time the provider said to wait until
+    # Per provider and window: account usage when the relay first used it ("base"), latest usage, reset time.
     windows: dict = field(default_factory=dict)
+    tokens: dict = field(default_factory=dict)  # provider -> tokens relayed
+    logins: Optional[list] = None  # providers signed in on the donor device, as it last reported
     last_seen: float = 0.0
-    quota: Optional[dict] = None
+    quota: dict = field(default_factory=dict)
     active_jobs: int = 0
     jobs: deque = field(default_factory=deque)
 
-    def share(self, window: str) -> float:
-        return self.share_5h if window == "5h" else self.share_week
+    def share(self, provider: str, window: str) -> float:
+        return float(self.shares.get(provider, {}).get(window, 0))
 
-    def donated(self, window: str, t: float) -> float:
-        """Points of this window's limit used since the relay started using it.
-
-        The provider reports usage for the whole account, so the owner's own Codex use
-        in the same window counts too. The relay can take less than its share, never more.
-        """
-        w = self.current(window, t)
-        return max(0.0, w["pct"] - w["base"]) if w else 0.0
-
-    def current(self, window: str, t: float) -> Optional[dict]:
-        w = self.windows.get(window)
+    def current(self, provider: str, window: str, t: float) -> Optional[dict]:
+        w = self.windows.get(provider, {}).get(window)
         return None if not w or (w.get("reset_at") and t >= w["reset_at"]) else w
 
-    def headroom(self, t: float) -> float:
-        return min(self.share(w) - self.donated(w, t) for w in WINDOWS)
+    def donated(self, provider: str, window: str, t: float) -> float:
+        """Points of this window's limit used since the relay started using it.
 
-    def note_quota(self, quota: dict, t: float):
+        The provider reports usage for the whole account, so the owner's own use
+        in the same window counts too. The relay can take less than its share, never more.
+        """
+        w = self.current(provider, window, t)
+        return max(0.0, w["pct"] - w["base"]) if w else 0.0
+
+    def headroom(self, provider: str, t: float) -> float:
+        return min(self.share(provider, w) - self.donated(provider, w, t) for w in WINDOWS)
+
+    def note_quota(self, provider: str, quota: dict, t: float):
+        windows = self.windows.setdefault(provider, {})
         for window, key in WINDOWS.items():
             pct = quota.get(key + "_pct")
             if pct is None:
                 continue
             reset = quota.get(key + "_reset_at")
-            w = self.current(window, t)
+            w = self.current(provider, window, t)
             if w is None or pct < w["pct"] - 1:
-                self.windows[window] = {"base": pct, "pct": pct, "reset_at": reset}
+                windows[window] = {"base": pct, "pct": pct, "reset_at": reset}
             else:
                 w["pct"] = max(w["pct"], pct)
                 w["reset_at"] = reset or w.get("reset_at")
+
+    def provider_state(self, provider: str, t: float) -> str:
+        if provider not in self.shares:
+            return "off"
+        if self.logins is not None and provider not in self.logins:
+            return "no_login"
+        if self.headroom(provider, t) <= 0 or self.limited_until.get(provider, 0) > t:
+            return "exhausted"
+        return "ok"
 
     def state(self, t: float) -> str:
         if self.paused:
             return "paused"
         if t - self.last_seen > DONOR_STALE_SECONDS:
             return "offline"
-        if self.headroom(t) <= 0 or self.limited_until > t:
-            return "exhausted"
+        states = [self.provider_state(p, t) for p in self.shares]
+        if "ok" not in states:
+            return "no_login" if states and all(s == "no_login" for s in states) else "exhausted"
         return "busy" if self.active_jobs else "ready"
 
-    def eligible(self, t: float) -> bool:
-        return self.state(t) in ("ready", "busy")
+    def eligible(self, provider: str, t: float) -> bool:
+        return self.state(t) in ("ready", "busy") and self.provider_state(provider, t) == "ok"
 
     def public(self, t: float) -> dict:
-        donation = {w: {"share": self.share(w), "donated": round(self.donated(w, t), 2),
-                        "base": (self.current(w, t) or {}).get("base")} for w in WINDOWS}
-        return {"id": self.id, "name": self.name, "state": self.state(t),
-                "donation": donation, "used_tokens": self.used_tokens,
-                "quota": self.quota, "last_seen": self.last_seen or None,
-                "active_jobs": self.active_jobs, "requests": self.requests}
+        providers = {}
+        for p in self.shares:
+            donation = {w: {"share": self.share(p, w), "donated": round(self.donated(p, w, t), 2),
+                            "base": (self.current(p, w, t) or {}).get("base")} for w in WINDOWS}
+            providers[p] = {"name": PROVIDERS[p]["name"], "state": self.provider_state(p, t),
+                            "donation": donation, "quota": self.quota.get(p),
+                            "used_tokens": self.tokens.get(p, 0)}
+        return {"id": self.id, "name": self.name, "state": self.state(t), "providers": providers,
+                "logins": self.logins, "used_tokens": self.used_tokens,
+                "last_seen": self.last_seen or None, "active_jobs": self.active_jobs,
+                "requests": self.requests}
 
     def saved(self) -> dict:
         return {"id": self.id, "name": self.name, "token_sha": self.token_sha,
-                "created_at": self.created_at, "share_5h": self.share_5h, "share_week": self.share_week,
-                "used_tokens": self.used_tokens, "requests": self.requests,
-                "paused": self.paused, "limited_until": self.limited_until, "windows": self.windows}
+                "created_at": self.created_at, "shares": self.shares,
+                "used_tokens": self.used_tokens, "requests": self.requests, "paused": self.paused,
+                "limited_until": self.limited_until, "windows": self.windows, "tokens": self.tokens}
 
 
 @dataclass
@@ -166,6 +215,7 @@ class Session:
     key: str
     consumer_id: str
     donor_id: str
+    provider: str = "codex"
     turns: int = 0
     input_tokens: int = 0
     cached_tokens: int = 0
@@ -174,7 +224,7 @@ class Session:
 
     def public(self) -> dict:
         return {"key": self.key[:8], "consumer_id": self.consumer_id, "donor_id": self.donor_id,
-                "turns": self.turns, "input_tokens": self.input_tokens,
+                "provider": self.provider, "turns": self.turns, "input_tokens": self.input_tokens,
                 "cached_tokens": self.cached_tokens, "output_tokens": self.output_tokens,
                 "last_at": self.last_at}
 
@@ -182,9 +232,12 @@ class Session:
 class Job:
     """One consumer request, handed from the consumer thread to a donor thread."""
 
-    def __init__(self, consumer: Consumer, session: str, headers: dict, body: bytes):
+    def __init__(self, consumer: Consumer, provider: str, path: str, session: str,
+                 headers: dict, body: bytes):
         self.id = new_id("req")
         self.consumer = consumer
+        self.provider = provider
+        self.path = path  # provider API path, for example /v1/messages?beta=true
         self.session = session
         self.headers = headers
         self.body = body
@@ -199,47 +252,97 @@ class Job:
         self.cancelled = threading.Event()
 
 
-def route(donors: list, pinned: Optional[Donor], t: float):
+def model_allowed(provider: str, model) -> bool:
+    return isinstance(model, str) and PROVIDERS[provider]["models"].fullmatch(model) is not None
+
+
+def client_allowed(provider: str, headers) -> bool:
+    """Does the request look like it came from the agent this route serves?
+
+    A key holder can copy these headers, so this keeps honest tools out rather than
+    stopping a determined one. The model and endpoint checks are what bind a route.
+    """
+    agent = headers.get("user-agent", "")
+    if provider == "codex":
+        origin = headers.get("originator", "")
+        return re.fullmatch(r"codex_[a-z_]+", origin) is not None and agent.startswith(origin + "/")
+    return agent.startswith("claude-cli/") and headers.get("x-app") == "cli"
+
+
+def _unique_keys(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        # Parsers disagree on which duplicate wins, so one could show the gateway one
+        # model and the provider another.
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def canonical_body(body: bytes):
+    """Parse a request body strictly and re-encode it. The provider gets exactly what was checked.
+
+    Returns (parsed object, bytes to forward), or raises ValueError.
+    """
+    parsed = json.loads(body, object_pairs_hook=_unique_keys)
+    if not isinstance(parsed, dict):
+        raise ValueError("not an object")
+    return parsed, json.dumps(parsed, allow_nan=False, separators=(",", ":")).encode()
+
+
+def clean_headers(provider: str, headers) -> Optional[dict]:
+    """The allowed consumer headers, or None if one is malformed."""
+    out = {}
+    for name in PROVIDERS[provider]["headers"]:
+        value = headers.get(name)
+        if not value:
+            continue
+        if len(value) > 2048 or not value.isprintable() or not value.isascii():
+            return None
+        out[name] = value
+    return out
+
+
+def route(donors: list, pinned: Optional[Donor], t: float, provider: str = "codex"):
     """Keep a session on its donor until that donor stops being eligible.
 
     Returns (donor, how) where how is pinned, new or switched, or (None, None).
     """
-    if pinned is not None and pinned.eligible(t):
+    if pinned is not None and pinned.eligible(provider, t):
         return pinned, "pinned"
-    candidates = [d for d in donors if d.eligible(t)]
+    candidates = [d for d in donors if d.eligible(provider, t)]
     if not candidates:
         return None, None
-    chosen = max(candidates, key=lambda d: (d.headroom(t), -d.active_jobs))
+    chosen = max(candidates, key=lambda d: (d.headroom(provider, t), -d.active_jobs))
     return chosen, ("switched" if pinned is not None else "new")
 
 
-def quota_from_meta(meta: dict) -> Optional[dict]:
-    def num(name):
+def quota_from_meta(provider: str, meta: dict) -> Optional[dict]:
+    quota = {}
+    for key, (header, scale) in PROVIDERS[provider]["quota"].items():
         try:
-            return float(meta[name])
+            quota[key] = round(float(meta[header]) * scale, 2)
         except (KeyError, TypeError, ValueError):
-            return None
-    quota = {"primary_pct": num("x-codex-primary-used-percent"),
-             "secondary_pct": num("x-codex-secondary-used-percent"),
-             "primary_reset_at": num("x-codex-primary-reset-at"),
-             "secondary_reset_at": num("x-codex-secondary-reset-at")}
+            quota[key] = None
     return quota if any(v is not None for v in quota.values()) else None
 
 
 class UsageScanner:
-    """Finds the usage block in a Responses SSE stream without keeping the stream."""
+    """Finds the usage blocks in a provider's SSE stream without keeping the stream."""
 
     LIMIT = 8 * 1024 * 1024
+    MARKERS = {"codex": (b"response.completed", b"response.incomplete"),
+               "claude": (b"message_start", b"message_delta")}
 
-    def __init__(self):
+    def __init__(self, provider: str):
+        self.provider = provider
         self.buffer = b""
-        self.usage: Optional[dict] = None
+        self.usage: dict = {}
 
     def feed(self, chunk: bytes):
         self.buffer = (self.buffer + chunk).replace(b"\r\n", b"\n")
         while b"\n\n" in self.buffer:
             block, self.buffer = self.buffer.split(b"\n\n", 1)
-            if b"response.completed" in block or b"response.incomplete" in block:
+            if any(m in block for m in self.MARKERS[self.provider]):
                 self._parse(block)
         if len(self.buffer) > self.LIMIT:
             self.buffer = b""
@@ -247,16 +350,33 @@ class UsageScanner:
     def _parse(self, block: bytes):
         data = b"\n".join(line[5:].strip() for line in block.split(b"\n") if line.startswith(b"data:"))
         try:
-            usage = json.loads(data).get("response", {}).get("usage")
+            event = json.loads(data)
         except ValueError:
             return
+        if not isinstance(event, dict):
+            return
+        if self.provider == "codex":
+            usage = (event.get("response") or {}).get("usage")
+        elif event.get("type") == "message_start":
+            usage = (event.get("message") or {}).get("usage")
+        else:
+            usage = event.get("usage")
         if isinstance(usage, dict):
-            self.usage = usage
+            # Claude sends input counts at the start and the final output count at the end.
+            self.usage.update(usage)
 
     def tokens(self) -> tuple:
-        u = self.usage or {}
-        cached = (u.get("input_tokens_details") or {}).get("cached_tokens") or 0
-        return int(u.get("input_tokens") or 0), int(cached), int(u.get("output_tokens") or 0)
+        """(input tokens including cached, cached input tokens, output tokens)"""
+        u = self.usage
+
+        def n(key):
+            v = u.get(key)
+            return v if isinstance(v, int) else 0
+        if self.provider == "codex":
+            cached = (u.get("input_tokens_details") or {}).get("cached_tokens") or 0
+            return n("input_tokens"), int(cached), n("output_tokens")
+        cached = n("cache_read_input_tokens")
+        return n("input_tokens") + cached + n("cache_creation_input_tokens"), cached, n("output_tokens")
 
 
 # --- State ------------------------------------------------------------------
@@ -331,8 +451,9 @@ class Relay:
             fb = sorted(self.first_bytes)
             sessions = sorted(self.sessions.values(), key=lambda s: -s.last_at)[:20]
             return {
-                "gateway": {"name": "Codex Relay", "started_at": self.started_at,
-                            "max_donors": MAX_DONORS, "public_url": self.public_url},
+                "gateway": {"name": "Agent Relay", "started_at": self.started_at,
+                            "max_donors": MAX_DONORS, "public_url": self.public_url,
+                            "providers": {p: v["name"] for p, v in PROVIDERS.items()}},
                 "donors": [d.public(t) for d in self.donors.values()],
                 "consumers": [c.public() for c in self.consumers.values()],
                 "sessions": [s.public() for s in sessions],
@@ -342,7 +463,7 @@ class Relay:
 
     def emit(self, job: Job, phase: str, **extra):
         event = {"id": job.id, "phase": phase, "at": round(now(), 3),
-                 "consumer_id": job.consumer.id,
+                 "consumer_id": job.consumer.id, "provider": job.provider,
                  "donor_id": job.donor.id if job.donor else None,
                  "session": job.session[:8], "route": job.route, "model": None,
                  "input_tokens": None, "cached_tokens": None, "output_tokens": None,
@@ -364,12 +485,12 @@ class Relay:
                     return item
         return None
 
-    def add_donor(self, name: str, share_5h: float, share_week: float):
+    def add_donor(self, name: str, shares: dict):
         token = "dnr_" + secrets.token_urlsafe(32)
         with self.lock:
             if len(self.donors) >= MAX_DONORS:
                 return None, None
-            donor = Donor(new_id("dnr"), name, digest(token), now(), share_5h, share_week)
+            donor = Donor(new_id("dnr"), name, digest(token), now(), shares)
             self.donors[donor.id] = donor
             self.save()
         self.state_dirty.set()
@@ -390,11 +511,11 @@ class Relay:
         with self.lock:
             session = self.sessions.get(job.session)
             pinned = self.donors.get(session.donor_id) if session else None
-            donor, how = route(list(self.donors.values()), pinned, t)
+            donor, how = route(list(self.donors.values()), pinned, t, job.provider)
             if donor is None:
                 return None
             if session is None:
-                session = Session(job.session, job.consumer.id, donor.id)
+                session = Session(job.session, job.consumer.id, donor.id, job.provider)
                 self.sessions[job.session] = session
             session.donor_id = donor.id
             job.donor = donor
@@ -434,11 +555,11 @@ class Relay:
                 self.lock.wait(min(left, 5))
                 donor.last_seen = now()
 
-    def mark_limited(self, donor: Donor, meta: dict):
-        reset = quota_from_meta(meta) or {}
+    def mark_limited(self, donor: Donor, provider: str, meta: dict):
+        reset = quota_from_meta(provider, meta) or {}
         until = max(reset.get("primary_reset_at") or 0, reset.get("secondary_reset_at") or 0)
         with self.lock:
-            donor.limited_until = until if until > now() else now() + EXHAUSTED_FALLBACK_SECONDS
+            donor.limited_until[provider] = until if until > now() else now() + EXHAUSTED_FALLBACK_SECONDS
             self.save()
         self.state_dirty.set()
 
@@ -448,6 +569,7 @@ class Relay:
         with self.lock:
             donor = job.donor
             donor.used_tokens += inp + out
+            donor.tokens[job.provider] = donor.tokens.get(job.provider, 0) + inp + out
             donor.requests += 1
             job.consumer.requests += 1
             job.consumer.last_seen = t
@@ -485,20 +607,25 @@ class Relay:
         return job
 
 
-def session_key(consumer: Consumer, headers, body: Optional[dict]) -> str:
-    # Codex sends one session id per conversation. Fall back to the prompt cache
-    # key, then to the consumer, so every request still has a stable key.
-    raw = headers.get("session_id") or headers.get("conversation_id")
-    if not raw and body:
-        raw = body.get("prompt_cache_key")
-    return digest(f"{consumer.id}:{raw or 'default'}")
+def session_key(consumer: Consumer, provider: str, headers, body: Optional[dict]) -> str:
+    # Both agents send one session id per conversation. Fall back to what the body
+    # carries, then to the consumer, so every request still has a stable key.
+    if provider == "codex":
+        raw = headers.get("session_id") or headers.get("session-id") or headers.get("conversation_id")
+        if not raw and body:
+            raw = body.get("prompt_cache_key")
+    else:
+        raw = headers.get("x-claude-code-session-id")
+        if not raw and body and isinstance(body.get("metadata"), dict):
+            raw = body["metadata"].get("user_id")
+    return digest(f"{consumer.id}:{provider}:{raw or 'default'}")
 
 
 # --- HTTP -------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "CodexRelay"
+    server_version = "AgentRelay"
     relay: Relay
     admin_cookie: str
     admin_token: str
@@ -523,7 +650,9 @@ class Handler(BaseHTTPRequestHandler):
     def api_error(self, code: int, message: str, kind: str = "relay_error"):
         # The request body may be unread, so the connection cannot be reused.
         self.close_connection = True
-        self.send_json(code, {"error": {"message": message, "type": kind}}, {"Connection": "close"})
+        # Codex reads error.message; Claude Code also expects the top-level type.
+        self.send_json(code, {"type": "error", "error": {"message": message, "type": kind}},
+                       {"Connection": "close"})
 
     def security_headers(self):
         self.send_header("Content-Security-Policy",
@@ -660,7 +789,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?", 1)[0]
         if path == "/v1/responses":
-            self.consumer_request()
+            self.consumer_request("codex", "/responses")
+        elif path.startswith("/anthropic/"):  # consumer_request refuses paths outside the allowlist
+            query = self.path.partition("?")[2]
+            self.consumer_request("claude", path.removeprefix("/anthropic") + ("?" + query if query else ""))
         elif path.startswith("/donor/result/"):
             self.donor_result(path[len("/donor/result/"):])
         elif path == "/api/login":
@@ -717,26 +849,31 @@ class Handler(BaseHTTPRequestHandler):
     def commands(self, role: str, token: str) -> list:
         url = self.relay.public_url
         repo = os.environ.get("RELAY_REPO_URL")
-        lines = [f"git clone {repo} codex-relay && cd codex-relay"] if repo else ["cd codex-relay"]
+        lines = [f"git clone {repo} agent-relay && cd agent-relay"] if repo else ["cd agent-relay"]
         if role == "donor":
             return lines + [f"python3 donor/donor.py enroll --gateway {url} --token {token}",
                             "python3 donor/donor.py"]
         return lines + [f"python3 consumer/consumer.py setup --gateway {url} --token {token}",
-                        "python3 consumer/consumer.py run"]
+                        "python3 consumer/consumer.py codex   # or: claude"]
 
     def create_donor(self):
         data = self.json_body()
         if data is None:
             return
         name = str(data.get("name", "")).strip()[:40]
-        try:
-            shares = [float(data.get(k, 0)) for k in ("share_5h", "share_week")]
-        except (TypeError, ValueError):
-            shares = [0, 0]
-        if not name or not all(0 < x <= 100 for x in shares):
-            self.api_error(400, "Name and shares between 1 and 100 percent are required")
+        raw = data.get("shares")
+        shares = {}
+        if isinstance(raw, dict) and raw and set(raw) <= set(PROVIDERS):
+            for provider, share in raw.items():
+                try:
+                    shares[provider] = {w: float(share[w]) for w in WINDOWS}
+                except (KeyError, TypeError, ValueError):
+                    shares = {}
+                    break
+        if not name or not shares or not all(0 < x <= 100 for s in shares.values() for x in s.values()):
+            self.api_error(400, "A name, at least one provider, and shares between 1 and 100 percent are required")
             return
-        donor, token = self.relay.add_donor(name, *shares)
+        donor, token = self.relay.add_donor(name, shares)
         if donor is None:
             self.send_json(409, {"error": "pool_limit",
                                  "message": "For this demo, the pool is limited to one donor account."})
@@ -768,7 +905,7 @@ class Handler(BaseHTTPRequestHandler):
             if donor is not None:
                 donor.paused = action == "pause"
                 if action == "resume":
-                    donor.limited_until = 0.0
+                    donor.limited_until = {}
                 relay.save()
                 relay.lock.notify_all()
         if donor is None:
@@ -806,30 +943,54 @@ class Handler(BaseHTTPRequestHandler):
 
     # Consumer relay
 
-    def consumer_request(self):
+    def consumer_request(self, provider: str, upstream_path: str):
         relay = self.relay
-        consumer = relay.authenticate(relay.consumers, self.headers.get("Authorization", ""), "csm_")
+        spec = PROVIDERS[provider]
+        errors = spec["errors"]
+        auth = self.headers.get("Authorization", "")
+        if not auth and self.headers.get("x-api-key"):
+            auth = "Bearer " + self.headers["x-api-key"]
+        consumer = relay.authenticate(relay.consumers, auth, "csm_")
         if consumer is None:
-            self.api_error(401, "Unknown relay key", "invalid_api_key")
+            self.api_error(401, "Unknown relay key", errors["auth"])
             return
         body = self.read_body()
         if body is None:
             self.api_error(413, "Request too large")
             return
-        parsed = None
-        if not self.headers.get("Content-Encoding"):
-            try:
-                parsed = json.loads(body)
-            except ValueError:
-                self.api_error(400, "Body must be JSON")
-                return
-            if not isinstance(parsed, dict):
-                self.api_error(400, "Body must be a JSON object")
-                return
-        forward = {k: v for k, v in ((h, self.headers.get(h)) for h in FORWARD_HEADERS) if v}
-        forward.setdefault("accept", "text/event-stream")
-        job = Job(consumer, session_key(consumer, self.headers, parsed), forward, body)
-        model = parsed.get("model") if parsed else None
+        # The consumer must not be able to reshape a request past these checks: the provider
+        # gets the gateway's own re-encoding of the checked body, a fixed path, and allowlisted headers.
+        def refuse(code, message, why):
+            log(event="request_refused", consumer=consumer.id, provider=provider, why=why)
+            self.api_error(code, message, "invalid_request_error")
+        path, _, query = upstream_path.partition("?")
+        if query not in spec["paths"].get(path, ()):
+            refuse(404, "Endpoint not relayed", "path")
+            return
+        if not client_allowed(provider, self.headers):
+            refuse(403, f"This route only serves the {spec['name']} client.", "client")
+            return
+        if self.headers.get("Content-Encoding"):
+            refuse(415, "Compressed request bodies are not accepted", "encoding")
+            return
+        try:
+            parsed, body = canonical_body(body)
+        except (ValueError, RecursionError):
+            refuse(400, "Body must be one JSON object without duplicate keys", "body")
+            return
+        model = parsed.get("model")
+        if not model_allowed(provider, model):
+            refuse(400, f"{spec['name']} through Agent Relay can only use {spec['family']} models, "
+                        f"not {str(model)[:60]!r}.", "model")
+            return
+        forward = clean_headers(provider, self.headers)
+        if forward is None:
+            refuse(400, "Malformed header", "header")
+            return
+        if provider == "codex":
+            forward.setdefault("accept", "text/event-stream")
+        job = Job(consumer, provider, upstream_path, session_key(consumer, provider, self.headers, parsed),
+                  forward, body)
         started = time.monotonic()
         relay.emit(job, "received", model=model)
 
@@ -838,8 +999,8 @@ class Handler(BaseHTTPRequestHandler):
             if how is None:
                 relay.failed(job)
                 relay.emit(job, "failed", model=model, status=429, reason="No donor capacity")
-                self.api_error(429, "Codex Relay has no donor capacity right now. Try again later.",
-                               "usage_limit_reached")
+                self.api_error(429, f"Agent Relay has no {PROVIDERS[provider]['name']} capacity right now. "
+                                    "Try again later.", errors["limit"])
                 return
             job.route = how
             relay.emit(job, "routed", model=model)
@@ -854,7 +1015,7 @@ class Handler(BaseHTTPRequestHandler):
                     break
             if job.status == 429 and job.meta.get("relay-reason") in ("upstream_limit", "donor_limit"):
                 # The donor reached its limit before streaming anything: move the session.
-                relay.mark_limited(job.donor, job.meta)
+                relay.mark_limited(job.donor, provider, job.meta)
                 relay.release(job)
                 job.started = threading.Event()
                 job.chunks = queue.Queue(maxsize=256)
@@ -865,7 +1026,7 @@ class Handler(BaseHTTPRequestHandler):
             relay.release(job)
             relay.failed(job)
             relay.emit(job, "failed", model=model, status=503, reason="Donor unreachable")
-            self.api_error(503, "No donor picked up the request.", "server_error")
+            self.api_error(503, "No donor picked up the request.", errors["server"])
             return
 
         try:
@@ -877,11 +1038,11 @@ class Handler(BaseHTTPRequestHandler):
     def stream_back(self, job: Job, model, started: float):
         relay = self.relay
         relay.emit(job, "dispatched", model=model)
-        quota = quota_from_meta(job.meta)
+        quota = quota_from_meta(job.provider, job.meta)
         if quota:
             with relay.lock:
-                job.donor.quota = quota
-                job.donor.note_quota(quota, now())
+                job.donor.quota[job.provider] = quota
+                job.donor.note_quota(job.provider, quota, now())
         ok = job.status == 200
         self.send_response(job.status)
         self.send_header("Content-Type", job.meta.get("content-type", "text/event-stream" if ok else "application/json"))
@@ -890,7 +1051,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
-        scanner = UsageScanner()
+        scanner = UsageScanner(job.provider)
         first_byte_ms = None
         complete = False
         deadline = time.monotonic() + STREAM_LIMIT_SECONDS
@@ -933,6 +1094,13 @@ class Handler(BaseHTTPRequestHandler):
         if donor is None:
             self.api_error(401, "Unknown donor key")
             return
+        # The donor reports which logins it can use, so routing skips the others.
+        logins = self.headers.get("X-Donor-Logins")
+        if logins is not None:
+            found = sorted(p for p in logins.split(",") if p in PROVIDERS)
+            if found != donor.logins:
+                donor.logins = found
+                relay.state_dirty.set()
         job = relay.poll(donor)
         if job is None:
             try:
@@ -940,7 +1108,8 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass  # The donor stopped waiting.
             return
-        self.send_json(200, {"id": job.id, "headers": job.headers,
+        self.send_json(200, {"id": job.id, "provider": job.provider, "path": job.path,
+                             "headers": job.headers,
                              "body_b64": base64.b64encode(job.body).decode()})
 
     def donor_result(self, job_id: str):
