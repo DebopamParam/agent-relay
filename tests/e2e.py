@@ -121,6 +121,12 @@ def main():
         cookie = resp.getheader("Set-Cookie").split(";")[0]
         admin = {"Cookie": cookie}
         check("admin login", status == 204)
+        conn = http.client.HTTPConnection("127.0.0.1", GW, timeout=10)
+        conn.request("GET", "/api/events", headers=admin)
+        resp = conn.getresponse()
+        check("dashboard events stream chunked", resp.getheader("Transfer-Encoding") == "chunked"
+              and resp.readline().startswith(b"event: hello"))
+        conn.close()
         check("api refuses without cookie", call("GET", "/api/state")[0] == 401)
         check("dashboard redirects to login", call("GET", "/")[0] == 302)
         check("scripts download without login",

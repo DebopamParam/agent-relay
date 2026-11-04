@@ -1273,22 +1273,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Accel-Buffering", "no")
+        # Chunked, like the consumer streams: Cloudflare's tunnel holds back a body that just runs until close.
+        self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         self.close_connection = True
 
-        def send(kind, data):
-            self.wfile.write(f"event: {kind}\ndata: {json.dumps(data)}\n\n".encode())
+        def write(text):
+            data = text.encode()
+            self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
             self.wfile.flush()
         try:
-            send("hello", self.relay.snapshot())
+            write(f"event: hello\ndata: {json.dumps(self.relay.snapshot())}\n\n")
             while True:
                 try:
                     kind, data = q.get(timeout=15)
                 except queue.Empty:
-                    self.wfile.write(b": ping\n\n")
-                    self.wfile.flush()
+                    write(": ping\n\n")
                     continue
-                send(kind, data)
+                write(f"event: {kind}\ndata: {json.dumps(data)}\n\n")
         except OSError:
             pass
         finally:
