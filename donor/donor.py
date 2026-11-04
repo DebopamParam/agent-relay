@@ -48,6 +48,12 @@ WEEKLY = {"codex": ("x-codex-secondary-used-percent", 1), "claude": ("anthropic-
 CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
 # Each login serves only its own provider's models. The gateway checks this too.
 MODELS = {"codex": re.compile(r"(gpt-|o\d|codex-)[\w.\-]*"), "claude": re.compile(r"claude-[\w.\-]*")}
+# The body fields each agent sends. The gateway enforces the same list.
+FIELDS = {"codex": {"model", "instructions", "input", "tools", "tool_choice", "parallel_tool_calls", "reasoning",
+                    "store", "stream", "include", "service_tier", "prompt_cache_key", "text", "client_metadata"},
+          "claude": {"model", "messages", "system", "tools", "tool_choice", "metadata", "max_tokens", "thinking",
+                     "context_management", "output_config", "stream", "temperature", "top_p", "top_k",
+                     "stop_sequences"}}
 DIM, BOLD, GREEN, AMBER, RED, RESET = ("\033[2m", "\033[1m", "\033[32m", "\033[33m", "\033[31m", "\033[0m") \
     if sys.stdout.isatty() else ("",) * 6
 
@@ -247,9 +253,15 @@ class Donor:
             headers.setdefault("anthropic-version", "2023-06-01")
         body = base64.b64decode(job["body_b64"])
         try:
-            model = json.loads(body, object_pairs_hook=unique_keys).get("model")
+            parsed = json.loads(body, object_pairs_hook=unique_keys)
+            model = parsed.get("model")
         except (ValueError, AttributeError, RecursionError):
-            model = None
+            parsed, model = {}, None
+        extra = sorted(set(parsed) - FIELDS[provider]) if isinstance(parsed, dict) else ["?"]
+        if extra:
+            say(RED, "✗", f"{job_id} refused: field {extra[0][:40]!r} is not relayed")
+            self.refuse(job_id, 400, {}, "Field not relayed", "invalid_request_error")
+            return
         if not isinstance(model, str) or not MODELS[provider].fullmatch(model):
             say(RED, "✗", f"{job_id} refused: model {str(model)[:40]!r} is not a {name} model")
             self.refuse(job_id, 400, {}, f"{name} can only use its own provider's models", "invalid_request_error")

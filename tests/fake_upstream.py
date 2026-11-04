@@ -4,7 +4,8 @@ Claude Messages at /v1/messages.
 Records which credential each request carried, answers with a short streamed
 message, and returns rate-limit headers like the real backends. The 5-hour usage
 rises by one point per request so donation shares run out. Send
-metadata.relay_test = "limit" in the body to get a usage-limit 429.
+client_metadata.relay_test = "limit" (Codex) or metadata.user_id = "relay_test:limit" (Claude)
+in the body to get a usage-limit 429.
 """
 from __future__ import annotations
 
@@ -38,14 +39,14 @@ class Handler(BaseHTTPRequestHandler):
                      "session_id": self.headers.get("session_id") or self.headers.get("X-Claude-Code-Session-Id"),
                      "beta": self.headers.get("anthropic-beta"),
                      "all_headers": " ".join(f"{k}:{v}" for k, v in self.headers.items()),
-                     "model": data.get("model")})
+                     "model": data.get("model"), "body": data})
         if self.path.startswith("/v1/messages"):
             self.messages(data)
             return
         limits = {"x-codex-primary-used-percent": f"{14.0 + len(SEEN) - 1:.1f}", "x-codex-secondary-used-percent": "37.0",
                   "x-codex-primary-reset-at": str(int(time.time()) + 3600),
                   "x-codex-secondary-reset-at": str(int(time.time()) + 86400)}
-        if (data.get("metadata") or {}).get("relay_test") == "limit":
+        if (data.get("client_metadata") or {}).get("relay_test") == "limit":
             raw = json.dumps({"error": {"type": "usage_limit_reached", "message": "limit"}}).encode()
             self.send_response(429)
             for k, v in limits.items():
@@ -96,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
                   "anthropic-ratelimit-unified-5h-reset": str(int(time.time()) + 3600),
                   "anthropic-ratelimit-unified-7d-utilization": "0.21",
                   "anthropic-ratelimit-unified-7d-reset": str(int(time.time()) + 86400)}
-        if (data.get("metadata") or {}).get("relay_test") == "limit":
+        if (data.get("metadata") or {}).get("user_id") == "relay_test:limit":
             raw = json.dumps({"type": "error", "error": {"type": "rate_limit_error", "message": "limit"}}).encode()
             self.send_response(429)
             for k, v in {**limits, "anthropic-ratelimit-unified-status": "rejected"}.items():

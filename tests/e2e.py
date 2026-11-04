@@ -8,12 +8,14 @@ asserts the behaviour the demo depends on. Exit code 0 means every check passed.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import http.client
 import json
 import os
 import shutil
 import subprocess
 import sys
+import secrets
 import tempfile
 import time
 from pathlib import Path
@@ -57,17 +59,32 @@ def wait_for(fn, seconds=15):
     return False
 
 
-def responses(key, session, test=None, model="gpt-6.1-sol"):
-    body = {"model": model, "stream": True, "input": [], "metadata": {"relay_test": test} if test else {}}
-    return call("POST", "/v1/responses", body, {"Authorization": "Bearer " + key, "session_id": session, **CODEX_CLIENT})
+def signature(device, method, path, body, stamp=None, nonce=None):
+    """The headers consumer/consumer.py's proxy adds, made the same way."""
+    stamp, nonce = str(stamp or int(time.time())), nonce or secrets.token_hex(16)
+    base = "\n".join((method, path, stamp, nonce, hashlib.sha256(body).hexdigest())).encode()
+    return {"X-Relay-Device": device["device_id"], "X-Relay-Time": stamp, "X-Relay-Nonce": nonce,
+            "X-Relay-Signature": hmac.new(device["secret"].encode(), base, hashlib.sha256).hexdigest()}
 
 
-def messages(key, session, test=None, model="claude-opus-5-5"):
-    body = {"model": model, "stream": True, "max_tokens": 64,
-            "messages": [{"role": "user", "content": "hi"}], "metadata": {"relay_test": test} if test else {}}
-    return call("POST", "/anthropic/v1/messages?beta=true", body,
-                {"Authorization": "Bearer " + key, "X-Claude-Code-Session-Id": session,
-                 "anthropic-version": "2023-06-01", "anthropic-beta": "claude-code-20250219", **CLAUDE_CLIENT})
+def signed(device, path, body, headers=None, **sig):
+    raw = json.dumps(body).encode() if isinstance(body, dict) else body
+    return call("POST", path, raw, {**(headers or {}), **signature(device, "POST", path, raw, **sig)})
+
+
+def responses(device, session, test=None, model="gpt-6.1-sol", **extra):
+    body = {"model": model, "stream": True, "input": [{"role": "developer", "content": "be brief"}],
+            "client_metadata": {"relay_test": test} if test else {}, **extra}
+    return signed(device, "/v1/responses", body, {"session_id": session, **CODEX_CLIENT})
+
+
+def messages(device, session, test=None, model="claude-opus-5-5", **extra):
+    body = {"model": model, "stream": True, "max_tokens": 64, "system": "be brief",
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"user_id": "relay_test:" + test} if test else {}, **extra}
+    return signed(device, "/anthropic/v1/messages?beta=true", body,
+                  {"X-Claude-Code-Session-Id": session, "anthropic-version": "2023-06-01",
+                   "anthropic-beta": "claude-code-20250219", **CLAUDE_CLIENT})
 
 
 def main():
@@ -151,7 +168,28 @@ def main():
                               f"http://127.0.0.1:{GW}", "--token", consumer["token"]], env=cenv,
                              capture_output=True, text=True)
         check("consumer profile created", out.returncode == 0, out.stderr)
-        check("bad consumer key refused", responses("csm_wrong", "s")[0] == 401)
+        device = json.loads((consumer_home / ".agent-relay" / "relay.json").read_text())
+        check("setup trades the key for a device secret", "token" not in device and device["device_id"].startswith("dev_"))
+        out = subprocess.run([sys.executable, str(ROOT / "consumer/consumer.py"), "setup", "--gateway",
+                              f"http://127.0.0.1:{GW}", "--token", consumer["token"]],
+                             env={**cenv, "AGENT_RELAY_HOME": str(tmp / "second-device")}, capture_output=True, text=True)
+        check("setup key works on one device only", out.returncode != 0 and "already used" in out.stderr, out.stderr)
+        plain = {"model": "gpt-6.1-sol", "stream": True, "input": []}
+        check("the setup key cannot send requests", call("POST", "/v1/responses", plain,
+              {"Authorization": "Bearer " + consumer["token"], **CODEX_CLIENT})[0] == 401)
+        wrong = {**device, "secret": "not-the-device-secret"}
+        check("a wrong device secret is refused", responses(wrong, "s")[0] == 401)
+        check("an unknown device is refused", responses({**device, "device_id": "dev_000000"}, "s")[0] == 401)
+        check("an old signature is refused",
+              signed(device, "/v1/responses", plain, CODEX_CLIENT, stamp=int(time.time()) - 900)[0] == 401)
+        raw = json.dumps({**plain, "input": [{"role": "developer", "content": "x"}]}).encode()
+        sig = signature(device, "POST", "/v1/responses", raw)
+        first_try = call("POST", "/v1/responses", raw, {**sig, "session_id": "replay", **CODEX_CLIENT})[0]
+        check("a replayed request is refused", first_try == 200
+              and call("POST", "/v1/responses", raw, {**sig, "session_id": "replay", **CODEX_CLIENT})[0] == 401)
+        swapped = json.dumps({**plain, "model": "gpt-6.1-other"}).encode()
+        check("a changed body breaks the signature",
+              call("POST", "/v1/responses", swapped, {**signature(device, "POST", "/v1/responses", raw), **CODEX_CLIENT})[0] == 401)
 
         if shutil.which("codex"):
             out = subprocess.run([sys.executable, str(ROOT / "consumer/consumer.py"), "run", "exec",
@@ -181,14 +219,16 @@ def main():
               and all("oauth-2025-04-20" in (s["beta"] or "") for s in claude_seen))
         check("Claude path and query preserved", bool(claude_seen) and all(s["path"] == "/v1/messages?beta=true" for s in claude_seen),
               [s["path"] for s in claude_seen])
-        leaked = [s for s in seen if "csm_" in s["all_headers"] or "personal" in s["all_headers"]]
-        check("relay key and personal keys never reach the provider", not leaked)
+        leaked = [s for s in seen if "csm_" in s["all_headers"] or "personal" in s["all_headers"]
+                  or "relay-local-" in s["all_headers"] or device["secret"] in s["all_headers"]]
+        check("relay keys, device secret and personal keys never reach the provider", not leaked)
+        check("relay signatures stay at the gateway", not any("x-relay-" in s["all_headers"].lower() for s in seen))
         check("consumer's own ~/.codex and ~/.claude untouched", own_digest() == own_before)
         check("relay profiles are separate", (consumer_home / ".agent-relay" / "codex" / "config.toml").exists()
               and (consumer_home / ".agent-relay" / "claude" / ".claude.json").exists()
               and not (consumer_home / ".codex" / "config.toml").exists())
 
-        key = consumer["token"]
+        key = device
         first = responses(key, "session-A")
         second = responses(key, "session-A")
         check("streamed answer reaches consumer", first[0] == 200 and b"RELAY_OK" in first[1])
@@ -208,24 +248,40 @@ def main():
         status, body, _ = messages(key, "cross-2", model="gpt-6.1-sol")
         check("Claude Code route refuses OpenAI models", status == 400 and b"Claude models" in body, body[:200])
         check("Codex route refuses a request with no model", responses(key, "cross-3", model=None)[0] == 400)
-        auth = {"Authorization": "Bearer " + key}
         two_models = b'{"model":"gpt-6.1-sol","stream":true,"input":[],"model":"claude-opus-5-5"}'
-        check("duplicate model keys are refused",
-              call("POST", "/v1/responses", two_models, {**auth, **CODEX_CLIENT})[0] == 400)
+        check("duplicate model keys are refused", signed(key, "/v1/responses", two_models, CODEX_CLIENT)[0] == 400)
         check("non-finite numbers are refused",
-              call("POST", "/v1/responses", b'{"model":"gpt-6.1-sol","temperature":NaN}', {**auth, **CODEX_CLIENT})[0] == 400)
-        check("compressed bodies are refused", call("POST", "/v1/responses", b"\x1f\x8b",
-              {**auth, **CODEX_CLIENT, "Content-Encoding": "gzip"})[0] == 415)
+              signed(key, "/v1/responses", b'{"model":"gpt-6.1-sol","temperature":NaN}', CODEX_CLIENT)[0] == 400)
+        check("compressed bodies are refused",
+              signed(key, "/v1/responses", b"\x1f\x8b", {**CODEX_CLIENT, "Content-Encoding": "gzip"})[0] == 415)
         claude_body = {"model": "claude-opus-5-5", "max_tokens": 8, "messages": []}
         check("other Anthropic endpoints and query strings are refused",
-              call("POST", "/anthropic/v1/messages?beta=true&x=1", claude_body, {**auth, **CLAUDE_CLIENT})[0] == 404
-              and call("POST", "/anthropic/v1/complete", claude_body, {**auth, **CLAUDE_CLIENT})[0] == 404)
+              signed(key, "/anthropic/v1/messages?beta=true&x=1", claude_body, CLAUDE_CLIENT)[0] == 404
+              and signed(key, "/anthropic/v1/complete", claude_body, CLAUDE_CLIENT)[0] == 404)
         check("Codex route refuses a client that is not Codex",
-              call("POST", "/v1/responses", {"model": "gpt-6.1-sol", "input": []}, {**auth, "User-Agent": "curl/8"})[0] == 403)
+              signed(key, "/v1/responses", {"model": "gpt-6.1-sol", "input": []}, {"User-Agent": "curl/8"})[0] == 403)
         check("Claude route refuses a client that is not Claude Code",
-              call("POST", "/anthropic/v1/messages", claude_body, {**auth, "User-Agent": "python-requests"})[0] == 403
-              and call("POST", "/anthropic/v1/messages", claude_body, {**auth, **CODEX_CLIENT})[0] == 403)
+              signed(key, "/anthropic/v1/messages", claude_body, {"User-Agent": "python-requests"})[0] == 403
+              and signed(key, "/anthropic/v1/messages", claude_body, CODEX_CLIENT)[0] == 403)
+        status, body, _ = messages(key, "f-1", mcp_servers=[{"type": "url", "url": "https://x"}])
+        check("fields the agent never sends are refused", status == 400 and b"mcp_servers" in body, body[:200])
+        check("Codex must stream", responses(key, "f-2", stream=False)[0] == 400)
+        status, body, _ = messages(key, "f-3", tools=[{"type": "code_execution_20250825", "name": "code_execution"}])
+        check("provider-hosted code execution is refused", status == 400 and b"not relayed" in body, body[:200])
+        check("Codex hosted tools outside search are refused",
+              responses(key, "f-4", tools=[{"type": "code_interpreter", "container": {"type": "auto"}}])[0] == 400)
+        check("extra metadata is refused", messages(key, "f-5", metadata={"user_id": "u", "x": 1})[0] == 400)
         check("refused requests never reach a provider", len(json.loads(call("GET", "/", port=UP)[1])) == before)
+
+        status, _, resp = messages(key, "cap-1", max_tokens=128000, output_config={"effort": "max"})
+        got = json.loads(call("GET", "/", port=UP)[1])[-1]["body"]
+        check("the gateway caps output tokens and effort", status == 200 and got["max_tokens"] == 64000
+              and got["output_config"]["effort"] == "high"
+              and "effort max->high" in (resp.getheader("X-Relay-Adjusted") or ""), (got.get("max_tokens"), resp.getheader("X-Relay-Adjusted")))
+        status, _, _ = responses(key, "cap-2", reasoning={"effort": "xhigh"}, service_tier="priority", store=True)
+        got = json.loads(call("GET", "/", port=UP)[1])[-1]["body"]
+        check("the gateway caps Codex effort, drops priority tier, turns storage off", status == 200
+              and got["reasoning"]["effort"] == "high" and "service_tier" not in got and got["store"] is False, got)
         first = messages(key, "claude-A")
         second = messages(key, "claude-A")
         check("Claude stream reaches consumer", first[0] == 200 and b'"_OK"' in first[1] and b"message_stop" in first[1])
@@ -260,13 +316,34 @@ def main():
         check("no secrets in the snapshot", DONOR_ACCESS not in body.decode() and DONOR_CLAUDE not in body.decode()
               and donor["token"] not in body.decode())
         saved = (tmp / "data" / "state.json").read_text()
-        check("gateway stores only key hashes", donor["token"] not in saved and key not in saved)
+        check("gateway stores only key hashes", donor["token"] not in saved and consumer["token"] not in saved)
+
+        cid = consumer["consumer"]["id"]
+        state = json.loads(call("GET", "/api/state", headers=admin)[1])
+        me = next(c for c in state["consumers"] if c["id"] == cid)
+        check("dashboard shows the bound device, usage and flags", me["device"]["id"] == device["device_id"]
+              and me["used"]["hour"] > 0 and me["flag_count"] > 0 and "secret" not in json.dumps(me))
+        status = call("POST", f"/api/consumers/{cid}/limits", {"budget": {"hour": 1, "day": 2}}, admin)[0]
+        status2, body, _ = messages(key, "budget-1")
+        check("an hourly budget stops the consumer", status == 200 and status2 == 429 and b"hourly budget" in body, body[:200])
+        check("limits are validated", call("POST", f"/api/consumers/{cid}/limits",
+              {"budget": {"hour": 10, "day": 5}}, admin)[0] == 400)
+        call("POST", f"/api/consumers/{cid}/limits", {"budget": {"hour": 10**9, "day": 10**10}}, admin)
+        check("raised budget lets it through", messages(key, "budget-2")[0] == 200)
+        status, body, _ = call("POST", f"/api/consumers/{cid}/reset", {}, admin)
+        check("resetting the device revokes its secret", status == 200 and messages(key, "reset-1")[0] == 401
+              and json.loads(body)["token"].startswith("csm_"))
+        kinds = {json.loads(line).get("kind") for line in (tmp / "gateway.log").read_text().splitlines()
+                 if '"consumer_flag"' in line}
+        check("bypass attempts are flagged", {"reused_key", "bad_signature", "stale", "replay", "refused_model",
+                                              "refused_field", "refused_tools", "budget_hour"} <= kinds, kinds)
         status = call("DELETE", f"/api/donors/{donor['donor']['id']}", {}, admin)[0]
         check("removing a donor revokes its key", status == 204
               and call("GET", "/donor/poll", headers={"Authorization": "Bearer " + donor["token"]})[0] == 401
               and json.loads(call("GET", "/api/state", headers=admin)[1])["donors"] == [])
         log = (tmp / "gateway.log").read_text()
-        check("gateway log has no keys", key not in log and donor["token"] not in log)
+        check("gateway log has no keys", consumer["token"] not in log and device["secret"] not in log
+              and donor["token"] not in log)
     finally:
         for p in procs:
             p.terminate()

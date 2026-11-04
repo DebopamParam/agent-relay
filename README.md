@@ -17,6 +17,12 @@ Agent Relay lets Codex or Claude Code on one device use the login of another dev
 - The consumer gets separate Codex and Claude Code profiles. Its own `~/.codex` and `~/.claude` logins and settings are not touched.
 - One donor can share Codex, Claude Code, or both. Each agent gets its own share of its limits, for example 20% of the 5-hour window and 10% of the week. A session switches donors only when its donor uses up that agent's share or hits the provider's usage limit.
 - Each agent only uses its own provider's models: Codex takes OpenAI models, Claude Code takes Claude models. The gateway and the donor both refuse anything else, so a Claude model can never be run through Codex.
+- The gateway trusts nothing the consumer's client sends:
+  - It accepts only the request fields the real agents send and caps effort and output size.
+  - It refuses provider-hosted tools other than search.
+  - It holds each consumer to hourly, daily and parallel budgets.
+  - Each consumer is bound to one device. The setup key works once, and every request is signed with a device secret that never travels.
+  - The dashboard flags anything unusual.
 - This demo pool takes one donor account. The routing code handles several, and `tests/test_routing.py` covers that.
 
 Standard library Python 3.9+ only. No packages to install.
@@ -69,7 +75,9 @@ python3 consumer/consumer.py setup --gateway https://relay.example --token csm_.
 python3 consumer/consumer.py codex      # or: python3 consumer/consumer.py claude
 ```
 
-`codex` starts the normal Codex CLI with `CODEX_HOME=~/.agent-relay/codex`. `claude` starts Claude Code with `CLAUDE_CONFIG_DIR=~/.agent-relay/claude` and `ANTHROPIC_BASE_URL` pointing at the gateway. Anything after the agent name goes to it, for example `python3 consumer/consumer.py claude -p "explain this repo"`. Plain `codex` and `claude` on the same device still use the device's own logins. `python3 consumer/consumer.py status` checks the profiles. To remove them, delete `~/.agent-relay`.
+Setup binds the consumer to this device; the setup key works once. To move to another device, select the key icon on the consumer in the dashboard for a new setup key, which revokes the old device.
+
+`codex` starts the normal Codex CLI with `CODEX_HOME=~/.agent-relay/codex`. `claude` starts Claude Code with `CLAUDE_CONFIG_DIR=~/.agent-relay/claude`. Either way the agent talks to a small proxy on 127.0.0.1 that signs each request for the gateway. Anything after the agent name goes to it, for example `python3 consumer/consumer.py claude -p "explain this repo"`. Plain `codex` and `claude` on the same device still use the device's own logins. `python3 consumer/consumer.py status` checks the profiles and shows the budget used. To remove them, delete `~/.agent-relay`.
 
 ## Demo runbook
 
@@ -79,7 +87,8 @@ python3 consumer/consumer.py codex      # or: python3 consumer/consumer.py claud
 4. On the consumer, run `python3 consumer/consumer.py claude` (or `codex`) and give it a small real task. Watch the request cross the diagram to Anthropic (or OpenAI).
 5. Ask a follow-up in the same session. The dashboard shows it as **pinned** and the cache-hit rate goes up.
 6. Select **Add donor** to show enrollment. The last step explains that this demo pool takes one donor account.
-7. If the donor is offline or out of quota, the consumer gets a clear "no capacity" message and the dashboard shows why.
+7. Open the **Consumers** tab to show the budget meters. Lower a limit with the sliders icon to show the gateway stopping a consumer, whatever its client sends.
+8. If the donor is offline or out of quota, the consumer gets a clear "no capacity" message and the dashboard shows why.
 
 ## Layout
 
@@ -102,4 +111,4 @@ python3 tests/e2e.py                    # real Codex and Claude Code CLIs throug
 python3 -m unittest tests/test_routing.py
 ```
 
-`e2e.py` runs every role as its own process with throwaway homes. It checks that each provider sees only the donor's login, that relay and personal keys never reach it, that the consumer's own `~/.codex` and `~/.claude` are unchanged, that each agent refuses the other provider's models, that sessions stay pinned, and that donation shares and provider limits stop routing per agent.
+`e2e.py` runs every role as its own process with throwaway homes. It checks that each provider sees only the donor's login, that relay and personal keys never reach it, that the consumer's own `~/.codex` and `~/.claude` are unchanged, that each agent refuses the other provider's models, that sessions stay pinned, and that donation shares and provider limits stop routing per agent. It also checks every bypass a modified client could try: reused setup keys, bad, old or replayed signatures, changed bodies, extra fields, hosted tools, raised caps and budgets.

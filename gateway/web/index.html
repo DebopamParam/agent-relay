@@ -65,9 +65,13 @@
         <div class="panel-head"><h2 id="donors-h">Donors</h2><span class="meta num" id="donors-meta"></span></div>
         <div class="panel-body donors" id="donors"></div>
       </section>
-      <section class="panel" aria-labelledby="sessions-h">
-        <div class="panel-head"><h2 id="sessions-h">Sticky sessions</h2><span class="meta num" id="sessions-meta"></span></div>
-        <div class="panel-body" id="sessions"></div>
+      <section class="panel tabbed" aria-label="Consumers and sessions">
+        <div class="panel-head tabs" role="tablist">
+          <button type="button" role="tab" class="tab" id="consumers-h" data-tab="consumers" aria-controls="consumers" aria-selected="true">Consumers<span class="meta num" id="consumers-meta"></span></button>
+          <button type="button" role="tab" class="tab" id="sessions-h" data-tab="sessions" aria-controls="sessions" aria-selected="false">Sticky sessions<span class="meta num" id="sessions-meta"></span></button>
+        </div>
+        <div class="panel-body consumers" id="consumers" role="tabpanel" aria-labelledby="consumers-h"></div>
+        <div class="panel-body" id="sessions" role="tabpanel" aria-labelledby="sessions-h" hidden></div>
       </section>
       <section class="panel" aria-labelledby="activity-h">
         <div class="panel-head"><h2 id="activity-h">Activity</h2><span class="meta num" id="activity-meta"></span></div>
@@ -150,7 +154,7 @@
   <div class="wz">
     <div class="wz-top">
       <h2 id="cw-title">Add consumer</h2>
-      <ol class="steps" aria-label="Steps"><li data-step="0">Name</li><li data-step="1">Connect</li></ol>
+      <ol class="steps" aria-label="Steps"><li data-step="0">Name</li><li data-step="1">Limits</li><li data-step="2">Connect</li></ol>
     </div>
     <div class="wz-body" data-pane="0">
       <p class="lede">A consumer runs Codex or Claude Code through the relay.</p>
@@ -161,10 +165,21 @@
       </div>
     </div>
     <div class="wz-body" data-pane="1" hidden>
+      <p class="lede">The gateway enforces these, whatever the consumer's client sends.</p>
+      <div class="limits">
+        <label class="limit"><span>Tokens per hour</span><span class="in"><input class="input num" id="cw-hour" inputmode="decimal" value="2"><em>M</em></span></label>
+        <label class="limit"><span>Tokens per day</span><span class="in"><input class="input num" id="cw-day" inputmode="decimal" value="10"><em>M</em></span></label>
+        <label class="limit"><span>Requests at once</span><span class="in"><input class="input num" id="cw-par" inputmode="numeric" value="3"></span></label>
+      </div>
+      <p class="hint" id="cw-policy"></p>
+      <p class="hint err" id="cw-limit-err" hidden>Use positive limits, with the hourly limit no more than the daily one.</p>
+    </div>
+    <div class="wz-body" data-pane="2" hidden>
       <div id="cw-connect"></div>
     </div>
     <div class="wz-foot">
       <span class="left" id="cw-status"></span>
+      <button class="btn btn-quiet" type="button" data-act="back">Back</button>
       <button class="btn btn-quiet" type="button" data-act="cancel">Cancel</button>
       <button class="btn btn-primary" type="button" data-act="next">Continue</button>
     </div>

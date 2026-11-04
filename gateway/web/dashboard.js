@@ -638,6 +638,7 @@
     renderTopology();
     renderKpis();
     renderDonors();
+    renderConsumers();
     renderSessions();
     renderActivity();
     tick();
@@ -740,6 +741,59 @@
           <div><dt>Cached</dt><dd class="num ${hit != null && hit >= 50 ? 'hit' : ''}">${hit == null ? DASH : Fmt.pct(hit)}</dd></div>
           <div><dt>Seen</dt><dd data-ago="${d.last_seen ?? ''}"></dd></div>
         </dl>
+      </div>`;
+    }).join('');
+    if (box._html !== html) { box.innerHTML = html; box._html = html; tick(); }
+  }
+
+  const FLAG_TEXT = {
+    unsigned: 'Unsigned request', unknown_device: 'Unknown device', bad_signature: 'Bad signature', stale: 'Old signature',
+    replay: 'Replayed request', reused_key: 'Setup key reused', new_network: 'New network', no_session: 'No session id',
+    no_system: 'No system prompt', budget_hour: 'Hourly budget reached', budget_day: 'Daily budget reached',
+    budget_parallel: 'Too many at once', refused_model: 'Wrong model', refused_field: 'Unknown field',
+    refused_tools: 'Hosted tool', refused_path: 'Endpoint not relayed', refused_client: 'Not the agent',
+    refused_body: 'Ambiguous body', refused_encoding: 'Compressed body', refused_stream: 'Not streaming', refused_header: 'Bad header',
+  };
+  const flagText = (f) => FLAG_TEXT[f.kind] || f.kind.replace(/_/g, ' ');
+  function budgetMeter(label, used, limit) {
+    const pct = limit ? (used / limit) * 100 : 0;
+    return `<div class="meter-row"><div class="meter-label"><span>${label}</span>
+        <span class="pct"><b class="num">${Fmt.compact(used)}</b> <span class="faint">of</span> <span class="num">${Fmt.compact(limit)}</span></span></div>
+      <div class="track ${pct >= 100 ? 'full' : pct >= 85 ? 'warn' : ''}"><i style="width:${clamp(pct, 0, 100)}%"></i></div></div>`;
+  }
+  const ICON = {
+    limits: '<path d="M3 4.5h6M12 4.5h1M3 11.5h1M7 11.5h6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="10.5" cy="4.5" r="1.5" stroke="currentColor" stroke-width="1.4"/><circle cx="5.5" cy="11.5" r="1.5" stroke="currentColor" stroke-width="1.4"/>',
+    key: '<circle cx="5.5" cy="10.5" r="2.5" stroke="currentColor" stroke-width="1.4"/><path d="M7.3 8.7 13 3M11 5l1.5 1.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>',
+    trash: '<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>',
+  };
+  const iconBtn = (attr, id, icon, label) => `<button class="btn btn-sm btn-icon" type="button" ${attr}="${esc(id)}" aria-label="${esc(label)}" title="${esc(label)}"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">${ICON[icon]}</svg></button>`;
+  function renderConsumers() {
+    const s = D.snap, box = $('#consumers');
+    $('#consumers-meta').textContent = s.consumers.length ? `${s.consumers.length}` : '';
+    if (!s.consumers.length) {
+      const html = `<div class="empty"><span>No consumer yet</span><button class="btn btn-sm" type="button" data-open="consumer">Add consumer</button></div>`;
+      if (box._html !== html) { box.innerHTML = html; box._html = html; }
+      return;
+    }
+    const html = s.consumers.map((c) => {
+      const b = c.budget || {}, u = c.used || {};
+      const pill = c.device ? '<span class="pill enrolled">Enrolled</span>' : '<span class="pill waiting">Awaiting setup</span>';
+      const flags = c.flag_count ? `<span class="pill flagged" title="${esc((c.flags || []).map((f) => `${flagText(f)}${f.n > 1 ? ` ×${f.n}` : ''}`).join('\n'))}">${Fmt.int(c.flag_count)} flag${c.flag_count === 1 ? '' : 's'}</span>` : '';
+      const confirm = (what) => D.cconfirm && D.cconfirm.id === c.id && D.cconfirm.what === what;
+      const last = c.flags && c.flags[0];
+      return `<div class="ccard" data-id="${esc(c.id)}">
+        <div class="donor-head">
+          <span class="d-name">${esc(c.name)}</span>${pill}${flags}
+          <span class="acts">
+            ${iconBtn('data-climits', c.id, 'limits', `Limits for ${c.name}`)}
+            ${confirm('reset') ? `<button class="btn btn-sm btn-danger" type="button" data-creset="${esc(c.id)}">New key?</button>` : iconBtn('data-creset', c.id, 'key', 'Revoke the device and issue a new setup key')}
+            ${confirm('remove') ? `<button class="btn btn-sm btn-danger" type="button" data-cremove="${esc(c.id)}">Remove?</button>` : iconBtn('data-cremove', c.id, 'trash', `Remove ${c.name}`)}
+          </span>
+        </div>
+        <div class="windows">${budgetMeter('Hour', u.hour || 0, b.hour)}${budgetMeter('Day', u.day || 0, b.day)}</div>
+        <div class="c-foot"><span class="num">${Fmt.int(c.active || 0)} of ${Fmt.int(b.parallel || 0)} at once</span>
+          ${last ? `<span class="sep">·</span><span class="flag" title="${esc(last.detail || '')}">${esc(flagText(last))}${last.n > 1 ? ` <span class="n">×${Fmt.int(last.n)}</span>` : ''} <span class="faint" data-ago="${last.at}"></span></span>` : `<span class="sep">·</span><span>seen <span data-ago="${c.last_seen ?? ''}"></span></span>`}
+        </div>
       </div>`;
     }).join('');
     if (box._html !== html) { box.innerHTML = html; box._html = html; tick(); }
@@ -896,6 +950,38 @@
       } else t.disabled = false;
       return;
     }
+    const lim = e.target.closest('[data-climits]');
+    if (lim) { consumerWizard.open({ edit: consumerById(lim.dataset.climits) }); return; }
+    const cr = e.target.closest('[data-creset],[data-cremove]');
+    if (cr) {
+      const what = cr.dataset.creset ? 'reset' : 'remove', id = cr.dataset.creset || cr.dataset.cremove;
+      if (!D.cconfirm || D.cconfirm.id !== id || D.cconfirm.what !== what) {
+        // First click asks; a second click within a few seconds acts.
+        D.cconfirm = { id, what };
+        clearTimeout(D.cconfirmTimer);
+        D.cconfirmTimer = setTimeout(() => { D.cconfirm = null; renderConsumers(); }, 4000);
+        renderConsumers();
+        return;
+      }
+      clearTimeout(D.cconfirmTimer);
+      D.cconfirm = null;
+      cr.disabled = true;
+      if (what === 'remove') {
+        const r = await api('DELETE', `/api/consumers/${encodeURIComponent(id)}`);
+        if ((r.ok || r.status === 404) && D.snap) {
+          D.snap.consumers = D.snap.consumers.filter((c) => c.id !== id);
+          D.snap.sessions = D.snap.sessions.filter((x) => x.consumer_id !== id);
+          apply(D.snap);
+        } else renderConsumers();
+        return;
+      }
+      const r = await api('POST', `/api/consumers/${encodeURIComponent(id)}/reset`, {});
+      if (r.ok && r.data) {
+        if (D.snap) { D.snap.consumers = D.snap.consumers.map((c) => (c.id === id ? r.data.consumer : c)); renderConsumers(); }
+        consumerWizard.open({ issued: r.data });
+      } else renderConsumers();
+      return;
+    }
     const o = e.target.closest('[data-open]');
     if (o) (o.dataset.open === 'donor' ? donorWizard : consumerWizard).open();
   });
@@ -967,9 +1053,9 @@
     }
     W.show = show;
     W.btn = btn;
-    W.open = () => {
-      cfg.reset(W);
-      show(0);
+    W.open = (opts) => {
+      cfg.reset(W, opts || {});
+      show(W.start || 0);
       dlg.showModal();
       const first = dlg.querySelector('[data-pane="0"] input');
       if (first) setTimeout(() => first.focus(), 30);
@@ -1108,41 +1194,75 @@
     row.querySelectorAll('input').forEach((el) => el.addEventListener('input', markPreset));
   }
 
-  /* add consumer */
-  const consumerWizard = wizard($('#consumer-wizard'), 2, {
-    reset(W) {
-      W.name = ''; W.result = null;
+  /* add consumer, edit its limits, or issue a new setup key */
+  const M = 1e6;
+  const readLimits = () => ({
+    hour: Math.round(parseShare($('#cw-hour').value) * M), day: Math.round(parseShare($('#cw-day').value) * M),
+    parallel: Math.round(parseShare($('#cw-par').value)),
+  });
+  const validLimits = (b) => b.hour >= 1 && b.day >= 1 && b.parallel >= 1 && b.parallel <= 50 && b.hour <= b.day;
+  function showIssued(W, data, lede) {
+    W.result = data;
+    const box = $('#cw-connect');
+    box.textContent = '';
+    const p = document.createElement('p');
+    p.className = 'oneline';
+    p.textContent = lede;
+    box.append(p, commandList(data.commands, data.token, 'Setup key'));
+    const st = $('#cw-status');
+    st.className = 'left';
+    st.innerHTML = '<span class="dot"></span>Waiting for the device';
+  }
+  const consumerWizard = wizard($('#consumer-wizard'), 3, {
+    reset(W, opts) {
+      W.name = ''; W.result = null; W.edit = opts.edit || null; W.issued = opts.issued || null;
+      W.start = W.issued ? 2 : W.edit ? 1 : 0;
+      const b = (W.edit && W.edit.budget) || { hour: 2 * M, day: 10 * M, parallel: 3 };
       $('#cw-name').value = '';
-      $('#cw-name-err').hidden = true;
+      $('#cw-hour').value = +(b.hour / M).toFixed(3); $('#cw-day').value = +(b.day / M).toFixed(3); $('#cw-par').value = b.parallel;
+      $('#cw-name-err').hidden = true; $('#cw-limit-err').hidden = true;
+      const pol = D.snap && D.snap.gateway.policy;
+      $('#cw-policy').textContent = pol ? `Cache reads count a tenth. Every request is also capped at ${pol.max_effort} effort and ${Fmt.compact(pol.max_output_tokens)} output tokens.` : '';
+      $('#cw-title').textContent = W.edit ? `Limits for ${W.edit.name}` : W.issued ? `New setup key for ${W.issued.consumer.name}` : 'Add consumer';
+      $('#consumer-wizard .steps').hidden = !!(W.edit || W.issued);
       $('#cw-connect').textContent = '';
       $('#cw-status').textContent = '';
       $('#cw-status').className = 'left';
+      if (W.issued) showIssued(W, W.issued, 'The old device is revoked. Run setup on the device that should use this consumer.');
     },
     render(i, W) {
-      W.btn('cancel').hidden = i === 1;
+      W.btn('back').hidden = i !== 1 || !!W.edit;
+      W.btn('cancel').hidden = i === 2;
       W.btn('next').disabled = false;
-      W.btn('next').textContent = i === 0 ? 'Create consumer' : 'Done';
+      W.btn('next').textContent = i === 0 ? 'Continue' : i === 1 ? (W.edit ? 'Save limits' : 'Create consumer') : 'Done';
     },
     async next(W) {
       if (W.step === 0) {
         W.name = $('#cw-name').value.trim();
         $('#cw-name-err').hidden = !!W.name;
-        if (!W.name) return;
-        setBusy(W, true, 'Creating');
+        if (W.name) W.show(1);
+        return;
+      }
+      if (W.step === 1) {
+        const budget = readLimits();
+        $('#cw-limit-err').hidden = validLimits(budget);
+        if (!validLimits(budget)) return;
+        setBusy(W, true, W.edit ? 'Saving' : 'Creating');
         let r;
-        try { r = await api('POST', '/api/consumers', { name: W.name }); } catch { setBusy(W, false); W.show(0); return; }
+        try {
+          r = W.edit ? await api('POST', `/api/consumers/${encodeURIComponent(W.edit.id)}/limits`, { budget })
+            : await api('POST', '/api/consumers', { name: W.name, budget });
+        } catch { setBusy(W, false); W.show(1); return; }
         setBusy(W, false);
-        W.show(1);
-        const box = $('#cw-connect');
-        box.textContent = '';
-        if (!r.ok) { box.innerHTML = `<p class="hint err">${esc(errText(r.data, 'The gateway could not create the consumer.'))}</p>`; return; }
-        W.result = r.data;
-        const lede = document.createElement('p');
-        lede.className = 'oneline';
-        lede.textContent = 'Creates separate Codex and Claude Code profiles. The device’s own logins stay untouched.';
-        box.append(lede, commandList(r.data.commands, r.data.token, 'Relay key'));
-        const st = $('#cw-status');
-        st.innerHTML = '<span class="dot"></span>Waiting for first request';
+        if (W.edit) {
+          if (!r.ok) { W.show(1); $('#cw-limit-err').hidden = false; return; }
+          if (D.snap) { D.snap.consumers = D.snap.consumers.map((c) => (c.id === r.data.consumer.id ? r.data.consumer : c)); renderConsumers(); }
+          W.close();
+          return;
+        }
+        W.show(2);
+        if (!r.ok) { $('#cw-connect').innerHTML = `<p class="hint err">${esc(errText(r.data, 'The gateway could not create the consumer.'))}</p>`; return; }
+        showIssued(W, r.data, 'Creates separate Codex and Claude Code profiles and binds this consumer to the device. The setup key works once.');
         if (D.snap && r.data.consumer && !D.snap.consumers.some((c) => c.id === r.data.consumer.id)) { D.snap.consumers.push(r.data.consumer); apply(D.snap); }
         return;
       }
@@ -1151,9 +1271,19 @@
     watch(W) {
       if (!W.result || !W.result.consumer) return;
       const c = consumerById(W.result.consumer.id);
-      if (c && c.last_seen != null) { const st = $('#cw-status'); st.className = 'left ok'; st.innerHTML = '<span class="dot"></span>Connected'; }
+      if (c && c.device) { const st = $('#cw-status'); st.className = 'left ok'; st.innerHTML = '<span class="dot"></span>Device enrolled'; }
     },
   });
+
+  function showTab(name) {
+    for (const t of $$('.tab')) t.setAttribute('aria-selected', String(t.dataset.tab === name));
+    $('#consumers').hidden = name !== 'consumers';
+    $('#sessions').hidden = name !== 'sessions';
+    try { localStorage.setItem('relay-tab', name); } catch { /* ignore */ }
+    if (D.snap && name === 'sessions') { $('#sessions')._html = ''; renderSessions(); }
+  }
+  for (const t of $$('.tab')) t.addEventListener('click', () => showTab(t.dataset.tab));
+  try { if (localStorage.getItem('relay-tab') === 'sessions') showTab('sessions'); } catch { /* ignore */ }
 
   $('#add-donor').addEventListener('click', () => donorWizard.open());
   $('#add-consumer').addEventListener('click', () => consumerWizard.open());

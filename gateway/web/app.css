@@ -576,3 +576,31 @@ dialog.wizard:has(.wz.pooled) { width: min(27rem, calc(100vw - 2rem)); }
 .agent-share .meter-label .reset { display: none; }
 .agent-share .meter-label { align-items: baseline; }
 .donor-foot { grid-template-columns: repeat(4, 1fr); margin-top: 0.95rem; padding-top: 0.75rem; }
+
+/* consumers: the bound device, budget use, and what the gateway flagged */
+.consumers { overflow-y: auto; }
+.ccard { padding: 0.2rem 0 0; }
+.ccard + .ccard { border-top: 1px solid var(--border); margin-top: 0.85rem; padding-top: 0.85rem; }
+.ccard .donor-head .pill { flex: none; }
+.ccard .donor-head .acts { margin-left: auto; display: flex; gap: 0.35rem; flex: none; }
+.ccard .donor-head .acts .btn { margin-left: 0; }
+.ccard .windows { grid-template-columns: 1fr 1fr; column-gap: 1rem; }
+.ccard .windows .meter-row { margin-top: 0.6rem; }
+.ccard .c-foot { margin-top: 0.7rem; display: flex; align-items: center; gap: 0.5rem; font-size: 0.88rem; color: var(--faint); min-width: 0; }
+.ccard .c-foot .flag { color: var(--warning); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ccard .c-foot .flag .n { font-variant-numeric: tabular-nums; }
+.ccard .c-foot .sep { color: var(--rule); }
+.pill.enrolled { background: var(--res-bg); color: var(--res); }
+.pill.waiting { background: var(--neutral-bg); color: var(--muted); }
+.pill.flagged { background: var(--warn-bg); color: var(--warning); }
+.limits { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.7rem; margin-top: 0.9rem; }
+.limit { display: grid; gap: 0.4rem; font-size: 0.9rem; color: var(--muted); }
+.limit .in { display: flex; align-items: center; gap: 0.4rem; }
+.limit .in .input { width: 100%; }
+.limit em { font-style: normal; color: var(--faint); }
+.tabs { gap: 1.2rem; }
+.tab { all: unset; cursor: pointer; display: inline-flex; align-items: baseline; gap: 0.55rem; font-size: 1.07rem; font-weight: 600; color: var(--faint); padding-bottom: 0.2rem; border-bottom: 2px solid transparent; transition: color 160ms var(--ease-out), border-color 160ms var(--ease-out); }
+.tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--text); }
+.tab:focus-visible { outline: 2px solid var(--req); outline-offset: 3px; border-radius: 2px; }
+.tab .meta { font-weight: 400; }
+.panel-body[hidden] { display: none; }

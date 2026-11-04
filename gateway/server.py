@@ -11,6 +11,7 @@ Standard library only. See docs/API.md for the wire contract.
 from __future__ import annotations
 
 import base64
+import fnmatch
 import hashlib
 import hmac
 import json
@@ -60,6 +61,10 @@ PROVIDERS = {
         "family": "OpenAI",
         # The provider paths this agent may reach, with the query strings it may send.
         "paths": {"/responses": ("",)},
+        # The body fields the Codex CLI sends. Anything else is refused.
+        "fields": {"model", "instructions", "input", "tools", "tool_choice", "parallel_tool_calls",
+                   "reasoning", "store", "stream", "include", "service_tier", "prompt_cache_key",
+                   "text", "client_metadata"},
     },
     "claude": {
         "name": "Claude Code",
@@ -73,8 +78,31 @@ PROVIDERS = {
         "models": re.compile(r"claude-[\w.\-]*"),
         "family": "Claude",
         "paths": {"/v1/messages": ("", "beta=true"), "/v1/messages/count_tokens": ("", "beta=true")},
+        "fields": {"model", "messages", "system", "tools", "tool_choice", "metadata", "max_tokens",
+                   "thinking", "context_management", "output_config", "stream", "temperature",
+                   "top_p", "top_k", "stop_sequences"},
     },
 }
+
+# What the gateway decides, whatever the client sends. A modified client can ask for more; it gets this.
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+MAX_EFFORT = os.environ.get("RELAY_MAX_EFFORT", "high")
+MAX_OUTPUT_TOKENS = int(os.environ.get("RELAY_MAX_OUTPUT_TOKENS", "64000"))
+# Optional model allowlists, comma-separated globs, for example "claude-sonnet-*,claude-haiku-*".
+MODEL_GLOBS = {p: [g.strip() for g in os.environ.get(f"RELAY_{p.upper()}_MODELS", "").split(",") if g.strip()]
+               for p in PROVIDERS}
+# Provider-hosted tools run on the provider with the donor's account, not on the consumer's machine.
+# Only the ones the agents use for search and fetch may pass.
+HOSTED_TOOLS = {"codex": ("web_search",), "claude": ("web_search_", "web_fetch_")}
+LOCAL_TOOLS = {"codex": ("function", "custom", "namespace", "local_shell"),
+               "claude": ("custom", "bash_", "text_editor_")}
+
+# Per-consumer budgets. Cache reads cost a tenth of fresh input, so they count a tenth.
+CACHE_WEIGHT = 0.1
+DEFAULT_BUDGET = {"hour": 2_000_000, "day": 10_000_000, "parallel": 3}
+BUDGET_WINDOWS = {"hour": 3600, "day": 86400}
+SIGNATURE_SKEW = 300  # seconds a signed request may be early or late
+MAX_FLAGS = 20
 
 
 def now() -> float:
@@ -196,18 +224,62 @@ class Donor:
 class Consumer:
     id: str
     name: str
+    # Hash of the one-time setup key. It enrolls one device and authorizes nothing else.
     token_sha: str
     created_at: float
     last_seen: Optional[float] = None
     requests: int = 0
+    # The one device allowed to use this consumer: {"id", "secret", "bound_at", "ip"}.
+    device: Optional[dict] = None
+    budget: dict = field(default_factory=lambda: dict(DEFAULT_BUDGET))
+    usage: list = field(default_factory=list)  # [minute, weighted tokens], last 24 hours
+    flags: list = field(default_factory=list)  # newest first: {"at", "kind", "detail"}
+    flag_count: int = 0
+    last_ip: Optional[str] = None
+    active: int = 0
 
-    def public(self) -> dict:
+    def used(self, window: str, t: float) -> int:
+        since = t - BUDGET_WINDOWS[window]
+        return round(sum(n for m, n in self.usage if m * 60 >= since))
+
+    def note_usage(self, t: float, weighted: float):
+        minute = int(t // 60)
+        if self.usage and self.usage[-1][0] == minute:
+            self.usage[-1][1] += weighted
+        else:
+            self.usage.append([minute, weighted])
+        self.usage = [u for u in self.usage if u[0] * 60 >= t - BUDGET_WINDOWS["day"]]
+
+    def over_budget(self, t: float) -> Optional[str]:
+        """The window whose budget is used up, or None."""
+        for window in BUDGET_WINDOWS:
+            if self.used(window, t) >= self.budget[window]:
+                return window
+        return None
+
+    def flag(self, t: float, kind: str, detail: str = ""):
+        self.flag_count += 1
+        latest = self.flags[0] if self.flags else None
+        if latest and latest["kind"] == kind and t - latest["at"] < 300:
+            latest.update(at=round(t, 3), n=latest.get("n", 1) + 1, detail=detail[:120])
+            return
+        self.flags.insert(0, {"at": round(t, 3), "kind": kind, "detail": detail[:120], "n": 1})
+        del self.flags[MAX_FLAGS:]
+
+    def public(self, t: Optional[float] = None) -> dict:
+        t = now() if t is None else t
+        device = {k: self.device[k] for k in ("id", "bound_at", "ip")} if self.device else None
         return {"id": self.id, "name": self.name, "created_at": self.created_at,
-                "last_seen": self.last_seen, "requests": self.requests}
+                "last_seen": self.last_seen, "requests": self.requests, "device": device,
+                "budget": self.budget, "used": {w: self.used(w, t) for w in BUDGET_WINDOWS},
+                "active": self.active, "flags": self.flags[:5], "flag_count": self.flag_count,
+                "last_ip": self.last_ip}
 
     def saved(self) -> dict:
         return {"id": self.id, "name": self.name, "token_sha": self.token_sha,
-                "created_at": self.created_at, "requests": self.requests}
+                "created_at": self.created_at, "last_seen": self.last_seen, "requests": self.requests,
+                "device": self.device, "budget": self.budget, "usage": self.usage,
+                "flags": self.flags, "flag_count": self.flag_count, "last_ip": self.last_ip}
 
 
 @dataclass
@@ -250,6 +322,7 @@ class Job:
         self.chunks: queue.Queue = queue.Queue(maxsize=256)
         self.next_part = 0
         self.cancelled = threading.Event()
+        self.adjusted: list = []  # what the gateway's policy changed in the request
 
 
 def model_allowed(provider: str, model) -> bool:
@@ -287,6 +360,110 @@ def canonical_body(body: bytes):
     if not isinstance(parsed, dict):
         raise ValueError("not an object")
     return parsed, json.dumps(parsed, allow_nan=False, separators=(",", ":")).encode()
+
+
+class Refused(Exception):
+    """A request the gateway will not relay: (HTTP status, message for the client, reason to log)."""
+
+    def __init__(self, code: int, message: str, why: str):
+        super().__init__(message)
+        self.code, self.message, self.why = code, message, why
+
+
+def _cap_effort(value, adjusted: list, label: str):
+    if value not in EFFORTS or MAX_EFFORT not in EFFORTS:
+        return value
+    if EFFORTS.index(value) > EFFORTS.index(MAX_EFFORT):
+        adjusted.append(f"{label} {value}->{MAX_EFFORT}")
+        return MAX_EFFORT
+    return value
+
+
+def _check_tools(provider: str, tools, where: str):
+    if tools is None:
+        return
+    if not isinstance(tools, list):
+        raise Refused(400, f"{where} must be a list", "tools")
+    for tool in tools:
+        if not isinstance(tool, dict):
+            raise Refused(400, f"{where} entries must be objects", "tools")
+        kind = tool.get("type")
+        if provider == "claude" and kind is None:
+            continue  # an ordinary tool Claude Code runs on the consumer's machine
+        if isinstance(kind, str) and kind.startswith(LOCAL_TOOLS[provider] + HOSTED_TOOLS[provider]):
+            continue
+        raise Refused(400, f"Tool type {str(kind)[:40]!r} is not relayed", "tools")
+
+
+def apply_policy(provider: str, path: str, body: dict) -> list:
+    """Holds a parsed request to what the real agent sends and caps what costs the donor.
+
+    Changes the body in place and returns what it adjusted. Raises Refused.
+    """
+    unknown = sorted(set(body) - PROVIDERS[provider]["fields"])
+    if unknown:
+        raise Refused(400, f"Field {unknown[0][:40]!r} is not relayed", "field")
+    model = body.get("model")
+    globs = MODEL_GLOBS[provider]
+    if globs and not any(fnmatch.fnmatchcase(str(model), g) for g in globs):
+        raise Refused(400, f"Model {str(model)[:60]!r} is not enabled on this relay", "model")
+    adjusted: list = []
+    if provider == "codex":
+        if body.get("stream") is not True:
+            raise Refused(400, "Codex requests must stream", "stream")
+        if body.get("store"):
+            adjusted.append("store off")
+        body["store"] = False  # nothing is kept on the donor's account
+        if body.pop("service_tier", None) not in (None, "auto", "default"):
+            adjusted.append("service tier")
+        reasoning = body.get("reasoning")
+        if isinstance(reasoning, dict) and "effort" in reasoning:
+            reasoning["effort"] = _cap_effort(reasoning["effort"], adjusted, "effort")
+        _check_tools(provider, body.get("tools"), "tools")
+        for item in body.get("input") or []:
+            if isinstance(item, dict) and "tools" in item:
+                _check_tools(provider, item["tools"], "input tools")
+    else:
+        metadata = body.get("metadata")
+        if metadata is not None and (not isinstance(metadata, dict) or set(metadata) - {"user_id"}):
+            raise Refused(400, "Only metadata.user_id is relayed", "field")
+        if path.startswith("/v1/messages/count_tokens"):
+            body.pop("max_tokens", None)
+        elif not isinstance(body.get("max_tokens"), int) or body["max_tokens"] < 1:
+            raise Refused(400, "max_tokens is required", "field")
+        elif body["max_tokens"] > MAX_OUTPUT_TOKENS:
+            adjusted.append(f"max_tokens {body['max_tokens']}->{MAX_OUTPUT_TOKENS}")
+            body["max_tokens"] = MAX_OUTPUT_TOKENS
+        thinking = body.get("thinking")
+        budget = thinking.get("budget_tokens") if isinstance(thinking, dict) else None
+        if isinstance(budget, int) and "max_tokens" in body and budget >= body["max_tokens"]:
+            thinking["budget_tokens"] = body["max_tokens"] - 1
+        output = body.get("output_config")
+        if isinstance(output, dict) and "effort" in output:
+            output["effort"] = _cap_effort(output["effort"], adjusted, "effort")
+        _check_tools(provider, body.get("tools"), "tools")
+    return adjusted
+
+
+def anomalies(provider: str, path: str, headers, body: dict) -> list:
+    """Signs that a request did not come from an ordinary agent session. Reported, not refused."""
+    found = []
+    if provider == "codex":
+        if not (headers.get("session_id") or headers.get("session-id")):
+            found.append("no_session")
+        roles = {i.get("role") for i in body.get("input") or [] if isinstance(i, dict)}
+        if not body.get("instructions") and not roles & {"developer", "system"}:
+            found.append("no_system")
+    else:
+        if not headers.get("x-claude-code-session-id"):
+            found.append("no_session")
+        if not body.get("system") and not path.startswith("/v1/messages/count_tokens"):
+            found.append("no_system")
+    return found
+
+
+def signature_base(method: str, path: str, stamp: str, nonce: str, body: bytes) -> bytes:
+    return "\n".join((method, path, stamp, nonce, hashlib.sha256(body).hexdigest())).encode()
 
 
 def clean_headers(provider: str, headers) -> Optional[dict]:
@@ -422,6 +599,7 @@ class Relay:
                        "output_tokens": 0}
         self.bus = Bus()
         self.state_dirty = threading.Event()
+        self.nonces: dict = {}  # signature nonce -> expiry, so a captured request cannot be replayed
         self._load()
 
     # Persistence keeps keys (hashed), caps and counters across restarts.
@@ -432,8 +610,9 @@ class Relay:
         known = set(Donor.__dataclass_fields__)
         for d in data.get("donors", []):
             self.donors[d["id"]] = Donor(**{k: v for k, v in d.items() if k in known})
+        known = set(Consumer.__dataclass_fields__)
         for c in data.get("consumers", []):
-            self.consumers[c["id"]] = Consumer(**c)
+            self.consumers[c["id"]] = Consumer(**{k: v for k, v in c.items() if k in known})
         self.totals.update(data.get("totals", {}))
 
     def save(self):
@@ -453,9 +632,12 @@ class Relay:
             return {
                 "gateway": {"name": "Agent Relay", "started_at": self.started_at,
                             "max_donors": MAX_DONORS, "public_url": self.public_url,
-                            "providers": {p: v["name"] for p, v in PROVIDERS.items()}},
+                            "providers": {p: v["name"] for p, v in PROVIDERS.items()},
+                            "policy": {"max_effort": MAX_EFFORT, "max_output_tokens": MAX_OUTPUT_TOKENS,
+                                       "models": {p: g for p, g in MODEL_GLOBS.items() if g},
+                                       "cache_weight": CACHE_WEIGHT}},
                 "donors": [d.public(t) for d in self.donors.values()],
-                "consumers": [c.public() for c in self.consumers.values()],
+                "consumers": [c.public(t) for c in self.consumers.values()],
                 "sessions": [s.public() for s in sessions],
                 "recent": list(self.recent),
                 "totals": {**self.totals, "first_byte_ms_p50": fb[len(fb) // 2] if fb else None},
@@ -467,7 +649,8 @@ class Relay:
                  "donor_id": job.donor.id if job.donor else None,
                  "session": job.session[:8], "route": job.route, "model": None,
                  "input_tokens": None, "cached_tokens": None, "output_tokens": None,
-                 "first_byte_ms": None, "ms": None, "status": None, "reason": None, **extra}
+                 "first_byte_ms": None, "ms": None, "status": None, "reason": None,
+                 "adjusted": job.adjusted, **extra}
         self.bus.publish("request", event)
         if phase in ("done", "failed"):
             with self.lock:
@@ -496,14 +679,99 @@ class Relay:
         self.state_dirty.set()
         return donor, token
 
-    def add_consumer(self, name: str):
+    def add_consumer(self, name: str, budget: dict):
         token = "csm_" + secrets.token_urlsafe(32)
         with self.lock:
-            consumer = Consumer(new_id("csm"), name, digest(token), now())
+            consumer = Consumer(new_id("csm"), name, digest(token), now(), budget=budget)
             self.consumers[consumer.id] = consumer
             self.save()
         self.state_dirty.set()
         return consumer, token
+
+    def enroll(self, token: str, ip: str):
+        """Binds a consumer to the device presenting its setup key. The key works once.
+
+        Returns (consumer, device secret), (consumer, None) if already bound, or (None, None).
+        """
+        consumer = self.authenticate(self.consumers, "Bearer " + token, "csm_") if token else None
+        if consumer is None:
+            return None, None
+        with self.lock:
+            if consumer.device is not None:
+                return consumer, None
+            secret = secrets.token_urlsafe(32)
+            consumer.device = {"id": new_id("dev"), "secret": secret, "bound_at": round(now(), 3), "ip": ip}
+            consumer.last_ip = ip
+            self.save()
+        self.state_dirty.set()
+        return consumer, secret
+
+    def reset_device(self, consumer_id: str):
+        """Revokes the bound device and issues a new one-time setup key."""
+        token = "csm_" + secrets.token_urlsafe(32)
+        with self.lock:
+            consumer = self.consumers.get(consumer_id)
+            if consumer is None:
+                return None, None
+            consumer.device = None
+            consumer.token_sha = digest(token)
+            self.save()
+        self.state_dirty.set()
+        return consumer, token
+
+    def verify(self, method: str, path: str, headers, body: bytes):
+        """The consumer whose device signed this request, or (None, why)."""
+        device_id = headers.get("X-Relay-Device", "")
+        stamp, nonce = headers.get("X-Relay-Time", ""), headers.get("X-Relay-Nonce", "")
+        signature = headers.get("X-Relay-Signature", "")
+        if not (device_id and stamp and nonce and signature):
+            return None, "unsigned"
+        with self.lock:
+            consumer = next((c for c in self.consumers.values()
+                             if c.device and hmac.compare_digest(c.device["id"], device_id)), None)
+        if consumer is None:
+            return None, "unknown_device"
+        expected = hmac.new(consumer.device["secret"].encode(), signature_base(method, path, stamp, nonce, body),
+                            hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, signature):
+            return consumer, "bad_signature"
+        try:
+            skew = abs(now() - int(stamp))
+        except ValueError:
+            return consumer, "bad_signature"
+        if skew > SIGNATURE_SKEW:
+            return consumer, "stale"
+        t = now()
+        with self.lock:
+            if len(self.nonces) > 10000 or len(self.nonces) % 256 == 0:
+                self.nonces = {n: e for n, e in self.nonces.items() if e > t}
+            key = f"{device_id}:{nonce}"
+            if self.nonces.get(key, 0) > t:
+                return consumer, "replay"
+            self.nonces[key] = t + 2 * SIGNATURE_SKEW
+        return consumer, None
+
+    def flag(self, consumer: Consumer, kind: str, detail: str = ""):
+        with self.lock:
+            consumer.flag(now(), kind, detail)
+        log(event="consumer_flag", consumer=consumer.id, kind=kind)
+        self.state_dirty.set()
+
+    def take_slot(self, consumer: Consumer):
+        """Reserves one of the consumer's parallel requests, or says which limit stops it."""
+        with self.lock:
+            window = consumer.over_budget(now())
+            if window:
+                return window
+            if consumer.active >= consumer.budget["parallel"]:
+                return "parallel"
+            consumer.active += 1
+            return None
+
+    def free_slot(self, consumer: Consumer):
+        with self.lock:
+            consumer.active = max(0, consumer.active - 1)
+        self.state_dirty.set()
 
     def assign(self, job: Job):
         """Pick a donor for the job's session and queue it there."""
@@ -573,6 +841,7 @@ class Relay:
             donor.requests += 1
             job.consumer.requests += 1
             job.consumer.last_seen = t
+            job.consumer.note_usage(t, (inp - cached) + cached * CACHE_WEIGHT + out)
             s = self.sessions.get(job.session)
             if s:
                 s.turns += 1
@@ -763,11 +1032,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/donor/poll":
             self.donor_poll()
         elif path == "/v1/whoami":
-            consumer = self.relay.authenticate(self.relay.consumers, self.headers.get("Authorization", ""), "csm_")
-            if consumer is None:
-                self.api_error(401, "Unknown relay key", "invalid_api_key")
+            consumer, why = self.relay.verify("GET", self.path, self.headers, b"")
+            if why:
+                self.api_error(401, "This device is not enrolled", "invalid_api_key")
             else:
-                self.send_json(200, {"consumer": consumer.name, "id": consumer.id})
+                self.send_json(200, {"consumer": consumer.name, "id": consumer.id,
+                                     "budget": consumer.budget, "used": consumer.public()["used"]})
         elif path == "/login":
             self.send_file(WEB / "login.html")
         elif path.startswith("/assets/") and "/" not in path[8:] and not path[8:].startswith("."):
@@ -788,7 +1058,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
-        if path == "/v1/responses":
+        if path == "/v1/enroll":
+            self.enroll()
+        elif path == "/v1/responses":
             self.consumer_request("codex", "/responses")
         elif path.startswith("/anthropic/"):  # consumer_request refuses paths outside the allowlist
             query = self.path.partition("?")[2]
@@ -807,6 +1079,10 @@ class Handler(BaseHTTPRequestHandler):
             self.create_consumer()
         elif path.startswith("/api/donors/") and path.endswith(("/pause", "/resume")):
             self.toggle_donor(path)
+        elif path.startswith("/api/consumers/") and path.endswith("/reset"):
+            self.reset_consumer(path)
+        elif path.startswith("/api/consumers/") and path.endswith("/limits"):
+            self.consumer_limits(path)
         else:
             self.api_error(404, "Not found")
 
@@ -882,18 +1158,90 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(201, {"donor": donor.public(now()), "token": token,
                              "commands": self.commands("donor", token)})
 
+    @staticmethod
+    def parse_budget(raw, base: dict) -> Optional[dict]:
+        """A budget from {"hour", "day", "parallel"}, falling back to base. None if invalid."""
+        if raw is None:
+            return dict(base)
+        if not isinstance(raw, dict):
+            return None
+        budget = dict(base)
+        for key in DEFAULT_BUDGET:
+            if key in raw:
+                value = raw[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value <= 10**12:
+                    return None
+                budget[key] = int(value)
+        if budget["hour"] > budget["day"] or budget["parallel"] > 50:
+            return None
+        return budget
+
     def create_consumer(self):
         data = self.json_body()
         if data is None:
             return
         name = str(data.get("name", "")).strip()[:40]
-        if not name:
-            self.api_error(400, "Name is required")
+        budget = self.parse_budget(data.get("budget"), DEFAULT_BUDGET)
+        if not name or budget is None:
+            self.api_error(400, "A name is required, and limits must be positive, with the hourly limit no more than the daily one")
             return
-        consumer, token = self.relay.add_consumer(name)
+        consumer, token = self.relay.add_consumer(name, budget)
         log(event="consumer_added", consumer=consumer.id)
         self.send_json(201, {"consumer": consumer.public(), "token": token,
                              "commands": self.commands("consumer", token)})
+
+    def reset_consumer(self, path: str):
+        if self.json_body() is None:
+            return
+        consumer, token = self.relay.reset_device(path.removeprefix("/api/consumers/").removesuffix("/reset"))
+        if consumer is None:
+            self.api_error(404, "Not found")
+            return
+        log(event="consumer_reset", consumer=consumer.id)
+        self.send_json(200, {"consumer": consumer.public(), "token": token,
+                             "commands": self.commands("consumer", token)})
+
+    def consumer_limits(self, path: str):
+        data = self.json_body()
+        if data is None:
+            return
+        relay = self.relay
+        with relay.lock:
+            consumer = relay.consumers.get(path.removeprefix("/api/consumers/").removesuffix("/limits"))
+            budget = self.parse_budget(data.get("budget"), consumer.budget) if consumer else None
+            if consumer is not None and budget is not None:
+                consumer.budget = budget
+                relay.save()
+        if consumer is None:
+            self.api_error(404, "Not found")
+        elif budget is None:
+            self.api_error(400, "Limits must be positive, with the hourly limit no more than the daily one")
+        else:
+            relay.state_dirty.set()
+            self.send_json(200, {"consumer": consumer.public()})
+
+    def client_ip(self) -> str:
+        # The gateway listens on loopback behind the tunnel, which sets this header.
+        return self.headers.get("CF-Connecting-IP") or self.client_address[0]
+
+    def enroll(self):
+        """A consumer device trades its one-time setup key for a device secret."""
+        data = self.json_body()
+        if data is None:
+            return
+        consumer, secret = self.relay.enroll(str(data.get("token", "")), self.client_ip())
+        if consumer is None:
+            time.sleep(1)
+            self.api_error(401, "Unknown setup key", "invalid_api_key")
+            return
+        if secret is None:
+            self.relay.flag(consumer, "reused_key", self.client_ip())
+            self.api_error(409, "This setup key was already used on another device. "
+                                "Ask the admin for a new one.", "invalid_api_key")
+            return
+        log(event="consumer_enrolled", consumer=consumer.id, device=consumer.device["id"])
+        self.send_json(200, {"consumer": consumer.name, "id": consumer.id,
+                             "device_id": consumer.device["id"], "secret": secret})
 
     def toggle_donor(self, path: str):
         if self.json_body() is None:
@@ -947,22 +1295,31 @@ class Handler(BaseHTTPRequestHandler):
         relay = self.relay
         spec = PROVIDERS[provider]
         errors = spec["errors"]
-        auth = self.headers.get("Authorization", "")
-        if not auth and self.headers.get("x-api-key"):
-            auth = "Bearer " + self.headers["x-api-key"]
-        consumer = relay.authenticate(relay.consumers, auth, "csm_")
-        if consumer is None:
-            self.api_error(401, "Unknown relay key", errors["auth"])
-            return
         body = self.read_body()
         if body is None:
             self.api_error(413, "Request too large")
             return
-        # The consumer must not be able to reshape a request past these checks: the provider
-        # gets the gateway's own re-encoding of the checked body, a fixed path, and allowlisted headers.
-        def refuse(code, message, why):
+        # Only the enrolled device can send: each request carries an HMAC of the method, path,
+        # time, a one-use nonce and the body, made with the device secret. The secret never travels.
+        consumer, why = relay.verify("POST", self.path, self.headers, body)
+        if why:
+            if consumer is not None:
+                relay.flag(consumer, why, self.client_ip())
+            log(event="request_refused", provider=provider, why=why)
+            self.api_error(401, "Request is not signed by an enrolled device. "
+                                "Start the agent with consumer/consumer.py.", errors["auth"])
+            return
+        ip = self.client_ip()
+        if consumer.last_ip and ip != consumer.last_ip:
+            relay.flag(consumer, "new_network", ip)
+        consumer.last_ip = ip
+
+        # The consumer controls its own machine, so nothing here trusts the client. The provider gets
+        # the gateway's re-encoding of a checked body, a fixed path, allowlisted headers, and capped values.
+        def refuse(code, message, why, kind="invalid_request_error"):
             log(event="request_refused", consumer=consumer.id, provider=provider, why=why)
-            self.api_error(code, message, "invalid_request_error")
+            relay.flag(consumer, "refused_" + why, message)
+            self.api_error(code, message, kind)
         path, _, query = upstream_path.partition("?")
         if query not in spec["paths"].get(path, ()):
             refuse(404, "Endpoint not relayed", "path")
@@ -974,7 +1331,7 @@ class Handler(BaseHTTPRequestHandler):
             refuse(415, "Compressed request bodies are not accepted", "encoding")
             return
         try:
-            parsed, body = canonical_body(body)
+            parsed, _ = canonical_body(body)
         except (ValueError, RecursionError):
             refuse(400, "Body must be one JSON object without duplicate keys", "body")
             return
@@ -983,15 +1340,42 @@ class Handler(BaseHTTPRequestHandler):
             refuse(400, f"{spec['name']} through Agent Relay can only use {spec['family']} models, "
                         f"not {str(model)[:60]!r}.", "model")
             return
+        try:
+            adjusted = apply_policy(provider, path, parsed)
+        except Refused as r:
+            refuse(r.code, r.message, r.why)
+            return
+        body = json.dumps(parsed, allow_nan=False, separators=(",", ":")).encode()
         forward = clean_headers(provider, self.headers)
         if forward is None:
             refuse(400, "Malformed header", "header")
             return
+        for kind in anomalies(provider, path, self.headers, parsed):
+            relay.flag(consumer, kind, model)
+        limit = relay.take_slot(consumer)
+        if limit:
+            message = (f"This consumer has {consumer.budget['parallel']} requests running; that is its limit."
+                       if limit == "parallel" else
+                       f"This consumer has used its {'hourly' if limit == 'hour' else 'daily'} budget. "
+                       "It frees up as older usage ages out.")
+            log(event="request_refused", consumer=consumer.id, provider=provider, why="budget_" + limit)
+            relay.flag(consumer, "budget_" + limit)
+            self.api_error(429, message, errors["limit"])
+            return
+        try:
+            self.relay_job(consumer, provider, upstream_path, parsed, body, forward, adjusted, model)
+        finally:
+            relay.free_slot(consumer)
+
+    def relay_job(self, consumer, provider, upstream_path, parsed, body, forward, adjusted, model):
+        relay = self.relay
+        errors = PROVIDERS[provider]["errors"]
         if provider == "codex":
             forward.setdefault("accept", "text/event-stream")
         job = Job(consumer, provider, upstream_path, session_key(consumer, provider, self.headers, parsed),
                   forward, body)
         started = time.monotonic()
+        job.adjusted = adjusted
         relay.emit(job, "received", model=model)
 
         for _ in range(MAX_DONORS + 1):
@@ -1047,6 +1431,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(job.status)
         self.send_header("Content-Type", job.meta.get("content-type", "text/event-stream" if ok else "application/json"))
         self.send_header("Cache-Control", "no-cache")
+        if job.adjusted:
+            self.send_header("X-Relay-Adjusted", ", ".join(job.adjusted))
         self.send_header("Transfer-Encoding", "chunked")
         self.send_header("Connection", "close")
         self.end_headers()

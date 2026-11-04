@@ -40,13 +40,32 @@ The dashboard, the deck, the donor agent and the consumer profile all talk to on
 
 `donation` has one entry per usage window. `share` is the percent of that window's limit the relay may use. `base` is the account's usage when the relay first used the window, or `null` before then. `donated` is how far usage has risen since. The provider reports usage for the whole account, so the owner's own use in the same window counts too: the relay can take less than its share, never more. The agent is `exhausted` once `donated` reaches `share` in either window, until that window resets. `used_tokens` counts tokens served through the relay.
 
-**Consumer.** A pair of relay profiles (Codex and Claude Code) on some device. One relay key serves both.
+**Consumer.** A pair of relay profiles (Codex and Claude Code) bound to one device.
 
 ```json
-{ "id": "csm_81bd02", "name": "Desk PC", "created_at": 1793500000, "last_seen": 1793600000, "requests": 17 }
+{
+  "id": "csm_81bd02", "name": "Desk PC", "created_at": 1793500000, "last_seen": 1793600000, "requests": 17,
+  "device": { "id": "dev_4c19e0", "bound_at": 1793500300, "ip": "203.0.113.10" },
+  "budget": { "hour": 2000000, "day": 10000000, "parallel": 3 },
+  "used": { "hour": 184000, "day": 912000 },
+  "active": 1,
+  "flags": [ { "at": 1793599000, "kind": "refused_model", "detail": "…", "n": 2 } ],
+  "flag_count": 3,
+  "last_ip": "203.0.113.10"
+}
 ```
 
-`last_seen` is `null` before the first request.
+`last_seen` is `null` before the first request. `device` is `null` until the device runs setup, and again after the admin issues a new setup key.
+
+`budget` is set by the admin. `used` is tokens over the last hour and day, counted as fresh input plus output plus a tenth of cache reads. A request is refused with 429 once either window is used up or `parallel` requests are already running. One request can overshoot by its own size; the output cap bounds that.
+
+`flags` are the latest five signs of misuse, newest first, with repeats within five minutes folded into `n`. Kinds:
+- signature and device: `bad_signature`, `stale`, `replay`, `reused_key`, `new_network`
+- refusals: `refused_model`, `refused_field`, `refused_tools`, `refused_path`, `refused_client`, `refused_body`, `refused_encoding`, `refused_stream`, `refused_header`
+- budgets: `budget_hour`, `budget_day`, `budget_parallel`
+- shape: `no_session`, `no_system`, for requests that do not look like an agent session
+
+Flags never block a request on their own.
 
 **Session.** One agent conversation, pinned to one donor so that the provider prompt cache keeps hitting. The key comes from Codex's session id or Claude Code's `X-Claude-Code-Session-Id`.
 
@@ -116,8 +135,10 @@ All need the admin cookie, except `/login`, `POST /api/login` and `/health`.
 | `POST /api/donors` | Body `{"name": "...", "shares": {"codex": {"5h": 20, "week": 10}, "claude": {"5h": 20, "week": 10}}}`. At least one agent; shares in percent, above 0 and at most 100. 201 `{donor, token, commands}`, or 409 `{"error": "pool_limit", "message": "..."}` when the pool is full. |
 | `POST /api/donors/<id>/pause` and `/resume` | 200 `{donor}`. |
 | `DELETE /api/donors/<id>` | 204. |
-| `POST /api/consumers` | Body `{"name": "..."}`. 201 `{consumer, token, commands}`. |
-| `DELETE /api/consumers/<id>` | 204. Revokes the profile's key. |
+| `POST /api/consumers` | Body `{"name": "...", "budget": {"hour": 2000000, "day": 10000000, "parallel": 3}}`, budget optional. 201 `{consumer, token, commands}`. The token is a one-time setup key. |
+| `POST /api/consumers/<id>/limits` | Body `{"budget": {...}}`, any subset. Limits are positive, `hour` at most `day`, `parallel` at most 50. 200 `{consumer}`. |
+| `POST /api/consumers/<id>/reset` | Revokes the bound device and issues a new setup key. 200 `{consumer, token, commands}`. |
+| `DELETE /api/consumers/<id>` | 204. Revokes the device. |
 
 `token` is shown once and never returned again. `commands` is a list of shell lines to paste on the device, for example:
 
@@ -134,7 +155,8 @@ Every `POST` and `DELETE` must send `Content-Type: application/json`. The gatewa
 ```json
 {
   "gateway": { "name": "Agent Relay", "started_at": 1793500000, "max_donors": 1, "public_url": "https://relay.example",
-               "providers": { "codex": "Codex", "claude": "Claude Code" } },
+               "providers": { "codex": "Codex", "claude": "Claude Code" },
+               "policy": { "max_effort": "high", "max_output_tokens": 64000, "models": {}, "cache_weight": 0.1 } },
   "donors": [ "Donor" ],
   "consumers": [ "Consumer" ],
   "sessions": [ "Session, newest first, at most 20" ],
@@ -158,23 +180,47 @@ These carry agent traffic. They are not for browsers.
 
 | Method and path | Caller | Auth |
 | --- | --- | --- |
-| `POST /v1/responses` | Consumer's Codex CLI | `Authorization: Bearer csm_…` |
-| `POST /anthropic/v1/messages` (and `/count_tokens`), optionally `?beta=true` | Consumer's Claude Code (`ANTHROPIC_BASE_URL=<gateway>/anthropic`) | `Authorization: Bearer csm_…` or `x-api-key` |
-| `GET /v1/whoami` | Consumer setup check | `Authorization: Bearer csm_…` |
+| `POST /v1/enroll` | `consumer.py setup`, once per device | Body `{"token": "csm_…"}` |
+| `POST /v1/responses` | Consumer's Codex CLI, through the local signing proxy | Device signature |
+| `POST /anthropic/v1/messages` (and `/count_tokens`), optionally `?beta=true` | Consumer's Claude Code, through the local signing proxy | Device signature |
+| `GET /v1/whoami` | `consumer.py status` | Device signature |
 | `GET /donor/poll` | Donor agent, long poll up to 25 s | `Authorization: Bearer dnr_…` |
 | `POST /donor/result/<request id>` | Donor agent, streams the provider's response | `Authorization: Bearer dnr_…` |
 
+### Device enrollment and signatures
+
+The setup key from the dashboard works once. `POST /v1/enroll` binds the consumer to the calling device and returns `{consumer, id, device_id, secret}`. A second enrollment with the same key is a 409 and raises a `reused_key` flag. The setup key authorizes nothing else.
+
+After that, every relay request carries four headers, which `consumer.py` adds in a proxy on 127.0.0.1 that the agent talks to:
+
+| Header | Value |
+| --- | --- |
+| `X-Relay-Device` | `device_id` |
+| `X-Relay-Time` | Unix seconds. Must be within 300 s of the gateway's clock. |
+| `X-Relay-Nonce` | Random, single use. A repeat within 10 minutes is refused. |
+| `X-Relay-Signature` | Hex HMAC-SHA256 with the device secret over `METHOD \n path-with-query \n time \n nonce \n sha256-hex(body)`. |
+
+A missing, wrong, stale or replayed signature is a 401. The secret never travels after enrollment, a captured request cannot be replayed or altered, and none of these headers reach the donor. The secret is kept in `~/.agent-relay/relay.json` (mode 600). Someone with that file can still use the consumer, within its budget, which is why the dashboard shows the network each device signs from.
+
 ### What a consumer can send
 
-The gateway checks every consumer request before it is queued, and the provider only ever receives what was checked:
+The gateway checks every consumer request before it is queued, and the provider only ever receives what was checked. None of this trusts the client; a modified agent gets the same treatment:
 
 - **Model.** The Codex route accepts only OpenAI models (`gpt-…`, `o1…`, `codex-…`), the Claude Code route only Claude models (`claude-…`). Anything else, or no model, is a 400. The donor checks again.
 - **Body.** Exactly one JSON object, with no duplicate keys at any depth and no `NaN` or `Infinity`. The gateway forwards its own re-encoding of the parsed object, never the consumer's bytes, so the provider cannot read a different model than the gateway did. Compressed bodies are a 415.
 - **Endpoint.** Only the paths and query strings listed above. Anything else is a 404. The donor enforces the same list.
 - **Headers.** Only an allowlist per agent reaches the donor (for example `anthropic-beta`, `session-id`), with printable ASCII values under 2 KB. Authorization, cookies and everything else are dropped.
-- **Client.** Codex requests need a `codex_*` `originator` matching the `User-Agent`; Claude Code requests need a `claude-cli/` `User-Agent` and `x-app: cli`. Otherwise a 403. A key holder can copy these headers, so this keeps other tools out by default; the model and endpoint checks are what actually bind each route.
+- **Fields.** Only the top-level fields the real CLI sends. Codex: `model instructions input tools tool_choice parallel_tool_calls reasoning store stream include service_tier prompt_cache_key text client_metadata`. Claude Code: `model messages system tools tool_choice metadata max_tokens thinking context_management output_config stream temperature top_p top_k stop_sequences`. Anything else is a 400, checked again by the donor. Claude `metadata` may only carry `user_id`.
+- **Tools.** Tools the agent runs on the consumer's machine pass. Of the tools the provider runs itself on the donor's account, only web search (and web fetch for Claude) pass; code execution, computer use, remote MCP and similar are a 400.
+- **Caps.** The gateway decides these and reports what it changed in `X-Relay-Adjusted`:
+  - Reasoning effort is lowered to `RELAY_MAX_EFFORT`, `high` by default.
+  - Claude `max_tokens` is lowered to `RELAY_MAX_OUTPUT_TOKENS`, 64000 by default.
+  - Codex must stream and `store` is always `false`. A priority `service_tier` is dropped.
+  - `RELAY_CODEX_MODELS` and `RELAY_CLAUDE_MODELS`, comma-separated globs, can narrow the models further.
+- **Budget.** See Consumer above.
+- **Client.** Codex requests need a `codex_*` `originator` matching the `User-Agent`; Claude Code requests need a `claude-cli/` `User-Agent` and `x-app: cli`. Otherwise a 403. These headers can be copied, so this only keeps other tools out by default. What binds each route is everything above.
 
-Refusals are logged as `request_refused` with the consumer id and the reason, never the body.
+Refusals are logged as `request_refused` with the consumer id and the reason, never the body, and raise a flag on the consumer.
 
 ### Donor protocol
 

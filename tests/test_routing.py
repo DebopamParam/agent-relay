@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "gateway"))
-from server import Donor, canonical_body, client_allowed, model_allowed, route  # noqa: E402
+from server import (Consumer, Donor, Refused, apply_policy, canonical_body, client_allowed,  # noqa: E402
+                    model_allowed, route)
 
 
 def donor(name, share=20.0, donated=0.0, providers=("codex",)):
@@ -114,6 +115,64 @@ class Reshaping(unittest.TestCase):
         self.assertFalse(client_allowed("codex", claude))
         self.assertFalse(client_allowed("claude", codex))
         self.assertFalse(client_allowed("codex", {"originator": "codex_exec", "user-agent": "curl/8"}))
+
+
+class Policy(unittest.TestCase):
+    """What a modified client can send. It gets what the gateway allows, not what it asks for."""
+
+    def claude(self, **extra):
+        return {"model": "claude-opus-5-5", "max_tokens": 1000, "messages": [], **extra}
+
+    def test_unknown_fields_are_refused(self):
+        with self.assertRaises(Refused):
+            apply_policy("claude", "/v1/messages", self.claude(mcp_servers=[]))
+        with self.assertRaises(Refused):
+            apply_policy("codex", "/responses", {"model": "gpt-6.1-sol", "stream": True, "background": True})
+
+    def test_caps_are_applied(self):
+        body = self.claude(max_tokens=500000, output_config={"effort": "max"},
+                           thinking={"type": "enabled", "budget_tokens": 400000})
+        adjusted = apply_policy("claude", "/v1/messages", body)
+        self.assertEqual(body["max_tokens"], 64000)
+        self.assertEqual(body["output_config"]["effort"], "high")
+        self.assertLess(body["thinking"]["budget_tokens"], body["max_tokens"])
+        self.assertTrue(adjusted)
+
+    def test_values_within_the_caps_are_left_alone(self):
+        body = self.claude(output_config={"effort": "low"})
+        self.assertEqual(apply_policy("claude", "/v1/messages", body), [])
+        self.assertEqual(body["output_config"]["effort"], "low")
+
+    def test_codex_storage_and_priority_tier_are_decided_by_the_gateway(self):
+        body = {"model": "gpt-6.1-sol", "stream": True, "store": True, "service_tier": "priority"}
+        apply_policy("codex", "/responses", body)
+        self.assertIs(body["store"], False)
+        self.assertNotIn("service_tier", body)
+
+    def test_hosted_tools_beyond_search_are_refused(self):
+        for tool in ({"type": "code_execution_20250825", "name": "x"}, {"type": "mcp_toolset"}, {"type": 5}):
+            with self.assertRaises(Refused):
+                apply_policy("claude", "/v1/messages", self.claude(tools=[tool]))
+        apply_policy("claude", "/v1/messages", self.claude(tools=[{"name": "Bash", "input_schema": {}},
+                                                                  {"type": "web_search_20250305", "name": "web_search"}]))
+
+
+class Budgets(unittest.TestCase):
+    def test_usage_counts_against_the_hour_and_the_day(self):
+        c = Consumer("c", "c", "", 0.0, budget={"hour": 100, "day": 150, "parallel": 1})
+        t = time.time()
+        c.note_usage(t - 7200, 90)
+        self.assertIsNone(c.over_budget(t))
+        c.note_usage(t, 60)
+        self.assertEqual(c.over_budget(t), "day")
+        self.assertEqual(c.used("hour", t), 60)
+
+    def test_usage_older_than_a_day_is_dropped(self):
+        c = Consumer("c", "c", "", 0.0)
+        t = time.time()
+        c.note_usage(t - 90000, 10**9)
+        c.note_usage(t, 1)
+        self.assertEqual(c.used("day", t), 1)
 
 
 if __name__ == "__main__":

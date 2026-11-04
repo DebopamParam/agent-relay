@@ -53,7 +53,8 @@ class Sim:
         now = time.time()
         self.gateway = {"name": "Agent Relay", "started_at": int(now - 3 * 3600 - 640),
                         "max_donors": args.max_donors, "public_url": "https://relay.example",
-                        "providers": dict(AGENTS)}
+                        "providers": dict(AGENTS),
+                        "policy": {"max_effort": "high", "max_output_tokens": 64000, "models": {}, "cache_weight": 0.1}}
         self.donors, self.consumers, self.sessions, self.recent = [], [], [], []
         self.fb = []
         self.totals = {"requests": 0, "failed": 0, "input_tokens": 0, "cached_tokens": 0,
@@ -69,8 +70,15 @@ class Sim:
             for i in range(args.consumers):
                 c = self.new_consumer(CONSUMER_NAMES[i % len(CONSUMER_NAMES)])
                 c["created_at"] = int(now - 86400 + i * 3600)
+                c["device"] = {"id": rid("dev_"), "bound_at": c["created_at"] + 120, "ip": "203.0.113.%d" % (10 + i)}
                 self.consumers.append(c)
             self.seed_history()
+            if len(self.consumers) > 1:
+                # One consumer tried things a modified client would.
+                self.consumers[1]["flags"] = [
+                    {"at": now - 340, "kind": "refused_model", "detail": "Codex through Agent Relay can only use OpenAI models", "n": 2},
+                    {"at": now - 1900, "kind": "replay", "detail": "203.0.113.11", "n": 1}]
+                self.consumers[1]["flag_count"] = 3
 
     # objects
 
@@ -96,9 +104,22 @@ class Sim:
         else:
             d["state"] = "busy" if d["active_jobs"] else "ready"
 
-    def new_consumer(self, name):
+    def new_consumer(self, name, budget=None):
         return {"id": rid("csm_"), "name": name, "created_at": int(time.time()),
-                "last_seen": None, "requests": 0}
+                "last_seen": None, "requests": 0, "device": None,
+                "budget": budget or {"hour": 2_000_000, "day": 10_000_000, "parallel": 3},
+                "used": {"hour": 0, "day": 0}, "active": 0, "flags": [], "flag_count": 0, "last_ip": None}
+
+    @staticmethod
+    def parse_budget(raw, base):
+        budget = dict(base)
+        for k in ("hour", "day", "parallel"):
+            if isinstance(raw, dict) and k in raw:
+                v = raw[k]
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 1:
+                    return None
+                budget[k] = int(v)
+        return budget if budget["hour"] <= budget["day"] and budget["parallel"] <= 50 else None
 
     def seed_history(self):
         """A short believable past, built through the same code path as live traffic."""
@@ -188,6 +209,8 @@ class Sim:
             ev["at"] = round(at, 3)
             donor = next((d for d in self.donors if d["id"] == ev["donor_id"]), None)
             consumer = next((c for c in self.consumers if c["id"] == ev["consumer_id"]), None)
+            if phase == "received" and consumer:
+                consumer["active"] += 1
             if phase == "dispatched" and donor:
                 donor["active_jobs"] += 1
                 donor["state"] = "busy"
@@ -197,6 +220,11 @@ class Sim:
                 if consumer:
                     consumer["requests"] += 1
                     consumer["last_seen"] = int(at)
+                    consumer["active"] = max(0, consumer["active"] - 1)
+                    if phase == "done":
+                        weighted = ev["input_tokens"] - ev["cached_tokens"] * 0.9 + ev["output_tokens"]
+                        for w in ("hour", "day"):
+                            consumer["used"][w] += int(weighted)
                 if donor and req.get("dispatched_counted") is None and any(p[0] == "dispatched" for p in req["phases"]):
                     donor["active_jobs"] = max(0, donor["active_jobs"] - 1)
                     donor["state"] = "busy" if donor["active_jobs"] else ("ready" if donor["state"] == "busy" else donor["state"])
@@ -443,20 +471,41 @@ class Handler(BaseHTTPRequestHandler):
                 "git clone <this repo> agent-relay && cd agent-relay",
                 f"python3 donor/donor.py enroll --gateway {sim.gateway['public_url']} --token {token}",
                 "python3 donor/donor.py"]})
+        def consumer_commands(token):
+            return ["git clone <this repo> agent-relay && cd agent-relay",
+                    f"python3 consumer/consumer.py setup --gateway {sim.gateway['public_url']} --token {token}",
+                    "python3 consumer/consumer.py codex   # or: claude"]
         if path == "/api/consumers":
             name = str(data.get("name", "")).strip()[:40]
-            if not name:
-                return self.error(400, "Name is required")
+            budget = sim.parse_budget(data.get("budget"), {"hour": 2_000_000, "day": 10_000_000, "parallel": 3})
+            if not name or budget is None:
+                return self.error(400, "A name is required, and limits must be positive, with the hourly limit no more than the daily one")
             time.sleep(0.4)
             with sim.lock:
-                c = sim.new_consumer(name)
+                c = sim.new_consumer(name, budget)
                 sim.consumers.append(c)
             token = "csm_" + secrets.token_urlsafe(24)
             sim.state_changed()
-            return self.json(201, {"consumer": c, "token": token, "commands": [
-                "git clone <this repo> agent-relay && cd agent-relay",
-                f"python3 consumer/consumer.py setup --gateway {sim.gateway['public_url']} --token {token}",
-                "python3 consumer/consumer.py codex   # or: claude"]})
+            return self.json(201, {"consumer": c, "token": token, "commands": consumer_commands(token)})
+        if path.startswith("/api/consumers/") and path.endswith(("/limits", "/reset")):
+            cid, _, action = path[len("/api/consumers/"):].partition("/")
+            with sim.lock:
+                c = next((c for c in sim.consumers if c["id"] == cid), None)
+                if c is None:
+                    return self.error(404, "Not found")
+                if action == "limits":
+                    budget = sim.parse_budget(data.get("budget"), c["budget"])
+                    if budget is None:
+                        return self.error(400, "Limits must be positive, with the hourly limit no more than the daily one")
+                    c["budget"] = budget
+                else:
+                    c["device"] = None
+                out = dict(c)
+            sim.state_changed()
+            if action == "limits":
+                return self.json(200, {"consumer": out})
+            token = "csm_" + secrets.token_urlsafe(24)
+            return self.json(200, {"consumer": out, "token": token, "commands": consumer_commands(token)})
         if path.startswith("/api/donors/") and path.endswith(("/pause", "/resume")):
             donor_id, _, action = path[len("/api/donors/"):].partition("/")
             with sim.lock:
