@@ -167,6 +167,10 @@ def main():
         check("no secrets in the snapshot", DONOR_ACCESS not in body.decode() and donor["token"] not in body.decode())
         saved = (tmp / "data" / "state.json").read_text()
         check("gateway stores only key hashes", donor["token"] not in saved and key not in saved)
+        status = call("DELETE", f"/api/donors/{donor['donor']['id']}", {}, admin)[0]
+        check("removing a donor revokes its key", status == 204
+              and call("GET", "/donor/poll", headers={"Authorization": "Bearer " + donor["token"]})[0] == 401
+              and json.loads(call("GET", "/api/state", headers=admin)[1])["donors"] == [])
         log = (tmp / "gateway.log").read_text()
         check("gateway log has no keys", key not in log and donor["token"] not in log)
     finally:

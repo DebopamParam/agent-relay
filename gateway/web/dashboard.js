@@ -681,6 +681,9 @@
           <span class="d-name">${esc(d.name)}</span>
           <span class="pill ${esc(d.state)}">${esc(STATE_TEXT[d.state] || d.state)}</span>
           <button class="btn btn-sm" type="button" data-toggle="${esc(d.id)}" data-action="${paused ? 'resume' : 'pause'}">${paused ? 'Resume' : 'Pause'}</button>
+          ${D.removing === d.id
+            ? `<button class="btn btn-sm btn-danger" type="button" data-remove="${esc(d.id)}">Remove?</button>`
+            : `<button class="btn btn-sm btn-icon" type="button" data-remove="${esc(d.id)}" aria-label="Remove ${esc(d.name)}" title="Remove donor"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`}
         </div>
         <div class="windows">
           ${donationMeter('5h window', d.donation['5h'], q ? q.primary_pct : null, q && q.primary_reset_at)}
@@ -816,8 +819,30 @@
     }, wait);
   }
 
-  /* pause / resume, empty-state actions */
+  /* pause / resume, remove, empty-state actions */
   document.addEventListener('click', async (e) => {
+    const rm = e.target.closest('[data-remove]');
+    if (rm) {
+      const id = rm.dataset.remove;
+      if (D.removing !== id) {
+        // First click asks; a second click within a few seconds removes the donor and revokes its key.
+        D.removing = id;
+        clearTimeout(D.removingTimer);
+        D.removingTimer = setTimeout(() => { D.removing = null; renderDonors(); }, 4000);
+        renderDonors();
+        return;
+      }
+      clearTimeout(D.removingTimer);
+      D.removing = null;
+      rm.disabled = true;
+      const r = await api('DELETE', `/api/donors/${encodeURIComponent(id)}`);
+      if ((r.ok || r.status === 404) && D.snap) {
+        D.snap.donors = D.snap.donors.filter((d) => d.id !== id);
+        D.snap.sessions = D.snap.sessions.filter((x) => x.donor_id !== id);
+        apply(D.snap);
+      } else renderDonors();
+      return;
+    }
     const t = e.target.closest('[data-toggle]');
     if (t) {
       t.disabled = true;
