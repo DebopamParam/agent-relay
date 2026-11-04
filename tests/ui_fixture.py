@@ -467,14 +467,16 @@ class Handler(BaseHTTPRequestHandler):
                 sim.donors.append(d)
             token = "dnr_" + secrets.token_urlsafe(24)
             sim.state_changed()
+            url = sim.gateway['public_url']
             return self.json(201, {"donor": d, "token": token, "commands": [
-                "git clone <this repo> agent-relay && cd agent-relay",
-                f"python3 donor/donor.py enroll --gateway {sim.gateway['public_url']} --token {token}",
-                "python3 donor/donor.py"]})
+                "mkdir -p ~/agent-relay && cd ~/agent-relay", f"curl -fsSLO {url}/get/donor.py",
+                f"python3 donor.py enroll --gateway {url} --token {token}",
+                "python3 donor.py"]})
         def consumer_commands(token):
-            return ["git clone <this repo> agent-relay && cd agent-relay",
-                    f"python3 consumer/consumer.py setup --gateway {sim.gateway['public_url']} --token {token}",
-                    "python3 consumer/consumer.py codex   # or: claude"]
+            url = sim.gateway['public_url']
+            return ["mkdir -p ~/agent-relay && cd ~/agent-relay", f"curl -fsSLO {url}/get/consumer.py",
+                    f"python3 consumer.py setup --gateway {url} --token {token}",
+                    "python3 consumer.py codex   # or: claude"]
         if path == "/api/consumers":
             name = str(data.get("name", "")).strip()[:40]
             budget = sim.parse_budget(data.get("budget"), {"hour": 2_000_000, "day": 10_000_000, "parallel": 3})

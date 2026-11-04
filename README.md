@@ -31,7 +31,7 @@ Before going past the demo, read [docs/COMPLIANCE.md](docs/COMPLIANCE.md) and [d
 
 ## Set up the demo
 
-You need a VPS, one donor device signed in to Codex (with ChatGPT) and/or Claude Code (with a Claude account), and one consumer device with the CLIs installed (`npm install -g @openai/codex @anthropic-ai/claude-code`). Each device needs `git` and `python3`.
+You need a VPS, one donor device signed in to Codex (with ChatGPT) and/or Claude Code (with a Claude account), and one consumer device with the CLIs installed (`npm install -g @openai/codex @anthropic-ai/claude-code`). The donor and consumer need only `python3` and `curl`; each downloads its one script from the gateway.
 
 ### 1. Gateway on the VPS
 
@@ -55,9 +55,10 @@ RELAY_ADMIN_TOKEN=local-admin-token-123 python3 gateway/server.py   # http://127
 In the dashboard, select **Add donor**, choose a name, pick which agents to share and how much of each one's 5-hour and weekly limits, and copy the commands it shows:
 
 ```bash
-git clone <this repo> agent-relay && cd agent-relay
-python3 donor/donor.py enroll --gateway https://relay.example --token dnr_...
-python3 donor/donor.py
+mkdir -p ~/agent-relay && cd ~/agent-relay
+curl -fsSLO https://relay.example/get/donor.py
+python3 donor.py enroll --gateway https://relay.example --token dnr_...
+python3 donor.py
 ```
 
 Keep the last command running. It reports which logins it found, and the gateway routes only those agents to it. Add `--stop-at 60` to stop serving an agent once the account's weekly usage for it reaches 60%.
@@ -70,21 +71,22 @@ Keep the last command running. It reports which logins it found, and the gateway
 In the dashboard, select **Add consumer** and copy the commands:
 
 ```bash
-git clone <this repo> agent-relay && cd agent-relay
-python3 consumer/consumer.py setup --gateway https://relay.example --token csm_...
-python3 consumer/consumer.py codex      # or: python3 consumer/consumer.py claude
+mkdir -p ~/agent-relay && cd ~/agent-relay
+curl -fsSLO https://relay.example/get/consumer.py
+python3 consumer.py setup --gateway https://relay.example --token csm_...
+python3 consumer.py codex      # or: python3 consumer.py claude
 ```
 
 Setup binds the consumer to this device; the setup key works once. To move to another device, select the key icon on the consumer in the dashboard for a new setup key, which revokes the old device.
 
-`codex` starts the normal Codex CLI with `CODEX_HOME=~/.agent-relay/codex`. `claude` starts Claude Code with `CLAUDE_CONFIG_DIR=~/.agent-relay/claude`. Either way the agent talks to a small proxy on 127.0.0.1 that signs each request for the gateway. Anything after the agent name goes to it, for example `python3 consumer/consumer.py claude -p "explain this repo"`. Plain `codex` and `claude` on the same device still use the device's own logins. `python3 consumer/consumer.py status` checks the profiles and shows the budget used. To remove them, delete `~/.agent-relay`.
+`codex` starts the normal Codex CLI with `CODEX_HOME=~/.agent-relay/codex`. `claude` starts Claude Code with `CLAUDE_CONFIG_DIR=~/.agent-relay/claude`. Either way the agent talks to a small proxy on 127.0.0.1 that signs each request for the gateway. Anything after the agent name goes to it, for example `python3 consumer.py claude -p "explain this repo"`. Plain `codex` and `claude` on the same device still use the device's own logins. `python3 consumer.py status` checks the profiles and shows the budget used. To remove them, delete `~/.agent-relay`.
 
 ## Demo runbook
 
 1. The day before: open Codex and Claude Code once on the donor so their logins are fresh. Do one full request through the relay with each.
 2. Before the meeting: start the donor agent, open the dashboard on the presenting screen, and check that the donor shows **Ready** with both agents.
 3. Open `/present` for the deck. Arrow keys or space to move through it. The **Live** slide opens the dashboard.
-4. On the consumer, run `python3 consumer/consumer.py claude` (or `codex`) and give it a small real task. Watch the request cross the diagram to Anthropic (or OpenAI).
+4. On the consumer, run `python3 consumer.py claude` (or `codex`) and give it a small real task. Watch the request cross the diagram to Anthropic (or OpenAI).
 5. Ask a follow-up in the same session. The dashboard shows it as **pinned** and the cache-hit rate goes up.
 6. Select **Add donor** to show enrollment. The last step explains that this demo pool takes one donor account.
 7. Open the **Consumers** tab to show the budget meters. Lower a limit with the sliders icon to show the gateway stopping a consumer, whatever its client sends.

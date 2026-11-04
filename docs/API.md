@@ -143,9 +143,10 @@ All need the admin cookie, except `/login`, `POST /api/login` and `/health`.
 `token` is shown once and never returned again. `commands` is a list of shell lines to paste on the device, for example:
 
 ```json
-["git clone <RELAY_REPO_URL> agent-relay && cd agent-relay",
- "python3 donor/donor.py enroll --gateway https://relay.example --token dnr_…",
- "python3 donor/donor.py"]
+["mkdir -p ~/agent-relay && cd ~/agent-relay",
+ "curl -fsSLO https://relay.example/get/donor.py",
+ "python3 donor.py enroll --gateway https://relay.example --token dnr_…",
+ "python3 donor.py"]
 ```
 
 Every `POST` and `DELETE` must send `Content-Type: application/json`. The gateway rejects them otherwise, which blocks cross-site form posts.
@@ -184,6 +185,7 @@ These carry agent traffic. They are not for browsers.
 | `POST /v1/responses` | Consumer's Codex CLI, through the local signing proxy | Device signature |
 | `POST /anthropic/v1/messages` (and `/count_tokens`), optionally `?beta=true` | Consumer's Claude Code, through the local signing proxy | Device signature |
 | `GET /v1/whoami` | `consumer.py status` | Device signature |
+| `GET /get/donor.py`, `GET /get/consumer.py` | Setup commands, to fetch the standalone scripts | None. The scripts hold no secrets. |
 | `GET /donor/poll` | Donor agent, long poll up to 25 s | `Authorization: Bearer dnr_…` |
 | `POST /donor/result/<request id>` | Donor agent, streams the provider's response | `Authorization: Bearer dnr_…` |
 

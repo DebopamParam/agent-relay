@@ -123,6 +123,9 @@ def main():
         check("admin login", status == 204)
         check("api refuses without cookie", call("GET", "/api/state")[0] == 401)
         check("dashboard redirects to login", call("GET", "/")[0] == 302)
+        check("scripts download without login",
+              all(call("GET", f"/get/{n}.py")[1] == (ROOT / n / f"{n}.py").read_bytes() for n in ("donor", "consumer")))
+        check("only the two scripts download", call("GET", "/get/server.py")[0] in (302, 404))
         check("forms without JSON are refused",
               call("POST", "/api/consumers", b"name=x", {**admin, "Content-Type": "application/x-www-form-urlencoded"})[0] == 415)
 
@@ -232,10 +235,16 @@ def main():
         first = responses(key, "session-A")
         second = responses(key, "session-A")
         check("streamed answer reaches consumer", first[0] == 200 and b"RELAY_OK" in first[1])
+        def a_routes():
+            state = json.loads(call("GET", "/api/state", headers=admin)[1])
+            sess = [s for s in state["sessions"] if s["turns"] >= 2]
+            return [e["route"] for e in reversed(state["recent"])
+                    if sess and e["session"] == sess[0]["key"] and e["phase"] == "done"]
+        # The gateway logs a turn as done just after its stream ends, so wait for it.
+        wait_for(lambda: len(a_routes()) >= 2, 5)
+        a_routes = a_routes()
         state = json.loads(call("GET", "/api/state", headers=admin)[1])
         routes = [e for e in state["recent"] if e["phase"] == "done"]
-        sess = [s for s in state["sessions"] if s["turns"] >= 2]
-        a_routes = [e["route"] for e in reversed(state["recent"]) if e["session"] == sess[0]["key"]] if sess else []
         check("session is pinned across turns", second[0] == 200 and a_routes[:2] == ["new", "pinned"], a_routes)
         check("cached tokens are counted", state["totals"]["cached_tokens"] >= 2048)
         check("Codex quota comes from provider headers",
@@ -285,8 +294,11 @@ def main():
         first = messages(key, "claude-A")
         second = messages(key, "claude-A")
         check("Claude stream reaches consumer", first[0] == 200 and b'"_OK"' in first[1] and b"message_stop" in first[1])
-        state = json.loads(call("GET", "/api/state", headers=admin)[1])
-        claude_events = [e for e in reversed(state["recent"]) if e["provider"] == "claude" and e["phase"] == "done"]
+        def claude_done():
+            state = json.loads(call("GET", "/api/state", headers=admin)[1])
+            return [e for e in reversed(state["recent"]) if e["provider"] == "claude" and e["phase"] == "done"]
+        wait_for(lambda: [e["route"] for e in claude_done()][-1:] == ["pinned"], 5)
+        claude_events = claude_done()
         check("Claude session is pinned across turns", second[0] == 200
               and [e["route"] for e in claude_events][-2:] == ["new", "pinned"], [e["route"] for e in claude_events])
         check("Claude usage counts cache reads", claude_events and claude_events[-1]["cached_tokens"] == 1800

@@ -40,6 +40,9 @@ STREAM_LIMIT_SECONDS = 15 * 60
 STREAM_IDLE_SECONDS = 5 * 60
 WEB = Path(__file__).resolve().parent / "web"
 PAGES = {"/": "index.html", "/present": "present.html", "/login": "login.html"}
+# The donor and consumer scripts are standalone, so devices can fetch them here instead of cloning.
+CLIENTS = {"/get/donor.py": WEB.parent.parent / "donor" / "donor.py",
+           "/get/consumer.py": WEB.parent.parent / "consumer" / "consumer.py"}
 
 # Each provider reports usage for two rolling windows. A donor gives the relay a share of each.
 WINDOWS = {"5h": "primary", "week": "secondary"}
@@ -1040,6 +1043,8 @@ class Handler(BaseHTTPRequestHandler):
                                      "budget": consumer.budget, "used": consumer.public()["used"]})
         elif path == "/login":
             self.send_file(WEB / "login.html")
+        elif path in CLIENTS:
+            self.send_file(CLIENTS[path])
         elif path.startswith("/assets/") and "/" not in path[8:] and not path[8:].startswith("."):
             self.send_file(WEB / path[8:])
         elif not self.is_admin():
@@ -1124,13 +1129,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def commands(self, role: str, token: str) -> list:
         url = self.relay.public_url
-        repo = os.environ.get("RELAY_REPO_URL")
-        lines = [f"git clone {repo} agent-relay && cd agent-relay"] if repo else ["cd agent-relay"]
+        script = f"{role}.py"
+        lines = ["mkdir -p ~/agent-relay && cd ~/agent-relay", f"curl -fsSLO {url}/get/{script}"]
         if role == "donor":
-            return lines + [f"python3 donor/donor.py enroll --gateway {url} --token {token}",
-                            "python3 donor/donor.py"]
-        return lines + [f"python3 consumer/consumer.py setup --gateway {url} --token {token}",
-                        "python3 consumer/consumer.py codex   # or: claude"]
+            return lines + [f"python3 donor.py enroll --gateway {url} --token {token}",
+                            "python3 donor.py"]
+        return lines + [f"python3 consumer.py setup --gateway {url} --token {token}",
+                        "python3 consumer.py codex   # or: claude"]
 
     def create_donor(self):
         data = self.json_body()
