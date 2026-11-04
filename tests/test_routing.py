@@ -111,6 +111,7 @@ class Reshaping(unittest.TestCase):
         codex = {"originator": "codex_cli_rs", "user-agent": "codex_cli_rs/0.164.0 (Mac OS)"}
         claude = {"user-agent": "claude-cli/2.1.310 (external, cli)", "x-app": "cli"}
         self.assertTrue(client_allowed("codex", codex))
+        self.assertTrue(client_allowed("codex", {"originator": "codex-tui", "user-agent": "codex-tui/0.164.0 (Ubuntu)"}))
         self.assertTrue(client_allowed("claude", claude))
         self.assertFalse(client_allowed("codex", claude))
         self.assertFalse(client_allowed("claude", codex))

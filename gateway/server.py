@@ -341,7 +341,8 @@ def client_allowed(provider: str, headers) -> bool:
     agent = headers.get("user-agent", "")
     if provider == "codex":
         origin = headers.get("originator", "")
-        return re.fullmatch(r"codex_[a-z_]+", origin) is not None and agent.startswith(origin + "/")
+        # codex exec sends codex_exec; the interactive TUI sends codex-tui.
+        return re.fullmatch(r"codex[_-][a-z_-]+", origin) is not None and agent.startswith(origin + "/")
     return agent.startswith("claude-cli/") and headers.get("x-app") == "cli"
 
 
@@ -1332,6 +1333,9 @@ class Handler(BaseHTTPRequestHandler):
             refuse(404, "Endpoint not relayed", "path")
             return
         if not client_allowed(provider, self.headers):
+            # Name the client (not secret) so a new CLI release that changes it is easy to spot.
+            log(event="client_unknown", provider=provider, originator=self.headers.get("originator", "")[:40],
+                agent=self.headers.get("user-agent", "").split(" ")[0][:60])
             refuse(403, f"This route only serves the {spec['name']} client.", "client")
             return
         if self.headers.get("Content-Encoding"):
