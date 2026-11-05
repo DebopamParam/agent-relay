@@ -1,0 +1,13 @@
+{
+  "name": "agent-pooling",
+  "owner": { "name": "DebopamParam" },
+  "metadata": { "description": "Plugins vendored in this repository for agents working on it." },
+  "plugins": [
+    {
+      "name": "pstack",
+      "source": "./.agents/plugins/pstack",
+      "description": "Rigorous engineering workflows for coding agents (vendored copy, see .agents/plugins/pstack/VENDORED.md).",
+      "version": "0.15.36"
+    }
+  ]
+}

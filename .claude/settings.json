@@ -1,0 +1,10 @@
+{
+  "extraKnownMarketplaces": {
+    "agent-pooling": {
+      "source": { "source": "directory", "path": "./" }
+    }
+  },
+  "enabledPlugins": {
+    "pstack@agent-pooling": true
+  }
+}

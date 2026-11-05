@@ -22,9 +22,9 @@ The three roles:
 
 | # | Threat | Severity | Today | Still needed |
 | --- | --- | --- | --- | --- |
-| D1 | **The gateway sees prompts and code in plain text.** Every request body, including source code, file contents, and tool output, passes through it. | High | The gateway never logs or stores bodies. It keeps only token counts and an 8-character session hash. TLS ends at Tailscale or Caddy on the VPS. | End-to-end encryption from consumer to donor, so the gateway only routes opaque blobs. A hardened, access-controlled host. |
+| D1 | **The gateway sees prompts and code in plain text.** Every request body, including source code, file contents, and tool output, passes through it. | High | The gateway never logs or stores bodies. It keeps only token counts and an 8-character session hash. TLS ends at Cloudflare (tunnel) or Caddy on the VPS. | End-to-end encryption from consumer to donor, so the gateway only routes opaque blobs. A hardened, access-controlled host. |
 | D2 | **The donor device sees the consumer's prompts and code.** The donor is another person's machine in a real deployment. | Medium | The donor agent does not write bodies to disk or logs. It prints only request ids, timings, and sizes. | Policy and contracts. There is no technical way to hide a request from the account that sends it. |
-| D3 | **Plain HTTP between devices.** Without TLS, anyone on the path can read traffic and steal keys. | High if misdeployed | The gateway binds to `127.0.0.1` by default. The deploy guide puts it behind Tailscale HTTPS or Caddy. | Refuse non-HTTPS `RELAY_PUBLIC_URL` values in production mode. |
+| D3 | **Plain HTTP between devices.** Without TLS, anyone on the path can read traffic and steal keys. | High if misdeployed | The gateway binds to `127.0.0.1` by default. The deploy guide puts it behind a Cloudflare tunnel or Caddy with HTTPS. | Refuse non-HTTPS `RELAY_PUBLIC_URL` values in production mode. |
 | D4 | **Gateway state on disk.** `state.json` holds key hashes, device secrets, names, and counters. | Medium | The file is mode 600 inside a mode 700 directory owned by a dedicated system user. | Encrypted backups, or no backups. |
 
 ## Abuse and availability

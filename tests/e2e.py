@@ -305,6 +305,7 @@ def main():
             return [e for e in reversed(state["recent"]) if e["provider"] == "claude" and e["phase"] == "done"]
         wait_for(lambda: [e["route"] for e in claude_done()][-1:] == ["pinned"], 5)
         claude_events = claude_done()
+        state = json.loads(call("GET", "/api/state", headers=admin)[1])
         check("Claude session is pinned across turns", second[0] == 200
               and [e["route"] for e in claude_events][-2:] == ["new", "pinned"], [e["route"] for e in claude_events])
         check("Claude usage counts cache reads", claude_events and claude_events[-1]["cached_tokens"] == 1800
