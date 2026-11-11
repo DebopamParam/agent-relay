@@ -9,7 +9,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/assets/app.css">
-<script src="/assets/dashboard.js" defer></script>
+<script src="/assets/flow.js" defer></script>
 <script src="/assets/present.js" defer></script>
 </head>
 <body data-page="present">
@@ -45,7 +45,7 @@
   <section class="slide s-sticky" aria-label="Sticky routing">
     <div class="stagger">
       <h2 style="--i:0">Sticky routing</h2>
-      <p class="sub" style="--i:1">One session stays on one donor, so the prompt cache keeps hitting. It moves only when that donor reaches its limit.</p>
+      <p class="sub" style="--i:1">One session stays on one donor, so the prompt cache keeps hitting. It moves only when that donor reaches its limit, or after the cache has expired.</p>
     </div>
     <div class="stage" id="sticky" aria-hidden="true"></div>
   </section>

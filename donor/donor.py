@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -54,6 +55,9 @@ FIELDS = {"codex": {"model", "instructions", "input", "tools", "tool_choice", "p
           "claude": {"model", "messages", "system", "tools", "tool_choice", "metadata", "max_tokens", "thinking",
                      "context_management", "output_config", "stream", "temperature", "top_p", "top_k",
                      "stop_sequences"}}
+# How often the donor tells the gateway it is alive, so a donor whose slots are all busy
+# (and so not polling) is not taken for gone.
+HEARTBEAT_SECONDS = 5
 DIM, BOLD, GREEN, AMBER, RED, RESET = ("\033[2m", "\033[1m", "\033[32m", "\033[33m", "\033[31m", "\033[0m") \
     if sys.stdout.isatty() else ("",) * 6
 
@@ -109,12 +113,13 @@ def unique_keys(pairs):
     return dict(pairs)
 
 
-def available_logins() -> list:
-    found = []
+def available_logins() -> dict:
+    """provider -> a fingerprint of its current login. The fingerprint stays on this device."""
+    found = {}
     for provider, read in LOGINS.items():
         try:
-            read()
-            found.append(provider)
+            headers, _ = read()
+            found[provider] = hashlib.sha256(json.dumps(headers, sort_keys=True).encode()).hexdigest()
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
     return found
@@ -133,31 +138,69 @@ def path_of(url: str, suffix: str) -> str:
 
 
 class Donor:
-    def __init__(self, gateway: str, token: str, stop_at: float):
+    def __init__(self, gateway: str, token: str, stop_at: float, slots: int = 2):
         self.gateway = gateway.rstrip("/")
         self.token = token
         self.stop_at = stop_at
+        self.slots = slots
         self.weekly_pct: dict = {}
-        self.logins = (0.0, [])
+        self.logins = (0.0, {})
+        self.rejected: dict = {}  # provider -> fingerprint of the login the provider rejected
         self.lock = threading.Lock()
 
     def auth(self) -> dict:
         return {"Authorization": "Bearer " + self.token}
 
     def current_logins(self) -> list:
+        """The logins this device can serve. A login the provider rejected is left out until
+        it changes on the device (signing in again, or the agent refreshing it), so the
+        gateway stops routing to it and starts again by itself."""
         with self.lock:
             checked, found = self.logins
-        if time.monotonic() - checked > 30:
+            ttl = HEARTBEAT_SECONDS if self.rejected else 30  # look sooner for a renewed login
+        if time.monotonic() - checked > ttl:
             found = available_logins()
             with self.lock:
                 self.logins = (time.monotonic(), found)
-        return found
+                for provider, mark in list(self.rejected.items()):
+                    if found.get(provider) != mark:
+                        del self.rejected[provider]
+                        if provider in found:
+                            say(GREEN, "●", f"the {NAMES[provider]} login changed. Offering it again.")
+        with self.lock:
+            return [p for p in found if p not in self.rejected]
+
+    def reject(self, provider: str):
+        """The provider refused this device's login: stop offering it until it changes."""
+        with self.lock:
+            mark = available_logins().get(provider)
+            if mark:
+                self.rejected[provider] = mark
+            self.logins = (0.0, {})
+
+    def report(self) -> dict:
+        """Headers that tell the gateway what this donor can serve."""
+        return {**self.auth(), "X-Donor-Logins": ",".join(self.current_logins()), "X-Donor-Slots": str(self.slots)}
+
+    def heartbeat(self):
+        while True:
+            try:
+                conn = connect(self.gateway, timeout=10)
+                try:
+                    conn.request("POST", path_of(self.gateway, "/donor/heartbeat"), body=b"", headers=self.report())
+                    status = conn.getresponse().status
+                finally:
+                    conn.close()
+                if status == 404:
+                    return  # an older gateway; polling alone keeps this donor online there
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(HEARTBEAT_SECONDS)
 
     def poll(self):
         conn = connect(self.gateway, timeout=40)
         try:
-            headers = {**self.auth(), "X-Donor-Logins": ",".join(self.current_logins())}
-            conn.request("GET", path_of(self.gateway, "/donor/poll"), headers=headers)
+            conn.request("GET", path_of(self.gateway, "/donor/poll"), headers=self.report())
             resp = conn.getresponse()
             body = resp.read()
         finally:
@@ -241,7 +284,9 @@ class Donor:
             login, secrets = LOGINS[provider]()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             say(RED, "✗", f"cannot read the {name} login: {error}")
-            self.refuse(job_id, 503, {}, "Donor login unavailable", "api_error")
+            with self.lock:
+                self.logins = (0.0, {})  # report it missing at once
+            self.refuse(job_id, 503, {"relay-reason": "login_unavailable"}, "Donor login unavailable", "api_error")
             return
         headers = {k: v for k, v in job["headers"].items() if k.lower() in PASS_HEADERS[provider]}
         headers["Content-Type"] = "application/json"
@@ -282,6 +327,9 @@ class Donor:
                 if resp.status == 429:
                     meta["relay-reason"] = "upstream_limit"
                 if resp.status == 401:
+                    # The gateway sends this request to another donor; this one stops offering the login.
+                    meta["relay-reason"] = "login_rejected"
+                    self.reject(provider)
                     say(RED, "✗", f"provider rejected the {name} login. Open {name} once on this device to refresh it.")
                 else:
                     say(AMBER, "!", f"{name} provider answered {resp.status}")
@@ -308,7 +356,7 @@ class Donor:
             if stats["bytes"]:
                 return  # The gateway already has part of the answer and was told it broke.
             try:
-                self.refuse(job_id, 502, {}, "Donor could not reach the provider", "api_error")
+                self.refuse(job_id, 502, {"relay-reason": "unreachable"}, "Donor could not reach the provider", "api_error")
             except (OSError, http.client.HTTPException):
                 pass
         finally:
@@ -378,11 +426,12 @@ def run(args):
     found = describe_logins()
     if not found:
         sys.exit("No Codex or Claude Code login on this device. Sign in to at least one first.")
-    donor = Donor(config["gateway"], config["token"], args.stop_at)
+    donor = Donor(config["gateway"], config["token"], args.stop_at, max(1, args.concurrency))
     names = " + ".join(NAMES[p] for p in found)
     say(GREEN, "●", f"donating {names} through {config['gateway']}  ({args.concurrency} slots"
                     + (f", stops at {args.stop_at:.0f}% weekly usage)" if args.stop_at < 100 else ")"))
-    threads = [threading.Thread(target=donor.worker, daemon=True) for _ in range(args.concurrency)]
+    threads = [threading.Thread(target=donor.worker, daemon=True) for _ in range(max(1, args.concurrency))]
+    threads.append(threading.Thread(target=donor.heartbeat, daemon=True))
     for t in threads:
         t.start()
     try:

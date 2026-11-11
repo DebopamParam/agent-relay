@@ -4,82 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agent Relay</title>
-<meta name="theme-color" content="#0b0c0e">
+<meta name="theme-color" content="#0b0b0c">
+<meta name="color-scheme" content="dark">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/assets/app.css">
-<script src="/assets/dashboard.js" defer></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/ui.css">
+<script type="module" src="/assets/app.js"></script>
 </head>
-<body data-page="dashboard">
-<div class="app">
-  <header class="topbar">
-    <a class="brand" href="/" aria-label="Agent Relay">
-      <svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6" stroke-width="2.6" stroke-linecap="round"/>
-        <path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4" stroke-width="2.6" stroke-linecap="round"/>
-      </svg>
-      <h1 class="name">Agent Relay</h1>
-    </a>
-    <div class="gw-live" id="live" role="status" aria-live="polite">
-      <span class="dot"></span><span class="state">Connecting</span>
-      <span class="sep" aria-hidden="true">·</span><span id="gw-host" class="host">—</span>
-      <span class="sep" aria-hidden="true">·</span><span id="gw-up" class="num">—</span>
-    </div>
-    <div class="spacer"></div>
-    <nav class="actions">
-      <a class="btn btn-quiet" href="/present">Present</a>
-      <button class="btn" type="button" id="add-consumer">Add consumer</button>
-      <button class="btn btn-primary" type="button" id="add-donor">Add donor</button>
-    </nav>
-  </header>
-
-  <main class="canvas">
-    <section class="panel flow-panel" aria-labelledby="flow-h">
-      <div class="panel-head">
-        <h2 id="flow-h">Live flow</h2>
-        <div class="legend" aria-hidden="true">
-          <span class="req"><span class="dot"></span><em>Request</em></span>
-          <span class="res"><span class="dot"></span><em>Response</em></span>
-        </div>
-        <div class="right">
-          <span class="meta num" id="inflight">0 in flight</span>
-          <button class="btn btn-sm" type="button" id="explain">
-            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5v9l7-4.5z" fill="currentColor"/></svg>
-            Explain
-          </button>
-        </div>
-      </div>
-      <div class="flow" id="flow"></div>
-    </section>
-
-    <section class="kpis" aria-label="Totals">
-      <div class="kpi"><div class="label">Requests</div><div class="value" id="k-req"><span class="dash">—</span></div><div class="sub" id="k-req-sub">&nbsp;</div></div>
-      <div class="kpi"><div class="label">Tokens relayed</div><div class="value" id="k-tok"><span class="dash">—</span></div><div class="sub" id="k-tok-sub">&nbsp;</div></div>
-      <div class="kpi"><div class="label">Cache hit rate</div><div class="value res" id="k-hit"><span class="dash">—</span></div><div class="sub" id="k-hit-sub">&nbsp;</div></div>
-      <div class="kpi"><div class="label">First token p50</div><div class="value" id="k-fb"><span class="dash">—</span></div><div class="sub" id="k-fb-sub">&nbsp;</div></div>
-    </section>
-
-    <div class="lower">
-      <section class="panel" aria-labelledby="donors-h">
-        <div class="panel-head"><h2 id="donors-h">Donors</h2><span class="meta num" id="donors-meta"></span></div>
-        <div class="panel-body donors" id="donors"></div>
-      </section>
-      <section class="panel tabbed" aria-label="Consumers and sessions">
-        <div class="panel-head tabs" role="tablist">
-          <button type="button" role="tab" class="tab" id="consumers-h" data-tab="consumers" aria-controls="consumers" aria-selected="true">Consumers<span class="meta num" id="consumers-meta"></span></button>
-          <button type="button" role="tab" class="tab" id="sessions-h" data-tab="sessions" aria-controls="sessions" aria-selected="false">Sticky sessions<span class="meta num" id="sessions-meta"></span></button>
-        </div>
-        <div class="panel-body consumers" id="consumers" role="tabpanel" aria-labelledby="consumers-h"></div>
-        <div class="panel-body" id="sessions" role="tabpanel" aria-labelledby="sessions-h" hidden></div>
-      </section>
-      <section class="panel" aria-labelledby="activity-h">
-        <div class="panel-head"><h2 id="activity-h">Activity</h2><span class="meta num" id="activity-meta"></span></div>
-        <div class="panel-body" id="activity"></div>
-      </section>
-    </div>
-  </main>
-</div>
+<body>
+<div id="root"></div>
 
 <dialog class="wizard" id="donor-wizard" aria-labelledby="dw-title">
   <div class="wz">

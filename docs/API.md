@@ -16,29 +16,45 @@ The dashboard, the deck, the donor agent and the consumer profile all talk to on
       "name": "Codex",
       "state": "ok",
       "donation": {
-        "5h": {"share": 20, "donated": 3.5, "base": 8.0},
-        "week": {"share": 10, "donated": 1.2, "base": 29.8}
+        "5h": {"share": 20, "donated": 3.5, "expected": 4.1, "account_pct": 12.6, "base": 8.0},
+        "week": {"share": 10, "donated": 1.2, "expected": 1.3, "account_pct": 31.1, "base": 29.8}
       },
       "quota": {"primary_pct": 12.0, "secondary_pct": 31.0, "primary_reset_at": 1793612400, "secondary_reset_at": 1794000000},
+      "load": 18250,
+      "inflight_tokens": 6200,
       "used_tokens": 120400
     },
-    "claude": { "name": "Claude Code", "state": "exhausted", "donation": { "...": "..." }, "quota": null, "used_tokens": 63820 }
+    "claude": { "name": "Claude Code", "state": "exhausted", "donation": { "...": "..." }, "quota": null, "load": 0, "inflight_tokens": 0, "used_tokens": 63820 }
   },
   "logins": ["claude", "codex"],
   "used_tokens": 184220,
   "last_seen": 1793600000.12,
-  "active_jobs": 0,
+  "active_jobs": 1,
+  "slots": 2,
+  "queued": 0,
+  "heartbeat": true,
   "requests": 42
 }
 ```
 
 `providers` has one entry per agent the donor shares: `codex` and/or `claude`. Each has its own share, usage and limits.
 
-`state` is one of `ready`, `busy`, `exhausted`, `paused`, `offline`, `no_login`. A donor is `exhausted` when every agent it shares is exhausted, and `no_login` when the device has none of them signed in. Each agent's own `state` is `ok`, `exhausted`, or `no_login`. `logins` is what the donor device last reported it can use, or `null` before it first polls.
+`state` is one of `ready`, `busy`, `exhausted`, `ceiling`, `paused`, `offline`, `login_rejected`, `unreachable`, `no_login`. When no agent it shares is `ok`: if every one is `login_rejected`, `unreachable` or `no_login`, the donor takes the first of those that any agent has, in that order; otherwise it is `ceiling` when some agent is at the ceiling and none is `exhausted` (the owner's own use keeps it out), and `exhausted` when the relay used a share or hit a limit. Each agent's own `state` is:
+
+- `ok`: takes new work.
+- `exhausted`: its share is used up (`expected` reached `share` in a window), or the provider or the donor's `--stop-at` said the limit was reached.
+- `ceiling`: the account's own total use (`account_pct`) reached `RELAY_ACCOUNT_CEILING` in a window, whatever the share says.
+- `login_rejected`: the provider refused the donor's login (401), or the donor could not read it. Cleared when the donor lists that login again after leaving it out, which a current donor does once the login on the device changes. A donor that never leaves it out (an older script) gets one real request again after 10 minutes.
+- `unreachable`: the donor could not reach the provider. Cleared after 60 seconds.
+- `no_login`: the device does not report that login.
+
+`logins` is what the donor device last reported it can use, or `null` before it first polls.
+
+`slots` is how many requests the donor serves at once, from `X-Donor-Slots` (2 for a donor that does not send it). `active_jobs` is how many it holds now and `queued` how many wait on it for a slot. `heartbeat` is `true` once the donor has sent `POST /donor/heartbeat`. Such a donor is `offline` when no heartbeat, new poll or result part arrived for 15 seconds (a poll it left open does not count, as a donor that died leaves its polls open); one without heartbeats after 45 seconds, during which its open polls do count. A donor is never marked offline because it is busy.
 
 `quota` is `null` until the agent has served a request that returned provider rate-limit headers. Percentages are 0 to 100: for Codex from `x-codex-primary/secondary-used-percent`, for Claude from `anthropic-ratelimit-unified-5h/7d-utilization` (times 100).
 
-`donation` has one entry per usage window. `share` is the percent of that window's limit the relay may use. `base` is the account's usage when the relay first used the window, or `null` before then. `donated` is how far usage has risen since. The provider reports usage for the whole account, so the owner's own use in the same window counts too: the relay can take less than its share, never more. The agent is `exhausted` once `donated` reaches `share` in either window, until that window resets. `used_tokens` counts tokens served through the relay.
+`donation` has one entry per usage window. `share` is the percent of that window's limit the relay may use. `base` is the account's usage when the relay first used the window, or `null` before then. `donated` is how far the reported usage has risen since. The provider reports usage for the whole account, so the owner's own use in the same window counts too: the relay can take less than its share, never more. `expected` is `donated` plus what will add once reported: the requests the donor holds now, those that finished less than 5 seconds before the latest reading or after it (the gateway assumes the provider's meter lags at most that long; anything older is in the reading, or worth less than its rounding step), and those that were running when the window's first reading came (they may or may not be in `base`, so they count on top). `account_pct` is the account's total use counted the same way (`null` before a reading). The gateway estimates the tokens per percent point from pairs of readings and the tokens of the requests that ran wholly between them, low on purpose, so `expected` errs high. It never goes below 5,000 tokens a point (500,000 a window, far below any paid plan); what it learns can only raise that. A donor that holds nothing and has had no reading for 5 minutes goes by the reported numbers alone, so a guess that is too high cannot keep it out until the window resets; the next reading then drops that guess for good. The agent stops taking new work once `expected` reaches `share`, or `account_pct` reaches the ceiling, in either window, until that window resets. While it runs requests, it takes another only if that one's expected cost still fits in the share; a donor that runs nothing may always take one. `inflight_tokens` is the expected cost of the requests it holds. `used_tokens` counts tokens served through the relay.
 
 **Consumer.** A pair of relay profiles (Codex and Claude Code) bound to one device.
 
@@ -67,7 +83,33 @@ The dashboard, the deck, the donor agent and the consumer profile all talk to on
 
 Flags never block a request on their own.
 
-**Session.** One agent conversation, pinned to one donor so that the provider prompt cache keeps hitting. The key comes from Codex's session id or Claude Code's `X-Claude-Code-Session-Id`.
+**Session.** One agent conversation, pinned to one donor so that the provider prompt cache keeps hitting. The key comes from Codex's session id or Claude Code's `X-Claude-Code-Session-Id`, hashed with the consumer and the agent.
+
+A sub-agent sends its parent's session id, so the gateway adds the sub-agent's own id to the key: Codex's `thread-id` when it differs from the session id, or Claude Code's `X-Claude-Code-Agent-Id`, which the main thread does not send. Each sub-agent is then a session of its own, with `sub` set to `true`. `X-Claude-Code-Agent-Id` is read for routing only and is not passed to the donor.
+
+**Placement.** A session stays on its donor while that donor is eligible and the session was used within `RELAY_CACHE_TTL_SECONDS` (300 by default), because its prompt cache lives on that donor's account. A session that needs a donor goes to the eligible donor with the lowest
+
+```
+(load + cost of this request there) / remaining share
+```
+
+- `load` is the donor's `load` for that agent: the tokens it served lately, halving every 10 minutes, plus the expected cost of its running requests. Tokens are weighted as in budgets: fresh input plus output plus a tenth of cache reads.
+- `cost` is the size of the prompt, with the part the donor already has cached counted at a tenth. The gateway finds that part by comparing hashes along the prompt with those of prompts the donor served within the cache lifetime. `RELAY_CACHE_AFFINITY` (0 to 1, 1 by default) scales this discount.
+- `remaining share` is the percent points the donor still offers in its tighter window.
+
+A session idle for longer than the cache lifetime is placed the same way, but leaves its donor only when that donor scores 1.25 times the best one. Only donors that share the agent are eligible. The pool takes `RELAY_MAX_DONORS` donors, 1 by default.
+
+**Slots and waiting.** A donor serves `slots` requests at once. A new session goes only to a donor with a free slot. A warm session waits for a slot on its own donor, where its cache is; after `RELAY_PIN_WAIT_SECONDS` (30 by default) it moves, but only if another donor has a slot free. When every eligible donor is full, a request waits in one queue shared by all donors and is served oldest first by whichever donor frees a slot. A request that found no slot within `RELAY_QUEUE_SECONDS` (240 by default) gets a 429. A request also waits when the only donors left are kept out by the expected cost of requests they are running, since their answers bring fresh readings. A request no donor can take at all (every donor out of share as reported, at the ceiling, signed out or offline) gets the 429 at once.
+
+**Failover.** If a donor fails before anything reached the consumer, the request goes to another donor, at most 3 times, and the consumer never sees that donor's error:
+
+- a provider 429 (or the donor's `--stop-at`): the agent is marked `exhausted` on that donor;
+- a provider 401: marked `login_rejected`;
+- the donor could not read its login (503) or reach the provider (502): marked `login_rejected` or `unreachable`;
+- a provider 403: tried on another donor without marking. If that one serves it, the first is marked `login_rejected`; if it refuses too, the 403 goes back to the consumer, since it is about the request.
+- the donor went silent (no heartbeat) or held the request 120 seconds without answering: taken back and sent elsewhere.
+
+If no donor is left for a request that met a login or network fault, the consumer gets a 503 or 429, never the donor's 401.
 
 ```json
 {
@@ -75,6 +117,7 @@ Flags never block a request on their own.
   "consumer_id": "csm_81bd02",
   "donor_id": "dnr_3f2a9c",
   "provider": "codex",
+  "sub": false,
   "turns": 6,
   "input_tokens": 91233,
   "cached_tokens": 80112,
@@ -111,12 +154,12 @@ Flags never block a request on their own.
 Phases arrive in this order:
 
 1. `received`. The gateway accepted the consumer's request. `donor_id` and `route` are `null`.
-2. `routed`. A donor was chosen. `route` is `pinned` (same donor as the last turn), `new` (first turn of the session), or `switched` (the pinned donor ran out, so the session moved).
+2. `routed`. A donor was chosen. `route` is `pinned` (same donor as the last turn), `new` (first turn of the session), `switched` (the pinned donor ran out, failed, went offline or stayed full too long, so the session moved), `rebalanced` (the session was idle past the cache lifetime and moved to a less loaded donor), or `queued` (every eligible donor is full; `donor_id` is `null` and the request waits in the shared queue for the first free slot).
 3. `dispatched`. The donor picked the request up and is swapping in its own login.
 4. `streaming`. The provider's first bytes reached the gateway. `first_byte_ms` is set.
 5. `done` or `failed`. Token fields are set on `done`. `failed` sets `status` and a short `reason`.
 
-A request can emit `routed` more than once if a donor ran out mid-flight before streaming started. Token fields are `null` until `done`.
+A request can emit `routed` more than once if it moved before streaming started (see Failover). Token fields are `null` until `done`. Gateway `reason`s on `failed` include `No donor capacity`, `Queue timeout` (429), `Donor failed` (503), `Client went away` (499, the consumer closed the connection while waiting) and `Provider returned <status>`.
 
 ## Dashboard endpoints
 
@@ -157,10 +200,12 @@ Every `POST` and `DELETE` must send `Content-Type: application/json`. The gatewa
 {
   "gateway": { "name": "Agent Relay", "started_at": 1793500000, "max_donors": 1, "public_url": "https://relay.example",
                "providers": { "codex": "Codex", "claude": "Claude Code" },
-               "policy": { "max_effort": "high", "max_output_tokens": 64000, "models": {}, "cache_weight": 0.1 } },
+               "policy": { "max_effort": "high", "max_output_tokens": 64000, "models": {}, "cache_weight": 0.1, "cache_seconds": 300,
+                           "account_ceiling": 90, "queue_seconds": 240, "pin_wait_seconds": 30 },
+               "queued": 0 },
   "donors": [ "Donor" ],
   "consumers": [ "Consumer" ],
-  "sessions": [ "Session, newest first, at most 20" ],
+  "sessions": [ "Session, newest first, at most 200" ],
   "recent": [ "Request event with phase done or failed, newest first, at most 30" ],
   "totals": { "requests": 42, "failed": 1, "input_tokens": 512000, "cached_tokens": 431000, "output_tokens": 18000, "first_byte_ms_p50": 790 }
 }
@@ -187,6 +232,7 @@ These carry agent traffic. They are not for browsers.
 | `GET /v1/whoami` | `consumer.py status` | Device signature |
 | `GET /get/donor.py`, `GET /get/consumer.py` | Setup commands, to fetch the standalone scripts | None. The scripts hold no secrets. |
 | `GET /donor/poll` | Donor agent, long poll up to 25 s | `Authorization: Bearer dnr_…` |
+| `POST /donor/heartbeat` | Donor agent, every 5 s, empty body. 204. | `Authorization: Bearer dnr_…` |
 | `POST /donor/result/<request id>` | Donor agent, streams the provider's response | `Authorization: Bearer dnr_…` |
 
 ### Device enrollment and signatures
@@ -226,4 +272,4 @@ Refusals are logged as `request_refused` with the consumer id and the reason, ne
 
 ### Donor protocol
 
-`/donor/poll` returns 204 when no work arrived, or 200 with `{"id", "provider", "path", "headers", "body_b64"}`. The donor sends `X-Donor-Logins: codex,claude` with each poll, listing the logins it can read; the gateway routes only those agents to it. The donor answers with a series of `POST /donor/result/<id>` requests, one per piece of the provider stream, in order on one connection. Every part sends `X-Result-Part` (0, 1, 2, …), `X-Upstream-Status`, and `X-Upstream-Meta` (JSON of the provider's rate-limit headers: `x-codex-*` or `anthropic-ratelimit-unified-*`). The gateway reads status and meta from part 0. Every part except the last sends `X-Result-More: 1`. A part with `X-Result-Abort: 1` means the provider stream broke. The gateway answers 204 to keep going, 410 when the consumer has gone, and 409 for a part out of order. Short parts are needed because proxies such as Cloudflare hold a streamed request body until it ends.
+`/donor/poll` returns 204 when no work arrived, or 200 with `{"id", "provider", "path", "headers", "body_b64"}`. The donor sends `X-Donor-Logins: codex,claude` and `X-Donor-Slots: 2` with each poll and each heartbeat. `X-Donor-Logins` lists the logins it can read and has not had rejected; the gateway routes only those agents to it. `X-Donor-Slots` is its number of worker threads (1 to 64). Each worker polls only while idle, so a full donor does not poll; the heartbeat, a short request every 5 seconds, keeps it online then, and passes through proxies that buffer. A gateway that answers 404 to the heartbeat is older; the donor then stops sending it. The donor answers with a series of `POST /donor/result/<id>` requests, one per piece of the provider stream, in order on one connection. Every part sends `X-Result-Part` (0, 1, 2, …), `X-Upstream-Status`, and `X-Upstream-Meta` (JSON of the provider's rate-limit headers: `x-codex-*` or `anthropic-ratelimit-unified-*`, plus `content-type`). The gateway reads status and meta from part 0. When the donor itself, not the provider, explains the status, meta has `relay-reason`: `upstream_limit` (provider 429), `donor_limit` (`--stop-at`), `login_rejected` (provider 401; the donor then leaves that login out of `X-Donor-Logins` until the login on the device changes), `login_unavailable` (503, the donor could not read its login) or `unreachable` (502, it could not reach the provider). A 502 or 503 without `content-type` comes from an older donor and is read the same way. Every result part also counts as a sign of life. Every part except the last sends `X-Result-More: 1`. A part with `X-Result-Abort: 1` means the provider stream broke. The gateway answers 204 to keep going, 410 when the consumer has gone, and 409 for a part out of order. Short parts are needed because proxies such as Cloudflare hold a streamed request body until it ends.

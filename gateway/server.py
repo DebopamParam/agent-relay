@@ -20,6 +20,8 @@ import os
 import queue
 import re
 import secrets
+import select
+import socket
 import sys
 import threading
 import time
@@ -29,12 +31,62 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-MAX_DONORS = 1  # The demo pool is limited to one donor account.
+# How many donor accounts the pool takes. One by default, as in the demo.
+MAX_DONORS = max(1, int(os.environ.get("RELAY_MAX_DONORS", "1")))
+# How long a provider keeps a prompt cache alive after its last use. A session idle for
+# longer has nothing cached on its donor, so it can move to a less loaded one for free.
+CACHE_TTL_SECONDS = float(os.environ.get("RELAY_CACHE_TTL_SECONDS", "300"))
+# How much a cached prompt start draws a new session toward the donor holding it: 1 weighs
+# the cache at what it saves, 0 ignores it and spreads by load alone.
+CACHE_AFFINITY = min(1.0, max(0.0, float(os.environ.get("RELAY_CACHE_AFFINITY", "1"))))
+# A donor's recent load fades with this half-life, so placement follows the last minutes.
+LOAD_HALF_LIFE_SECONDS = 600
+# Every request counts as at least this many tokens of load while it runs.
+MIN_REQUEST_TOKENS = 1000
+# An idle session moves only when its donor is this much more loaded than the best one.
+REBALANCE_MARGIN = 1.25
+
+# No donor takes new work for a provider once the account's own reported use, in either
+# window, is at or above this percent, whatever its share says. Keeps the owner's account usable.
+ACCOUNT_CEILING = min(100.0, max(1.0, float(os.environ.get("RELAY_ACCOUNT_CEILING", "90"))))
+# How long a request may wait for a free donor slot before the consumer gets a 429.
+QUEUE_SECONDS = max(1.0, float(os.environ.get("RELAY_QUEUE_SECONDS", "240")))
+# How long a warm session waits for a slot on its own donor, where its cache is, before it
+# takes a free slot on another donor. It only moves if another donor has a slot free.
+PIN_WAIT_SECONDS = max(0.0, float(os.environ.get("RELAY_PIN_WAIT_SECONDS", "30")))
+# Slots assumed for a donor that does not report its own (donor scripts older than X-Donor-Slots).
+DEFAULT_SLOTS = 2
+# Assume one percent of any window is at least this many weighted tokens (500,000 a window),
+# far below any paid plan, so a cold donor still limits how much runs on it at once. What the
+# relay learns from readings raises the estimate above this; it lowers it only once a bound
+# spans STRONG_POINTS points, as a bound from a step or two can be far below the real rate.
+COLD_TOKENS_PER_PCT = 5000.0
+STRONG_POINTS = 5
+# An assumption about the provider's meter: a request that finished more than this long before
+# a reading is in that reading's percent (or, if the percent did not move, worth less than the
+# rounding step). Only requests that finished later still count as not yet reported. Longer is
+# safer if the meter lags, but every busy second inside it is counted twice (once reported,
+# once as a guess), which on a busy donor costs a point or more of share.
+METER_LAG_SECONDS = 5
+# An idle donor's guess about tokens not yet in a reading lapses after this long, so a guess
+# that is too high cannot keep it out until its window resets: the next answer brings a reading.
+GUESS_SECONDS = 300
+# How often a failed request may move to another donor because of a donor-side fault.
+MAX_FAILOVERS = 3
+# A donor whose login the provider rejected is tried again after this long, if it never
+# reports a changed login. A current donor stops listing the login, so it is not retried.
+LOGIN_RETRY_SECONDS = 600
+# A donor that could not reach its provider gets no new work for this long.
+UNREACHABLE_SECONDS = 60
 
 MAX_BODY = 32 * 1024 * 1024
 POLL_SECONDS = 25
-PICKUP_SECONDS = 20
+# A donor that sends heartbeats is offline once none arrived for this long. One that does
+# not (an older script) is offline once it has not polled or sent a result part for DONOR_STALE_SECONDS.
+HEARTBEAT_STALE_SECONDS = 15
 DONOR_STALE_SECONDS = 45
+# A donor that holds a request without answering it for this long, while alive, gives it up.
+CLAIM_SECONDS = 120
 EXHAUSTED_FALLBACK_SECONDS = 3600
 STREAM_LIMIT_SECONDS = 15 * 60
 STREAM_IDLE_SECONDS = 5 * 60
@@ -59,6 +111,8 @@ PROVIDERS = {
                   "primary_reset_at": ("x-codex-primary-reset-at", 1),
                   "secondary_reset_at": ("x-codex-secondary-reset-at", 1)},
         "errors": {"limit": "usage_limit_reached", "auth": "invalid_api_key", "server": "server_error"},
+        # Codex gives each sub-agent its own thread id. The main thread's equals its session id.
+        "subagent": "thread-id",
         # Each agent may only use its own provider's models: no Claude models through Codex.
         "models": re.compile(r"(gpt-|o\d|codex-)[\w.\-]*"),
         "family": "OpenAI",
@@ -73,6 +127,8 @@ PROVIDERS = {
         "name": "Claude Code",
         "headers": ("user-agent", "anthropic-version", "anthropic-beta", "x-app",
                     "x-claude-code-session-id", "accept"),
+        # Read for routing only, never sent on: the id Claude Code gives each sub-agent.
+        "subagent": "x-claude-code-agent-id",
         "quota": {"primary_pct": ("anthropic-ratelimit-unified-5h-utilization", 100),
                   "secondary_pct": ("anthropic-ratelimit-unified-7d-utilization", 100),
                   "primary_reset_at": ("anthropic-ratelimit-unified-5h-reset", 1),
@@ -147,6 +203,42 @@ class Donor:
     quota: dict = field(default_factory=dict)
     active_jobs: int = 0
     jobs: deque = field(default_factory=deque)
+    # Kept in memory only: what the donor reports about itself, and what the relay saw it do.
+    slots: int = DEFAULT_SLOTS   # requests it serves at once, from X-Donor-Slots
+    beats: bool = False          # sends heartbeats, so it is alive while every slot is busy
+    inflight: dict = field(default_factory=dict)  # provider -> expected tokens of requests it holds
+    faults: dict = field(default_factory=dict)    # provider -> {"state", "until", "dropped"}
+    samples: dict = field(default_factory=dict)   # (provider, window) -> readings and finished requests
+    # Load, per provider, in the weighted tokens budgets use. Kept in memory only.
+    recent: dict = field(default_factory=dict)   # provider -> [tokens served, fading, as of time]
+    pending: dict = field(default_factory=dict)  # provider -> tokens expected from requests now running
+    warm: dict = field(default_factory=dict)     # provider -> {prompt prefix hash: time this login last sent it}
+
+    def load(self, provider: str, t: float) -> float:
+        """Tokens this donor served lately, fading over time, plus what its running requests should cost."""
+        value, at = self.recent.get(provider, (0.0, t))
+        return value * 0.5 ** (max(0.0, t - at) / LOAD_HALF_LIFE_SECONDS) + self.pending.get(provider, 0.0)
+
+    def note_load(self, provider: str, tokens: float, t: float):
+        self.recent[provider] = [self.load(provider, t) - self.pending.get(provider, 0.0) + tokens, t]
+
+    def cached_prefix(self, provider: str, chain: list, t: float) -> float:
+        """Tokens at the start of a prompt that this donor's login sent recently, so the provider has them cached."""
+        seen = self.warm.get(provider)
+        if seen:
+            for mark, tokens in reversed(chain):
+                if t - seen.get(mark, -CACHE_TTL_SECONDS) < CACHE_TTL_SECONDS:
+                    return tokens
+        return 0.0
+
+    def note_prefix(self, provider: str, chain: list, t: float):
+        seen = self.warm.setdefault(provider, {})
+        last = len(chain) - 1
+        for i, (mark, _) in enumerate(chain):
+            if i < 32 or i % 8 == 0 or i == last:  # enough marks to find a shared start, without one per message
+                seen[mark] = t
+        if len(seen) > 20000:
+            self.warm[provider] = {m: at for m, at in seen.items() if t - at < CACHE_TTL_SECONDS}
 
     def share(self, provider: str, window: str) -> float:
         return float(self.shares.get(provider, {}).get(window, 0))
@@ -156,7 +248,7 @@ class Donor:
         return None if not w or (w.get("reset_at") and t >= w["reset_at"]) else w
 
     def donated(self, provider: str, window: str, t: float) -> float:
-        """Points of this window's limit used since the relay started using it.
+        """Points of this window's limit used since the relay started using it, as last reported.
 
         The provider reports usage for the whole account, so the owner's own use
         in the same window counts too. The relay can take less than its share, never more.
@@ -164,8 +256,75 @@ class Donor:
         w = self.current(provider, window, t)
         return max(0.0, w["pct"] - w["base"]) if w else 0.0
 
-    def headroom(self, provider: str, t: float) -> float:
-        return min(self.share(provider, w) - self.donated(provider, w, t) for w in WINDOWS)
+    def tokens_per_pct(self, provider: str, window: str, t: float) -> float:
+        """A low estimate of how many weighted tokens move this window by one percent point.
+
+        The provider reports whole percents for the whole account, some time after the relay
+        sent the tokens, and the owner's own use moves the same number. So the estimate only
+        counts tokens that are surely between two readings: requests the relay started after
+        the earlier reading and that finished before the later one. Those tokens, over the
+        points between the two readings plus one (readings are rounded down), are a lower
+        bound: the owner's use and the rounding can only add points, which makes the estimate
+        smaller, so the relay expects its tokens to cost more than they do. note_quota() takes
+        the best (highest) such bound over recent pairs of readings ("floor"). A request that
+        was running at the earlier reading is left out, as it may be in it already.
+
+        A bound over a step or two can be far below the real rate (a few small requests over
+        one rounding step), so until some bound spans STRONG_POINTS points the estimate is at
+        least COLD_TOKENS_PER_PCT, an assumption rather than a bound. After that the learned
+        bound is used as it is, so an account smaller than the assumption is still measured
+        right. A window that resets starts again from nothing.
+        """
+        w = self.current(provider, window, t) or {}
+        if w.get("strong"):
+            return max(w.get("floor", 0.0), 1.0)
+        return max(w.get("floor", 0.0), COLD_TOKENS_PER_PCT)
+
+    def predicted(self, provider: str, window: str, t: float, settled: bool = False) -> tuple:
+        """(points used since the relay started, account percent) this window will show once
+        what the relay already sent is reported. The percent is None while nothing is reported.
+
+        Reported points, plus, at tokens_per_pct():
+          - requests that finished too recently to be surely in the latest reading (within
+            METER_LAG_SECONDS of it, or after it); note_quota() drops older ones,
+          - requests that were running when the window's first reading came ("pre"): they may
+            be in that base reading, so the reported rise may never show them,
+          - the expected tokens of the requests this donor holds now.
+        Once a donor has held nothing and heard no reading for GUESS_SECONDS, it goes by its
+        reported numbers alone, so a guess that is too high cannot shut it out for good; the
+        next reading then drops that guess for good (note_quota). settled=True asks for the
+        reported numbers alone.
+        """
+        w = self.current(provider, window, t)
+        busy = self.inflight.get(provider, 0.0)
+        unreported = (w.get("pre", 0.0) + sum(n for _, n in w.get("recent", []))) if w else 0.0
+        if settled or (busy <= 0 and w and t - w.get("read_at", t) > GUESS_SECONDS):
+            busy, unreported = 0.0, 0.0
+        extra = 0.0
+        if busy + unreported > 0:
+            extra = (unreported + busy) / self.tokens_per_pct(provider, window, t)
+        if not w:
+            return extra, None
+        return max(0.0, w["pct"] - w["base"]) + extra, w["pct"] + extra
+
+    def headroom(self, provider: str, t: float, settled: bool = False) -> float:
+        return min(self.share(provider, w) - self.predicted(provider, w, t, settled)[0] for w in WINDOWS)
+
+    def fits(self, provider: str, cost: float, t: float) -> bool:
+        """Whether a request of this expected cost still fits the share next to what the donor
+        runs. A donor that runs nothing for the provider may always take one, or a request
+        larger than any share left could never be served."""
+        if self.inflight.get(provider, 0.0) <= 0:
+            return True
+        return all(self.share(provider, w) - self.predicted(provider, w, t)[0]
+                   - cost / self.tokens_per_pct(provider, w, t) >= 0 for w in WINDOWS)
+
+    def over_ceiling(self, provider: str, t: float, settled: bool = False) -> bool:
+        for window in WINDOWS:
+            pct = self.predicted(provider, window, t, settled)[1]
+            if pct is not None and pct >= ACCOUNT_CEILING:
+                return True
+        return False
 
     def note_quota(self, provider: str, quota: dict, t: float):
         windows = self.windows.setdefault(provider, {})
@@ -176,44 +335,145 @@ class Donor:
             reset = quota.get(key + "_reset_at")
             w = self.current(provider, window, t)
             if w is None or pct < w["pct"] - 1:
-                windows[window] = {"base": pct, "pct": pct, "reset_at": reset}
-            else:
-                w["pct"] = max(w["pct"], pct)
-                w["reset_at"] = reset or w.get("reset_at")
+                # since: when this reading came; requests started later are measured against it.
+                w = windows[window] = {"base": pct, "pct": pct, "reset_at": reset, "read_at": t,
+                                       "since": t, "pre": 0.0, "recent": []}
+                self._bound(provider, window, w, t)
+                continue
+            w.setdefault("since", t)
+            if t - w.get("read_at", t) > GUESS_SECONDS:
+                w["pre"] = 0.0  # the guess lapsed and the donor went by the reported numbers
+            # Finished well before this reading: in it, or worth less than a point.
+            w["recent"] = [[end, n] for end, n in w.get("recent", []) if end > t - METER_LAG_SECONDS]
+            w["read_at"] = t
+            w["pct"] = max(w["pct"], pct)
+            w["reset_at"] = reset or w.get("reset_at")
+            bound, strong = self._bound(provider, window, w, t)
+            w["floor"] = max(w.get("floor", 0.0), bound)
+            w["strong"] = w.get("strong", False) or strong
 
-    def provider_state(self, provider: str, t: float) -> str:
+    def _bound(self, provider: str, window: str, w: dict, t: float) -> float:
+        """The best rate bound this reading gives (see tokens_per_pct), whether some bound spans
+        STRONG_POINTS points, and keep this reading as a base."""
+        sample = self.samples.get((provider, window))
+        if sample is None or sample["since"] != w["since"]:
+            sample = self.samples[(provider, window)] = {"since": w["since"], "bases": [], "done": []}
+        bases, done = sample["bases"], sample["done"]
+        best, strong = 0.0, False
+        for at, pct in bases:
+            tokens = sum(n for start, end, n in done if start >= at and end <= t)
+            best = max(best, tokens / (w["pct"] - pct + 1))
+            strong = strong or (tokens > 0 and w["pct"] - pct >= STRONG_POINTS)
+        if not bases or w["pct"] > bases[-1][1]:
+            bases.append((t, w["pct"]))  # the first reading at each percent is the best base
+            del bases[:-8]
+        return best, strong
+
+    def note_sent(self, provider: str, weighted: float, started_at: float, t: float):
+        """A finished request's weighted tokens, for tokens_per_pct() and predicted()."""
+        for window in WINDOWS:
+            w = self.current(provider, window, t)
+            if not w or "since" not in w:
+                continue  # a window from an older state file: wait for its next reading
+            if started_at < w["since"]:
+                # Running when the window's first reading came: it may or may not be in the
+                # base, so it counts on top of the reported points (conservative).
+                w["pre"] = w.get("pre", 0.0) + weighted
+            else:
+                w.setdefault("recent", []).append([t, weighted])
+                del w["recent"][:-256]
+                sample = self.samples.get((provider, window))
+                if sample is not None and sample["since"] == w["since"]:
+                    sample["done"].append((started_at, t, weighted))
+                    del sample["done"][:-64]
+
+    def note_logins(self, found: list, t: float) -> bool:
+        """The logins the donor device reports. True if anything changed.
+
+        A rejected login is cleared when the donor lists it again after having left it out:
+        a current donor leaves a login out once the provider rejects it, and lists it again
+        when the login on the device changes.
+        """
+        changed = found != self.logins
+        self.logins = found
+        for provider, fault in list(self.faults.items()):
+            if fault["state"] != "login_rejected":
+                continue
+            if provider not in found:
+                fault["dropped"] = True
+            elif fault.get("dropped"):
+                del self.faults[provider]
+                changed = True
+        return changed
+
+    def note_fault(self, provider: str, state: str, t: float):
+        seconds = LOGIN_RETRY_SECONDS if state == "login_rejected" else UNREACHABLE_SECONDS
+        self.faults[provider] = {"state": state, "until": t + seconds,
+                                 "dropped": self.logins is not None and provider not in self.logins}
+
+    def alive(self, t: float) -> bool:
+        return t - self.last_seen <= (HEARTBEAT_STALE_SECONDS if self.beats else DONOR_STALE_SECONDS)
+
+    def free_slots(self) -> int:
+        return self.slots - self.active_jobs - len(self.jobs)
+
+    def provider_state(self, provider: str, t: float, settled: bool = False) -> str:
         if provider not in self.shares:
             return "off"
+        fault = self.faults.get(provider)
+        if fault and fault["until"] > t:
+            return fault["state"]  # login_rejected or unreachable
         if self.logins is not None and provider not in self.logins:
             return "no_login"
-        if self.headroom(provider, t) <= 0 or self.limited_until.get(provider, 0) > t:
+        if self.limited_until.get(provider, 0) > t:
+            return "exhausted"
+        if self.over_ceiling(provider, t, settled):
+            return "ceiling"
+        if self.headroom(provider, t, settled) <= 0:
             return "exhausted"
         return "ok"
 
     def state(self, t: float) -> str:
         if self.paused:
             return "paused"
-        if t - self.last_seen > DONOR_STALE_SECONDS:
+        if not self.alive(t):
             return "offline"
         states = [self.provider_state(p, t) for p in self.shares]
         if "ok" not in states:
-            return "no_login" if states and all(s == "no_login" for s in states) else "exhausted"
+            faults = ("login_rejected", "unreachable", "no_login")
+            if states and all(s in faults for s in states):
+                return next(f for f in faults if f in states)  # the most telling of them
+            if "ceiling" in states and "exhausted" not in states:
+                return "ceiling"  # the owner's own use, not the relay's, keeps it out
+            return "exhausted"
         return "busy" if self.active_jobs else "ready"
 
     def eligible(self, provider: str, t: float) -> bool:
         return self.state(t) in ("ready", "busy") and self.provider_state(provider, t) == "ok"
 
+    def eligible_soon(self, provider: str, t: float) -> bool:
+        """Kept out only by expected costs while it runs requests: their answers bring readings
+        that may show the estimate was high, so a request may wait for it."""
+        return (not self.paused and self.alive(t) and self.inflight.get(provider, 0.0) > 0
+                and self.provider_state(provider, t, settled=True) == "ok")
+
     def public(self, t: float) -> dict:
         providers = {}
         for p in self.shares:
-            donation = {w: {"share": self.share(p, w), "donated": round(self.donated(p, w, t), 2),
-                            "base": (self.current(p, w, t) or {}).get("base")} for w in WINDOWS}
+            donation = {}
+            for w in WINDOWS:
+                expected, pct = self.predicted(p, w, t)
+                donation[w] = {"share": self.share(p, w), "donated": round(self.donated(p, w, t), 2),
+                               "expected": round(expected, 2), "account_pct": None if pct is None else round(pct, 2),
+                               "base": (self.current(p, w, t) or {}).get("base")}
             providers[p] = {"name": PROVIDERS[p]["name"], "state": self.provider_state(p, t),
-                            "donation": donation, "quota": self.quota.get(p),
+                            "donation": donation, "quota": self.quota.get(p), "load": round(self.load(p, t)),
+                            "inflight_tokens": round(self.inflight.get(p, 0.0)),
                             "used_tokens": self.tokens.get(p, 0)}
         return {"id": self.id, "name": self.name, "state": self.state(t), "providers": providers,
                 "logins": self.logins, "used_tokens": self.used_tokens,
                 "last_seen": self.last_seen or None, "active_jobs": self.active_jobs,
+                "slots": self.slots, "queued": len(self.jobs), "heartbeat": self.beats,
                 "requests": self.requests}
 
     def saved(self) -> dict:
@@ -296,10 +556,11 @@ class Session:
     cached_tokens: int = 0
     output_tokens: int = 0
     last_at: float = 0.0
+    sub: bool = False  # a sub-agent of another session, routed on its own
 
     def public(self) -> dict:
         return {"key": self.key[:8], "consumer_id": self.consumer_id, "donor_id": self.donor_id,
-                "provider": self.provider, "turns": self.turns, "input_tokens": self.input_tokens,
+                "provider": self.provider, "sub": self.sub, "turns": self.turns, "input_tokens": self.input_tokens,
                 "cached_tokens": self.cached_tokens, "output_tokens": self.output_tokens,
                 "last_at": self.last_at}
 
@@ -308,24 +569,37 @@ class Job:
     """One consumer request, handed from the consumer thread to a donor thread."""
 
     def __init__(self, consumer: Consumer, provider: str, path: str, session: str,
-                 headers: dict, body: bytes):
+                 headers: dict, body: bytes, sub: bool = False):
         self.id = new_id("req")
         self.consumer = consumer
         self.provider = provider
         self.path = path  # provider API path, for example /v1/messages?beta=true
         self.session = session
+        self.sub = sub
+        self.chain: list = []  # prompt prefix marks, from prefix_chain()
+        self.size = len(body) / 4  # rough tokens in the prompt
+        self.reserved: Optional[tuple] = None  # (donor, tokens) counted as that donor's pending load
+        self.held = 0.0  # tokens counted in the claiming donor's inflight while it holds the job
         self.headers = headers
         self.body = body
         self.donor: Optional[Donor] = None
         self.route: Optional[str] = None
         self.claimed = False
+        self.arrived = now()     # waiting requests are served oldest first
+        self.placed_at = 0.0     # when it was queued on its current donor
+        self.claimed_at = 0.0
+        self.avoid: Optional[Donor] = None  # a donor this request must not go back to
+        self.adjusted: list = []  # what the gateway's policy changed in the request
+        self.cancelled = threading.Event()
+        self.reset()
+
+    def reset(self):
+        """Clears what the last donor answered, so the request can go to another one."""
         self.started = threading.Event()
         self.status = 0
         self.meta: dict = {}
         self.chunks: queue.Queue = queue.Queue(maxsize=256)
         self.next_part = 0
-        self.cancelled = threading.Event()
-        self.adjusted: list = []  # what the gateway's policy changed in the request
 
 
 def model_allowed(provider: str, model) -> bool:
@@ -483,18 +757,123 @@ def clean_headers(provider: str, headers) -> Optional[dict]:
     return out
 
 
-def route(donors: list, pinned: Optional[Donor], t: float, provider: str = "codex"):
-    """Keep a session on its donor until that donor stops being eligible.
+def _plain(node):
+    """A prompt part without cache markers, which move between turns while the content stays."""
+    if isinstance(node, dict):
+        return {k: _plain(v) for k, v in node.items() if k != "cache_control"}
+    if isinstance(node, list):
+        return [_plain(v) for v in node]
+    return node
 
-    Returns (donor, how) where how is pinned, new or switched, or (None, None).
+
+def prefix_chain(provider: str, body: Optional[dict]) -> list:
+    """Marks along a prompt, in the order the provider caches it: [(hash of everything so far, tokens so far)].
+
+    Two prompts share a cached start exactly as far as their marks agree. That is how a turn
+    finds its own session's cache, and a forked sub-agent the history it inherited. The model
+    is part of every mark, because a cache never carries over to another model.
     """
-    if pinned is not None and pinned.eligible(provider, t):
+    if not isinstance(body, dict):
+        return []
+    if provider == "codex":
+        parts = [body.get("instructions"), body.get("tools")] + list(body.get("input") or [])
+    else:
+        parts = [body.get("tools"), body.get("system")] + list(body.get("messages") or [])
+    chain, size = [], 0
+    try:
+        running = hashlib.blake2b(f"{provider}\n{body.get('model')}\n".encode(), digest_size=8)
+        for part in parts:
+            piece = json.dumps(_plain(part), separators=(",", ":")).encode()
+            running.update(piece + b"\n")
+            size += len(piece)
+            chain.append((running.digest(), size / 4))
+    except (TypeError, ValueError, RecursionError):
+        return []
+    return chain
+
+
+def request_cost(size: float, cached: float) -> float:
+    """What a prompt of this size costs a donor that already has `cached` tokens of it cached."""
+    return max(MIN_REQUEST_TOKENS, size - CACHE_AFFINITY * (1 - CACHE_WEIGHT) * min(size, cached))
+
+
+def route(donors: list, pinned: Optional[Donor], t: float, provider: str = "codex",
+          size: float = 0.0, cached: Optional[dict] = None, idle: bool = False):
+    """Choose the donor for a request: keep the cache where there is one, else share the load fairly.
+
+    A session stays on its donor while that donor is eligible and the session is warm. Its
+    prompt cache lives on that donor's account, so moving would pay for the whole prompt again.
+
+    A session that needs a donor (new, or its donor ran out) goes where
+    (load + cost of this request there) / remaining share is lowest:
+      - load is what the donor served in the last minutes plus what its running requests will cost,
+      - cost is the prompt size, with the part that donor already has cached (cached: donor id ->
+        tokens) counted at the cache price, so a forked sub-agent leans toward its parent's donor,
+      - remaining share is the percent points the donor still offers, so donors are used in
+        proportion to what they have left and run out together, not one early.
+
+    An idle session (idle=True: nothing cached anywhere any more) moves only if its donor's
+    score is REBALANCE_MARGIN times the best one, so load evens out without paying for it.
+    Only donors that share this agent are ever considered.
+
+    Slots: a donor serves as many requests at once as it has slots. A warm session waits for
+    a slot on its own donor even when that donor is full (Relay.tend() moves it after
+    PIN_WAIT_SECONDS if another donor has a slot free). Any other request goes to a donor with
+    a free slot. When every eligible donor is full it waits in the relay's shared queue.
+    Returns (donor, how) where how is pinned, new, switched or rebalanced; (None, "queued")
+    when every eligible donor is full, or when the only donors left are kept out by the expected
+    cost of the requests they run (Donor.eligible_soon); or (None, None) when no donor can take it.
+    """
+    cached = cached or {}
+
+    def score(d):
+        return (d.load(provider, t) + request_cost(size, cached.get(d.id, 0.0))) / max(d.headroom(provider, t), 0.01)
+    keep = pinned is not None and pinned.eligible(provider, t)
+    if keep and not idle:
         return pinned, "pinned"
     candidates = [d for d in donors if d.eligible(provider, t)]
     if not candidates:
-        return None, None
-    chosen = max(candidates, key=lambda d: (d.headroom(provider, t), -d.active_jobs))
+        # Donors that only the expected cost of their running requests keeps out are worth
+        # waiting for: their next readings decide.
+        return None, ("queued" if any(d.eligible_soon(provider, t) for d in donors) else None)
+    free = [d for d in candidates if d.free_slots() > 0
+            and d.fits(provider, request_cost(size, cached.get(d.id, 0.0)), t)]
+    if not free:
+        return (pinned, "pinned") if keep else (None, "queued")
+    chosen = min(free, key=lambda d: (score(d), -d.headroom(provider, t), d.active_jobs))
+    if keep and any(d is pinned for d in free) and score(pinned) <= score(chosen) * REBALANCE_MARGIN:
+        return pinned, "pinned"
+    if keep:
+        return chosen, "rebalanced"
     return chosen, ("switched" if pinned is not None else "new")
+
+
+def donor_fault(status: int, meta: dict) -> Optional[str]:
+    """What a donor's first answer says about the donor rather than the request, or None.
+
+    limit: the account reached its limit (a provider 429, or the donor's own --stop-at).
+    login_rejected: the provider answered 401. Only the donor's login reaches the provider (the
+      gateway forwards no consumer credential), so a 401 is always about that login.
+    forbidden: the provider answered 403. That can be the login (account disabled, region) or
+      the request itself, so the relay blames the donor only once another donor has served
+      the same request (see Handler.relay_job).
+    login_unavailable / unreachable: the donor could not read its login (503) or reach the
+      provider (502). Current donors say so in relay-reason; older ones send these statuses
+      with no provider headers at all, which a provider's own answer always has.
+    """
+    reason = meta.get("relay-reason")
+    if status == 429 and reason in ("upstream_limit", "donor_limit"):
+        return "limit"
+    if status == 401:
+        return "login_rejected"
+    if status == 403:
+        return "forbidden"
+    own = "content-type" not in meta
+    if status == 503 and (reason == "login_unavailable" or (own and not reason)):
+        return "login_unavailable"
+    if status == 502 and (reason == "unreachable" or (own and not reason)):
+        return "unreachable"
+    return None
 
 
 def quota_from_meta(provider: str, meta: dict) -> Optional[dict]:
@@ -597,6 +976,7 @@ class Relay:
         self.consumers: dict = {}
         self.sessions: dict = {}
         self.claimed: dict = {}
+        self.waiting: deque = deque()  # requests no donor has a slot for yet, oldest first
         self.recent: deque = deque(maxlen=30)
         self.first_bytes: deque = deque(maxlen=200)
         self.totals = {"requests": 0, "failed": 0, "input_tokens": 0, "cached_tokens": 0,
@@ -632,14 +1012,17 @@ class Relay:
         t = now()
         with self.lock:
             fb = sorted(self.first_bytes)
-            sessions = sorted(self.sessions.values(), key=lambda s: -s.last_at)[:20]
+            sessions = sorted(self.sessions.values(), key=lambda s: -s.last_at)[:200]
             return {
                 "gateway": {"name": "Agent Relay", "started_at": self.started_at,
                             "max_donors": MAX_DONORS, "public_url": self.public_url,
                             "providers": {p: v["name"] for p, v in PROVIDERS.items()},
                             "policy": {"max_effort": MAX_EFFORT, "max_output_tokens": MAX_OUTPUT_TOKENS,
                                        "models": {p: g for p, g in MODEL_GLOBS.items() if g},
-                                       "cache_weight": CACHE_WEIGHT}},
+                                       "cache_weight": CACHE_WEIGHT, "cache_seconds": CACHE_TTL_SECONDS,
+                                       "account_ceiling": ACCOUNT_CEILING,
+                                       "queue_seconds": QUEUE_SECONDS, "pin_wait_seconds": PIN_WAIT_SECONDS},
+                            "queued": len(self.waiting)},
                 "donors": [d.public(t) for d in self.donors.values()],
                 "consumers": [c.public(t) for c in self.consumers.values()],
                 "sessions": [s.public() for s in sessions],
@@ -777,33 +1160,123 @@ class Relay:
             consumer.active = max(0, consumer.active - 1)
         self.state_dirty.set()
 
-    def assign(self, job: Job):
-        """Pick a donor for the job's session and queue it there."""
+    def assign(self, job: Job) -> Optional[str]:
+        """Pick a donor for the job's session and queue it there, or in the shared queue if
+        every eligible donor is full. Returns how it was routed, or None if no donor can take it."""
         t = now()
         with self.lock:
+            self._unreserve(job)
+            job.donor, job.claimed = None, False
             session = self.sessions.get(job.session)
+            if session is not None and session.provider != job.provider:
+                return None  # a session belongs to one agent; its key includes the agent, so this cannot match
             pinned = self.donors.get(session.donor_id) if session else None
-            donor, how = route(list(self.donors.values()), pinned, t, job.provider)
+            donors = [d for d in self.donors.values() if d is not job.avoid]
+            cached = {d.id: d.cached_prefix(job.provider, job.chain, t) for d in donors}
+            idle = session is not None and t - session.last_at > CACHE_TTL_SECONDS
+            moved = pinned is not None and pinned is job.avoid
+            donor, how = route(donors, None if moved else pinned, t, job.provider, job.size, cached, idle)
+            if moved and how == "new":
+                how = "switched"
             if donor is None:
+                if how == "queued":
+                    self.waiting.append(job)
+                    self.lock.notify_all()
+                return how
+            if job.provider not in donor.shares:
                 return None
-            if session is None:
-                session = Session(job.session, job.consumer.id, donor.id, job.provider)
-                self.sessions[job.session] = session
-            session.donor_id = donor.id
-            job.donor = donor
-            job.claimed = False
+            self._place(job, donor, cached.get(donor.id, 0.0), t)
             donor.jobs.append(job)
             self.lock.notify_all()
             return how
+
+    def _place(self, job: Job, donor: Donor, cached: float, t: float):
+        # Count the request against the donor now, so a burst of new sessions spreads out
+        # before any of them has finished.
+        cost = request_cost(job.size, cached)
+        donor.pending[job.provider] = donor.pending.get(job.provider, 0.0) + cost
+        job.reserved = (donor, cost)
+        session = self.sessions.get(job.session)
+        if session is None:
+            session = Session(job.session, job.consumer.id, donor.id, job.provider, sub=job.sub)
+            self.sessions[job.session] = session
+        session.donor_id = donor.id
+        session.last_at = t
+        job.donor = donor
+        job.placed_at = t
+
+    def _unreserve(self, job: Job):
+        if job.reserved:
+            donor, cost = job.reserved
+            donor.pending[job.provider] = max(0.0, donor.pending.get(job.provider, 0.0) - cost)
+            job.reserved = None
 
     def withdraw(self, job: Job) -> bool:
         """Take an unclaimed job back. False if a donor already holds it."""
         with self.lock:
             if job.claimed:
                 return False
+            self._unreserve(job)
             if job.donor and job in job.donor.jobs:
                 job.donor.jobs.remove(job)
+            if job in self.waiting:
+                self.waiting.remove(job)
             return True
+
+    def tend(self, job: Job) -> bool:
+        """Checks on a request still waiting for its first byte, about once a second.
+
+        Takes it back (returns True, and the caller routes it again) when:
+          - the donor holding it went silent (no heartbeat), or held it for CLAIM_SECONDS
+            without answering,
+          - it waits on a donor that can no longer take it (offline, paused, out of share),
+          - it waited PIN_WAIT_SECONDS on its full donor while another donor has a slot free,
+          - it waits in the shared queue and no donor can take it any more.
+        """
+        t = now()
+        with self.lock:
+            if job.started.is_set():
+                return False
+            donor = job.donor
+            if job.claimed:
+                if donor.alive(t) and t - job.claimed_at < CLAIM_SECONDS:
+                    return False
+                log(event="donor_lost", donor=donor.id, request=job.id, alive=donor.alive(t))
+                self.release(job)
+                job.avoid = donor
+                self.state_dirty.set()
+                return True
+            if donor is None:
+                if any(d.eligible(job.provider, t) or d.eligible_soon(job.provider, t)
+                       for d in self.donors.values()):
+                    return False
+                return self.withdraw(job)
+            if not donor.eligible(job.provider, t):
+                return self.withdraw(job)
+            if t - job.placed_at > PIN_WAIT_SECONDS and any(
+                    d is not donor and d.free_slots() > 0 and d.eligible(job.provider, t) for d in self.donors.values()):
+                job.avoid = donor
+                return self.withdraw(job)
+            return False
+
+    def _next_for(self, donor: Donor, t: float) -> Optional[Job]:
+        """The oldest request this donor may take: from its own queue or the shared one."""
+        if donor.paused or not (donor.jobs or self.waiting):
+            return None
+        donor.jobs = deque(j for j in donor.jobs if not j.cancelled.is_set())
+        ok = {p: donor.eligible(p, t) for p in donor.shares}
+        own = next((j for j in donor.jobs if ok.get(j.provider)
+                    and donor.fits(j.provider, j.reserved[1] if j.reserved else MIN_REQUEST_TOKENS, t)), None)
+        shared = next((j for j in self.waiting if ok.get(j.provider) and not j.cancelled.is_set()
+                       and donor.fits(j.provider, request_cost(
+                           j.size, donor.cached_prefix(j.provider, j.chain, t)), t)), None)
+        if shared is not None and (own is None or shared.arrived < own.arrived):
+            self.waiting.remove(shared)
+            self._place(shared, donor, donor.cached_prefix(shared.provider, shared.chain, t), t)
+            return shared
+        if own is not None:
+            donor.jobs.remove(own)
+        return own
 
     def poll(self, donor: Donor) -> Optional[Job]:
         deadline = now() + POLL_SECONDS
@@ -813,11 +1286,13 @@ class Relay:
             if donor.state(now()) != was:
                 self.state_dirty.set()
             while True:
-                while donor.jobs and donor.jobs[0].cancelled.is_set():
-                    donor.jobs.popleft()
-                if donor.jobs and not donor.paused:
-                    job = donor.jobs.popleft()
+                t = now()
+                job = self._next_for(donor, t)
+                if job is not None:
                     job.claimed = True
+                    job.claimed_at = t
+                    job.held = job.reserved[1] if job.reserved else MIN_REQUEST_TOKENS
+                    donor.inflight[job.provider] = donor.inflight.get(job.provider, 0.0) + job.held
                     donor.active_jobs += 1
                     self.claimed[job.id] = job
                     return job
@@ -825,7 +1300,33 @@ class Relay:
                 if left <= 0:
                     return None
                 self.lock.wait(min(left, 5))
-                donor.last_seen = now()
+                if not donor.beats:
+                    # An older donor shows it is alive only by polling. A current one sends
+                    # heartbeats, so a poll left open by a donor that died does not count.
+                    donor.last_seen = now()
+
+    def others(self, job: Job) -> bool:
+        """Could another donor than the job's take it?"""
+        t = now()
+        with self.lock:
+            return any(d is not job.donor and d.eligible(job.provider, t) for d in self.donors.values())
+
+    def start(self, donor: Donor, job: Job, status: int, meta: dict) -> bool:
+        """The donor's first result part: the provider's status. False if the job was taken back."""
+        with self.lock:
+            if self.claimed.get(job.id) is not job or job.donor is not donor or job.started.is_set():
+                return False
+            job.status, job.meta = status, meta
+            job.next_part = 1
+            job.started.set()
+            return True
+
+    def mark_fault(self, donor: Donor, provider: str, state: str):
+        with self.lock:
+            donor.note_fault(provider, state, now())
+            self.lock.notify_all()
+        log(event="donor_fault", donor=donor.id, provider=provider, state=state)
+        self.state_dirty.set()
 
     def mark_limited(self, donor: Donor, provider: str, meta: dict):
         reset = quota_from_meta(provider, meta) or {}
@@ -845,7 +1346,11 @@ class Relay:
             donor.requests += 1
             job.consumer.requests += 1
             job.consumer.last_seen = t
-            job.consumer.note_usage(t, (inp - cached) + cached * CACHE_WEIGHT + out)
+            weighted = (inp - cached) + cached * CACHE_WEIGHT + out
+            job.consumer.note_usage(t, weighted)
+            donor.note_load(job.provider, weighted, t)
+            donor.note_prefix(job.provider, job.chain, t)
+            donor.note_sent(job.provider, weighted, job.claimed_at, t)
             s = self.sessions.get(job.session)
             if s:
                 s.turns += 1
@@ -867,9 +1372,19 @@ class Relay:
             job.consumer.last_seen = now()
 
     def release(self, job: Job):
+        """The request is over on its donor, or taken back from it: free what it held."""
         with self.lock:
+            self._unreserve(job)
             if self.claimed.pop(job.id, None) is not None:
-                job.donor.active_jobs = max(0, job.donor.active_jobs - 1)
+                donor = job.donor
+                donor.active_jobs = max(0, donor.active_jobs - 1)
+                left = donor.inflight.get(job.provider, 0.0) - job.held
+                donor.inflight[job.provider] = left if left >= 1 else 0.0  # no float dust
+            else:
+                self.withdraw(job)
+            job.held, job.claimed = 0.0, False
+            if self.waiting or any(d.jobs for d in self.donors.values()):
+                self.lock.notify_all()  # a slot or some share came free for a waiting request
         self.state_dirty.set()
 
     def claimed_by(self, donor: Donor, job_id: str) -> Optional[Job]:
@@ -880,9 +1395,13 @@ class Relay:
         return job
 
 
-def session_key(consumer: Consumer, provider: str, headers, body: Optional[dict]) -> str:
-    # Both agents send one session id per conversation. Fall back to what the body
-    # carries, then to the consumer, so every request still has a stable key.
+def session_ids(provider: str, headers, body: Optional[dict]) -> tuple:
+    """(session id, sub-agent id) as the agent sent them. Either can be None.
+
+    Both agents send one session id per conversation, and sub-agents send their
+    parent's. Codex adds a thread id of the sub-agent's own (the main thread's equals
+    the session id). Claude Code adds an agent id that the main thread does not send.
+    """
     if provider == "codex":
         raw = headers.get("session_id") or headers.get("session-id") or headers.get("conversation_id")
         if not raw and body:
@@ -891,7 +1410,19 @@ def session_key(consumer: Consumer, provider: str, headers, body: Optional[dict]
         raw = headers.get("x-claude-code-session-id")
         if not raw and body and isinstance(body.get("metadata"), dict):
             raw = body["metadata"].get("user_id")
-    return digest(f"{consumer.id}:{provider}:{raw or 'default'}")
+    sub = headers.get(PROVIDERS[provider]["subagent"])
+    if not sub or sub == raw or len(sub) > 128 or not sub.isascii() or not sub.isprintable():
+        sub = None
+    return raw, sub
+
+
+def session_key(consumer: Consumer, provider: str, headers, body: Optional[dict]) -> str:
+    # Fall back to the consumer when the agent sent no id, so every request still has a
+    # stable key. A sub-agent gets a key of its own, so it is pinned and spread like any
+    # session. The agent is part of the key: a Codex and a Claude Code session never share one.
+    raw, sub = session_ids(provider, headers, body)
+    raw = raw or "default"
+    return digest(f"{consumer.id}:{provider}:{raw}\n{sub}" if sub else f"{consumer.id}:{provider}:{raw}")
 
 
 # --- HTTP -------------------------------------------------------------------
@@ -1071,6 +1602,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/anthropic/"):  # consumer_request refuses paths outside the allowlist
             query = self.path.partition("?")[2]
             self.consumer_request("claude", path.removeprefix("/anthropic") + ("?" + query if query else ""))
+        elif path == "/donor/heartbeat":
+            self.donor_heartbeat()
         elif path.startswith("/donor/result/"):
             self.donor_result(path[len("/donor/result/"):])
         elif path == "/api/login":
@@ -1157,8 +1690,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         donor, token = self.relay.add_donor(name, shares)
         if donor is None:
-            self.send_json(409, {"error": "pool_limit",
-                                 "message": "For this demo, the pool is limited to one donor account."})
+            self.send_json(409, {"error": "pool_limit", "message": (
+                "For this demo, the pool is limited to one donor account." if MAX_DONORS == 1 else
+                f"The pool is limited to {MAX_DONORS} donor accounts.")})
             return
         log(event="donor_added", donor=donor.id)
         self.send_json(201, {"donor": donor.public(now()), "token": token,
@@ -1373,10 +1907,17 @@ class Handler(BaseHTTPRequestHandler):
             relay.flag(consumer, "budget_" + limit)
             self.api_error(429, message, errors["limit"])
             return
+        self.slot_held = True
         try:
             self.relay_job(consumer, provider, upstream_path, parsed, body, forward, adjusted, model)
         finally:
-            relay.free_slot(consumer)
+            self.free_slot(consumer)
+
+    def free_slot(self, consumer):
+        """Gives the consumer's parallel slot back, once."""
+        if getattr(self, "slot_held", False):
+            self.slot_held = False
+            self.relay.free_slot(consumer)
 
     def relay_job(self, consumer, provider, upstream_path, parsed, body, forward, adjusted, model):
         relay = self.relay
@@ -1384,44 +1925,72 @@ class Handler(BaseHTTPRequestHandler):
         if provider == "codex":
             forward.setdefault("accept", "text/event-stream")
         job = Job(consumer, provider, upstream_path, session_key(consumer, provider, self.headers, parsed),
-                  forward, body)
+                  forward, body, sub=session_ids(provider, self.headers, parsed)[1] is not None)
+        job.chain = prefix_chain(provider, parsed)
         started = time.monotonic()
         job.adjusted = adjusted
         relay.emit(job, "received", model=model)
 
-        for _ in range(MAX_DONORS + 1):
-            how = relay.assign(job)
+        def fail(code, message, reason, kind):
+            relay.release(job)
+            relay.failed(job)
+            relay.emit(job, "failed", model=model, status=code, reason=reason)
+            try:
+                self.api_error(code, message, kind)
+            except OSError:
+                pass  # the consumer is gone
+
+        busy = (f"Agent Relay has no {PROVIDERS[provider]['name']} capacity right now. Try again later.",
+                errors["limit"])
+        # A request waits for a free slot up to QUEUE_SECONDS. It moves to another donor when
+        # its donor goes silent, or when the donor fails before the first byte (limit, login,
+        # network), at most MAX_FAILOVERS times. Nothing has reached the consumer until then.
+        deadline = time.monotonic() + QUEUE_SECONDS
+        failovers, suspect = 0, None
+        how = relay.assign(job)
+        while True:
             if how is None:
-                relay.failed(job)
-                relay.emit(job, "failed", model=model, status=429, reason="No donor capacity")
-                self.api_error(429, f"Agent Relay has no {PROVIDERS[provider]['name']} capacity right now. "
-                                    "Try again later.", errors["limit"])
+                fail(429, busy[0], "No donor capacity", busy[1])
                 return
             job.route = how
             relay.emit(job, "routed", model=model)
-            if not job.started.wait(PICKUP_SECONDS):
-                if relay.withdraw(job):
-                    # Nobody is polling for this donor; treat it as offline and reroute.
-                    with relay.lock:
-                        job.donor.last_seen = 0.0
-                    relay.state_dirty.set()
-                    continue
-                if not job.started.wait(120):
+            while not job.started.wait(1.0):
+                if self.client_gone():
+                    job.cancelled.set()
+                    fail(499, "Client went away", "Client went away", errors["server"])
+                    return
+                if relay.tend(job):
                     break
-            if job.status == 429 and job.meta.get("relay-reason") in ("upstream_limit", "donor_limit"):
-                # The donor reached its limit before streaming anything: move the session.
-                relay.mark_limited(job.donor, provider, job.meta)
-                relay.release(job)
-                job.started = threading.Event()
-                job.chunks = queue.Queue(maxsize=256)
-                job.meta, job.status, job.next_part = {}, 0, 0
+                if not job.claimed and time.monotonic() > deadline and relay.withdraw(job):
+                    fail(429, busy[0], "Queue timeout", busy[1])
+                    return
+            if not job.started.is_set():
+                how = relay.assign(job)  # taken back from a lost or unsuitable donor
                 continue
-            break
-        if not job.started.is_set():
+            fault = donor_fault(job.status, job.meta)
+            if fault == "forbidden" and (suspect is not None or not relay.others(job)):
+                # A second donor refused it too, or there is no other to ask: pass the answer on.
+                fault = None
+            if fault is None or failovers >= MAX_FAILOVERS:
+                break
+            # The donor failed before streaming anything: take the request to another donor.
+            failovers += 1
+            log(event="failover", request=job.id, donor=job.donor.id, provider=provider, fault=fault)
+            if fault == "limit":
+                relay.mark_limited(job.donor, provider, job.meta)
+            elif fault == "forbidden":
+                suspect = job.donor  # blamed only if another donor then serves the request
+            else:
+                relay.mark_fault(job.donor, provider, "unreachable" if fault == "unreachable" else "login_rejected")
+            job.avoid = job.donor
             relay.release(job)
-            relay.failed(job)
-            relay.emit(job, "failed", model=model, status=503, reason="Donor unreachable")
-            self.api_error(503, "No donor picked up the request.", errors["server"])
+            job.reset()
+            how = relay.assign(job)
+        if job.status == 200 and suspect is not None:
+            relay.mark_fault(suspect, provider, "login_rejected")
+        if donor_fault(job.status, job.meta) in ("login_rejected", "login_unavailable", "unreachable"):
+            # Never pass on an error about a donor's login or network: it is not the consumer's.
+            fail(503, "No donor could serve the request right now. Try again.", "Donor failed", errors["server"])
             return
 
         try:
@@ -1429,6 +1998,14 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             job.cancelled.set()
             relay.release(job)
+
+    def client_gone(self) -> bool:
+        """True once the consumer closed its connection while its request waits."""
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
 
     def stream_back(self, job: Job, model, started: float):
         relay = self.relay
@@ -1454,7 +2031,7 @@ class Handler(BaseHTTPRequestHandler):
         deadline = time.monotonic() + STREAM_LIMIT_SECONDS
         try:
             while True:
-                chunk = job.chunks.get(timeout=max(0.0, min(STREAM_IDLE_SECONDS, deadline - time.monotonic())))
+                chunk = self.next_chunk(job, deadline)
                 if chunk is None:
                     complete = True
                     break
@@ -1467,6 +2044,8 @@ class Handler(BaseHTTPRequestHandler):
                     scanner.feed(chunk)
                 self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
                 self.wfile.flush()
+            # The consumer may send its next request as soon as this one ends: free its slot first.
+            self.free_slot(job.consumer)
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except (OSError, queue.Empty):
@@ -1483,7 +2062,49 @@ class Handler(BaseHTTPRequestHandler):
             reason = "Stream interrupted" if ok else f"Provider returned {job.status}"
             relay.emit(job, "failed", model=model, status=job.status, ms=ms, reason=reason)
 
+    def next_chunk(self, job: Job, deadline: float):
+        """The next piece of the donor's answer. Raises queue.Empty when the donor went silent
+        (no heartbeat), sent nothing for STREAM_IDLE_SECONDS, or the stream ran too long."""
+        idle_until = time.monotonic() + STREAM_IDLE_SECONDS
+        while True:
+            left = min(idle_until, deadline) - time.monotonic()
+            if left <= 0:
+                raise queue.Empty
+            try:
+                return job.chunks.get(timeout=min(left, 5))
+            except queue.Empty:
+                with self.relay.lock:
+                    if not job.donor.alive(now()):
+                        raise
+
     # Donor side
+
+    def donor_report(self, donor: Donor):
+        """What every donor request says about the donor: its logins, its slots, that it is alive."""
+        relay = self.relay
+        logins = self.headers.get("X-Donor-Logins")
+        slots = self.headers.get("X-Donor-Slots", "")
+        t = now()
+        with relay.lock:
+            was = donor.state(t)
+            donor.last_seen = t
+            if logins is not None and donor.note_logins(sorted(p for p in logins.split(",") if p in PROVIDERS), t):
+                relay.lock.notify_all()
+            if slots.isdigit():
+                donor.slots = min(64, max(1, int(slots)))
+            if donor.state(t) != was:
+                relay.state_dirty.set()
+
+    def donor_heartbeat(self):
+        """A donor says it is alive, every few seconds, even while all its slots are busy."""
+        relay = self.relay
+        donor = relay.authenticate(relay.donors, self.headers.get("Authorization", ""), "dnr_")
+        if donor is None:
+            self.api_error(401, "Unknown donor key")
+            return
+        donor.beats = True
+        self.donor_report(donor)
+        self.send_json(204)
 
     def donor_poll(self):
         relay = self.relay
@@ -1492,12 +2113,7 @@ class Handler(BaseHTTPRequestHandler):
             self.api_error(401, "Unknown donor key")
             return
         # The donor reports which logins it can use, so routing skips the others.
-        logins = self.headers.get("X-Donor-Logins")
-        if logins is not None:
-            found = sorted(p for p in logins.split(",") if p in PROVIDERS)
-            if found != donor.logins:
-                donor.logins = found
-                relay.state_dirty.set()
+        self.donor_report(donor)
         job = relay.poll(donor)
         if job is None:
             try:
@@ -1520,6 +2136,7 @@ class Handler(BaseHTTPRequestHandler):
         if donor is None:
             self.api_error(401, "Unknown donor key")
             return
+        donor.last_seen = now()  # a donor sending its answer is alive, heartbeat or not
         job = relay.claimed_by(donor, job_id)
         if job is None:
             self.api_error(404, "Unknown request")
@@ -1531,26 +2148,32 @@ class Handler(BaseHTTPRequestHandler):
         if part != job.next_part:
             self.api_error(409, "Result part out of order")
             return
-        job.next_part += 1
+        # Once part 0 is in, the request may move to another donor (failover) and get a fresh
+        # queue, so this part writes only to the queue of the attempt it belongs to.
+        chunks = job.chunks
         if part == 0:
             try:
-                job.status = int(self.headers.get("X-Upstream-Status", "502"))
-                job.meta = {k.lower(): v for k, v in json.loads(self.headers.get("X-Upstream-Meta", "{}")).items()}
-            except ValueError:
-                job.status, job.meta = 502, {}
-            job.started.set()
+                status = int(self.headers.get("X-Upstream-Status", "502"))
+                meta = {k.lower(): v for k, v in json.loads(self.headers.get("X-Upstream-Meta", "{}")).items()}
+            except (ValueError, AttributeError):
+                status, meta = 502, {}
+            if not relay.start(donor, job, status, meta):
+                self.api_error(404, "Unknown request")
+                return
+        else:
+            job.next_part += 1
         more = self.headers.get("X-Result-More") == "1"
         intact = self.headers.get("X-Result-Abort") != "1"
         try:
             for chunk in self.iter_body():
                 if not job.cancelled.is_set():
-                    job.chunks.put(chunk, timeout=60)
+                    chunks.put(chunk, timeout=60)
         except (OSError, ValueError, queue.Full):
             intact, more = False, False
         if not intact:
-            job.chunks.put(False)
+            chunks.put(False)
         elif not more:
-            job.chunks.put(None)
+            chunks.put(None)
         if not intact or job.cancelled.is_set():
             # Tells the donor to stop sending.
             self.send_json(410)
@@ -1581,7 +2204,10 @@ def main():
     Handler.admin_token = admin
     Handler.admin_cookie = hmac.new(admin.encode(), b"relay-admin-session", hashlib.sha256).hexdigest()
     threading.Thread(target=state_pusher, args=(relay,), daemon=True).start()
-    server = ThreadingHTTPServer((bind, port), Handler)
+    # Donors poll and send heartbeats and a swarm of agents can connect at once: a deeper
+    # listen backlog than the default 5 keeps the kernel from dropping connects (a dropped
+    # connect costs the client a 1, 3, 7 or 15 second retry).
+    server = type("Server", (ThreadingHTTPServer,), {"request_queue_size": 128})((bind, port), Handler)
     server.daemon_threads = True
     log(event="ready", bind=bind, port=port, public_url=public_url)
     server.serve_forever()

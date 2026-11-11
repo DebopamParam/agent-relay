@@ -2,7 +2,7 @@
 
 Use Codex or Claude Code on one device with the login of another. A gateway on a VPS sits in the middle and enforces the rules. The device that shares its login only relays requests; it never runs prompts or tools.
 
-![Dashboard with live traffic: two consumers, one donor serving Codex and Claude Code, sticky sessions and budgets](docs/images/dashboard.png)
+![Dashboard with live traffic: consumers and donors joined through the gateway, one donor selected so only the consumers it serves stay lit, with its shares, relations and activity beside the map](docs/images/dashboard.png)
 
 > [!WARNING]
 > This is a demo. Pooling personal ChatGPT or Claude subscriptions breaks both providers' terms, whatever the gateway enforces. Read [docs/COMPLIANCE.md](docs/COMPLIANCE.md) and [docs/SECURITY.md](docs/SECURITY.md) before going further. For production, run the same gateway in front of company API keys.
@@ -19,8 +19,12 @@ Use Codex or Claude Code on one device with the login of another. A gateway on a
 ```
 
 - **Logins stay home.** The donor dials out to the gateway, so it works behind NAT, and its logins never leave the device. The gateway never holds a provider credential.
-- **Sessions stick.** The gateway keeps each agent session on the same donor, so the provider's prompt cache keeps hitting. A session moves only when its donor uses up that agent's share or hits the provider's limit.
-- **Shares per agent.** One donor can share Codex, Claude Code or both, each with its own slice of the 5-hour and weekly limits, for example 20% and 10%.
+- **Sessions stick.** The gateway keeps each agent session on the same donor, so the provider's prompt cache keeps hitting. A session moves when its donor uses up that agent's share or hits the provider's limit. A session idle for longer than the cache lasts (5 minutes by default) has nothing left to lose, so it may also move to a much less loaded donor.
+- **Load is shared fairly.** A session that needs a donor goes where the load is lowest for the share that donor still offers. Load is counted in tokens, not sessions, so one long thread weighs more than several small sub-agents, and a donor sharing 40% takes twice the work of one sharing 20%.
+- **Shares per agent.** One donor can share Codex, Claude Code or both, each with its own slice of the 5-hour and weekly limits, for example 20% and 10%. Requests still running, and use the provider has not reported yet, count against the share at a deliberately low estimate of tokens per percent point, so many requests at once cannot overshoot it. A donor that runs nothing may always take one request, so a single large one can still pass the share a little.
+- **The owner comes first.** No donor takes new work once its account's own total use, in either window, reaches 90% (`RELAY_ACCOUNT_CEILING`), whatever its share. The dashboard shows that agent, and a donor kept out only by it, as **At ceiling**.
+- **Busy donors queue, they do not fail.** Each donor serves as many requests at once as it has slots (`--concurrency`, 2 by default). When every donor is full, requests wait for the next free slot, oldest first, up to `RELAY_QUEUE_SECONDS` (240 by default). A session waits for a slot on its own donor, where its cache is, for up to `RELAY_PIN_WAIT_SECONDS` (30) before it moves to a free one. A donor that switches off is noticed within about 15 seconds and its requests go elsewhere.
+- **A broken donor login does not reach the consumer.** If the provider rejects a donor's login, or the donor cannot read it or reach the provider, the request goes to another donor and that donor is set aside until its login changes.
 - **Separate profiles.** The consumer gets its own Codex and Claude Code profiles. Its personal `~/.codex` and `~/.claude` are not touched.
 - **One provider per agent.** Codex takes only OpenAI models and Claude Code only Claude models. The gateway and the donor both refuse anything else.
 - **The gateway trusts nothing the consumer's client sends:**
@@ -29,7 +33,8 @@ Use Codex or Claude Code on one device with the login of another. A gateway on a
   - It holds each consumer to hourly, daily and parallel budgets.
   - Each consumer is bound to one device. The setup key works once, and every request is signed with a device secret that never travels.
   - The dashboard flags anything unusual.
-- **One donor in the demo pool.** The routing code handles several, and `tests/test_routing.py` covers that.
+- **Sub-agents fan out.** When a thread spawns sub-agents, each one is routed as a session of its own, so one thread's sub-agents spread over the pool and each still stays on its donor. A sub-agent that inherits its parent's history leans toward the parent's donor, where that history is already cached; set `RELAY_CACHE_AFFINITY=0` to spread regardless. A sub-agent can run on another model of the same provider, never on the other provider's.
+- **One donor in the demo pool.** Set `RELAY_MAX_DONORS` on the gateway to take more. `tests/test_routing.py` and `tests/fanout.py` cover several.
 
 Standard library Python 3.9+ only. No packages to install.
 
@@ -68,7 +73,7 @@ python3 donor.py enroll --gateway https://relay.example --token dnr_...
 python3 donor.py
 ```
 
-Keep the last command running. It reports which logins it found, and the gateway routes only those agents to it. Add `--stop-at 60` to stop serving an agent once the account's weekly usage for it reaches 60%.
+Keep the last command running. It reports which logins it found, and the gateway routes only those agents to it. Add `--stop-at 60` to stop serving an agent once the account's weekly usage for it reaches 60%. `--concurrency 2` (the default) is how many requests the donor serves at once. If the provider rejects a login, the donor stops offering it and offers it again by itself once the login on the device changes, for example after you open Codex or Claude Code there.
 
 - **Codex:** read from `$CODEX_HOME/auth.json`, or `~/.codex/auth.json`. If your login lives elsewhere, start the donor with `CODEX_HOME=<that folder>`. If Codex stores its login in the OS keychain, set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml` and sign in again.
 - **Claude Code:** read from `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR/.credentials.json`), or on macOS from the keychain item `Claude Code-credentials` (macOS may ask once to allow access). The donor does not refresh the login. If it expires, open Claude Code on the donor once.
@@ -84,7 +89,7 @@ python3 consumer.py setup --gateway https://relay.example --token csm_...
 python3 consumer.py codex      # or: python3 consumer.py claude
 ```
 
-Setup binds the consumer to this device; the setup key works once. To move to another device, select the key icon on the consumer in the dashboard for a new setup key, which revokes the old device.
+Setup binds the consumer to this device; the setup key works once. To move to another device, select the consumer in the dashboard, then the key icon, for a new setup key, which revokes the old device.
 
 `codex` starts the normal Codex CLI with `CODEX_HOME=~/.agent-relay/codex`. `claude` starts Claude Code with `CLAUDE_CONFIG_DIR=~/.agent-relay/claude`. Either way the agent talks to a small proxy on 127.0.0.1 that signs each request for the gateway. Anything after the agent name goes to it, for example `python3 consumer.py claude -p "explain this repo"`. Plain `codex` and `claude` on the same device still use the device's own logins. `python3 consumer.py status` checks the profiles and shows the budget used. To remove them, delete `~/.agent-relay`.
 
@@ -107,7 +112,11 @@ Setup binds the consumer to this device; the setup key works once. To move to an
 | Codex answers, but every command or patch fails with `bwrap: loopback: Failed RTM_NEWADDR` | Codex's sandbox cannot start inside Docker or gVisor. The container is the isolation there, so run `python3 consumer.py codex --sandbox danger-full-access`, or give the container `--cap-add SYS_ADMIN --security-opt seccomp=unconfined`. Keep the sandbox on laptops. |
 | `403 This route only serves the Codex client` | The CLI sent a client name the gateway does not know. The gateway log records it as `client_unknown`; add it to `client_allowed` in `gateway/server.py`. |
 | `400` naming a field | A newer CLI sent a request field that is not on the allowlist. See "Rules" in [AGENTS.md](AGENTS.md). |
-| `429 no capacity` | No donor is online with a share left for that agent. The dashboard shows why. |
+| `429 no capacity` | No donor is online with a share left for that agent, below the account ceiling and signed in. The dashboard shows why: **Limit reached** (share or provider limit), **At ceiling** (the owner's own use is near the limit), **Login rejected**, **Provider unreachable**, **Not signed in** or **Offline**. If every donor is only busy, the request waits instead; a 429 after a long wait means the queue was full for `RELAY_QUEUE_SECONDS`. |
+| A donor shows **Login rejected** | The provider refused its login. Open Codex or Claude Code once on the donor to refresh it; the donor offers it again within seconds. Older donor scripts are retried after 10 minutes. |
+| Requests behind a Cloudflare tunnel fail with `524` while the pool is busy | Cloudflare ends a request with no response after 100 seconds. Set `RELAY_QUEUE_SECONDS` below 100 (the deploy template uses 90). |
+| Sub-agents fail with `429` and "requests running; that is its limit" | Each sub-agent is a parallel request. Raise the consumer's parallel limit (select the consumer in the dashboard, then the sliders icon) to at least the number of sub-agents plus one. Codex also caps its own threads; raise it with `-c agents.max_threads=16`. |
+| All sub-agents land on one donor | The pool has one donor (`RELAY_MAX_DONORS` is 1 by default), or only one donor shares that agent. |
 | Dashboard shows a donor offline that is running | Reload the page. Behind a quick tunnel the dashboard polls instead of streaming. |
 
 ## Develop
@@ -117,9 +126,12 @@ Setup binds the consumer to this device; the setup key works once. To move to an
 ```bash
 python3 tests/e2e.py                    # real Codex and Claude Code CLIs through gateway and donor, against local stand-in providers
 python3 -m unittest tests/test_routing.py
+python3 tests/fanout.py                 # real CLIs spawning sub-agents through a pool of four donors
 ```
 
-`e2e.py` runs every role as its own process with throwaway homes. It checks that each provider sees only the donor's login, that relay and personal keys never reach it, that the consumer's own `~/.codex` and `~/.claude` are unchanged, that each agent refuses the other provider's models, that sessions stay pinned, and that donation shares and provider limits stop routing per agent. It also checks every bypass a modified client could try: reused setup keys, bad, old or replayed signatures, changed bodies, extra fields, hosted tools, raised caps and budgets.
+`e2e.py` runs every role as its own process with throwaway homes. It checks that each provider sees only the donor's login, that relay and personal keys never reach it, that the consumer's own `~/.codex` and `~/.claude` are unchanged, that each agent refuses the other provider's models, that sessions stay pinned, and that donation shares and provider limits stop routing per agent. A second pool of two donors checks that a rejected donor login fails over (the consumer gets a 200, never the 401) and comes back once the login changes, and that a donor whose only slot is busy stays online while the next request waits for it. It also checks every bypass a modified client could try: reused setup keys, bad, old or replayed signatures, changed bodies, extra fields, hosted tools, raised caps and budgets.
+
+`fanout.py` runs two consumers, each with one Codex and one Claude Code thread that spawns six sub-agents, against four donors: one sharing only Codex, one only Claude Code, two sharing both. It checks that sub-agents spread over every donor, that each stays on one donor, that a sub-agent can use another model of its own provider, and that no request reaches the other provider or a donor that does not share its agent. It was checked with Codex 0.167.0 and Claude Code 2.1.322.
 
 ## Working with coding agents
 

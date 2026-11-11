@@ -108,7 +108,7 @@ a { color: inherit; }
 }
 .pill.pinned { background: var(--res-bg); color: var(--res); }
 .pill.new { background: var(--req-bg); color: var(--req); }
-.pill.switched { background: var(--warn-bg); color: var(--warning); }
+.pill.switched, .pill.rebalanced { background: var(--warn-bg); color: var(--warning); }
 .pill.failed { background: var(--neg-bg); color: var(--negative); }
 .pill.ready { background: var(--res-bg); color: var(--res); }
 .pill.busy { background: var(--req-bg); color: var(--req); }
@@ -571,8 +571,9 @@ dialog.wizard:has(.wz.pooled) { width: min(27rem, calc(100vw - 2rem)); }
 .agent-share .windows .meter-row { margin-top: 0.45rem; }
 .agent-share .meter-label .reset { display: block; margin: 0; font-size: 0.8rem; }
 .agent-share .meter-label { align-items: flex-end; }
-.pill.no_login { background: var(--warn-bg); color: var(--warning); }
-.node.is-no_login .n-sub .dot { color: var(--warning); }
+.pill.no_login, .pill.login_rejected, .pill.unreachable, .pill.ceiling { background: var(--warn-bg); color: var(--warning); }
+.pill.queued { background: var(--neutral-bg); color: var(--muted); }
+.node.is-no_login .n-sub .dot, .node.is-login_rejected .n-sub .dot, .node.is-unreachable .n-sub .dot, .node.is-ceiling .n-sub .dot { color: var(--warning); }
 .agent-share .meter-label .reset { display: none; }
 .agent-share .meter-label { align-items: baseline; }
 .donor-foot { grid-template-columns: repeat(4, 1fr); margin-top: 0.95rem; padding-top: 0.75rem; }
