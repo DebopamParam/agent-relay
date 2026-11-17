@@ -17,6 +17,7 @@ import subprocess
 import sys
 import secrets
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -85,6 +86,85 @@ def messages(device, session, test=None, model="claude-opus-5-5", **extra):
     return signed(device, "/anthropic/v1/messages?beta=true", body,
                   {"X-Claude-Code-Session-Id": session, "anthropic-version": "2023-06-01",
                    "anthropic-beta": "claude-code-20250219", **CLAUDE_CLIENT})
+
+
+def pool_checks(tmp, env, procs):
+    """A second gateway with two donors: one whose login the provider rejects, and one with a
+    single slot. The consumer must get its answer from the good donor, and a donor whose only
+    slot is busy must stay online."""
+    port = GW + 1
+    procs.append(subprocess.Popen([sys.executable, str(ROOT / "gateway/server.py")], env={
+        **env, "RELAY_ADMIN_TOKEN": ADMIN, "RELAY_PORT": str(port), "RELAY_DATA": str(tmp / "data2"),
+        "RELAY_MAX_DONORS": "2"}, stdout=open(tmp / "gateway2.log", "w")))
+    if not wait_for(lambda: call("GET", "/health", port=port)[0] == 200):
+        check("second gateway starts", False)
+        return
+    admin = {"Cookie": call("POST", "/api/login", {"token": ADMIN}, port=port)[2].getheader("Set-Cookie").split(";")[0]}
+    homes = {}
+    for name, login, slots in (("Good", "good-donor-login-0123456789", "1"), ("Stale", "expired-donor-login-0123456789", "2")):
+        body = json.loads(call("POST", "/api/donors", {"name": name, "shares": {"codex": {"5h": 50, "week": 50}}},
+                               admin, port=port)[1])
+        home = homes[name] = tmp / f"pool-{name}"
+        (home / ".codex").mkdir(parents=True)
+        (home / ".codex" / "auth.json").write_text(json.dumps({"tokens": {"access_token": login}}))
+        denv = {**env, "HOME": str(home), "CODEX_HOME": str(home / ".codex"), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+                "AGENT_RELAY_DONOR_HOME": str(home / ".relay"), "AGENT_RELAY_CODEX_UPSTREAM": f"http://127.0.0.1:{UP}"}
+        subprocess.run([sys.executable, str(ROOT / "donor/donor.py"), "enroll", "--gateway", f"http://127.0.0.1:{port}",
+                        "--token", body["token"]], env=denv, check=True, stdout=subprocess.DEVNULL)
+        procs.append(subprocess.Popen([sys.executable, str(ROOT / "donor/donor.py"), "--concurrency", slots],
+                                      env=denv, stdout=open(home / "donor.log", "w")))
+
+    def donors():
+        return {d["name"]: d for d in json.loads(call("GET", "/api/state", headers=admin, port=port)[1])["donors"]}
+    check("both pool donors come online", wait_for(lambda: all(d["state"] == "ready" for d in donors().values())
+                                                   and len(donors()) == 2))
+    check("donors report their slots", donors()["Good"]["slots"] == 1 and donors()["Stale"]["slots"] == 2, donors())
+
+    status, body, _ = call("POST", "/api/consumers", {"name": "Pool"}, admin, port=port)
+    status, body, _ = call("POST", "/v1/enroll", {"token": json.loads(body)["token"]}, port=port)
+    device = json.loads(body)
+
+    def ask(session, test=None):
+        raw = json.dumps({"model": "gpt-6.1-sol", "stream": True, "input": [{"role": "developer", "content": "be brief"}],
+                          "client_metadata": {"relay_test": test} if test else {}}).encode()
+        return call("POST", "/v1/responses", raw, {"session_id": session, **CODEX_CLIENT,
+                                                    **signature(device, "POST", "/v1/responses", raw)}, port=port)
+    tried = len(json.loads(call("GET", "/", port=UP)[1]))
+    answers = [ask(f"pool-{n}") for n in range(4)]
+    stale_hits = [s for s in json.loads(call("GET", "/", port=UP)[1])[tried:] if "expired" in (s["authorization"] or "")]
+    check("a rejected donor login fails over and the consumer gets a 200",
+          stale_hits and all(a[0] == 200 and b"RELAY_OK" in a[1] for a in answers), [a[0] for a in answers])
+    check("the rejected login shows as login_rejected", wait_for(
+        lambda: donors()["Stale"]["providers"]["codex"]["state"] == "login_rejected"), donors()["Stale"])
+    tried = len(json.loads(call("GET", "/", port=UP)[1]))
+    more = [ask(f"pool-more-{n}")[0] for n in range(3)]
+    check("a rejected login gets no more requests", more == [200] * 3 and not any(
+        "expired" in (s["authorization"] or "") for s in json.loads(call("GET", "/", port=UP)[1])[tried:]))
+
+    # The good donor has one slot. A second request of the same session waits for it, longer than
+    # the gateway once waited before calling a donor that does not poll offline.
+    out = {}
+    first = threading.Thread(target=lambda: out.setdefault("slow", ask("pool-busy", "slow")))
+    first.start()
+    wait_for(lambda: donors()["Good"]["active_jobs"] == 1)
+    second = threading.Thread(target=lambda: out.setdefault("next", ask("pool-busy")))
+    second.start()
+    states = set()
+    while first.is_alive() or second.is_alive():
+        states.add(donors()["Good"]["state"])
+        time.sleep(1)
+    first.join()
+    second.join()
+    events = json.loads(call("GET", "/api/state", headers=admin, port=port)[1])["recent"]
+    check("a full donor is not marked offline and the waiting request is served",
+          "offline" not in states and out["slow"][0] == 200 and out["next"][0] == 200
+          and not any(e.get("reason") == "No donor capacity" for e in events), (states, out.get("next", [0])[0]))
+
+    (homes["Stale"] / ".codex" / "auth.json").write_text(json.dumps({"tokens": {"access_token": "renewed-donor-login-0123"}}))
+    check("a rejected donor comes back once its login changes",
+          wait_for(lambda: donors()["Stale"]["providers"]["codex"]["state"] == "ok", 30), donors()["Stale"])
+    log = (tmp / "gateway2.log").read_text()
+    check("the pool gateway log has no logins", "donor-login" not in log and '"failover"' in log)
 
 
 def main():
@@ -251,7 +331,7 @@ def main():
         a_routes = a_routes()
         state = json.loads(call("GET", "/api/state", headers=admin)[1])
         routes = [e for e in state["recent"] if e["phase"] == "done"]
-        check("session is pinned across turns", second[0] == 200 and a_routes[:2] == ["new", "pinned"], a_routes)
+        check("session is pinned across turns", second[0] == 200 and a_routes[:2] == ["new", "pinned"], (second[0], a_routes))
         check("cached tokens are counted", state["totals"]["cached_tokens"] >= 2048)
         check("Codex quota comes from provider headers",
               state["donors"][0]["providers"]["codex"]["quota"]["secondary_pct"] == 37.0)
@@ -328,8 +408,11 @@ def main():
         while responses(key, "session-D")[0] == 200:
             pass
         d = donor_now()
+        # It stops once the use it expects (reported, plus what is not reported yet) reaches the
+        # share, so the reported use may stay a little below it, never above.
+        five = d["providers"]["codex"]["donation"]["5h"]
         check("5-hour share stops routing", d["providers"]["codex"]["state"] == "exhausted"
-              and d["providers"]["codex"]["donation"]["5h"]["donated"] >= 10, d)
+              and five["expected"] >= 10 and five["donated"] <= 10, d)
 
         status, body, _ = call("GET", "/api/state", headers=admin)
         check("no secrets in the snapshot", DONOR_ACCESS not in body.decode() and DONOR_CLAUDE not in body.decode()
@@ -363,6 +446,7 @@ def main():
         log = (tmp / "gateway.log").read_text()
         check("gateway log has no keys", consumer["token"] not in log and device["secret"] not in log
               and donor["token"] not in log)
+        pool_checks(tmp, env, procs)
     finally:
         for p in procs:
             p.terminate()

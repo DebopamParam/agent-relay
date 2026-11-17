@@ -54,7 +54,9 @@ class Sim:
         self.gateway = {"name": "Agent Relay", "started_at": int(now - 3 * 3600 - 640),
                         "max_donors": args.max_donors, "public_url": "https://relay.example",
                         "providers": dict(AGENTS),
-                        "policy": {"max_effort": "high", "max_output_tokens": 64000, "models": {}, "cache_weight": 0.1}}
+                        "policy": {"max_effort": "high", "max_output_tokens": 64000, "models": {}, "cache_weight": 0.1,
+                                   "cache_seconds": 300},
+                        "queued": 0}
         self.donors, self.consumers, self.sessions, self.recent = [], [], [], []
         self.fb = []
         self.totals = {"requests": 0, "failed": 0, "input_tokens": 0, "cached_tokens": 0,
@@ -65,10 +67,15 @@ class Sim:
         if not args.empty:
             for i in range(args.donors):
                 h, w = [(20, 10), (40, 20), (10, 5)][i % 3]
-                self.donors.append(self.new_donor(DONOR_NAMES[i % len(DONOR_NAMES)],
-                                                  {p: {"5h": h, "week": w} for p in AGENTS}))
+                name = DONOR_NAMES[i] if i < len(DONOR_NAMES) else "Lab PC %02d" % (i - len(DONOR_NAMES) + 1)
+                agents = AGENTS if i < len(DONOR_NAMES) or i % 4 else ["codex"]
+                self.donors.append(self.new_donor(name, {p: {"5h": h, "week": w} for p in agents}))
+            # With a large pool, a few donors are in the states an operator has to notice.
+            for i, state in ((7, "offline"), (11, "paused"), (17, "login_rejected"), (23, "offline")):
+                if i < len(self.donors):
+                    self.donors[i]["state"] = state
             for i in range(args.consumers):
-                c = self.new_consumer(CONSUMER_NAMES[i % len(CONSUMER_NAMES)])
+                c = self.new_consumer(CONSUMER_NAMES[i] if i < len(CONSUMER_NAMES) else "Workstation %02d" % (i - len(CONSUMER_NAMES) + 1))
                 c["created_at"] = int(now - 86400 + i * 3600)
                 c["device"] = {"id": rid("dev_"), "bound_at": c["created_at"] + 120, "ip": "203.0.113.%d" % (10 + i)}
                 self.consumers.append(c)
@@ -87,7 +94,8 @@ class Sim:
                          "donation": {w: {"share": share[w], "donated": 0.0, "base": None} for w in ("5h", "week")}}
                      for p, share in shares.items()}
         return {"id": rid("dnr_"), "name": name, "state": "ready", "used_tokens": 0, "providers": providers,
-                "logins": sorted(shares), "last_seen": time.time(), "active_jobs": 0, "requests": 0}
+                "logins": sorted(shares), "last_seen": time.time(), "active_jobs": 0, "slots": 2, "queued": 0,
+                "requests": 0}
 
     @staticmethod
     def share_left(d, p):
@@ -138,7 +146,7 @@ class Sim:
         with self.lock:
             return {"gateway": dict(self.gateway), "donors": [dict(d) for d in self.donors],
                     "consumers": [dict(c) for c in self.consumers],
-                    "sessions": [dict(s) for s in self.sessions[:20]],
+                    "sessions": [dict(s) for s in self.sessions[:200]],
                     "recent": [dict(r) for r in self.recent[:30]], "totals": dict(self.totals)}
 
     # traffic

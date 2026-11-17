@@ -1,5 +1,5 @@
 /* Agent Relay deck. Arrow keys, space, page keys or a click advance; the hash keeps the slide (#3).
-   Reuses window.RelayFlow from dashboard.js for the title loop and the how-it-works explainer. */
+   Reuses window.RelayFlow from flow.js for the title loop and the how-it-works explainer. */
 (() => {
   'use strict';
   const $ = (s, r = document) => r.querySelector(s);

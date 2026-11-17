@@ -3,9 +3,10 @@ Claude Messages at /v1/messages.
 
 Records which credential each request carried, answers with a short streamed
 message, and returns rate-limit headers like the real backends. The 5-hour usage
-rises by one point per request so donation shares run out. Send
+rises by one point per request of each login so donation shares run out. Send
 client_metadata.relay_test = "limit" (Codex) or metadata.user_id = "relay_test:limit" (Claude)
-in the body to get a usage-limit 429.
+in the body to get a usage-limit 429, or relay_test = "slow" for a slow answer. A login
+whose token contains "expired" gets a 401.
 """
 from __future__ import annotations
 
@@ -16,6 +17,9 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SEEN = []
+# client_metadata.relay_test = "slow" holds the answer this long: longer than the gateway once
+# waited for a donor to pick a request up before calling it offline.
+SLOW_SECONDS = 21
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -40,10 +44,21 @@ class Handler(BaseHTTPRequestHandler):
                      "beta": self.headers.get("anthropic-beta"),
                      "all_headers": " ".join(f"{k}:{v}" for k, v in self.headers.items()),
                      "model": data.get("model"), "body": data})
+        if "expired" in (self.headers.get("Authorization") or ""):
+            raw = json.dumps({"error": {"type": "invalid_token", "message": "token expired"}}).encode()
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if (data.get("client_metadata") or {}).get("relay_test") == "slow":
+            time.sleep(SLOW_SECONDS)
         if self.path.startswith("/v1/messages"):
             self.messages(data)
             return
-        limits = {"x-codex-primary-used-percent": f"{14.0 + len(SEEN) - 1:.1f}", "x-codex-secondary-used-percent": "37.0",
+        n = sum(1 for s in SEEN if s["authorization"] == SEEN[-1]["authorization"])  # this login's requests
+        limits = {"x-codex-primary-used-percent": f"{14.0 + n - 1:.1f}", "x-codex-secondary-used-percent": "37.0",
                   "x-codex-primary-reset-at": str(int(time.time()) + 3600),
                   "x-codex-secondary-reset-at": str(int(time.time()) + 86400)}
         if (data.get("client_metadata") or {}).get("relay_test") == "limit":
