@@ -15,6 +15,7 @@ Standard library only. Python 3.9+.
     python3 consumer/consumer.py codex [any codex arguments]
     python3 consumer/consumer.py claude [any claude arguments]
     python3 consumer/consumer.py status
+    python3 consumer/consumer.py serve [--port 47800]   # for apps such as T3 Code that start the CLI
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -38,6 +40,9 @@ from urllib.parse import urlsplit
 
 HOME = Path(os.environ.get("AGENT_RELAY_HOME", Path.home() / ".agent-relay"))
 CODEX_HOME, CLAUDE_HOME = HOME / "codex", HOME / "claude"
+# `serve` gives Codex a home of its own: its base_url is the fixed port, not a per-launch one.
+CODEX_SERVE_HOME = HOME / "codex-serve"
+SERVE_PORT = 47800
 SETTINGS = HOME / "relay.json"
 TOKEN_ENV = "AGENT_RELAY_KEY"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -231,6 +236,61 @@ def start_proxy(s: dict):
     return server, f"http://127.0.0.1:{server.server_address[1]}", handler.local_key
 
 
+def codex_serve_profile(local: str):
+    """A Codex home like the relay profile, but pointing at the long-running proxy."""
+    CODEX_SERVE_HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target = CODEX_SERVE_HOME / "config.toml"
+    for source in (target, CODEX_HOME / "config.toml"):
+        try:
+            text = source.read_text()
+            break
+        except OSError:
+            continue
+    else:
+        text = config_toml(DEFAULT_MODEL)
+    text = text.replace("# consumer/consumer.py sets base_url to its signing proxy each time it starts Codex.",
+                        "# `consumer/consumer.py serve` points base_url at its fixed port each time it starts.")
+    url = f'base_url = "{local}/v1"'
+    text = re.sub(r'(\[model_providers\.relay\][^\[]*?)^base_url = "[^"\n]*"', lambda m: m.group(1) + url,
+                  text, count=1, flags=re.M | re.S)
+    target.write_text(text)
+
+
+def serve(args):
+    """Runs the signing proxy on its own, on a fixed port, for apps that start the CLI themselves."""
+    s = settings()
+    if args.new_key or not s.get("local_key"):
+        s["local_key"] = "relay-local-" + secrets.token_urlsafe(24)
+        private_write(SETTINGS, json.dumps(s))
+    handler = type("Proxy", (SigningProxy,), {"settings": s, "local_key": s["local_key"]})
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)  # loopback only, never another address
+    except OSError as error:
+        sys.exit(f"Cannot listen on 127.0.0.1:{args.port} ({error.strerror}). "
+                 "Is serve already running? Choose another port with --port.")
+    server.daemon_threads = True
+    local = f"http://127.0.0.1:{args.port}"
+    codex_serve_profile(local)
+    key = s["local_key"]
+    print(f"Signing proxy on {local} for gateway {s['gateway']}. Apps lose the relay while it is stopped.\n")
+    print("Claude Code account")
+    print(f"  home    {CLAUDE_HOME}")
+    print(f"  env     ANTHROPIC_BASE_URL={local}/anthropic")
+    print(f"          ANTHROPIC_AUTH_TOKEN={key}")
+    print("          ANTHROPIC_API_KEY=            (empty)")
+    print("          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n")
+    print("Codex account")
+    print(f"  home    {CODEX_SERVE_HOME}")
+    print(f"  env     {TOKEN_ENV}={key}")
+    print("  The gateway must list the app's Codex client name in RELAY_CODEX_CLIENTS, for example \"T3 Code\".\n")
+    print(f"The key is kept in {SETTINGS}, so these settings survive a restart. Replace it with --new-key.")
+    sys.stdout.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
 def launch(agent: str, extra: list):
     found = shutil.which(agent)
     if not found:
@@ -285,8 +345,11 @@ def main():
     for agent, aliases in (("codex", ["run"]), ("claude", [])):
         sub.add_parser(agent, aliases=aliases, help=f"start {agent} with its relay profile; other arguments pass through")
     sub.add_parser("status", help="check the profiles and gateway")
+    v = sub.add_parser("serve", help="keep the signing proxy running for apps that start the CLI themselves")
+    v.add_argument("--port", type=int, default=SERVE_PORT)
+    v.add_argument("--new-key", action="store_true", help="replace the local key; apps need the new one")
     args = parser.parse_args()
-    setup(args) if args.command == "setup" else status(args)
+    {"setup": setup, "serve": serve}.get(args.command, status)(args)
 
 
 if __name__ == "__main__":

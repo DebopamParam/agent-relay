@@ -155,6 +155,9 @@ MODEL_GLOBS = {p: [g.strip() for g in os.environ.get(f"RELAY_{p.upper()}_MODELS"
 HOSTED_TOOLS = {"codex": ("web_search",), "claude": ("web_search_", "web_fetch_")}
 LOCAL_TOOLS = {"codex": ("function", "custom", "namespace", "local_shell"),
                "claude": ("custom", "bash_", "text_editor_")}
+# Apps that drive Codex through `codex app-server` send their own name as the originator, for
+# example "T3 Code". Comma-separated exact names. Every other check still applies to them.
+CODEX_CLIENTS = frozenset(n.strip() for n in os.environ.get("RELAY_CODEX_CLIENTS", "").split(",") if n.strip())
 
 # Per-consumer budgets. Cache reads cost a tenth of fresh input, so they count a tenth.
 CACHE_WEIGHT = 0.1
@@ -615,8 +618,10 @@ def client_allowed(provider: str, headers) -> bool:
     agent = headers.get("user-agent", "")
     if provider == "codex":
         origin = headers.get("originator", "")
-        # codex exec sends codex_exec; the interactive TUI sends codex-tui.
-        return re.fullmatch(r"codex[_-][a-z_-]+", origin) is not None and agent.startswith(origin + "/")
+        # codex exec sends codex_exec; the interactive TUI sends codex-tui. Apps that run
+        # `codex app-server` send their own name, so they are named in RELAY_CODEX_CLIENTS.
+        known = re.fullmatch(r"codex[_-][a-z_-]+", origin) is not None or origin in CODEX_CLIENTS
+        return known and agent.startswith(origin + "/")
     return agent.startswith("claude-cli/") and headers.get("x-app") == "cli"
 
 

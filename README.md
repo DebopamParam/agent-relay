@@ -93,6 +93,16 @@ Setup binds the consumer to this device; the setup key works once. To move to an
 
 `codex` starts the normal Codex CLI with `CODEX_HOME=~/.agent-relay/codex`. `claude` starts Claude Code with `CLAUDE_CONFIG_DIR=~/.agent-relay/claude`. Either way the agent talks to a small proxy on 127.0.0.1 that signs each request for the gateway. Anything after the agent name goes to it, for example `python3 consumer.py claude -p "explain this repo"`. Plain `codex` and `claude` on the same device still use the device's own logins. `python3 consumer.py status` checks the profiles and shows the budget used. To remove them, delete `~/.agent-relay`.
 
+#### Use the relay from another app
+
+Apps such as T3 Code start Codex or Claude Code themselves, with an account made of a home folder and environment variables. Give them a relay account:
+
+1. Keep the signing proxy running: `python3 consumer.py serve`. It listens on 127.0.0.1:47800 (`--port` to change) and prints the home folder and environment for each agent. The key it prints stays the same across restarts; `--new-key` replaces it.
+2. Add an account in the app with the printed home and environment. Claude Code uses `~/.agent-relay/claude`; Codex uses `~/.agent-relay/codex-serve`, a copy of the relay profile that points at the fixed port.
+3. For Codex, the gateway must accept the app's client name. Set it on the gateway, for example `RELAY_CODEX_CLIENTS=T3 Code`, and restart it. A refused app shows in the gateway log as `client_unknown` with the name it sent.
+
+The account works while `serve` runs. Requests through it are signed and checked like any other from this device.
+
 ## Demo runbook
 
 1. The day before: open Codex and Claude Code once on the donor so their logins are fresh. Do one full request through the relay with each.

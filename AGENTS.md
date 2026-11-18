@@ -31,6 +31,7 @@ Do not edit `.agents/plugins/pstack`. [VENDORED.md](.agents/plugins/pstack/VENDO
 | `donor/donor.py` | Donor agent. One file, served by the gateway at `/get/donor.py`. |
 | `consumer/consumer.py` | Consumer setup, signing proxy and CLI launcher. One file, served at `/get/consumer.py`. |
 | `deploy/` | Installer, systemd units, tunnel script, environment template, Caddyfile. |
+| `docs/ARCHITECTURE.md` | Diagrams of the parts, one request hop by hop, routing, and use from other apps. |
 | `docs/API.md` | Wire contract between all parts. |
 | `docs/SECURITY.md` | Threat model. |
 | `docs/COMPLIANCE.md` | Provider-terms issues for the decision makers. |

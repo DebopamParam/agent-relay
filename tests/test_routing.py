@@ -706,6 +706,16 @@ class Reshaping(unittest.TestCase):
         self.assertFalse(client_allowed("claude", codex))
         self.assertFalse(client_allowed("codex", {"originator": "codex_exec", "user-agent": "curl/8"}))
 
+    def test_named_codex_apps(self):
+        """Apps that run `codex app-server` send their own name; only names in RELAY_CODEX_CLIENTS pass."""
+        t3 = {"originator": "T3 Code", "user-agent": "T3 Code/0.170.0 (Debian 12.0.0; aarch64) unknown (T3 Code; 1)"}
+        self.assertFalse(client_allowed("codex", t3))
+        with mock.patch.object(server, "CODEX_CLIENTS", frozenset({"T3 Code"})):
+            self.assertTrue(client_allowed("codex", t3))
+            self.assertFalse(client_allowed("codex", {**t3, "user-agent": "curl/8"}))
+            self.assertFalse(client_allowed("codex", {"originator": "T3", "user-agent": "T3/1"}))
+            self.assertFalse(client_allowed("claude", t3))
+
 
 class Policy(unittest.TestCase):
     """What a modified client can send. It gets what the gateway allows, not what it asks for."""

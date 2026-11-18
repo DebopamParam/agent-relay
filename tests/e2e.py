@@ -22,13 +22,16 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-GW, UP = 18787, 18900
+# Below the ports the system hands out by itself (32768 and up on Linux, 16000 and up in gVisor),
+# so a client connection made during the test cannot take one first.
+GW, UP = 14787, 14900
 ADMIN = "test-admin-token-0123456789"
 DONOR_ACCESS = "donor-access-token-abcdefghijklmnop"
 DONOR_CLAUDE = "sk-ant-oat-donor-claude-login-0123456789"
 CODEX_CLIENT = {"originator": "codex_exec", "User-Agent": "codex_exec/0.164.0 (test)"}
 CLAUDE_CLIENT = {"User-Agent": "claude-cli/2.1.310 (external, cli)", "x-app": "cli"}
-SHARES = {"codex": {"5h": 10, "week": 50}, "claude": {"5h": 10, "week": 50}}
+# Room for every real-CLI turn the test sends (each one costs the stand-in login a point) before the share checks.
+SHARES = {"codex": {"5h": 20, "week": 50}, "claude": {"5h": 20, "week": 50}}
 results = []
 
 
@@ -167,6 +170,80 @@ def pool_checks(tmp, env, procs):
     check("the pool gateway log has no logins", "donor-login" not in log and '"failover"' in log)
 
 
+def app_server_turn(env, client_name, cwd):
+    """One turn of `codex app-server`, driven the way apps such as T3 Code drive it. Returns the agent's text."""
+    proc = subprocess.Popen(["codex", "app-server", "-c", 'sandbox_mode="danger-full-access"'], env=env, cwd=cwd,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    timer = threading.Timer(90, proc.kill)
+    timer.start()
+    try:
+        def send(message):
+            proc.stdin.write(json.dumps(message) + "\n")
+            proc.stdin.flush()
+
+        def until(test):
+            for line in proc.stdout:
+                message = json.loads(line)
+                if test(message):
+                    return message
+            return {}
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": client_name, "version": "1"}}})
+        until(lambda m: m.get("id") == 1)
+        send({"method": "initialized"})
+        send({"id": 2, "method": "thread/start", "params": {"cwd": str(cwd)}})
+        thread = until(lambda m: m.get("id") == 2).get("result", {}).get("thread", {}).get("id")
+        send({"id": 3, "method": "turn/start", "params": {"threadId": thread, "input": [{"type": "text", "text": "Say hello"}]}})
+        done = until(lambda m: m.get("method") in ("turn/completed", "error"))
+        return json.dumps(done)
+    finally:
+        timer.cancel()
+        proc.kill()
+
+
+def serve_checks(tmp, cenv, consumer_home, device, procs):
+    """consumer.py serve: a fixed proxy that apps which start the CLI themselves point at."""
+    port = GW + 40
+    serve = subprocess.Popen([sys.executable, str(ROOT / "consumer/consumer.py"), "serve", "--port", str(port)],
+                             env=cenv, stdout=open(tmp / "serve.log", "w"), stderr=subprocess.STDOUT)
+    procs.append(serve)
+    settings = consumer_home / ".agent-relay" / "relay.json"
+    up = wait_for(lambda: call("GET", "/v1/whoami", port=port)[0] in (401, 200))
+    key = json.loads(settings.read_text()).get("local_key", "")
+    check("serve keeps its local key in the private settings file", up and key.startswith("relay-local-")
+          and settings.stat().st_mode & 0o077 == 0)
+    check("serve refuses a wrong local key", call("POST", "/anthropic/v1/messages", {}, {"x-api-key": "wrong"}, port=port)[0] == 401)
+    profile = (consumer_home / ".agent-relay" / "codex-serve" / "config.toml").read_text()
+    check("serve points a Codex home at its port", f'base_url = "http://127.0.0.1:{port}/v1"' in profile)
+    app_env = {k: v for k, v in cenv.items() if k not in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY")}
+    if shutil.which("claude"):
+        out = subprocess.run(["claude", "-p", "Say hello"], env={
+            **app_env, "CLAUDE_CONFIG_DIR": str(consumer_home / ".agent-relay" / "claude"),
+            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}/anthropic", "ANTHROPIC_AUTH_TOKEN": key,
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CODE_ENTRYPOINT": "sdk-ts"},
+            capture_output=True, text=True, timeout=120, cwd=tmp, stdin=subprocess.DEVNULL)
+        check("Claude Code started by an app answers through serve", "RELAY_OK" in out.stdout, out.stdout[-600:] + out.stderr[-600:])
+    else:
+        check("Claude Code started by an app answers through serve", False, "claude not installed")
+    if shutil.which("codex"):
+        codex_env = {**app_env, "CODEX_HOME": str(consumer_home / ".agent-relay" / "codex-serve"), "AGENT_RELAY_KEY": key}
+        answer = app_server_turn(codex_env, "T3 Code", tmp)
+        check("Codex app-server named in RELAY_CODEX_CLIENTS answers through serve",
+              "turn/completed" in answer and "RELAY_OK" in answer, answer[-600:])
+    else:
+        check("Codex app-server named in RELAY_CODEX_CLIENTS answers through serve", False, "codex not installed")
+    other = {"originator": "Other App", "User-Agent": "Other App/0.170.0"}
+    check("a Codex app not named in RELAY_CODEX_CLIENTS is refused",
+          signed(device, "/v1/responses", {"model": "gpt-6.1-sol", "stream": True, "input": []}, other)[0] == 403)
+    serve.terminate()
+    serve.wait(10)
+    serve = subprocess.Popen([sys.executable, str(ROOT / "consumer/consumer.py"), "serve", "--port", str(port)],
+                             env=cenv, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    procs.append(serve)
+    wait_for(lambda: call("GET", "/v1/whoami", port=port)[0] in (401, 200))
+    check("serve keeps the same key after a restart", json.loads(settings.read_text())["local_key"] == key)
+    serve.terminate()
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="relay-e2e-"))
     procs = []
@@ -194,7 +271,8 @@ def main():
         procs.append(subprocess.Popen([sys.executable, str(ROOT / "tests/fake_upstream.py"), str(UP)], env=env))
         procs.append(subprocess.Popen([sys.executable, str(ROOT / "gateway/server.py")], env={
             **env, "RELAY_ADMIN_TOKEN": ADMIN, "RELAY_PORT": str(GW), "RELAY_DATA": str(tmp / "data"),
-            "RELAY_PUBLIC_URL": f"http://127.0.0.1:{GW}"}, stdout=open(tmp / "gateway.log", "w")))
+            "RELAY_PUBLIC_URL": f"http://127.0.0.1:{GW}", "RELAY_CODEX_CLIENTS": "T3 Code"},
+            stdout=open(tmp / "gateway.log", "w")))
         check("gateway starts", wait_for(lambda: call("GET", "/health")[0] == 200))
 
         status, _, resp = call("POST", "/api/login", {"token": ADMIN})
@@ -296,6 +374,8 @@ def main():
                   out.stdout[-600:] + out.stderr[-1500:])
         else:
             check("real Claude Code CLI answers through the relay", False, "claude not installed")
+
+        serve_checks(tmp, cenv, consumer_home, device, procs)
 
         seen = json.loads(call("GET", "/", port=UP)[1])
         codex_seen = [s for s in seen if s["path"] == "/responses"]
@@ -412,7 +492,7 @@ def main():
         # share, so the reported use may stay a little below it, never above.
         five = d["providers"]["codex"]["donation"]["5h"]
         check("5-hour share stops routing", d["providers"]["codex"]["state"] == "exhausted"
-              and five["expected"] >= 10 and five["donated"] <= 10, d)
+              and five["expected"] >= SHARES["codex"]["5h"] and five["donated"] <= SHARES["codex"]["5h"], d)
 
         status, body, _ = call("GET", "/api/state", headers=admin)
         check("no secrets in the snapshot", DONOR_ACCESS not in body.decode() and DONOR_CLAUDE not in body.decode()

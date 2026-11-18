@@ -250,6 +250,8 @@ After that, every relay request carries four headers, which `consumer.py` adds i
 
 A missing, wrong, stale or replayed signature is a 401. The secret never travels after enrollment, a captured request cannot be replayed or altered, and none of these headers reach the donor. The secret is kept in `~/.agent-relay/relay.json` (mode 600). Someone with that file can still use the consumer, within its budget, which is why the dashboard shows the network each device signs from.
 
+The agent proves itself to the proxy with a local key, sent as `Authorization: Bearer <key>` or `x-api-key`; the proxy refuses any other with a 401 and never passes the key on. `consumer.py codex` and `consumer.py claude` start a proxy on a random port with a new key for each run. `consumer.py serve` runs one on a fixed port (`--port`, 47800 by default) for apps that start the CLI themselves, keeps its key in `relay.json` next to the device secret, and prints the home folder and environment each app's account needs. It listens on 127.0.0.1 only. `--new-key` replaces the key.
+
 ### What a consumer can send
 
 The gateway checks every consumer request before it is queued, and the provider only ever receives what was checked. None of this trusts the client; a modified agent gets the same treatment:
@@ -266,7 +268,7 @@ The gateway checks every consumer request before it is queued, and the provider 
   - Codex must stream and `store` is always `false`. A priority `service_tier` is dropped.
   - `RELAY_CODEX_MODELS` and `RELAY_CLAUDE_MODELS`, comma-separated globs, can narrow the models further.
 - **Budget.** See Consumer above.
-- **Client.** Codex requests need a `codex_*` `originator` matching the `User-Agent`; Claude Code requests need a `claude-cli/` `User-Agent` and `x-app: cli`. Otherwise a 403. These headers can be copied, so this only keeps other tools out by default. What binds each route is everything above.
+- **Client.** Codex requests need a `codex_*` or `codex-*` `originator` matching the `User-Agent`, or an `originator` named exactly in `RELAY_CODEX_CLIENTS` (comma-separated; apps that run `codex app-server` send their own name, for example `T3 Code`), with a `User-Agent` that starts with that name and `/`; Claude Code requests need a `claude-cli/` `User-Agent` and `x-app: cli`. Otherwise a 403. These headers can be copied, so this only keeps other tools out by default. What binds each route is everything above.
 
 Refusals are logged as `request_refused` with the consumer id and the reason, never the body, and raise a flag on the consumer.
 
