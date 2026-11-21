@@ -2,25 +2,9 @@
 
 This file is for coding agents (Codex, Claude Code, Cursor, OpenCode and others) and for people who work with them. [README.md](README.md) explains what the project does and how to run it.
 
-## Use pstack
+## How to work
 
-This repo vendors [pstack](.agents/plugins/pstack/README.md), a set of skills for careful engineering work: reproduce before fixing, verify with evidence, keep changes small, and write plainly. Use it for any change to this repo.
-
-- **Start every task with `poteto-mode`.** It reads the request, picks a playbook (bug fix, feature, refactoring, investigation and more), and runs the other skills as it needs them.
-- **Run `setup-pstack` once per machine** to choose models and a reasoning budget.
-- **Unsure which skill fits?** Use `poteto-help`.
-
-How each agent finds it:
-
-| Agent | Where pstack comes from | How to invoke |
-| --- | --- | --- |
-| Claude Code | The plugin `pstack@agent-pooling`. `.claude/settings.json` enables it; accept the prompt to trust the repo and install it. Without the prompt: `/plugin marketplace add ./` then `/plugin install pstack@agent-pooling`. | `/pstack:poteto-mode` |
-| Codex, OpenCode, and other agents that read `.agents/skills` | `.agents/skills/<name>`, links into the vendored plugin. | `/poteto-mode`, or ask for the skill by name |
-| Any other agent | Read `.agents/plugins/pstack/skills/<name>/SKILL.md` and follow it. | Ask for the skill by name |
-
-The skills use Cursor's tool names. In Claude Code, read [docs/harness/claude-code.md](.agents/plugins/pstack/docs/harness/claude-code.md) once per session for the mapping. Most pstack skills are meant to be started by the user, so an agent will not pick them on its own. When you work without one, still follow what `poteto-mode` asks for: reproduce, fix the root cause, verify, and report what you ran.
-
-Do not edit `.agents/plugins/pstack`. [VENDORED.md](.agents/plugins/pstack/VENDORED.md) says how to update it.
+Reproduce a bug before you fix it, fix the root cause, keep changes small, and verify with the commands below before you report. Say what you ran and what it showed.
 
 ## Map
 

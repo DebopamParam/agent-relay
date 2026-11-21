@@ -146,15 +146,3 @@ python3 tests/fanout.py                 # real CLIs spawning sub-agents through 
 ## Working with coding agents
 
 This repo is set up for AI-assisted development. [AGENTS.md](AGENTS.md) is the brief for any coding agent, and `CLAUDE.md` points Claude Code at it.
-
-Use the **pstack** skills for every change. pstack is vendored in [.agents/plugins/pstack](.agents/plugins/pstack/README.md), so every agent gets the same pinned version without installing anything:
-
-- **Claude Code:** open the repo and accept the prompt to install the `pstack@agent-pooling` plugin, then start a task with `/pstack:poteto-mode`. Run `/pstack:setup-pstack` once to choose models.
-- **Codex, OpenCode and others that read `.agents/skills`:** the skills are linked there. Start with `/poteto-mode`.
-- **Any other agent:** point it at `.agents/plugins/pstack/skills/poteto-mode/SKILL.md`.
-
-```
-/pstack:poteto-mode the donor drops the stream when the provider sends a 529. repro first, then fix and verify.
-```
-
-The skill links in `.agents/skills` are symlinks. On Windows, clone with `git clone -c core.symlinks=true`, or point the agent at the plugin folder directly.
