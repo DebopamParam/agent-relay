@@ -4,3 +4,4 @@ __pycache__/
 .taste-skill/
 .DS_Store
 .env
+.agents/
