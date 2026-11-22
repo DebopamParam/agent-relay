@@ -1,0 +1,167 @@
+</div>
+<div id="hud"><span class="sec" id="sec"></span><button id="prev" aria-label="Previous slide">‹</button><span id="count"></span><button id="next" aria-label="Next slide">›</button></div>
+<div id="bar"></div>
+<script>
+const stage = document.getElementById("stage")
+const slides = [...document.querySelectorAll(".slide")]
+let scale = 1, index = 0
+
+function fit() {
+  scale = Math.min(innerWidth / 1600, innerHeight / 900)
+  stage.style.transform = `translate(-50%, -50%) scale(${scale})`
+  drawEdges(slides[index])
+}
+
+// Arrows between named boxes: data-edges="from>to|label|class; …". A name may carry a side: "a.r>b.l".
+function drawEdges(slide) {
+  for (const flow of slide.querySelectorAll("[data-edges]")) {
+    flow.querySelectorAll(":scope > svg.edges, :scope > .el").forEach((node) => node.remove())
+    const box = flow.getBoundingClientRect()
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg")
+    svg.classList.add("edges"); svg.setAttribute("width", flow.offsetWidth); svg.setAttribute("height", flow.offsetHeight)
+    for (const spec of flow.dataset.edges.split(";").map((part) => part.trim()).filter(Boolean)) {
+      const [pair, label = "", cls = ""] = spec.split("|").map((part) => part.trim())
+      const [from, to] = pair.split(">").map((part) => part.trim())
+      const [an, as] = from.split("."), [bn, bs] = to.split(".")
+      const a = flow.querySelector(`[data-n="${an}"]`), b = flow.querySelector(`[data-n="${bn}"]`)
+      if (!a || !b) { console.warn("missing node", spec); continue }
+      const r = (node) => { const q = node.getBoundingClientRect(); return { l: (q.left - box.left) / scale, t: (q.top - box.top) / scale, r: (q.right - box.left) / scale, b: (q.bottom - box.top) / scale } }
+      const ra = r(a), rb = r(b)
+      let sa = as, sb = bs
+      if (!sa || !sb) {
+        if (rb.l >= ra.r - 2) [sa, sb] = [sa || "r", sb || "l"]
+        else if (rb.r <= ra.l + 2) [sa, sb] = [sa || "l", sb || "r"]
+        else if (rb.t >= ra.b - 2) [sa, sb] = [sa || "b", sb || "t"]
+        else [sa, sb] = [sa || "t", sb || "b"]
+      }
+      const point = (q, side) => side === "r" ? [q.r, (q.t + q.b) / 2] : side === "l" ? [q.l, (q.t + q.b) / 2] : side === "t" ? [(q.l + q.r) / 2, q.t] : [(q.l + q.r) / 2, q.b]
+      const [sx, sy] = point(ra, sa), [ex, ey] = point(rb, sb)
+      const out = { r: [1, 0], l: [-1, 0], t: [0, -1], b: [0, 1] }
+      const pts = [[sx, sy]]
+      const hA = sa === "l" || sa === "r", hB = sb === "l" || sb === "r", g = 18
+      if (hA && hB) {
+        if (sa !== sb && Math.sign(ex - sx) === out[sa][0]) { const mx = (sx + ex) / 2; pts.push([mx, sy], [mx, ey]) }
+        else if (sa === sb) { const x = sa === "r" ? Math.max(sx, ex) + g : Math.min(sx, ex) - g; pts.push([x, sy], [x, ey]) }
+        else { const my = (sy + ey) / 2, x1 = sx + out[sa][0] * g, x2 = ex + out[sb][0] * g; pts.push([x1, sy], [x1, my], [x2, my], [x2, ey]) }
+      } else if (!hA && !hB) {
+        if (sa !== sb && Math.sign(ey - sy) === out[sa][1]) { const my = (sy + ey) / 2; pts.push([sx, my], [ex, my]) }
+        else if (sa === sb) { const y = sa === "b" ? Math.max(sy, ey) + g : Math.min(sy, ey) - g; pts.push([sx, y], [ex, y]) }
+        else { const mx = (sx + ex) / 2, y1 = sy + out[sa][1] * g, y2 = ey + out[sb][1] * g; pts.push([sx, y1], [mx, y1], [mx, y2], [ex, y2]) }
+      } else if (hA) pts.push([ex, sy])
+      else pts.push([sx, ey])
+      pts.push([ex, ey])
+      const path = document.createElementNS(svg.namespaceURI, "path")
+      path.setAttribute("d", pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join(" "))
+      if (cls) path.setAttribute("class", cls)
+      svg.append(path)
+      // Arrowhead along the last segment.
+      const [px, py] = pts[pts.length - 2], len = Math.hypot(ex - px, ey - py) || 1, ux = (ex - px) / len, uy = (ey - py) / len
+      const head = document.createElementNS(svg.namespaceURI, "path")
+      head.setAttribute("d", `M${ex} ${ey} L${ex - ux * 7 - uy * 4} ${ey - uy * 7 + ux * 4} L${ex - ux * 7 + uy * 4} ${ey - uy * 7 - ux * 4} Z`)
+      head.setAttribute("class", cls); head.style.fill = getComputedStyle(path).stroke; head.style.stroke = "none"
+      svg.append(head)
+      if (label) {
+        // The label sits halfway along the line.
+        const segs = pts.slice(1).map((p, i) => [pts[i], p, Math.hypot(p[0] - pts[i][0], p[1] - pts[i][1])])
+        let half = segs.reduce((sum, s) => sum + s[2], 0) / 2, at = pts[0]
+        for (const [p, q, l] of segs) { if (half <= l) { at = [p[0] + (q[0] - p[0]) * half / l, p[1] + (q[1] - p[1]) * half / l]; break } half -= l }
+        const tag = document.createElement("div")
+        tag.className = `el ${cls}`; tag.textContent = label
+        tag.style.left = `${at[0]}px`; tag.style.top = `${at[1]}px`
+        flow.append(tag)
+      }
+    }
+    flow.prepend(svg)
+  }
+}
+
+function show(next) {
+  index = Math.max(0, Math.min(slides.length - 1, next))
+  slides.forEach((slide, i) => slide.classList.toggle("on", i === index))
+  document.getElementById("count").textContent = `${String(index + 1).padStart(2, "0")} / ${slides.length}`
+  document.getElementById("sec").textContent = slides[index].dataset.sec || ""
+  document.getElementById("bar").style.width = `${(index + 1) / slides.length * 100}%`
+  history.replaceState(null, "", `#${index + 1}`)
+  drawEdges(slides[index])
+  slides[index].dispatchEvent(new Event("shown"))
+}
+
+addEventListener("keydown", (event) => {
+  if (event.target.closest?.("input, textarea")) return
+  if (["ArrowRight", "PageDown", " ", "Enter"].includes(event.key)) { event.preventDefault(); show(index + 1) }
+  else if (["ArrowLeft", "PageUp", "Backspace"].includes(event.key)) { event.preventDefault(); show(index - 1) }
+  else if (event.key === "Home") show(0)
+  else if (event.key === "End") show(slides.length - 1)
+})
+document.getElementById("prev").onclick = () => show(index - 1)
+document.getElementById("next").onclick = () => show(index + 1)
+addEventListener("resize", fit)
+addEventListener("hashchange", () => { const n = parseInt(location.hash.slice(1), 10); if (n && n - 1 !== index) show(n - 1) })
+document.fonts?.ready.then(() => drawEdges(slides[index]))
+
+// Motion demo: rows with data-ck="ok|weak|…" land one by one; buttons with data-run pick the outcome.
+// Words come from the markup: data-verb on each row, data-idle / data-done-<outcome> / data-banner-<outcome> on #demo.
+const demo = document.getElementById("demo")
+if (demo) {
+  const rows = [...demo.querySelectorAll("[data-ck]")], status = demo.querySelector("#demo-status"), count = demo.querySelector("#demo-count"), fill = demo.querySelector("#demo-fill"), banner = demo.querySelector("#demo-banner")
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches
+  let timers = []
+  // Text swaps wait out the kit's short duration (--motion-fast in head.html); the run's pace below is storytelling.
+  const raw = getComputedStyle(document.documentElement).getPropertyValue("--motion-fast").trim()
+  const fast = raw.endsWith("ms") ? parseFloat(raw) : (parseFloat(raw) || .15) * 1000
+  const swap = (node, text) => {
+    if (!node || node.textContent === text) return
+    if (reduce) { node.textContent = text; return }
+    node.classList.add("swap-out")
+    timers.push(setTimeout(() => { node.textContent = text; node.classList.remove("swap-out") }, fast))
+  }
+  const progress = (p) => fill?.style.setProperty("--p", `${p}%`)
+  const reset = () => {
+    timers.forEach(clearTimeout); timers = []
+    rows.forEach((row) => { row.querySelector(".mk").className = "mk idle"; row.style.opacity = .45 })
+    progress(0); swap(status, demo.dataset.idle || "Ready"); if (count) count.textContent = `0/${rows.length}`; if (banner) banner.style.display = "none"
+  }
+  const finish = (how) => {
+    progress(how === "fail" ? 0 : 100)
+    swap(status, demo.dataset[`done${how[0].toUpperCase()}${how.slice(1)}`] || how)
+    const text = demo.dataset[`banner${how[0].toUpperCase()}${how.slice(1)}`]
+    if (banner && text) { banner.className = how === "fail" ? "wbad" : how === "unk" ? "wunk" : "wok"; banner.textContent = text; banner.style.display = "block" }
+  }
+  // Outcomes: "ok" uses each row's own result; "unk" makes the last row unknown; "fail" fails the second-to-last and stops.
+  const run = (outcome) => {
+    reset()
+    rows.forEach((row, i) => {
+      timers.push(setTimeout(() => {
+        row.style.opacity = 1
+        const mark = row.querySelector(".mk")
+        mark.className = "mk spin"
+        swap(status, row.dataset.verb || "Checking")
+        progress(Math.round((i + .5) / rows.length * 100))
+        timers.push(setTimeout(() => {
+          let result = row.dataset.ck
+          if (outcome === "unk" && i === rows.length - 1) result = "unk"
+          if (outcome === "fail" && i === Math.max(0, rows.length - 2)) result = "fail"
+          // A real result gets the kit's landing motion (.mk.landed in head.html); an unknown arrives without it.
+          mark.className = `mk ${result}${result === "unk" ? "" : " landed"}`
+          if (count) count.textContent = `${i + 1}/${rows.length}`
+          if (result === "fail") {
+            timers.forEach(clearTimeout); timers = []
+            rows.slice(i + 1).forEach((other) => { other.querySelector(".mk").className = "mk na"; other.style.opacity = .45 })
+            finish("fail")
+          } else if (i === rows.length - 1) finish(outcome)
+        }, 520))
+      }, 160 + i * 620))
+    })
+  }
+  demo.querySelectorAll("[data-run]").forEach((button) => { button.onclick = () => button.dataset.run === "reset" ? reset() : run(button.dataset.run) })
+  demo.addEventListener("shown", reset)
+  // ?demo=ok|unk|fail runs that outcome when the slide opens, so a headless screenshot can check it.
+  const auto = new URLSearchParams(location.search).get("demo")
+  if (auto) demo.addEventListener("shown", () => run(auto))
+}
+
+fit()
+show(Math.max(0, (parseInt(location.hash.slice(1), 10) || 1) - 1))
+</script>
+</body>
+</html>

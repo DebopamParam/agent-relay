@@ -1,0 +1,204 @@
+<!-- ============ 00 Title ============ -->
+<section class="slide canvas" data-sec="Title">
+  <div class="eyebrow"><span class="n">01</span> Agent Relay v2 · design and plan · for review before any code</div>
+  <div class="k" style="position:absolute;left:80px;top:180px;display:flex;align-items:center;gap:12px">
+    <svg class="k-mark" style="width:34px;height:34px" viewBox="0 0 24 24"><path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6"/><path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4"/></svg>
+    <span style="font-size:20px;font-weight:600;letter-spacing:-.01em">Agent Relay</span>
+  </div>
+  <h1 style="margin-top:200px;font-size:76px">One app, one gateway, one server.<br><span class="m">Nobody opens a terminal.</span></h1>
+  <p class="lead" style="margin-top:30px">A desktop app on every computer shares its logins and gives a second account from the pool. A Rust gateway routes requests over WebSockets. Errors, logs and backups live on the same server, which moves to another cloud in three steps.
+    Everything here is decided; anything not built yet is tagged <span class="prop">proposed</span>, and anything that could not be checked is <span class="unconf">unconfirmed</span>.</p>
+</section>
+
+<!-- ============ 01 Decided ============ -->
+<section class="slide" data-sec="Decided">
+  <div class="eyebrow"><span class="n">02</span> What is decided</div>
+  <h2>Every open question has an answer. <span class="m">This deck draws them.</span></h2>
+  <div class="body" style="top:176px">
+    <table class="t" style="font-size:13px">
+      <tr><th style="width:230px">Area</th><th>Decision</th><th style="width:110px">Slide</th></tr>
+      <tr><td>Devices</td><td>A Tauri desktop app in Rust for macOS, Windows and Linux. It replaces <code>donor.py</code> and <code>consumer.py</code>. Downloaded from the gateway; signed for Apple and Windows.</td><td>5–11</td></tr>
+      <tr><td>Gateway</td><td>Rewritten in Rust. The dashboard page and its API stay as they are.</td><td>3</td></tr>
+      <tr><td>Transport</td><td>One WebSocket per app, both directions.</td><td>3</td></tr>
+      <tr><td>Adding people</td><td>The admin adds a person with roles and sends one invite. Their own donor is linked automatically; they may lower their share before it starts.</td><td>5–8</td></tr>
+      <tr><td>Logins</td><td>“Keep the login fresh” on by default, through the provider's own CLI.</td><td>9, 12</td></tr>
+      <tr><td>Updates</td><td>Releases signed with a key that never touches the server. The admin sets when old versions stop: now, after 24 hours (default) or never.</td><td>13</td></tr>
+      <tr><td>Usage</td><td>On the person's own computer. The admin sees everyone's on the dashboard.</td><td>10, 14</td></tr>
+      <tr><td>Models</td><td><code>claude-*</code> to Claude, any other well-formed name to Codex. Optional allowlist.</td><td>14</td></tr>
+      <tr><td>Slack</td><td>Optional. Two messages only: “ask donors to come online” and “login could not be renewed”.</td><td>15</td></tr>
+      <tr><td>Errors and logs</td><td>Bugsink and VictoriaLogs on the same server, 30 days. Apps send errors always, full logs only on request.</td><td>16</td></tr>
+      <tr><td>Hosting</td><td>One compose file, one data folder. Move = backup, restore, change DNS.</td><td>17</td></tr>
+      <tr><td>Order of work</td><td>Rust gateway first, proven by today's tests, then the app. Python code moves to <code>deprecated/</code>, never deleted.</td><td>18, 20</td></tr>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 02 Architecture ============ -->
+<section class="slide canvas" data-sec="Architecture">
+  <div class="eyebrow"><span class="n">03</span> Architecture · one request, end to end</div>
+  <h2>Two apps and a gateway. <span class="m">Logins never leave the computer they are on.</span></h2>
+  <div class="flow" style="left:80px;top:190px;width:1440px;height:560px" data-edges="
+    tools>relay|local; relay>caddy|WebSocket, signed; caddy>gw|;
+    gw>donor|WebSocket|ok; donor>prov|HTTPS with the owner's login|ok;
+    gw.b>logs.t|ids, counts, timings; gw.b>errs.t|errors; gw.b>data.t|state|dash">
+    <div class="nd start" data-n="tools" style="left:0;top:100px;width:190px">Claude Code, Codex,<br>T3 Code, herdr</div>
+    <div class="nd" data-n="relay" style="left:270px;top:96px;width:210px"><span class="k">app · relay account</span>Agent Relay<small>Riya's computer · 127.0.0.1</small></div>
+    <div class="nd cli" data-n="caddy" style="left:560px;top:96px;width:180px"><span class="k">relay.example.com</span>Caddy<small>TLS, certificates</small></div>
+    <div class="nd" data-n="gw" style="left:820px;top:96px;width:200px"><span class="k">rust</span>Gateway<small>policy, budgets, routing</small></div>
+    <div class="nd ok" data-n="donor" style="left:1100px;top:96px;width:180px"><span class="k">app · sharing</span>Agent Relay<small>Arjun's computer</small></div>
+    <div class="nd ok" data-n="prov" style="left:1300px;top:290px;width:140px">OpenAI or Anthropic</div>
+    <div class="nd ghost" data-n="logs" style="left:620px;top:380px;width:180px"><span class="k">same server</span>VictoriaLogs</div>
+    <div class="nd ghost" data-n="errs" style="left:830px;top:380px;width:170px"><span class="k">same server</span>Bugsink</div>
+    <div class="nd ghost" data-n="data" style="left:1030px;top:380px;width:200px"><span class="k">same server</span>/srv/agent-relay<small>one folder for all state</small></div>
+  </div>
+  <div class="notes abs" style="left:80px;top:690px;width:1440px;font-size:13px;columns:2;column-gap:40px">
+    <div class="n"><span class="pin">1</span><div><b>One socket per app</b>, opened outward, so no computer needs an open port. It carries jobs to a sharing app, streamed answers back, and pause, cancel and share changes at once.</div></div>
+    <div class="n"><span class="pin">2</span><div><b>The gateway keeps today's rules:</b> rebuild every request from an allowlist, one provider per route, budgets, the 429 bench, never back to your own donor.</div></div>
+    <div class="n"><span class="pin">3</span><div><b>Each app has its own key pair</b>, made at join; the gateway keeps only the public half. Every socket opens with a signed challenge. <span class="prop core">proposed</span></div></div>
+    <div class="n"><span class="pin">4</span><div><b>The dashboard is unchanged:</b> the Rust gateway serves the same page and the same JSON API, so the admin's screens carry over.</div></div>
+  </div>
+</section>
+
+<!-- ============ 03 Roles ============ -->
+<section class="slide canvas" data-sec="Roles">
+  <div class="eyebrow"><span class="n">04</span> Roles · one computer, two accounts</div>
+  <h2>Your own account, and the pool as a second one. <span class="m">They never touch.</span></h2>
+  <div class="flow" style="left:80px;top:200px;width:1440px;height:470px" data-edges="
+    me>own|uses directly; me>relay|when out of limit;
+    own>donor|same login, shared; donor>gw|up to the admin's and the owner's limit|ok;
+    relay>gw|; gw>others|other people's donors, never back to this one|ok">
+    <div class="nd start" data-n="me" style="left:0;top:200px;width:180px">A person at their computer</div>
+    <div class="nd" data-n="own" style="left:300px;top:60px;width:300px"><span class="k">default login</span>Own Codex / Claude Code account<small>~/.codex, ~/.claude · used as today</small></div>
+    <div class="nd" data-n="relay" style="left:300px;top:330px;width:300px"><span class="k">second account, in the app</span>Relay account<small>its own folder · CLI, T3 Code, herdr</small></div>
+    <div class="nd ok" data-n="donor" style="left:720px;top:60px;width:260px"><span class="k">in the app</span>Sharing<small>runs in the background</small></div>
+    <div class="nd" data-n="gw" style="left:1100px;top:200px;width:200px"><span class="k">relay.example.com</span>Gateway</div>
+    <div class="nd ok" data-n="others" style="left:1100px;top:380px;width:330px">Other people's donors<small>whoever has limit left</small></div>
+  </div>
+  <div class="notes abs" style="left:80px;top:700px;width:1440px;font-size:13px;columns:2;column-gap:40px">
+    <div class="n"><span class="pin">1</span><div><b>Sharing reads the login already on the computer</b>, signed in the normal way. The person keeps using it; the 90% account ceiling and their own share keep part of it for them.</div></div>
+    <div class="n"><span class="pin">2</span><div><b>The relay account lives in the app's own folder</b>, so signing in to a personal account later changes nothing.</div></div>
+    <div class="n"><span class="pin">3</span><div><b>A person with both roles is linked at join</b>, so the pool never sends their requests back to the account they are saving.</div></div>
+    <div class="n"><span class="pin">4</span><div><b>Either role alone works:</b> a computer may only share, or only use the pool.</div></div>
+  </div>
+</section>
+
+<!-- ============ 04 Onboarding flow ============ -->
+<section class="slide canvas" data-sec="Onboarding">
+  <div class="eyebrow"><span class="n">05</span> Onboarding · from the admin's click to a first answer</div>
+  <h2>A link, an installer, one button. <span class="m">About two minutes, no terminal.</span></h2>
+  <div class="flow" style="left:80px;top:200px;width:1440px;height:430px" data-edges="
+    add>link|sent; link>dl|first time; link>open|app already installed|dash;
+    dl>first|opens; open>first|; first>done|Start|ok; first.b>nolog.t|no login here|fail">
+    <div class="nd start" data-n="add" style="left:0;top:150px;width:170px">Admin: Add person</div>
+    <div class="nd" data-n="link" style="left:270px;top:136px;width:200px"><span class="k">browser</span>Invite page<small>relay.example.com/join/…</small></div>
+    <div class="nd cli" data-n="dl" style="left:540px;top:40px;width:210px"><span class="k">browser</span>Download for this system<small>.dmg · .msi · .AppImage / .deb</small></div>
+    <div class="nd" data-n="open" style="left:540px;top:250px;width:210px"><span class="k">browser</span>Open in Agent Relay<small>relay:// link</small></div>
+    <div class="nd" data-n="first" style="left:840px;top:136px;width:230px"><span class="k">app</span>Join as Riya · Desk PC<small>logins found, share, Start</small></div>
+    <div class="nd ok" data-n="done" style="left:1170px;top:136px;width:240px"><span class="k">app</span>Sharing and relay account on<small>starts with the computer</small></div>
+    <div class="nd weak" data-n="nolog" style="left:840px;top:320px;width:230px">Sharing waits<small>starts by itself after sign-in</small></div>
+  </div>
+  <div class="notes abs" style="left:80px;top:660px;width:1440px;font-size:13px;columns:2;column-gap:40px">
+    <div class="n"><span class="pin">1</span><div><b>The invite works once and for 7 days.</b> It names the person, so a forwarded link is visibly someone else's. No token is ever shown or pasted.</div></div>
+    <div class="n"><span class="pin">2</span><div><b>After install, the app picks the invite up by itself</b> (the download carries the invite code), so the person never copies anything. <span class="unconf">unconfirmed</span> on Windows: a fallback is a short code to type.</div></div>
+    <div class="n"><span class="pin">3</span><div><b>On first run the app joins:</b> makes its key pair, sends the public half with the invite, and the gateway links the person's roles.</div></div>
+    <div class="n"><span class="pin">4</span><div><b>The admin's dialog turns green</b> when the app connects, as it does today.</div></div>
+  </div>
+</section>
+
+<!-- ============ 05 Add person ============ -->
+<section class="slide" data-sec="Admin">
+  <div class="eyebrow"><span class="n">06</span> Admin · Add person · replaces Add donor and Add consumer</div>
+  <h2>A person, their roles, a link. <span class="m">Keys are made on their computer, not here.</span></h2>
+  <div class="k" style="position:absolute;left:80px;top:180px;width:1000px;height:640px">
+    <div class="k-dialog" style="left:0;top:0;width:620px">
+      <div class="k-wztop"><h4>Add person</h4><ol class="k-steps"><li class="done">Who</li><li class="done">Roles</li><li class="on">Invite</li></ol></div>
+      <div class="k-wzbody">
+        <div class="k-block" style="padding:10px 12px 8px">
+          <header><h5>Riya · Desk PC</h5><span class="k-grow"></span><span class="k-btn sm quiet">Edit</span></header>
+          <div class="k-check"><span class="st ok"><span class="ico ok"></span></span><span style="flex:1">Shares Claude Code and Codex</span><em>up to 20% of 5h · 10% weekly</em></div>
+          <div class="k-check"><span class="st ok"><span class="ico ok"></span></span><span style="flex:1">Uses the pool</span><em>5M an hour · 10M a day · 30 at once</em></div>
+          <div class="k-check"><span class="st ok"><span class="ico ok"></span></span><span style="flex:1">Never routed to their own donor</span><em>automatic</em></div>
+        </div>
+        <div class="k-secret"><div class="k-shead"><b>Invite link</b><span>Works once · 7 days</span></div><div class="k-cmd"><code>https://relay.example.com/join/7Q4K-M2XD</code><span class="k-btn sm">Copy</span></div></div>
+        <div class="k-hint">Send it to Riya. Opening it on Desk PC downloads the app and joins this computer.</div>
+        <div class="k-block" style="padding:10px 12px 6px">
+          <header><h5>On Riya's computer</h5></header>
+          <div class="k-check"><span class="st ok"><span class="ico ok"></span></span><span style="flex:1">Invite opened</span><em>10:12</em></div>
+          <div class="k-check"><span class="st wait">2</span><span style="flex:1">App connected</span><em>waiting</em></div>
+        </div>
+      </div>
+      <div class="k-wzfoot"><span class="left"><i class="k-dot"></i>Waiting for the app</span><span class="k-btn quiet">Back</span><span class="k-btn primary">Done</span></div>
+    </div>
+  </div>
+  <div class="notes abs" style="left:760px;top:186px;width:760px;font-size:13px">
+    <div class="n"><span class="pin">1</span><div><b>Step 1 · Who:</b> the person's name and the computer's name. One person may have several computers; each gets its own invite.</div></div>
+    <div class="n"><span class="pin">2</span><div><b>Step 2 · Roles:</b> two switches, “Shares this computer's logins” and “Uses the pool”. Share and budget fields show under each, with today's defaults. <span class="prop core">proposed</span></div></div>
+    <div class="n"><span class="pin">3</span><div><b>Step 3 · Invite:</b> one link. Nothing secret is on screen: the link only lets one computer join once, and the dashboard can cancel it.</div></div>
+    <div class="n"><span class="pin">4</span><div><b>“Never routed to their own donor”</b> is the own-donor link from PR #2, now set for them.</div></div>
+    <div class="n"><span class="pin">5</span><div><b>The person's row</b> in the dashboard shows both roles together, with “Invited”, “Joined” or “Invite expired · Send a new one”.</div></div>
+  </div>
+</section>
+
+<!-- ============ 06 Invite page ============ -->
+<section class="slide" data-sec="Join">
+  <div class="eyebrow"><span class="n">07</span> The invite page · relay.example.com/join/&lt;code&gt; · in the browser</div>
+  <h2>Who it is for, one download. <span class="m">The right file for this computer.</span></h2>
+  <div class="k k-win" style="left:80px;top:180px;width:860px;height:500px">
+    <div style="padding:24px 28px 0;display:flex;align-items:center;gap:10px">
+      <svg class="k-mark" viewBox="0 0 24 24"><path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6"/><path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4"/></svg>
+      <div style="flex:1"><div style="font-size:16px;font-weight:600">Join Agent Relay</div><div class="k-sub">Invite for <b style="color:var(--k-text)">Riya · Desk PC</b> · works once · expires in 6 days</div></div>
+    </div>
+    <div class="k-body" style="padding:18px 28px">
+      <div class="k-block">
+        <header><h5>This computer will</h5></header>
+        <div class="k-check"><span class="st ok"><span class="ico ok"></span></span><span style="flex:1">Share its Claude Code and Codex accounts<br><em>up to 20% of the 5-hour limit and 10% of the week; you can lower or pause it any time</em></span></div>
+        <div class="k-check"><span class="st ok"><span class="ico ok"></span></span><span style="flex:1">Get a relay account for when your own limit runs out<br><em>for the terminal, T3 Code or herdr</em></span></div>
+      </div>
+      <div class="k-block">
+        <header><h5>Install the app</h5><span class="k-sub">macOS · Apple silicon, detected</span></header>
+        <div style="display:flex;gap:10px;align-items:center"><span class="k-btn primary">Download Agent Relay for Mac</span><span class="k-btn quiet">Other systems</span></div>
+        <div class="k-hint">Open the file and drag Agent Relay to Applications. It opens by itself and finishes joining.</div>
+      </div>
+      <div class="k-check" style="padding:0 4px"><span style="flex:1;color:var(--k-faint)">Already have the app?</span><span class="k-btn sm">Open in Agent Relay</span></div>
+    </div>
+  </div>
+  <div class="notes abs" style="left:980px;top:186px;width:540px;font-size:13px">
+    <div class="n"><span class="pin">1</span><div><b>Served by the gateway</b>, like the dashboard. The download is the signed installer for the detected system; “Other systems” lists all of them.</div></div>
+    <div class="n"><span class="pin">2</span><div><b>Linux:</b> an AppImage and a .deb. The page shows the one line to make the AppImage runnable for anyone who needs it.</div></div>
+    <div class="n"><span class="pin">3</span><div><b>Used, expired or cancelled invites</b> show one line: “This invite can't be used any more. Ask the admin for a new link.”</div></div>
+    <div class="n"><span class="pin">4</span><div><b>Nothing on this page is secret</b> beyond the code in its address, and the code dies when the app joins.</div></div>
+  </div>
+</section>
+
+<!-- ============ 07 First run ============ -->
+<section class="slide" data-sec="App">
+  <div class="eyebrow"><span class="n">08</span> The app · first run · the only screen with a decision</div>
+  <h2>See what is shared, lower it if you like, Start. <span class="m">Never more than the admin set.</span></h2>
+  <div class="k k-win" style="left:80px;top:180px;width:760px;height:520px">
+    <div style="padding:22px 24px 0;display:flex;align-items:center;gap:10px">
+      <svg class="k-mark" viewBox="0 0 24 24"><path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6"/><path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4"/></svg>
+      <div style="flex:1"><div style="font-size:16px;font-weight:600">Welcome, Riya</div><div class="k-sub">Joining relay.example.com as Desk PC</div></div>
+    </div>
+    <div class="k-body" style="padding:16px 24px">
+      <div class="k-block">
+        <header><h5>Logins on this computer</h5></header>
+        <div class="k-check"><span class="st ok"><span class="ico ok"></span></span><span style="flex:1">Claude Code · signed in</span></div>
+        <div class="k-check"><span class="st bad"><span class="ico x"></span></span><span style="flex:1">Codex · not signed in<br><em>sharing starts by itself once you sign in to Codex here</em></span></div>
+      </div>
+      <div class="k-block share">
+        <header><span class="k-chip claude"><i></i>Claude Code</span><span class="k-grow"></span><span class="k-sub">the admin allows up to 20% · 10%</span></header>
+        <div><div class="k-mtop"><span>5-hour share</span><span><b>15%</b></span></div><div class="k-track" style="height:8px"><i class="given" style="width:15%"></i><span class="cap" style="left:20%"></span></div></div>
+        <div><div class="k-mtop"><span>Weekly share</span><span><b>10%</b></span></div><div class="k-track" style="height:8px"><i class="given" style="width:10%"></i><span class="cap" style="left:10%"></span></div></div>
+      </div>
+      <div class="k-check"><span class="k-switch on"></span><span style="flex:1">Keep logins fresh<br><em>so sharing keeps working when nobody opens Claude Code</em></span></div>
+      <div class="k-check"><span class="k-switch on"></span><span style="flex:1">Start with this computer</span></div>
+      <div style="display:flex;justify-content:flex-end;margin-top:8px"><span class="k-btn primary">Start</span></div>
+    </div>
+  </div>
+  <div class="notes abs" style="left:880px;top:186px;width:640px;font-size:13px">
+    <div class="n"><span class="pin">1</span><div><b>The sliders stop at the admin's mark.</b> The gateway enforces min(admin, owner) anyway; the slider only makes it visible.</div></div>
+    <div class="n"><span class="pin">2</span><div><b>macOS:</b> Claude Code keeps its login in the Keychain. The first read shows the system prompt “Agent Relay wants to use your confidential information stored in Claude Code-credentials”; the app says beforehand to choose <b>Always Allow</b>. <span class="unconf">unconfirmed</span> exact wording.</div></div>
+    <div class="n"><span class="pin">3</span><div><b>Only uses the pool?</b> This screen shows the relay account card instead, and Start.</div></div>
+    <div class="n"><span class="pin">4</span><div><b>After Start</b> the window closes to the tray (slide 11). Opening it again shows slides 9 and 10.</div></div>
+  </div>
+</section>

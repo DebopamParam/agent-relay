@@ -1,0 +1,301 @@
+<!-- ============ 08 Sharing tab ============ -->
+<section class="slide" data-sec="App">
+  <div class="eyebrow"><span class="n">09</span> The app · This computer · what it shares and how its logins are</div>
+  <h2>Shares, logins, start-up and updates. <span class="m">Nothing to remember.</span></h2>
+  <div class="k k-win" style="left:80px;top:180px;width:860px;height:600px">
+    <div style="padding:20px 22px 0;display:flex;align-items:center;gap:10px">
+      <svg class="k-mark" viewBox="0 0 24 24"><path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6"/><path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4"/></svg>
+      <span class="k-seg"><span class="on">This computer</span><span>Relay account</span><span>Settings</span></span><span class="k-grow" style="flex:1"></span>
+      <span class="k-pill ok"><i class="k-dot"></i>Sharing</span><span class="k-btn sm">Pause sharing</span>
+    </div>
+    <div class="k-body" style="padding:14px 22px">
+      <div class="k-block share">
+        <header><span class="k-chip claude"><i></i>Claude Code</span><span class="k-pill ok"><i class="k-dot"></i>Sharing</span><span class="k-grow"></span><span class="k-btn sm"><span class="ico pause"></span> Pause</span></header>
+        <div><div class="k-mtop"><span>5-hour<em>resets in 3h 42m</em></span><span><b>4%</b> used of 15%</span></div>
+          <div class="k-track" style="height:8px"><i class="own" style="width:38%"></i><i class="given" style="width:4%"></i><span class="cap" style="left:15%"></span></div></div>
+        <div><div class="k-mtop"><span>Weekly<em>resets in 4d 23h</em></span><span><b>2%</b> used of 10%</span></div>
+          <div class="k-track" style="height:8px"><i class="own" style="width:29%"></i><i class="given" style="width:2%"></i><span class="cap" style="left:10%"></span></div></div>
+      </div>
+      <div class="k-block">
+        <header><h5>Logins</h5></header>
+        <div class="k-check"><span class="st ok"><span class="ico ok"></span></span><span style="flex:1">Claude Code · refreshed 40 min ago</span><span class="k-btn sm">Refresh now</span></div>
+        <div class="k-check"><span class="st bad"><span class="ico x"></span></span><span style="flex:1">Codex · not signed in on this computer</span></div>
+        <div class="k-check"><span class="k-switch on"></span><span style="flex:1">Keep logins fresh</span></div>
+      </div>
+      <div class="k-block">
+        <header><h5>Recent</h5><span class="k-sub">served for the pool today</span></header>
+        <div class="k-check"><span style="flex:1">23 requests · 410k tokens</span><em>last 2 min ago</em></div>
+      </div>
+      <div class="k-sub">Up to date · 2.0.1 · starts with this computer</div>
+    </div>
+  </div>
+  <div class="notes abs" style="left:980px;top:186px;width:540px;font-size:13px">
+    <div class="n"><span class="pin">1</span><div><b>The bar</b> shows the account's own use (grey), what the pool used (blue) and the share limit (the mark). Raising the share stops at the admin's limit.</div></div>
+    <div class="n"><span class="pin">2</span><div><b>Refresh now</b> asks the provider's CLI to renew the login (slide 12). It turns into “Sign in again” with one sentence on how, if renewal fails.</div></div>
+    <div class="n"><span class="pin">3</span><div><b>Pause sharing</b> stops new work within a second, over the socket; running answers finish.</div></div>
+    <div class="n"><span class="pin">4</span><div><b>Settings</b> holds: start with the computer, Send logs, the gateway address, and Leave this relay.</div></div>
+  </div>
+</section>
+
+<!-- ============ 09 Relay account tab ============ -->
+<section class="slide" data-sec="App">
+  <div class="eyebrow"><span class="n">10</span> The app · Relay account · the second account from the pool</div>
+  <h2>How much is left, and is anyone there. <span class="m">Answered before the first refusal.</span></h2>
+  <div class="k k-win" style="left:80px;top:180px;width:860px;height:600px">
+    <div style="padding:20px 22px 0;display:flex;align-items:center;gap:10px">
+      <svg class="k-mark" viewBox="0 0 24 24"><path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6"/><path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4"/></svg>
+      <span class="k-seg"><span>This computer</span><span class="on">Relay account</span><span>Settings</span></span><span class="k-grow" style="flex:1"></span>
+      <span class="k-pill ok"><i class="k-dot"></i>Ready</span>
+    </div>
+    <div class="k-body" style="padding:14px 22px">
+      <div class="k-block">
+        <header><h5>Your budget</h5><span class="k-sub">set by the admin</span></header>
+        <div style="margin-bottom:10px"><div class="k-mtop"><span>This hour</span><span><b>1.2M</b> of 5M tokens</span></div><div class="k-track" style="height:8px"><i class="given" style="width:24%"></i></div></div>
+        <div style="margin-bottom:8px"><div class="k-mtop"><span>Today</span><span><b>6.8M</b> of 10M tokens</span></div><div class="k-track warn" style="height:8px"><i class="given" style="width:68%"></i></div></div>
+        <div class="k-sub">Running now: 2 of 30 at once</div>
+      </div>
+      <div class="k-block">
+        <header><h5>The pool now</h5><span class="k-grow"></span><span class="k-btn sm">Ask donors to come online</span></header>
+        <div class="k-check"><span class="k-chip claude"><i></i>Claude Code</span><span style="flex:1">3 donors ready · 1 at its limit until 15:40</span><span class="k-pill ok">Available</span></div>
+        <div class="k-check"><span class="k-chip"><i></i>Codex</span><span style="flex:1">0 ready · 2 offline</span><span class="k-pill bad">None online</span></div>
+      </div>
+      <div class="k-block">
+        <header><h5>Use it in</h5><span class="k-seg"><span class="on">Terminal</span><span>T3 Code</span><span>herdr</span></span></header>
+        <div class="k-cmds"><div class="k-cmd"><code>relay claude</code><span class="k-btn sm">Copy</span></div><div class="k-cmd"><code>relay codex</code><span class="k-btn sm">Copy</span></div></div>
+        <div class="k-hint" style="margin-top:6px">Your own <code>claude</code> and <code>codex</code> keep using your own account.</div>
+      </div>
+    </div>
+  </div>
+  <div class="notes abs" style="left:980px;top:186px;width:540px;font-size:13px">
+    <div class="n"><span class="pin">1</span><div><b>The app installs a small <code>relay</code> command</b> that starts Claude Code or Codex with the relay account's folder and the app's local address. <span class="prop core">proposed</span></div></div>
+    <div class="n"><span class="pin">2</span><div><b>The pool card shows counts per agent only</b>, never donor names or anyone else's usage.</div></div>
+    <div class="n"><span class="pin">3</span><div><b>Ask donors to come online</b> posts one Slack message (slide 15), then waits 30 minutes. Hidden when Slack is not set up.</div></div>
+    <div class="n"><span class="pin">4</span><div><b>T3 Code and herdr tabs</b> give the folder and settings to paste into that app's account screen, each with Copy. <span class="unconf">unconfirmed</span> herdr's account form.</div></div>
+  </div>
+</section>
+
+<!-- ============ 10 Tray ============ -->
+<section class="slide" data-sec="App">
+  <div class="eyebrow"><span class="n">11</span> The app · menu bar and tray · day to day</div>
+  <h2>One icon, four states. <span class="m">A glance says whether anything needs you.</span></h2>
+  <div class="k k-win" style="left:80px;top:190px;width:380px;height:390px">
+    <div class="k-body" style="padding:14px 16px">
+      <div class="k-check"><span class="k-pill ok"><i class="k-dot"></i>Sharing</span><span style="flex:1"></span><em>Desk PC</em></div>
+      <div class="k-check"><span style="flex:1">Claude Code · 4% of 15% used</span></div>
+      <div class="k-check"><span style="flex:1">Relay account · 1.2M of 5M this hour</span></div>
+      <div style="border-top:1px solid var(--k-line);margin:8px 0"></div>
+      <div class="k-check"><span style="flex:1">Pause sharing for 1 hour</span></div>
+      <div class="k-check"><span style="flex:1">Pause sharing until I resume</span></div>
+      <div style="border-top:1px solid var(--k-line);margin:8px 0"></div>
+      <div class="k-check"><span style="flex:1">Open Agent Relay</span></div>
+      <div class="k-check"><span style="flex:1">Quit</span></div>
+    </div>
+  </div>
+  <div class="abs" style="left:520px;top:190px;width:1000px">
+    <table class="t" style="font-size:13.5px">
+      <tr><th style="width:200px">Icon</th><th>When</th><th style="width:340px">What the menu's first line says</th></tr>
+      <tr><td><span class="k"><span class="k-pill ok"><i class="k-dot"></i>Normal</span></span></td><td>Connected; sharing or ready</td><td>Sharing · Desk PC</td></tr>
+      <tr><td><span class="k"><span class="k-pill quiet"><i class="k-dot"></i>Paused</span></span></td><td>The owner or the admin paused sharing</td><td>Paused by you until 14:00</td></tr>
+      <tr><td><span class="k"><span class="k-pill warn"><i class="k-dot"></i>Needs you</span></span></td><td>A login could not be renewed, or an update must be installed</td><td>Sign in to Claude Code again</td></tr>
+      <tr><td><span class="k"><span class="k-pill bad"><i class="k-dot"></i>Offline</span></span></td><td>No connection to the gateway for over a minute</td><td>Can't reach relay.example.com · retrying</td></tr>
+    </table>
+    <p class="small" style="margin-top:16px">“Needs you” also shows one system notification, once per cause. Quitting asks first when the computer is sharing: “Others are using this computer's share. Quit anyway?”</p>
+  </div>
+</section>
+
+<!-- ============ 11 Login refresh ============ -->
+<section class="slide canvas" data-sec="Logins">
+  <div class="eyebrow"><span class="n">12</span> Keeping a login alive · on by default</div>
+  <h2>The provider's CLI renews its own login. <span class="m">The app only decides when.</span></h2>
+  <div class="flow" style="left:80px;top:200px;width:1440px;height:520px" data-edges="
+    tick>soon|every 5 min; soon.t>skip.b|plenty left|dash; soon>status|under 30 min left;
+    status>fresh|renewed|ok; status>tiny|still old;
+    tiny.r>fresh.b|renewed|ok; tiny.b>fail.t|failed|fail; fail>alert|; fresh>offer|">
+    <div class="nd start" data-n="tick" style="left:0;top:200px;width:150px">App running</div>
+    <div class="nd ask" data-n="soon" style="left:230px;top:190px;width:200px">Login runs out soon?</div>
+    <div class="nd ghost" data-n="skip" style="left:230px;top:20px;width:200px">Nothing to do</div>
+    <div class="nd cli" data-n="status" style="left:520px;top:190px;width:230px"><span class="k">1</span>claude auth status<small>codex login status</small></div>
+    <div class="nd cli" data-n="tiny" style="left:520px;top:330px;width:230px"><span class="k">2, only if needed</span>one tiny request, no tools, not saved</div>
+    <div class="nd ok" data-n="fresh" style="left:850px;top:190px;width:200px">Login renewed<small>written by the CLI itself</small></div>
+    <div class="nd fail" data-n="fail" style="left:545px;top:460px;width:180px">Still out of date</div>
+    <div class="nd weak" data-n="alert" style="left:850px;top:450px;width:230px">Tray: Needs you<small>Slack mention, if set up</small></div>
+    <div class="nd ok" data-n="offer" style="left:1160px;top:190px;width:200px">Shared again within seconds</div>
+  </div>
+  <div class="foot">The app never writes a login itself: if it renewed the token and the CLI did not learn the new one, the person's own Claude Code would be signed out. A Claude login here lasts about 3 hours, its renewal token about 15 days. <span class="unconf">unconfirmed</span> which step renews each CLI's login; checked on a real login first (plan M0).</div>
+</section>
+
+<!-- ============ 12 Updates ============ -->
+<section class="slide" data-sec="Admin">
+  <div class="eyebrow"><span class="n">13</span> Admin · updates · signed off the server</div>
+  <h2>The app updates itself. <span class="m">The admin decides when old ones stop.</span></h2>
+  <div class="k k-win" style="left:80px;top:180px;width:700px;height:470px">
+    <div class="k-pane-head" style="padding:18px 20px 0"><div class="k-title"><span class="kind">Gateway</span><h4>Updates</h4></div></div>
+    <div class="k-body" style="padding:14px 20px">
+      <dl class="k-facts" style="grid-template-columns:repeat(3,1fr)"><div><dt>Latest</dt><dd>2.0.1</dd></div><div><dt>Up to date</dt><dd>14 <span>of 17</span></dd></div><div><dt>Behind</dt><dd class="warn">3</dd></div></dl>
+      <div class="k-block" style="margin-top:12px">
+        <header><h5>Behind</h5></header>
+        <div class="k-check"><span style="flex:1">Arjun · Studio MacBook · 2.0.0<br><em>offline since yesterday; updates when it comes back</em></span></div>
+        <div class="k-check"><span style="flex:1">Riya · Laptop · 2.0.0<br><em>last seen 2h ago</em></span></div>
+      </div>
+      <div class="k-block">
+        <header><h5>Require the latest version</h5></header>
+        <div class="k-check"><span style="flex:1">Older versions stop working</span><span class="k-seg"><span>Now</span><span class="on">In 24 hours</span><span>Never</span></span></div>
+        <div class="k-hint">Until then they work and are told to update. Running answers always finish.</div>
+      </div>
+    </div>
+  </div>
+  <div class="notes abs" style="left:820px;top:186px;width:700px;font-size:13px">
+    <div class="n"><span class="pin">1</span><div><b>Releases are signed on your own computer</b> with a key that is never on the server. The app refuses an update without that signature, so a taken-over gateway cannot push code to anyone.</div></div>
+    <div class="n"><span class="pin">2</span><div><b>Three signatures per release:</b> the updater's, Apple's notarization, and the Windows certificate. One script does all three, then uploads to the gateway.</div></div>
+    <div class="n"><span class="pin">3</span><div><b>The app updates when idle</b> and restarts in under a few seconds; sharing pauses for that moment.</div></div>
+    <div class="n"><span class="pin">4</span><div><b>After the deadline</b> an old app's socket is refused with “Update Agent Relay to keep using the relay”, and the tray shows Needs you with an Update button.</div></div>
+  </div>
+</section>
+
+<!-- ============ 13 Models and usage ============ -->
+<section class="slide" data-sec="Admin">
+  <div class="eyebrow"><span class="n">14</span> Admin · models and usage</div>
+  <h2>The route picks the provider. <span class="m">The admin sees what is used.</span></h2>
+  <div class="k k-win" style="left:80px;top:180px;width:660px;height:450px">
+    <div class="k-pane-head" style="padding:18px 20px 0"><div class="k-title"><span class="kind">Gateway</span><h4>Models</h4></div></div>
+    <div class="k-body" style="padding:14px 20px">
+      <div class="k-block">
+        <header><span class="k-chip claude"><i></i>Claude Code</span><span class="k-sub">last 7 days</span></header>
+        <div class="k-check"><span style="flex:1"><code>claude-opus-5-5</code></span><em>1,204 requests</em></div>
+        <div class="k-check"><span style="flex:1"><code>claude-haiku-5-5</code></span><em>388 · sub-agents</em></div>
+        <div class="k-field" style="margin-top:6px"><label>Allow only (optional)</label><div class="k-input ph">empty: any claude-* model</div></div>
+      </div>
+      <div class="k-block">
+        <header><span class="k-chip"><i></i>Codex</span><span class="k-sub">last 7 days</span></header>
+        <div class="k-check"><span style="flex:1"><code>gpt-6.1-sol</code></span><em>930 requests</em></div>
+        <div class="k-field" style="margin-top:6px"><label>Allow only (optional)</label><div class="k-input ph">empty: any OpenAI model</div></div>
+      </div>
+    </div>
+  </div>
+  <div class="k k-win" style="left:780px;top:180px;width:740px;height:450px">
+    <div class="k-pane-head" style="padding:18px 20px 0"><div class="k-title"><span class="kind">Gateway</span><h4>Usage by person</h4></div><span class="k-seg"><span>Today</span><span class="on">7 days</span><span>30 days</span></span></div>
+    <div class="k-body" style="padding:14px 20px">
+      <table class="t" style="font-size:12.5px;color:var(--k-text)">
+        <tr><th>Person</th><th>Used from the pool</th><th>Gave to the pool</th><th>Refused</th></tr>
+        <tr><td>Riya</td><td>48.2M</td><td>12.9M</td><td>3 · budget</td></tr>
+        <tr><td>Arjun</td><td>6.1M</td><td>31.4M</td><td>0</td></tr>
+        <tr><td>Meera</td><td>22.7M</td><td>—</td><td>11 · no donor</td></tr>
+      </table>
+    </div>
+  </div>
+  <div class="foot">Claude route: <code>claude-*</code> only. Codex route: any well-formed name that is not <code>claude-*</code>; OpenAI refuses names it does not know. A request on one route can only reach that provider, with that provider's login, whatever its model says. Each person sees only their own row, in their app.</div>
+</section>
+
+<!-- ============ 14 Slack ============ -->
+<section class="slide" data-sec="Slack">
+  <div class="eyebrow"><span class="n">15</span> Slack · optional · two messages</div>
+  <h2>Only when a person can fix something. <span class="m">Never a stream.</span></h2>
+  <div class="k" style="position:absolute;left:80px;top:190px;width:760px">
+    <div class="k-block" style="background:#1a1d21;border-radius:12px;padding:16px 18px;font-family:var(--font-sans);font-size:14px;line-height:1.5">
+      <div style="margin-bottom:14px"><b>Agent Relay</b> <span class="k-sub">10:02</span><br>Riya needs Codex and no Codex donor is online. <b>@Arjun</b>, <b>@Meera</b>: could you turn on your computers?</div>
+      <div><b>Agent Relay</b> <span class="k-sub">11:40</span><br>Studio MacBook's Claude Code login has run out and could not be renewed. <b>@Arjun</b>: open Claude Code there once.</div>
+    </div>
+  </div>
+  <div class="notes abs" style="left:880px;top:196px;width:640px;font-size:13px">
+    <div class="n"><span class="pin">1</span><div><b>Set up in the dashboard:</b> one incoming-webhook URL, and per person their Slack member id for mentions. Off until a URL is set.</div></div>
+    <div class="n"><span class="pin">2</span><div><b>Ask donors</b> mentions only owners whose computers are offline or out of that agent. One press per person every 30 minutes; one mention per owner per hour.</div></div>
+    <div class="n"><span class="pin">3</span><div><b>Login could not be renewed</b> is sent once per login until it works again.</div></div>
+    <div class="n"><span class="pin">4</span><div><b>Never in Slack:</b> prompts, model names, tokens, request ids, anyone's budget.</div></div>
+  </div>
+</section>
+
+<!-- ============ 15 Errors and logs ============ -->
+<section class="slide canvas" data-sec="Errors and logs">
+  <div class="eyebrow"><span class="n">16</span> Errors and logs · on the same server · 30 days</div>
+  <h2>Every problem has an id. <span class="m">Search it once, see the whole path.</span></h2>
+  <div class="flow" style="left:80px;top:190px;width:900px;height:430px" data-edges="
+    app>caddy|errors, logs; gw>caddy.b|; caddy>bug|errors; caddy>vl|logs">
+    <div class="nd" data-n="app" style="left:0;top:60px;width:200px"><span class="k">every app</span>Agent Relay<small>errors scrubbed on the computer</small></div>
+    <div class="nd" data-n="gw" style="left:0;top:300px;width:200px"><span class="k">server</span>Gateway<small>every request's id and timings</small></div>
+    <div class="nd cli" data-n="caddy" style="left:330px;top:60px;width:180px"><span class="k">relay.example.com</span>Caddy<small>/errors, /logs, signed apps only</small></div>
+    <div class="nd ok" data-n="bug" style="left:640px;top:0;width:240px"><span class="k">same server</span>Bugsink<small>grouped errors, stack traces, mail alert</small></div>
+    <div class="nd ok" data-n="vl" style="left:640px;top:170px;width:240px"><span class="k">same server</span>VictoriaLogs<small>search by id, person, computer</small></div>
+  </div>
+  <div class="notes abs" style="left:1020px;top:196px;width:500px;font-size:13px">
+    <div class="n"><span class="pin">1</span><div><b>One request id</b> is made by the app that receives the request and carried to the gateway and the sharing app. Searching it in VictoriaLogs lists every step with its timing: that is the trace.</div></div>
+    <div class="n"><span class="pin">2</span><div><b>Errors</b> use the standard Sentry libraries, pointed at Bugsink. Prompts, answers, logins and keys are removed before sending, and checked by a test, as the gateway log is today.</div></div>
+    <div class="n"><span class="pin">3</span><div><b>Send logs</b> (app Settings, or the admin on a person's row) uploads the last 24 hours of that app's log once.</div></div>
+    <div class="n"><span class="pin">4</span><div><b>Kept 30 days</b>, capped near 3 GB in all. Both tools sit behind the dashboard's admin login.</div></div>
+  </div>
+</section>
+
+<!-- ============ 16 Hosting ============ -->
+<section class="slide" data-sec="Hosting">
+  <div class="eyebrow"><span class="n">17</span> Hosting · one server, one folder · and moving it</div>
+  <h2>Four containers, one data folder. <span class="m">Any cloud with Docker and a DNS record.</span></h2>
+  <div class="k" style="position:absolute;left:80px;top:190px;width:700px">
+    <div class="k-term" style="height:300px">$ docker compose ps
+NAME              MEMORY LIMIT   PORTS
+caddy             128 MB         80, 443
+gateway           256 MB         internal
+bugsink           512 MB         internal
+victorialogs      384 MB         internal
+
+$ ls /srv/agent-relay
+caddy/  gateway/  bugsink/  logs/  releases/  agent-relay.env</div>
+    <p class="small" style="margin-top:12px">About 1.3 GB at the limits, beside the services already on the server; real use is measured first (plan M0). The release-signing key is not in this folder or on this server.</p>
+  </div>
+  <div class="col abs" style="left:820px;top:190px;width:700px;gap:14px">
+    <div class="card"><h3 style="margin:0 0 6px">Backup · nightly</h3><p class="small"><code>relay backup</code> writes one archive of <code>/srv/agent-relay</code> (the databases copied safely while running), keeps 7, and can copy each one to storage off the server.</p></div>
+    <div class="card"><h3 style="margin:0 0 6px">Move to another cloud · three steps</h3><p class="small">1. On the new server run the installer, then <code>relay restore archive.tar.zst</code>.<br>2. Point the subdomain's DNS record at it.<br>3. Stop the old one. Apps reconnect by name by themselves; certificates come along in the archive.</p></div>
+    <div class="card"><h3 style="margin:0 0 6px">What the server needs</h3><p class="small">Linux with Docker, ports 80 and 443, about 1.5 GB of free memory and 5 GB of disk. No provider-specific service is used, so any VM works.</p></div>
+  </div>
+</section>
+
+<!-- ============ 17 Cutover ============ -->
+<section class="slide" data-sec="Cutover">
+  <div class="eyebrow"><span class="n">18</span> Cutover · from today's relay to v2 · nobody is cut off</div>
+  <h2>Old and new side by side, then the old one stops. <span class="m">Each person moves with one invite.</span></h2>
+  <div class="k3" style="position:absolute;left:80px;top:190px;right:80px">
+    <div class="card"><h3 style="margin:0 0 6px">1 · Alongside</h3><p class="small">The v2 stack starts on the same server under the subdomain. Today's relay and its tunnel keep running untouched. The admin tries v2 with one test person on two computers.</p></div>
+    <div class="card"><h3 style="margin:0 0 6px">2 · Move people</h3><p class="small">The admin sends each person an invite. The app replaces the old scripts on that computer and stops them. Budgets and shares are copied from today's state, so nothing is set twice. <span class="prop core">proposed</span></p></div>
+    <div class="card"><h3 style="margin:0 0 6px">3 · Switch off</h3><p class="small">When the old dashboard shows no device seen for a week, stop the old service and tunnel, keep its state file as a backup, and move the Python code to <code>deprecated/</code> in the repo, kept for reference.</p></div>
+  </div>
+  <div class="foot">Old and new pools are separate while both run: a v2 relay account only reaches v2 donors. Moving the computers that share first keeps the new pool useful from the first day.</div>
+</section>
+
+<!-- ============ 18 Unconfirmed ============ -->
+<section class="slide" data-sec="Risks">
+  <div class="eyebrow"><span class="n">19</span> Not yet confirmed · and the biggest risks</div>
+  <h2>Checked first, before anything is built on them. <span class="m">Each has a plan if it fails.</span></h2>
+  <div class="body" style="top:176px">
+    <table class="t" style="font-size:13px">
+      <tr><th style="width:430px">Item</th><th>If it does not work</th></tr>
+      <tr><td>Which CLI command renews a Claude login without being used</td><td>Fall back to one tiny request; if that is not enough either, the toggle becomes a reminder instead.</td></tr>
+      <tr><td>Reading Claude Code's login from the macOS Keychain in a signed app</td><td>The prompt appears once with “Always Allow”; if refused, the app explains and offers to try again.</td></tr>
+      <tr><td>An installer picking up its invite by itself on each system</td><td>A short code to type on first run.</td></tr>
+      <tr><td>herdr's account settings</td><td>The herdr tab shows the generic folder and address, like T3 Code.</td></tr>
+      <tr><td>Windows overall</td><td>Tested over SSH when the machine is available; until then Windows builds are marked preview.</td></tr>
+      <tr><td><b>Risk:</b> a full rewrite of tested code</td><td>The policy rules are ported first with today's unit tests, and the network tests run against both gateways until they match.</td></tr>
+      <tr><td><b>Risk:</b> code-signing setup takes days</td><td>Start the Apple and Windows sign-ups now; unsigned test builds until they arrive.</td></tr>
+      <tr><td><b>Risk:</b> the shared server's memory</td><td>Hard memory limits per container; Bugsink and logs can move to a second small VM by changing one address.</td></tr>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 19 Build plan ============ -->
+<section class="slide" data-sec="Plan">
+  <div class="eyebrow"><span class="n">20</span> Build plan · docs/design/v2-build-plan.md</div>
+  <h2>Prove the gateway with today's tests first. <span class="m">Then the app, then the move.</span></h2>
+  <div class="body" style="top:176px">
+    <table class="t" style="font-size:12.5px">
+      <tr><th style="width:50px">#</th><th>Deliverable</th><th style="width:420px">Done when</th><th style="width:50px">Size</th></tr>
+      <tr><td>M0</td><td>Spikes: which command renews a login; Keychain prompts; invite link and signed updater on 3 systems; WebSocket through Caddy; memory of Bugsink and VictoriaLogs</td><td>A one-page note per spike with what was run and seen</td><td>M</td></tr>
+      <tr><td>M1</td><td>Policy and protocol libraries, ported function by function; the new model rule</td><td>All 94 routing tests ported; golden cases recorded from the Python code match</td><td>L</td></tr>
+      <tr><td>M2</td><td>Rust gateway at parity, still speaking today's HTTP protocol, serving the same dashboard</td><td>Today's e2e and fan-out tests pass unchanged against it</td><td>L</td></tr>
+      <tr><td>M3</td><td>WebSocket, and the app's engine without a window: sharing, relay account, <code>relay</code> command, join by invite</td><td>e2e and fan-out pass with the Rust clients too; reconnect, cancel and refusal tests</td><td>L</td></tr>
+      <tr><td>M4</td><td>The app's window: first run, three tabs, tray, start with the computer, Send logs</td><td>Built and smoke-tested in CI on all three systems</td><td>M</td></tr>
+      <tr><td>M5</td><td>Add person and invites; usage and models views; signed releases; minimum version; login refresh</td><td>Invite → join → answer; unsigned update refused; old version refused after the deadline</td><td>L</td></tr>
+      <tr><td>M6</td><td>Errors and logs: Bugsink, VictoriaLogs, one request id end to end</td><td>A forced error arrives with its id and no secret text</td><td>M</td></tr>
+      <tr><td>M7</td><td>Compose on the server beside the old relay; backup and restore</td><td>A restore on a fresh machine shows the same people and devices</td><td>M</td></tr>
+      <tr><td>M8</td><td>Cutover; tests ported to Rust; Python code moved to <code>deprecated/</code>; docs updated</td><td>No Python left in CI; old relay stopped</td><td>L</td></tr>
+      <tr><td>M9</td><td>Slack, two messages</td><td>Stand-in webhook test; no prompt or token text</td><td>S</td></tr>
+    </table>
+    <p class="small" style="margin-top:12px"><b>Needed from you:</b> Apple Developer membership and a Windows signing certificate (start now, they take days); where the signing keys live (CI secrets or a separate machine, never the server); the DNS record; a real Claude and Codex login for M0; later, Windows over SSH.</p>
+  </div>
+</section>
