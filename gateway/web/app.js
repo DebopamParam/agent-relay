@@ -462,7 +462,8 @@ function patchSnap(fn) { if (store.snap) { fn(store.snap); store.touch(); } }
 
 function DonorPanel({ d, snap, view, events, relProps, onClose }) {
   const [busy, setBusy] = useState(false);
-  const paused = d.state === 'paused';
+  // The owner's pause is theirs to lift, from their own device. The admin can still pause on top.
+  const paused = d.paused_by === 'admin';
   const toggle = async () => {
     setBusy(true);
     try {
@@ -482,7 +483,7 @@ function DonorPanel({ d, snap, view, events, relProps, onClose }) {
   return html`<div class="pane">
     <header class="pane-head">
       <div class="title"><span class="kind">Donor</span><h2>${d.name}</h2></div>
-      <${StatePill} state=${d.state} />
+      <${StatePill} state=${d.state} />${d.paused_by === 'owner' ? html`<span class="sub">by its owner</span>` : null}
       <span class="acts">
         <button class="btn btn-sm" type="button" disabled=${busy} onClick=${toggle}>${paused ? Icon.play() : Icon.pause()}${paused ? 'Resume' : 'Pause'}</button>
         <${Confirm} label="Remove donor" ask="Remove?" icon=${Icon.trash()} onConfirm=${remove} />
@@ -499,7 +500,8 @@ function DonorPanel({ d, snap, view, events, relProps, onClose }) {
       ${Object.entries(d.providers || {}).map(([p, a]) => {
         const q = a.quota, h = a.donation['5h'], w = a.donation.week;
         const row = (label, don, pct, reset) => html`<${Meter} label=${label} reset=${reset} base=${don.base ?? pct ?? 0} used=${don.donated || 0} cap=${don.share}
-          right=${html`<b>${Fmt.pct(don.donated || 0, don.donated > 0 && don.donated < 10 ? 1 : 0)}</b> of ${Fmt.pct(don.share)}`} />`;
+          right=${html`<b>${Fmt.pct(don.donated || 0, don.donated > 0 && don.donated < 10 ? 1 : 0)}</b> of ${Fmt.pct(don.share)}${
+            don.owner_share != null && don.owner_share < don.admin_share ? html`<span class="sub"> (owner's limit, you set ${Fmt.pct(don.admin_share)})</span>` : null}`} />`;
         return html`<section class="block share" key=${p}>
           <header><${Chip} p=${p} />${a.state === 'ok' ? null : html`<${StatePill} state=${a.state} />`}<span class="sub num">${Fmt.compact(a.used_tokens)} tokens</span></header>
           ${row('5-hour share', h, q ? q.primary_pct : null, q && q.primary_reset_at)}

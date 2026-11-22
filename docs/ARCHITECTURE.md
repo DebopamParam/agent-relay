@@ -167,6 +167,16 @@ flowchart TD
   FAULT -- no --> STREAM["stream to consumer"]
 ```
 
+The share the router reads is the lower of the admin's and the donor owner's. The owner sets theirs on a page the donor serves on its own device, and the donor sends it with every poll:
+
+```mermaid
+flowchart LR
+  OWN["owner's page<br/>127.0.0.1:47900 on the donor device"] -- "pause, lower limits" --> DN2["donor.py<br/>owner.json"]
+  DN2 -- "X-Donor-Owner on every poll" --> GW3["gateway<br/>share = min(admin, owner)"]
+  ADM["admin dashboard"] -- "shares, the hard cap" --> GW3
+  GW3 -- "heartbeat answer: shares, use, state" --> DN2
+```
+
 Sub-agents get their own session key, so a thread's sub-agents spread over the pool. A sub-agent that shares its parent's history counts that history as already cached on the parent's donor, so it leans there.
 
 ## Trust boundaries

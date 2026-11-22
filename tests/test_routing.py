@@ -454,6 +454,48 @@ class Faults(unittest.TestCase):
         self.assertEqual(a.provider_state("codex", t + server.UNREACHABLE_SECONDS + 1), "ok")
 
 
+
+class Owner(unittest.TestCase):
+    """The device owner pauses agents and lowers limits. The admin's share stays the hard cap."""
+
+    def test_the_lower_limit_wins(self):
+        a = donor("a", share=20.0)
+        a.owner = server.parse_owner('{"shares": {"codex": {"5h": 5}}}')
+        self.assertEqual(a.share("codex", "5h"), 5.0)
+        self.assertEqual(a.share("codex", "week"), 50.0)  # the owner left the week alone
+        a.owner = server.parse_owner('{"shares": {"codex": {"5h": 90, "week": 100}}}')
+        self.assertEqual((a.share("codex", "5h"), a.share("codex", "week")), (20.0, 50.0))
+
+    def test_a_limit_already_used_keeps_the_donor_out(self):
+        a, b = donor("a", donated=6), donor("b", donated=6)
+        t = time.time()
+        a.owner = server.parse_owner('{"shares": {"codex": {"5h": 5}}}')
+        self.assertEqual(a.provider_state("codex", t), "exhausted")
+        self.assertEqual(route([a, b], a, t), (b, "switched"))
+
+    def test_a_paused_agent_is_skipped_and_the_other_still_serves(self):
+        a = donor("a", providers=("codex", "claude"))
+        t = time.time()
+        a.owner = server.parse_owner('{"paused": ["codex"]}')
+        self.assertFalse(a.eligible("codex", t))
+        self.assertTrue(a.eligible("claude", t))
+        self.assertEqual(a.public(t)["paused_by"], None)
+        a.owner = server.parse_owner('{"paused": ["codex", "claude"]}')
+        self.assertEqual((a.state(t), a.public(t)["paused_by"]), ("paused", "owner"))
+        a.paused = True
+        self.assertEqual(a.public(t)["paused_by"], "admin")
+
+    def test_only_known_agents_windows_and_percents_are_kept(self):
+        got = server.parse_owner(json.dumps({"paused": ["codex", "gemini", 3], "shares": {
+            "codex": {"5h": 10, "week": 101, "day": 5}, "claude": {"5h": True}, "x": {"5h": 1}}}))
+        self.assertEqual(got, {"paused": ["codex"], "shares": {"codex": {"5h": 10.0}}})
+        for raw in ("[]", "nope", '{"paused": "codex"}', '{"shares": []}', "{" + " " * 3000 + "}"):
+            self.assertIsNone(server.parse_owner(raw), raw)
+
+    def test_a_pause_that_raced_a_request_moves_it_without_blaming_the_login(self):
+        self.assertEqual(server.donor_fault(503, {"relay-reason": "donor_paused"}), "paused")
+
+
 class Ceiling(unittest.TestCase):
     """C: the account's own total use caps the relay, whatever the share says."""
 

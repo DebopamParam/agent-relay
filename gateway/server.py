@@ -216,6 +216,9 @@ class Donor:
     recent: dict = field(default_factory=dict)   # provider -> [tokens served, fading, as of time]
     pending: dict = field(default_factory=dict)  # provider -> tokens expected from requests now running
     warm: dict = field(default_factory=dict)     # provider -> {prompt prefix hash: time this login last sent it}
+    # The device owner's own settings, sent with every poll and heartbeat (X-Donor-Owner):
+    # {"paused": [provider], "shares": {provider: {window: percent}}}. They only lower the admin's.
+    owner: dict = field(default_factory=dict)
 
     def load(self, provider: str, t: float) -> float:
         """Tokens this donor served lately, fading over time, plus what its running requests should cost."""
@@ -244,7 +247,13 @@ class Donor:
             self.warm[provider] = {m: at for m, at in seen.items() if t - at < CACHE_TTL_SECONDS}
 
     def share(self, provider: str, window: str) -> float:
-        return float(self.shares.get(provider, {}).get(window, 0))
+        """The admin's share, or the owner's own limit when that is lower. The admin's is the hard cap."""
+        admin = float(self.shares.get(provider, {}).get(window, 0))
+        own = self.owner.get("shares", {}).get(provider, {}).get(window)
+        return admin if own is None else min(admin, own)
+
+    def owner_paused(self, provider: str) -> bool:
+        return provider in self.owner.get("paused", ())
 
     def current(self, provider: str, window: str, t: float) -> Optional[dict]:
         w = self.windows.get(provider, {}).get(window)
@@ -423,6 +432,8 @@ class Donor:
     def provider_state(self, provider: str, t: float, settled: bool = False) -> str:
         if provider not in self.shares:
             return "off"
+        if self.owner_paused(provider):
+            return "paused"
         fault = self.faults.get(provider)
         if fault and fault["until"] > t:
             return fault["state"]  # login_rejected or unreachable
@@ -436,8 +447,15 @@ class Donor:
             return "exhausted"
         return "ok"
 
-    def state(self, t: float) -> str:
+    def paused_by(self) -> Optional[str]:
         if self.paused:
+            return "admin"
+        if self.shares and all(self.owner_paused(p) for p in self.shares):
+            return "owner"
+        return None
+
+    def state(self, t: float) -> str:
+        if self.paused_by():
             return "paused"
         if not self.alive(t):
             return "offline"
@@ -457,7 +475,7 @@ class Donor:
     def eligible_soon(self, provider: str, t: float) -> bool:
         """Kept out only by expected costs while it runs requests: their answers bring readings
         that may show the estimate was high, so a request may wait for it."""
-        return (not self.paused and self.alive(t) and self.inflight.get(provider, 0.0) > 0
+        return (not self.paused_by() and self.alive(t) and self.inflight.get(provider, 0.0) > 0
                 and self.provider_state(provider, t, settled=True) == "ok")
 
     def public(self, t: float) -> dict:
@@ -466,14 +484,17 @@ class Donor:
             donation = {}
             for w in WINDOWS:
                 expected, pct = self.predicted(p, w, t)
-                donation[w] = {"share": self.share(p, w), "donated": round(self.donated(p, w, t), 2),
+                donation[w] = {"share": self.share(p, w), "admin_share": float(self.shares[p].get(w, 0)),
+                               "owner_share": self.owner.get("shares", {}).get(p, {}).get(w),
+                               "donated": round(self.donated(p, w, t), 2),
                                "expected": round(expected, 2), "account_pct": None if pct is None else round(pct, 2),
                                "base": (self.current(p, w, t) or {}).get("base")}
             providers[p] = {"name": PROVIDERS[p]["name"], "state": self.provider_state(p, t),
                             "donation": donation, "quota": self.quota.get(p), "load": round(self.load(p, t)),
                             "inflight_tokens": round(self.inflight.get(p, 0.0)),
                             "used_tokens": self.tokens.get(p, 0)}
-        return {"id": self.id, "name": self.name, "state": self.state(t), "providers": providers,
+        return {"id": self.id, "name": self.name, "state": self.state(t), "paused_by": self.paused_by(),
+                "providers": providers,
                 "logins": self.logins, "used_tokens": self.used_tokens,
                 "last_seen": self.last_seen or None, "active_jobs": self.active_jobs,
                 "slots": self.slots, "queued": len(self.jobs), "heartbeat": self.beats,
@@ -856,6 +877,7 @@ def route(donors: list, pinned: Optional[Donor], t: float, provider: str = "code
 def donor_fault(status: int, meta: dict) -> Optional[str]:
     """What a donor's first answer says about the donor rather than the request, or None.
 
+    paused: the device owner paused this agent after the gateway sent the request.
     limit: the account reached its limit (a provider 429, or the donor's own --stop-at).
     login_rejected: the provider answered 401. Only the donor's login reaches the provider (the
       gateway forwards no consumer credential), so a 401 is always about that login.
@@ -867,6 +889,8 @@ def donor_fault(status: int, meta: dict) -> Optional[str]:
       with no provider headers at all, which a provider's own answer always has.
     """
     reason = meta.get("relay-reason")
+    if status == 503 and reason == "donor_paused":
+        return "paused"
     if status == 429 and reason in ("upstream_limit", "donor_limit"):
         return "limit"
     if status == 401:
@@ -879,6 +903,28 @@ def donor_fault(status: int, meta: dict) -> Optional[str]:
     if status == 502 and (reason == "unreachable" or (own and not reason)):
         return "unreachable"
     return None
+
+
+def parse_owner(raw: str) -> Optional[dict]:
+    """The owner's settings from X-Donor-Owner, or None if malformed. Unknown agents, windows
+    and values outside 0..100 are dropped. Nothing here can raise what the admin set."""
+    if len(raw) > 2048:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("paused", []), list) \
+            or not isinstance(data.get("shares", {}), dict):
+        return None
+    shares = {}
+    for provider, windows in data.get("shares", {}).items():
+        if provider in PROVIDERS and isinstance(windows, dict):
+            got = {w: float(v) for w, v in windows.items() if w in WINDOWS and isinstance(v, (int, float))
+                   and not isinstance(v, bool) and 0 <= v <= 100}
+            if got:
+                shares[provider] = got
+    return {"paused": sorted({p for p in data.get("paused", []) if p in PROVIDERS}), "shares": shares}
 
 
 def quota_from_meta(provider: str, meta: dict) -> Optional[dict]:
@@ -1266,7 +1312,7 @@ class Relay:
 
     def _next_for(self, donor: Donor, t: float) -> Optional[Job]:
         """The oldest request this donor may take: from its own queue or the shared one."""
-        if donor.paused or not (donor.jobs or self.waiting):
+        if donor.paused_by() or not (donor.jobs or self.waiting):
             return None
         donor.jobs = deque(j for j in donor.jobs if not j.cancelled.is_set())
         ok = {p: donor.eligible(p, t) for p in donor.shares}
@@ -1981,7 +2027,9 @@ class Handler(BaseHTTPRequestHandler):
             # The donor failed before streaming anything: take the request to another donor.
             failovers += 1
             log(event="failover", request=job.id, donor=job.donor.id, provider=provider, fault=fault)
-            if fault == "limit":
+            if fault == "paused":
+                pass  # the donor's next poll carries the pause; nothing about the login to remember
+            elif fault == "limit":
                 relay.mark_limited(job.donor, provider, job.meta)
             elif fault == "forbidden":
                 suspect = job.donor  # blamed only if another donor then serves the request
@@ -2085,10 +2133,13 @@ class Handler(BaseHTTPRequestHandler):
     # Donor side
 
     def donor_report(self, donor: Donor):
-        """What every donor request says about the donor: its logins, its slots, that it is alive."""
+        """What every donor request says about the donor: its logins, its slots, its owner's
+        settings, that it is alive."""
         relay = self.relay
         logins = self.headers.get("X-Donor-Logins")
         slots = self.headers.get("X-Donor-Slots", "")
+        raw_owner = self.headers.get("X-Donor-Owner")
+        owner = {} if raw_owner is None else parse_owner(raw_owner)
         t = now()
         with relay.lock:
             was = donor.state(t)
@@ -2097,6 +2148,12 @@ class Handler(BaseHTTPRequestHandler):
                 relay.lock.notify_all()
             if slots.isdigit():
                 donor.slots = min(64, max(1, int(slots)))
+            if owner is not None and owner != donor.owner:
+                donor.owner = owner
+                log(event="donor_owner", donor=donor.id, paused=owner.get("paused", []),
+                    limited=sorted(owner.get("shares", {})))
+                relay.lock.notify_all()  # a resume or a higher limit can take waiting requests
+                relay.state_dirty.set()
             if donor.state(t) != was:
                 relay.state_dirty.set()
 
@@ -2109,7 +2166,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         donor.beats = True
         self.donor_report(donor)
-        self.send_json(204)
+        # The donor's own view of itself, for the owner's page on the device.
+        with relay.lock:
+            view = donor.public(now())
+        self.send_json(200, {"donor": view})
 
     def donor_poll(self):
         relay = self.relay

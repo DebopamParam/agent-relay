@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # Below the ports the system hands out by itself (32768 and up on Linux, 16000 and up in gVisor),
 # so a client connection made during the test cannot take one first.
 GW, UP = 14787, 14900
+PANEL = GW + 50  # the owner page of the pool's Good donor
 ADMIN = "test-admin-token-0123456789"
 DONOR_ACCESS = "donor-access-token-abcdefghijklmnop"
 DONOR_CLAUDE = "sk-ant-oat-donor-claude-login-0123456789"
@@ -114,7 +115,8 @@ def pool_checks(tmp, env, procs):
                 "AGENT_RELAY_DONOR_HOME": str(home / ".relay"), "AGENT_RELAY_CODEX_UPSTREAM": f"http://127.0.0.1:{UP}"}
         subprocess.run([sys.executable, str(ROOT / "donor/donor.py"), "enroll", "--gateway", f"http://127.0.0.1:{port}",
                         "--token", body["token"]], env=denv, check=True, stdout=subprocess.DEVNULL)
-        procs.append(subprocess.Popen([sys.executable, str(ROOT / "donor/donor.py"), "--concurrency", slots],
+        panel = ["--panel-port", str(PANEL)] if name == "Good" else ["--no-panel"]
+        procs.append(subprocess.Popen([sys.executable, str(ROOT / "donor/donor.py"), "--concurrency", slots, *panel],
                                       env=denv, stdout=open(home / "donor.log", "w")))
 
     def donors():
@@ -168,6 +170,47 @@ def pool_checks(tmp, env, procs):
           wait_for(lambda: donors()["Stale"]["providers"]["codex"]["state"] == "ok", 30), donors()["Stale"])
     log = (tmp / "gateway2.log").read_text()
     check("the pool gateway log has no logins", "donor-login" not in log and '"failover"' in log)
+    owner_checks(homes["Good"], donors, ask)
+
+
+def owner_checks(home, donors, ask):
+    """The owner of the "Good" donor uses the page on the device: pause, lower a limit, try to
+    raise it past the admin's share, resume."""
+    owner_file = home / ".relay" / "owner.json"
+    key = {"X-Owner-Key": json.loads(owner_file.read_text())["key"]}
+
+    def page(method, path, body=None, headers=None):
+        return call(method, path, body, {**key, **(headers or {})}, port=PANEL)
+    check("the owner page is served on the device", call("GET", "/", port=PANEL)[0] == 200
+          and owner_file.stat().st_mode & 0o777 == 0o600)
+    check("the owner page API needs the key from the page's link", call("GET", "/api/state", port=PANEL)[0] == 401
+          and call("POST", "/api/owner", {"paused": ["codex"]}, port=PANEL)[0] == 401)
+    check("the owner page refuses other host names", page("GET", "/api/state", headers={"Host": f"evil.test:{PANEL}"})[0] == 403)
+
+    def codex():
+        return donors()["Good"]["providers"]["codex"]
+    status, body, _ = page("POST", "/api/owner", {"paused": ["codex"]})
+    check("pausing on the device reaches the gateway at once", status == 200 and wait_for(
+        lambda: donors()["Good"]["state"] == "paused" and donors()["Good"]["paused_by"] == "owner", 3), donors()["Good"])
+    tried = len(json.loads(call("GET", "/", port=UP)[1]))
+    answer = ask("owner-paused")
+    hits = json.loads(call("GET", "/", port=UP)[1])[tried:]
+    check("a paused donor gets no requests and another serves them", answer[0] == 200
+          and hits and not any("good-donor" in (s["authorization"] or "") for s in hits), answer[0])
+
+    page("POST", "/api/owner", {"paused": [], "shares": {"codex": {"5h": 5}}})
+    # The pool has used more than 5% of this window already, so the lower limit takes the donor out.
+    check("the owner's lower limit becomes the donor's share", wait_for(
+        lambda: codex()["donation"]["5h"]["share"] == 5 and codex()["donation"]["5h"]["admin_share"] == 50
+        and codex()["state"] == "exhausted", 3), codex())
+    page("POST", "/api/owner", {"paused": [], "shares": {"codex": {"5h": 90, "week": 100}}})
+    check("the owner cannot raise a share past the admin's", wait_for(
+        lambda: codex()["donation"]["5h"]["owner_share"] == 90 and codex()["donation"]["5h"]["share"] == 50
+        and codex()["donation"]["week"]["share"] == 50 and codex()["state"] == "ok", 3), codex())
+    state = json.loads(page("GET", "/api/state")[1])
+    check("the owner page shows the gateway's view and recent requests", state["view"] is not None
+          and state["view"]["providers"]["codex"]["donation"]["5h"]["admin_share"] == 50
+          and any(h["provider"] == "codex" and h["status"] == 200 for h in state["history"]), state.get("history"))
 
 
 def app_server_turn(env, client_name, cwd):
