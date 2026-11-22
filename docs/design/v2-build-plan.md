@@ -59,6 +59,16 @@ Reconnect rules: the app reconnects with jittered backoff (1 s doubling to 30 s)
 
 The local side stays HTTP: the CLIs talk to the app's proxy on 127.0.0.1 with a local key, exactly as with `consumer.py serve` today. Because the socket is authenticated with the device key and protected by TLS, per-request HMAC signatures are dropped for app traffic; legacy signed HTTP stays until M8. Record this in `docs/SECURITY.md` (C2).
 
+Behind a Cloudflare proxy (must work, so the DNS record can be switched to proxied later):
+
+- WebSocket: Cloudflare closes sockets idle for about 100 s; the 10 s ping and 5 s `status` keep them busy. Clients reconnect on any close, and Cloudflare restarts its edge now and then, so reconnecting is routine, not an error.
+- HTTP: no response may go more than about 90 s without a byte (Cloudflare returns 524 at 100 s). `/api/events` sends a comment line every 15 s; legacy v1 long polls end within 50 s; v1 streamed answers send keep-alive bytes while waiting for the provider.
+- Bodies stay under Cloudflare's 100 MB limit: request size caps are far below it, and log uploads are chunked.
+- Client address: trust `CF-Connecting-IP` only when the peer is a Cloudflare address (Caddy `trusted_proxies` with Cloudflare's published ranges), otherwise `X-Forwarded-For` from loopback as today. Lockouts and logs use that address.
+- Certificates: proxied mode uses a Cloudflare Origin Certificate in Caddy with SSL mode Full (strict), or DNS-01 via a Cloudflare API token. Both are documented in deploy/, selected by one setting.
+- Origin lock-down (optional): allow 443 only from Cloudflare ranges once proxied, so the VM's address can't bypass the proxy.
+- A test runs the e2e suite through a proxy that enforces the 100 s idle cut and buffers nothing.
+
 ## 4. Milestones
 
 Order change from the first draft: the Rust gateway first speaks today's HTTP protocol (M2) and only then adds WebSocket (M3). That lets the unchanged Python e2e and fanout tests, driving the real Python donor and consumer, prove the gateway at parity before any client exists, and lets old devices keep working against the new gateway during cutover.
