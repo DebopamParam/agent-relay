@@ -149,7 +149,7 @@ export function initWizards({ api, store, Fmt, errText, AGENTS }) {
         if (!on.length || !Object.values(W.shares).every((v) => validShare(v['5h']) && validShare(v.week))) { $('#dw-cap-err').hidden = false; return; }
         $('#dw-cap-err').hidden = true;
         const s = D.snap;
-        if (s && s.donors.length >= s.gateway.max_donors) { W.show(2); showPool(W, s.donors.length, s.gateway.max_donors); return; }
+        if (s && s.gateway.max_donors && s.donors.length >= s.gateway.max_donors) { W.show(2); showPool(W, s.donors.length, s.gateway.max_donors); return; }
         setBusy(W, true, 'Creating');
         let r;
         try { r = await api('POST', '/api/donors', { name: W.name, shares: W.shares }); } catch { setBusy(W, false); W.show(1); return; }
@@ -218,7 +218,7 @@ export function initWizards({ api, store, Fmt, errText, AGENTS }) {
     hour: Math.round(parseShare($('#cw-hour').value) * M), day: Math.round(parseShare($('#cw-day').value) * M),
     parallel: Math.round(parseShare($('#cw-par').value)),
   });
-  const validLimits = (b) => b.hour >= 1 && b.day >= 1 && b.parallel >= 1 && b.parallel <= 50 && b.hour <= b.day;
+  const validLimits = (b) => b.hour >= 1 && b.day >= 1 && b.parallel >= 1 && b.parallel <= 1000 && b.hour <= b.day;
   function showIssued(W, data, lede) {
     W.result = data;
     const box = $('#cw-connect');
@@ -235,12 +235,18 @@ export function initWizards({ api, store, Fmt, errText, AGENTS }) {
     reset(W, opts) {
       W.name = ''; W.result = null; W.edit = opts.edit || null; W.issued = opts.issued || null;
       W.start = W.issued ? 2 : W.edit ? 1 : 0;
-      const b = (W.edit && W.edit.budget) || { hour: 2 * M, day: 10 * M, parallel: 3 };
+      const b = (W.edit && W.edit.budget) || { hour: 5 * M, day: 10 * M, parallel: 30 };
       $('#cw-name').value = '';
       $('#cw-hour').value = +(b.hour / M).toFixed(3); $('#cw-day').value = +(b.day / M).toFixed(3); $('#cw-par').value = b.parallel;
       $('#cw-name-err').hidden = true; $('#cw-limit-err').hidden = true;
+      const own = $('#cw-own');
+      own.textContent = '';
+      own.append(new Option('None', ''));
+      for (const d of (D.snap ? D.snap.donors : [])) own.append(new Option(d.name, d.id));
+      own.value = (W.edit && W.edit.donor_id) || '';
       const pol = D.snap && D.snap.gateway.policy;
-      $('#cw-policy').textContent = pol ? `Cache reads count a tenth. Every request is also capped at ${pol.max_effort} effort and ${Fmt.compact(pol.max_output_tokens)} output tokens.` : '';
+      const caps = pol ? [pol.max_effort && `${pol.max_effort} effort`, pol.max_output_tokens && `${Fmt.compact(pol.max_output_tokens)} output tokens`].filter(Boolean) : [];
+      $('#cw-policy').textContent = pol ? `Cache reads count a tenth.${caps.length ? ` Every request is also capped at ${caps.join(' and ')}.` : ''}` : '';
       $('#cw-title').textContent = W.edit ? `Limits for ${W.edit.name}` : W.issued ? `New setup key for ${W.issued.consumer.name}` : 'Add consumer';
       $('#consumer-wizard .steps').hidden = !!(W.edit || W.issued);
       $('#cw-connect').textContent = '';
@@ -268,8 +274,9 @@ export function initWizards({ api, store, Fmt, errText, AGENTS }) {
         setBusy(W, true, W.edit ? 'Saving' : 'Creating');
         let r;
         try {
-          r = W.edit ? await api('POST', `/api/consumers/${encodeURIComponent(W.edit.id)}/limits`, { budget })
-            : await api('POST', '/api/consumers', { name: W.name, budget });
+          const donor_id = $('#cw-own').value || null;
+          r = W.edit ? await api('POST', `/api/consumers/${encodeURIComponent(W.edit.id)}/limits`, { budget, donor_id })
+            : await api('POST', '/api/consumers', { name: W.name, budget, donor_id });
         } catch { setBusy(W, false); W.show(1); return; }
         setBusy(W, false);
         if (W.edit) {

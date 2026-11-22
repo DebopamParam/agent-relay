@@ -115,7 +115,7 @@ class Sim:
     def new_consumer(self, name, budget=None):
         return {"id": rid("csm_"), "name": name, "created_at": int(time.time()),
                 "last_seen": None, "requests": 0, "device": None,
-                "budget": budget or {"hour": 2_000_000, "day": 10_000_000, "parallel": 3},
+                "budget": budget or {"hour": 5_000_000, "day": 10_000_000, "parallel": 30},
                 "used": {"hour": 0, "day": 0}, "active": 0, "flags": [], "flag_count": 0, "last_ip": None}
 
     @staticmethod
@@ -127,7 +127,7 @@ class Sim:
                 if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 1:
                     return None
                 budget[k] = int(v)
-        return budget if budget["hour"] <= budget["day"] and budget["parallel"] <= 50 else None
+        return budget if budget["hour"] <= budget["day"] and budget["parallel"] <= 1000 else None
 
     def seed_history(self):
         """A short believable past, built through the same code path as live traffic."""
@@ -487,12 +487,13 @@ class Handler(BaseHTTPRequestHandler):
                     "python3 consumer.py codex   # or: claude"]
         if path == "/api/consumers":
             name = str(data.get("name", "")).strip()[:40]
-            budget = sim.parse_budget(data.get("budget"), {"hour": 2_000_000, "day": 10_000_000, "parallel": 3})
+            budget = sim.parse_budget(data.get("budget"), {"hour": 5_000_000, "day": 10_000_000, "parallel": 30})
             if not name or budget is None:
                 return self.error(400, "A name is required, and limits must be positive, with the hourly limit no more than the daily one")
             time.sleep(0.4)
             with sim.lock:
                 c = sim.new_consumer(name, budget)
+                c["donor_id"] = data.get("donor_id")
                 sim.consumers.append(c)
             token = "csm_" + secrets.token_urlsafe(24)
             sim.state_changed()
@@ -508,6 +509,7 @@ class Handler(BaseHTTPRequestHandler):
                     if budget is None:
                         return self.error(400, "Limits must be positive, with the hourly limit no more than the daily one")
                     c["budget"] = budget
+                    c["donor_id"] = data.get("donor_id", c.get("donor_id"))
                 else:
                     c["device"] = None
                 out = dict(c)

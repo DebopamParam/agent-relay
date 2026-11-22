@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import http.client
+import base64
 import json
 import os
 import shutil
@@ -314,6 +315,9 @@ def main():
         procs.append(subprocess.Popen([sys.executable, str(ROOT / "tests/fake_upstream.py"), str(UP)], env=env))
         procs.append(subprocess.Popen([sys.executable, str(ROOT / "gateway/server.py")], env={
             **env, "RELAY_ADMIN_TOKEN": ADMIN, "RELAY_PORT": str(GW), "RELAY_DATA": str(tmp / "data"),
+            # Caps are off by default; set here so the checks below see them work.
+            "RELAY_MAX_EFFORT": "high", "RELAY_MAX_OUTPUT_TOKENS": "64000",
+            "RELAY_MAX_DONORS": "1",
             "RELAY_PUBLIC_URL": f"http://127.0.0.1:{GW}", "RELAY_CODEX_CLIENTS": "T3 Code"},
             stdout=open(tmp / "gateway.log", "w")))
         check("gateway starts", wait_for(lambda: call("GET", "/health")[0] == 200))
@@ -329,6 +333,19 @@ def main():
               and resp.readline().startswith(b"event: hello"))
         conn.close()
         check("api refuses without cookie", call("GET", "/api/state")[0] == 401)
+        _, _, resp = call("POST", "/api/login", {"token": ADMIN})
+        other = {"Cookie": resp.getheader("Set-Cookie").split(";")[0]}
+        ok_before = call("GET", "/api/state", headers=other)[0] == 200
+        call("POST", "/api/logout", {}, other)
+        check("logging out ends that session, not others", ok_before
+              and call("GET", "/api/state", headers=other)[0] == 401
+              and call("GET", "/api/state", headers=admin)[0] == 200)
+        away = {"X-Forwarded-For": "198.51.100.7"}  # as Caddy would send it for a remote client
+        codes = [call("POST", "/api/login", {"token": "wrong-token-0123456789"}, away)[0] for _ in range(11)]
+        check("ten wrong admin tokens block that address, and only that one",
+              codes[:10] == [401] * 10 and codes[10] == 429
+              and call("POST", "/api/login", {"token": ADMIN}, away)[0] == 429
+              and call("POST", "/api/login", {"token": ADMIN})[0] == 204)
         check("dashboard redirects to login", call("GET", "/")[0] == 302)
         check("scripts download without login",
               all(call("GET", f"/get/{n}.py")[1] == (ROOT / n / f"{n}.py").read_bytes() for n in ("donor", "consumer")))
@@ -500,6 +517,19 @@ def main():
         got = json.loads(call("GET", "/", port=UP)[1])[-1]["body"]
         check("the gateway caps Codex effort, drops priority tier, turns storage off", status == 200
               and got["reasoning"]["effort"] == "high" and "service_tier" not in got and got["store"] is False, got)
+        # Images are content inside messages and input: they pass through untouched, both ways.
+        image = base64.b64encode(os.urandom(600_000)).decode()
+        status, _, _ = messages(key, "img-1", messages=[{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image}},
+            {"type": "text", "text": "what is this"}]}])
+        got = json.loads(call("GET", "/", port=UP)[1])[-1]["body"]
+        check("a Claude image reaches the provider unchanged", status == 200
+              and got["messages"][0]["content"][0]["source"]["data"] == image, status)
+        status, _, _ = responses(key, "img-2", input=[{"role": "user", "content": [
+            {"type": "input_image", "image_url": "data:image/png;base64," + image}]}])
+        got = json.loads(call("GET", "/", port=UP)[1])[-1]["body"]
+        check("a Codex image reaches the provider unchanged", status == 200
+              and got["input"][0]["content"][0]["image_url"].endswith(image), status)
         first = messages(key, "claude-A")
         second = messages(key, "claude-A")
         check("Claude stream reaches consumer", first[0] == 200 and b'"_OK"' in first[1] and b"message_stop" in first[1])

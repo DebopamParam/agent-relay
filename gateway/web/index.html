@@ -101,9 +101,14 @@
     <div class="wz-body" data-pane="1" hidden>
       <p class="lede">The gateway enforces these, whatever the consumer's client sends.</p>
       <div class="limits">
-        <label class="limit"><span>Tokens per hour</span><span class="in"><input class="input num" id="cw-hour" inputmode="decimal" value="2"><em>M</em></span></label>
+        <label class="limit"><span>Tokens per hour</span><span class="in"><input class="input num" id="cw-hour" inputmode="decimal" value="5"><em>M</em></span></label>
         <label class="limit"><span>Tokens per day</span><span class="in"><input class="input num" id="cw-day" inputmode="decimal" value="10"><em>M</em></span></label>
-        <label class="limit"><span>Requests at once</span><span class="in"><input class="input num" id="cw-par" inputmode="numeric" value="3"></span></label>
+        <label class="limit"><span>Requests at once</span><span class="in"><input class="input num" id="cw-par" inputmode="numeric" value="30"></span></label>
+      </div>
+      <div class="field">
+        <label for="cw-own">Their own donor</label>
+        <select class="input" id="cw-own"><option value="">None</option></select>
+        <p class="hint">If this person also donates, pick that machine. Their requests never go to it.</p>
       </div>
       <p class="hint" id="cw-policy"></p>
       <p class="hint err" id="cw-limit-err" hidden>Use positive limits, with the hourly limit no more than the daily one.</p>

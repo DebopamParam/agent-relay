@@ -19,7 +19,7 @@ Use Codex or Claude Code on one device with the login of another. A gateway on a
 ```
 
 - **Logins stay home.** The donor dials out to the gateway, so it works behind NAT, and its logins never leave the device. The gateway never holds a provider credential.
-- **Sessions stick.** The gateway keeps each agent session on the same donor, so the provider's prompt cache keeps hitting. A session moves when its donor uses up that agent's share or hits the provider's limit. A session idle for longer than the cache lasts (5 minutes by default) has nothing left to lose, so it may also move to a much less loaded donor.
+- **Sessions stick.** The gateway keeps each agent session on the same donor, so the provider's prompt cache keeps hitting. A session moves when its donor uses up that agent's share or hits the provider's limit. A provider limit benches only until the full window resets: a 5-hour limit does not wait for the weekly reset. A session idle for longer than the cache lasts (5 minutes by default) has nothing left to lose, so it may also move, if its donor is at least a quarter more loaded than the least loaded one.
 - **Load is shared fairly.** A session that needs a donor goes where the load is lowest for the share that donor still offers. Load is counted in tokens, not sessions, so one long thread weighs more than several small sub-agents, and a donor sharing 40% takes twice the work of one sharing 20%.
 - **Shares per agent.** One donor can share Codex, Claude Code or both, each with its own slice of the 5-hour and weekly limits, for example 20% and 10%. Requests still running, and use the provider has not reported yet, count against the share at a deliberately low estimate of tokens per percent point, so many requests at once cannot overshoot it. A donor that runs nothing may always take one request, so a single large one can still pass the share a little.
 - **The owner comes first.** No donor takes new work once its account's own total use, in either window, reaches 90% (`RELAY_ACCOUNT_CEILING`), whatever its share. The dashboard shows that agent, and a donor kept out only by it, as **At ceiling**.
@@ -47,20 +47,26 @@ RELAY_ADMIN_TOKEN=local-admin-token-123 python3 gateway/server.py   # http://127
 
 Sign in with the token, then follow steps 2 and 3 below with `--gateway http://127.0.0.1:8787`. To see the dashboard with simulated traffic and no real logins, run `python3 tests/ui_fixture.py` and open http://127.0.0.1:8765 (token `relay-dev`).
 
-## Set up the demo
+## Set up
 
-You need a VPS, one donor device signed in to Codex (with ChatGPT) and/or Claude Code (with a Claude account), and one consumer device with the CLIs installed (`npm install -g @openai/codex @anthropic-ai/claude-code`). The donor and consumer need only `python3` and `curl`; each downloads its one script from the gateway.
+You need a VPS with a subdomain pointed at it, one donor device signed in to Codex (with ChatGPT) and/or Claude Code (with a Claude account), and one consumer device with the CLIs installed (`npm install -g @openai/codex @anthropic-ai/claude-code`). The donor and consumer need only `python3` and `curl`; each downloads its one script from the gateway.
 
 ### 1. Gateway on the VPS
 
-The gateway listens on 127.0.0.1:8787. A Cloudflare quick tunnel makes it public over HTTPS without opening a port. Install `cloudflared` to `/usr/local/bin` first, then:
+The gateway listens on 127.0.0.1:8787. Caddy, on the same server, serves it on your subdomain over HTTPS and gets the certificate by itself.
 
-```bash
-git clone https://github.com/DebopamParam/agent-pooling.git agent-relay && cd agent-relay
-sudo bash deploy/install-gateway.sh     # prints the admin token once, then the public URL
-```
+1. **DNS.** Add an `A` record (and `AAAA` for IPv6) for the subdomain, for example `relay.example.com`, pointing at the server. If the DNS is on Cloudflare, set it to "DNS only": Cloudflare's proxy ends long requests after 100 seconds.
+2. **Gateway.**
+   ```bash
+   git clone https://github.com/DebopamParam/agent-pooling.git agent-relay && cd agent-relay
+   sudo bash deploy/install-gateway.sh     # prints the admin token once
+   ```
+   In `/etc/agent-relay.env`, set `RELAY_PUBLIC_URL=https://relay.example.com`, then `sudo systemctl restart agent-relay`. The other settings are explained in the file.
+3. **Caddy.** `sudo apt install caddy`, copy [deploy/Caddyfile](deploy/Caddyfile) to `/etc/caddy/Caddyfile` with your subdomain in it, and `sudo systemctl reload caddy`.
+4. **Firewall.** Open only ports 22, 80 and 443, for example `sudo ufw allow 22,80,443/tcp && sudo ufw enable`. Port 8787 stays closed.
+5. **Check.** `curl https://relay.example.com/health` answers `{"ok": true}`. Log in at `https://relay.example.com/login` with the admin token.
 
-The dashboard and its API need the admin token; relay endpoints need a relay or donor key. A quick tunnel gets a new URL whenever it restarts (`cat /run/agent-relay-url`), so donors and consumers must enroll again after that. For a fixed URL, use a named Cloudflare tunnel or [deploy/Caddyfile](deploy/Caddyfile). Quick tunnels also hold streamed responses until they finish, so answers arrive in one piece and the dashboard falls back to polling. A reverse proxy you run should not buffer response bodies. For nginx, set `proxy_buffering off`, `proxy_request_buffering off`, and `proxy_read_timeout 20m`.
+The dashboard and its API need an admin login. It lasts 12 hours, and logging out ends it. Ten wrong admin tokens or setup keys from one address block that address for 15 minutes. Relay endpoints need a device key. Another reverse proxy works too if it does not buffer response bodies; for nginx, set `proxy_buffering off`, `proxy_request_buffering off`, and `proxy_read_timeout 20m`. To try the relay without a domain, install `cloudflared` and run the installer with `AGENT_RELAY_TUNNEL=1` for a Cloudflare quick tunnel. Its URL changes whenever it restarts (`cat /run/agent-relay-url`), so devices must enroll again after that, and it holds streamed answers until they finish.
 
 ### 2. Donor device
 
@@ -89,7 +95,7 @@ python3 consumer.py setup --gateway https://relay.example --token csm_...
 python3 consumer.py codex      # or: python3 consumer.py claude
 ```
 
-Setup binds the consumer to this device; the setup key works once. To move to another device, select the consumer in the dashboard, then the key icon, for a new setup key, which revokes the old device.
+Setup binds the consumer to this device. The setup key works once, and stops working after 7 days if unused (`RELAY_SETUP_KEY_DAYS`). To move to another device, select the consumer in the dashboard, then the key icon, for a new setup key, which revokes the old device.
 
 `codex` starts the normal Codex CLI with `CODEX_HOME=~/.agent-relay/codex`. `claude` starts Claude Code with `CLAUDE_CONFIG_DIR=~/.agent-relay/claude`. Either way the agent talks to a small proxy on 127.0.0.1 that signs each request for the gateway. Anything after the agent name goes to it, for example `python3 consumer.py claude -p "explain this repo"`. Plain `codex` and `claude` on the same device still use the device's own logins. `python3 consumer.py status` checks the profiles and shows the budget used. To remove them, delete `~/.agent-relay`.
 
@@ -102,6 +108,10 @@ Apps such as T3 Code start Codex or Claude Code themselves, with an account made
 3. For Codex, the gateway must accept the app's client name. Set it on the gateway, for example `RELAY_CODEX_CLIENTS=T3 Code`, and restart it. A refused app shows in the gateway log as `client_unknown` with the name it sent.
 
 The account works while `serve` runs. Requests through it are signed and checked like any other from this device.
+
+#### Donors who are also consumers
+
+A person can share their machine's account and also use the pool, for example once their own account reaches its limit. The relay profiles live in `~/.agent-relay`, apart from the device's own logins, so the two never mix. When adding or editing that person's consumer, pick their machine under **Their own donor**: the gateway then never sends their requests to their own account.
 
 ## Demo runbook
 
@@ -120,13 +130,13 @@ The account works while `serve` runs. Requests through it are signed and checked
 | --- | --- |
 | Donor says a login is `missing` | The login is in a non-default folder. Start the donor with `CODEX_HOME=...` or `CLAUDE_CONFIG_DIR=...` pointing at it. |
 | Codex answers, but every command or patch fails with `bwrap: loopback: Failed RTM_NEWADDR` | Codex's sandbox cannot start inside Docker or gVisor. The container is the isolation there, so run `python3 consumer.py codex --sandbox danger-full-access`, or give the container `--cap-add SYS_ADMIN --security-opt seccomp=unconfined`. Keep the sandbox on laptops. |
-| `403 This route only serves the Codex client` | The CLI sent a client name the gateway does not know. The gateway log records it as `client_unknown`; add it to `client_allowed` in `gateway/server.py`. |
+| `403 This route only serves the Codex client` | The CLI sent a client name the gateway does not know. The gateway log records it as `client_unknown`; add it to `RELAY_CODEX_CLIENTS` on the gateway and restart it. |
 | `400` naming a field | A newer CLI sent a request field that is not on the allowlist. See "Rules" in [AGENTS.md](AGENTS.md). |
-| `429 no capacity` | No donor is online with a share left for that agent, below the account ceiling and signed in. The dashboard shows why: **Limit reached** (share or provider limit), **At ceiling** (the owner's own use is near the limit), **Login rejected**, **Provider unreachable**, **Not signed in** or **Offline**. If every donor is only busy, the request waits instead; a 429 after a long wait means the queue was full for `RELAY_QUEUE_SECONDS`. |
+| `429 no capacity` | No donor is online with a share left for that agent, below the account ceiling and signed in. The dashboard shows why: **Share used** (share or provider limit), **At ceiling** (the owner's own use is near the limit), **Login rejected**, **Provider unreachable**, **Not signed in** or **Offline**. A consumer is never sent to the donor set as its own. If every donor is only busy, the request waits instead; a 429 after a long wait means the queue was full for `RELAY_QUEUE_SECONDS`. |
 | A donor shows **Login rejected** | The provider refused its login. Open Codex or Claude Code once on the donor to refresh it; the donor offers it again within seconds. Older donor scripts are retried after 10 minutes. |
-| Requests behind a Cloudflare tunnel fail with `524` while the pool is busy | Cloudflare ends a request with no response after 100 seconds. Set `RELAY_QUEUE_SECONDS` below 100 (the deploy template uses 90). |
+| Requests behind a Cloudflare tunnel fail with `524` while the pool is busy | Cloudflare ends a request with no response after 100 seconds. Set `RELAY_QUEUE_SECONDS` below 100, or serve the gateway on your own subdomain with Caddy. |
 | Sub-agents fail with `429` and "requests running; that is its limit" | Each sub-agent is a parallel request. Raise the consumer's parallel limit (select the consumer in the dashboard, then the sliders icon) to at least the number of sub-agents plus one. Codex also caps its own threads; raise it with `-c agents.max_threads=16`. |
-| All sub-agents land on one donor | The pool has one donor (`RELAY_MAX_DONORS` is 1 by default), or only one donor shares that agent. |
+| All sub-agents land on one donor | The pool has one donor, or only one donor shares that agent. |
 | Dashboard shows a donor offline that is running | Reload the page. Behind a quick tunnel the dashboard polls instead of streaming. |
 
 ## Develop

@@ -31,8 +31,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-# How many donor accounts the pool takes. One by default, as in the demo.
-MAX_DONORS = max(1, int(os.environ.get("RELAY_MAX_DONORS", "1")))
+# How many donor accounts the pool takes. 0, the default, means no limit.
+MAX_DONORS = max(0, int(os.environ.get("RELAY_MAX_DONORS", "0")))
 # How long a provider keeps a prompt cache alive after its last use. A session idle for
 # longer has nothing cached on its donor, so it can move to a less loaded one for free.
 CACHE_TTL_SECONDS = float(os.environ.get("RELAY_CACHE_TTL_SECONDS", "300"))
@@ -87,7 +87,12 @@ HEARTBEAT_STALE_SECONDS = 15
 DONOR_STALE_SECONDS = 45
 # A donor that holds a request without answering it for this long, while alive, gives it up.
 CLAIM_SECONDS = 120
+# A provider limit with no full window and no retry-after benches the provider on that donor
+# for LIMIT_BACKOFF_SECONDS, doubling with each limit in a row, up to EXHAUSTED_FALLBACK_SECONDS.
+LIMIT_BACKOFF_SECONDS = 60
 EXHAUSTED_FALLBACK_SECONDS = 3600
+# A window at or above this percent is full: the limit lifts when that window resets.
+FULL_PCT = 99.0
 STREAM_LIMIT_SECONDS = 15 * 60
 STREAM_IDLE_SECONDS = 5 * 60
 WEB = Path(__file__).resolve().parent / "web"
@@ -145,8 +150,9 @@ PROVIDERS = {
 
 # What the gateway decides, whatever the client sends. A modified client can ask for more; it gets this.
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
-MAX_EFFORT = os.environ.get("RELAY_MAX_EFFORT", "high")
-MAX_OUTPUT_TOKENS = int(os.environ.get("RELAY_MAX_OUTPUT_TOKENS", "64000"))
+# Both are off by default: budgets count every token, effort and output included.
+MAX_EFFORT = os.environ.get("RELAY_MAX_EFFORT", "")
+MAX_OUTPUT_TOKENS = int(os.environ.get("RELAY_MAX_OUTPUT_TOKENS", "0"))
 # Optional model allowlists, comma-separated globs, for example "claude-sonnet-*,claude-haiku-*".
 MODEL_GLOBS = {p: [g.strip() for g in os.environ.get(f"RELAY_{p.upper()}_MODELS", "").split(",") if g.strip()]
                for p in PROVIDERS}
@@ -161,9 +167,16 @@ CODEX_CLIENTS = frozenset(n.strip() for n in os.environ.get("RELAY_CODEX_CLIENTS
 
 # Per-consumer budgets. Cache reads cost a tenth of fresh input, so they count a tenth.
 CACHE_WEIGHT = 0.1
-DEFAULT_BUDGET = {"hour": 2_000_000, "day": 10_000_000, "parallel": 3}
+DEFAULT_BUDGET = {"hour": 5_000_000, "day": 10_000_000, "parallel": 30}
 BUDGET_WINDOWS = {"hour": 3600, "day": 86400}
 SIGNATURE_SKEW = 300  # seconds a signed request may be early or late
+# A consumer's setup key stops working if no device used it within this many days.
+SETUP_KEY_SECONDS = float(os.environ.get("RELAY_SETUP_KEY_DAYS", "7")) * 86400
+# An admin login lasts this long. Logging out ends it at once; a restart ends every login.
+ADMIN_SESSION_SECONDS = 12 * 3600
+# Wrong admin tokens or setup keys from one address: after this many in the window, refuse for the window.
+MAX_FAILED_ATTEMPTS = 10
+FAILED_WINDOW_SECONDS = 15 * 60
 MAX_FLAGS = 20
 
 
@@ -198,6 +211,7 @@ class Donor:
     requests: int = 0
     paused: bool = False
     limited_until: dict = field(default_factory=dict)  # provider -> time the provider said to wait until
+    limit_strikes: dict = field(default_factory=dict)  # provider -> limits in a row without a full window, in memory only
     # Per provider and window: account usage when the relay first used it ("base"), latest usage, reset time.
     windows: dict = field(default_factory=dict)
     tokens: dict = field(default_factory=dict)  # provider -> tokens relayed
@@ -524,6 +538,10 @@ class Consumer:
     flag_count: int = 0
     last_ip: Optional[str] = None
     active: int = 0
+    key_expires: Optional[float] = None  # when an unused setup key stops working; None never
+    # The donor on this person's own machine. Their requests never go there: when they switch to
+    # the pool, it is usually because that account is out, and otherwise they can use it directly.
+    donor_id: Optional[str] = None
 
     def used(self, window: str, t: float) -> int:
         since = t - BUDGET_WINDOWS[window]
@@ -560,13 +578,15 @@ class Consumer:
                 "last_seen": self.last_seen, "requests": self.requests, "device": device,
                 "budget": self.budget, "used": {w: self.used(w, t) for w in BUDGET_WINDOWS},
                 "active": self.active, "flags": self.flags[:5], "flag_count": self.flag_count,
-                "last_ip": self.last_ip}
+                "last_ip": self.last_ip, "donor_id": self.donor_id,
+                "key_expires": None if self.device else self.key_expires}
 
     def saved(self) -> dict:
         return {"id": self.id, "name": self.name, "token_sha": self.token_sha,
                 "created_at": self.created_at, "last_seen": self.last_seen, "requests": self.requests,
                 "device": self.device, "budget": self.budget, "usage": self.usage,
-                "flags": self.flags, "flag_count": self.flag_count, "last_ip": self.last_ip}
+                "flags": self.flags, "flag_count": self.flag_count, "last_ip": self.last_ip,
+                "key_expires": self.key_expires, "donor_id": self.donor_id}
 
 
 @dataclass
@@ -616,6 +636,10 @@ class Job:
         self.adjusted: list = []  # what the gateway's policy changed in the request
         self.cancelled = threading.Event()
         self.reset()
+
+    def may_use(self, donor: Donor) -> bool:
+        """False for the donor it must not go back to, and for the consumer's own donor."""
+        return donor is not self.avoid and donor.id != self.consumer.donor_id
 
     def reset(self):
         """Clears what the last donor answered, so the request can go to another one."""
@@ -735,7 +759,7 @@ def apply_policy(provider: str, path: str, body: dict) -> list:
             body.pop("max_tokens", None)
         elif not isinstance(body.get("max_tokens"), int) or body["max_tokens"] < 1:
             raise Refused(400, "max_tokens is required", "field")
-        elif body["max_tokens"] > MAX_OUTPUT_TOKENS:
+        elif MAX_OUTPUT_TOKENS and body["max_tokens"] > MAX_OUTPUT_TOKENS:
             adjusted.append(f"max_tokens {body['max_tokens']}->{MAX_OUTPUT_TOKENS}")
             body["max_tokens"] = MAX_OUTPUT_TOKENS
         thinking = body.get("thinking")
@@ -1109,7 +1133,7 @@ class Relay:
     def add_donor(self, name: str, shares: dict):
         token = "dnr_" + secrets.token_urlsafe(32)
         with self.lock:
-            if len(self.donors) >= MAX_DONORS:
+            if MAX_DONORS and len(self.donors) >= MAX_DONORS:
                 return None, None
             donor = Donor(new_id("dnr"), name, digest(token), now(), shares)
             self.donors[donor.id] = donor
@@ -1117,26 +1141,31 @@ class Relay:
         self.state_dirty.set()
         return donor, token
 
-    def add_consumer(self, name: str, budget: dict):
+    def add_consumer(self, name: str, budget: dict, donor_id: Optional[str] = None):
         token = "csm_" + secrets.token_urlsafe(32)
         with self.lock:
-            consumer = Consumer(new_id("csm"), name, digest(token), now(), budget=budget)
+            consumer = Consumer(new_id("csm"), name, digest(token), now(), budget=budget,
+                                key_expires=round(now() + SETUP_KEY_SECONDS), donor_id=donor_id)
             self.consumers[consumer.id] = consumer
             self.save()
         self.state_dirty.set()
         return consumer, token
 
     def enroll(self, token: str, ip: str):
-        """Binds a consumer to the device presenting its setup key. The key works once.
+        """Binds a consumer to the device presenting its setup key. The key works once, and only
+        until it expires.
 
-        Returns (consumer, device secret), (consumer, None) if already bound, or (None, None).
+        Returns (consumer, device secret), (consumer, "used") if already bound, (consumer,
+        "expired"), or (None, None).
         """
         consumer = self.authenticate(self.consumers, "Bearer " + token, "csm_") if token else None
         if consumer is None:
             return None, None
         with self.lock:
             if consumer.device is not None:
-                return consumer, None
+                return consumer, "used"
+            if consumer.key_expires and now() > consumer.key_expires:
+                return consumer, "expired"
             secret = secrets.token_urlsafe(32)
             consumer.device = {"id": new_id("dev"), "secret": secret, "bound_at": round(now(), 3), "ip": ip}
             consumer.last_ip = ip
@@ -1153,6 +1182,7 @@ class Relay:
                 return None, None
             consumer.device = None
             consumer.token_sha = digest(token)
+            consumer.key_expires = round(now() + SETUP_KEY_SECONDS)
             self.save()
         self.state_dirty.set()
         return consumer, token
@@ -1222,10 +1252,10 @@ class Relay:
             if session is not None and session.provider != job.provider:
                 return None  # a session belongs to one agent; its key includes the agent, so this cannot match
             pinned = self.donors.get(session.donor_id) if session else None
-            donors = [d for d in self.donors.values() if d is not job.avoid]
+            donors = [d for d in self.donors.values() if job.may_use(d)]
             cached = {d.id: d.cached_prefix(job.provider, job.chain, t) for d in donors}
             idle = session is not None and t - session.last_at > CACHE_TTL_SECONDS
-            moved = pinned is not None and pinned is job.avoid
+            moved = pinned is not None and not job.may_use(pinned)
             donor, how = route(donors, None if moved else pinned, t, job.provider, job.size, cached, idle)
             if moved and how == "new":
                 how = "switched"
@@ -1299,13 +1329,14 @@ class Relay:
                 return True
             if donor is None:
                 if any(d.eligible(job.provider, t) or d.eligible_soon(job.provider, t)
-                       for d in self.donors.values()):
+                       for d in self.donors.values() if job.may_use(d)):
                     return False
                 return self.withdraw(job)
             if not donor.eligible(job.provider, t):
                 return self.withdraw(job)
             if t - job.placed_at > PIN_WAIT_SECONDS and any(
-                    d is not donor and d.free_slots() > 0 and d.eligible(job.provider, t) for d in self.donors.values()):
+                    d is not donor and job.may_use(d) and d.free_slots() > 0 and d.eligible(job.provider, t)
+                    for d in self.donors.values()):
                 job.avoid = donor
                 return self.withdraw(job)
             return False
@@ -1318,7 +1349,7 @@ class Relay:
         ok = {p: donor.eligible(p, t) for p in donor.shares}
         own = next((j for j in donor.jobs if ok.get(j.provider)
                     and donor.fits(j.provider, j.reserved[1] if j.reserved else MIN_REQUEST_TOKENS, t)), None)
-        shared = next((j for j in self.waiting if ok.get(j.provider) and not j.cancelled.is_set()
+        shared = next((j for j in self.waiting if ok.get(j.provider) and not j.cancelled.is_set() and j.may_use(donor)
                        and donor.fits(j.provider, request_cost(
                            j.size, donor.cached_prefix(j.provider, j.chain, t)), t)), None)
         if shared is not None and (own is None or shared.arrived < own.arrived):
@@ -1360,7 +1391,8 @@ class Relay:
         """Could another donor than the job's take it?"""
         t = now()
         with self.lock:
-            return any(d is not job.donor and d.eligible(job.provider, t) for d in self.donors.values())
+            return any(d is not job.donor and job.may_use(d) and d.eligible(job.provider, t)
+                       for d in self.donors.values())
 
     def start(self, donor: Donor, job: Job, status: int, meta: dict) -> bool:
         """The donor's first result part: the provider's status. False if the job was taken back."""
@@ -1380,12 +1412,37 @@ class Relay:
         self.state_dirty.set()
 
     def mark_limited(self, donor: Donor, provider: str, meta: dict):
-        reset = quota_from_meta(provider, meta) or {}
-        until = max(reset.get("primary_reset_at") or 0, reset.get("secondary_reset_at") or 0)
-        with self.lock:
-            donor.limited_until[provider] = until if until > now() else now() + EXHAUSTED_FALLBACK_SECONDS
-            self.save()
+        self.bench(donor, provider, meta, now())
         self.state_dirty.set()
+
+    def bench(self, donor: Donor, provider: str, meta: dict, t: float) -> float:
+        """Benches a provider on a donor until the limit it hit lifts, and returns that time.
+
+        The full window decides: a 5-hour limit lifts at the 5-hour reset, not the weekly one.
+        The donor's own --stop-at counts as a full week. With no full window, the provider's
+        retry-after decides, and without that a short wait that doubles with each limit in a row.
+        """
+        quota = quota_from_meta(provider, meta) or {}
+        resets = [quota.get(key + "_reset_at") or 0 for key in WINDOWS.values()
+                  if (quota.get(key + "_pct") or 0) >= FULL_PCT]
+        with self.lock:
+            if meta.get("relay-reason") == "donor_limit":
+                resets.append((donor.current(provider, "week", t) or {}).get("reset_at") or 0)
+            until = max([r for r in resets if r > t], default=0)
+            if not until:
+                try:
+                    retry = float(meta.get("retry-after", ""))
+                except ValueError:
+                    retry = 0
+                if 0 < retry <= 7 * 86400:
+                    until = t + retry
+            strikes = donor.limit_strikes.get(provider, 0)
+            if not until:
+                until = t + min(EXHAUSTED_FALLBACK_SECONDS, LIMIT_BACKOFF_SECONDS * 2 ** strikes)
+            donor.limit_strikes[provider] = strikes + 1
+            donor.limited_until[provider] = until
+            self.save()
+        return until
 
     def finish(self, job: Job, usage: tuple, first_byte_ms: Optional[int]):
         inp, cached, out = usage
@@ -1395,6 +1452,7 @@ class Relay:
             donor.used_tokens += inp + out
             donor.tokens[job.provider] = donor.tokens.get(job.provider, 0) + inp + out
             donor.requests += 1
+            donor.limit_strikes.pop(job.provider, None)
             job.consumer.requests += 1
             job.consumer.last_seen = t
             weighted = (inp - cached) + cached * CACHE_WEIGHT + out
@@ -1478,12 +1536,64 @@ def session_key(consumer: Consumer, provider: str, headers, body: Optional[dict]
 
 # --- HTTP -------------------------------------------------------------------
 
+class AdminSessions:
+    """Admin logins: a random id per login, kept hashed in memory. Logging out ends one; a
+    restart ends all of them, and a changed admin token needs a restart."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ends: dict = {}  # digest of the session id -> when it ends
+
+    def start(self) -> str:
+        sid = secrets.token_urlsafe(32)
+        t = now()
+        with self.lock:
+            self.ends = {k: v for k, v in self.ends.items() if v > t}
+            self.ends[digest(sid)] = t + ADMIN_SESSION_SECONDS
+        return sid
+
+    def valid(self, sid: str) -> bool:
+        if not sid:
+            return False
+        with self.lock:
+            return self.ends.get(digest(sid), 0) > now()
+
+    def end(self, sid: str):
+        with self.lock:
+            self.ends.pop(digest(sid), None)
+
+
+class Attempts:
+    """Failed admin logins and setup keys per client address."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.failures: dict = {}  # address -> times of recent failures
+
+    def blocked(self, ip: str) -> bool:
+        t = now()
+        with self.lock:
+            recent = [x for x in self.failures.get(ip, []) if x > t - FAILED_WINDOW_SECONDS]
+            if recent:
+                self.failures[ip] = recent
+            else:
+                self.failures.pop(ip, None)
+            return len(recent) >= MAX_FAILED_ATTEMPTS
+
+    def fail(self, ip: str):
+        with self.lock:
+            if len(self.failures) > 10000:
+                self.failures.clear()  # a flood from many addresses: start over rather than grow
+            self.failures.setdefault(ip, []).append(now())
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "AgentRelay"
     relay: Relay
-    admin_cookie: str
     admin_token: str
+    sessions: "AdminSessions"
+    attempts: "Attempts"
 
     def log_message(self, *args):
         pass
@@ -1599,11 +1709,14 @@ class Handler(BaseHTTPRequestHandler):
     # Admin session
 
     def is_admin(self) -> bool:
+        return self.sessions.valid(self.admin_session())
+
+    def admin_session(self) -> str:
         for part in self.headers.get("Cookie", "").split(";"):
             name, _, value = part.strip().partition("=")
-            if name == "relay_admin" and hmac.compare_digest(value, self.admin_cookie):
-                return True
-        return False
+            if name == "relay_admin":
+                return value
+        return ""
 
     def secure_cookie(self) -> str:
         https = self.headers.get("X-Forwarded-Proto") == "https" or self.relay.public_url.startswith("https")
@@ -1662,6 +1775,7 @@ class Handler(BaseHTTPRequestHandler):
         elif not self.is_admin():
             self.api_error(401, "Login required")
         elif path == "/api/logout":
+            self.sessions.end(self.admin_session())
             self.send_json(204, headers={"Set-Cookie": "relay_admin=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
         elif path == "/api/donors":
             self.create_donor()
@@ -1692,6 +1806,9 @@ class Handler(BaseHTTPRequestHandler):
             if removed is not None:
                 relay.sessions = {k: s for k, s in relay.sessions.items()
                                   if item not in (s.donor_id, s.consumer_id)}
+                for c in relay.consumers.values():
+                    if c.donor_id == item:
+                        c.donor_id = None
                 relay.save()
         if removed is None:
             self.api_error(404, "Not found")
@@ -1705,11 +1822,19 @@ class Handler(BaseHTTPRequestHandler):
         data = self.json_body()
         if data is None:
             return
+        ip = self.client_ip()
+        if self.attempts.blocked(ip):
+            log(event="login_blocked", ip=ip)
+            self.api_error(429, "Too many wrong tokens from this address. Try again later.")
+            return
         if not hmac.compare_digest(str(data.get("token", "")), self.admin_token):
+            self.attempts.fail(ip)
+            log(event="login_failed", ip=ip)
             time.sleep(1)
             self.api_error(401, "Wrong admin token")
             return
-        cookie = f"relay_admin={self.admin_cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200"
+        cookie = (f"relay_admin={self.sessions.start()}; Path=/; HttpOnly; SameSite=Strict;"
+                  f" Max-Age={ADMIN_SESSION_SECONDS}")
         self.send_json(204, headers={"Set-Cookie": cookie + self.secure_cookie()})
 
     def commands(self, role: str, token: str) -> list:
@@ -1741,9 +1866,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         donor, token = self.relay.add_donor(name, shares)
         if donor is None:
-            self.send_json(409, {"error": "pool_limit", "message": (
-                "For this demo, the pool is limited to one donor account." if MAX_DONORS == 1 else
-                f"The pool is limited to {MAX_DONORS} donor accounts.")})
+            self.send_json(409, {"error": "pool_limit", "message":
+                                 f"The pool is limited to {MAX_DONORS} donor accounts (RELAY_MAX_DONORS)."})
             return
         log(event="donor_added", donor=donor.id)
         self.send_json(201, {"donor": donor.public(now()), "token": token,
@@ -1763,7 +1887,7 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value <= 10**12:
                     return None
                 budget[key] = int(value)
-        if budget["hour"] > budget["day"] or budget["parallel"] > 50:
+        if budget["hour"] > budget["day"] or budget["parallel"] > 1000:
             return None
         return budget
 
@@ -1776,7 +1900,11 @@ class Handler(BaseHTTPRequestHandler):
         if not name or budget is None:
             self.api_error(400, "A name is required, and limits must be positive, with the hourly limit no more than the daily one")
             return
-        consumer, token = self.relay.add_consumer(name, budget)
+        donor_id = data.get("donor_id")
+        if donor_id is not None and donor_id not in self.relay.donors:
+            self.api_error(400, "Unknown donor")
+            return
+        consumer, token = self.relay.add_consumer(name, budget, donor_id)
         log(event="consumer_added", consumer=consumer.id)
         self.send_json(201, {"consumer": consumer.public(), "token": token,
                              "commands": self.commands("consumer", token)})
@@ -1800,11 +1928,16 @@ class Handler(BaseHTTPRequestHandler):
         with relay.lock:
             consumer = relay.consumers.get(path.removeprefix("/api/consumers/").removesuffix("/limits"))
             budget = self.parse_budget(data.get("budget"), consumer.budget) if consumer else None
-            if consumer is not None and budget is not None:
+            donor_id = data.get("donor_id", consumer.donor_id if consumer else None)
+            known = donor_id is None or donor_id in relay.donors
+            if consumer is not None and budget is not None and known:
                 consumer.budget = budget
+                consumer.donor_id = donor_id
                 relay.save()
         if consumer is None:
             self.api_error(404, "Not found")
+        elif not known:
+            self.api_error(400, "Unknown donor")
         elif budget is None:
             self.api_error(400, "Limits must be positive, with the hourly limit no more than the daily one")
         else:
@@ -1812,21 +1945,34 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"consumer": consumer.public()})
 
     def client_ip(self) -> str:
-        # The gateway listens on loopback behind the tunnel, which sets this header.
-        return self.headers.get("CF-Connecting-IP") or self.client_address[0]
+        """The client's address. Behind a reverse proxy on this machine (Caddy, nginx, a tunnel),
+        the proxy's header says it; a direct client's headers are not trusted."""
+        peer = self.client_address[0]
+        if peer not in ("127.0.0.1", "::1"):
+            return peer
+        forwarded = self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()
+        return forwarded or self.headers.get("CF-Connecting-IP") or peer
 
     def enroll(self):
         """A consumer device trades its one-time setup key for a device secret."""
         data = self.json_body()
         if data is None:
             return
-        consumer, secret = self.relay.enroll(str(data.get("token", "")), self.client_ip())
+        ip = self.client_ip()
+        if self.attempts.blocked(ip):
+            self.api_error(429, "Too many wrong setup keys from this address. Try again later.", "rate_limit_error")
+            return
+        consumer, secret = self.relay.enroll(str(data.get("token", "")), ip)
         if consumer is None:
+            self.attempts.fail(ip)
             time.sleep(1)
             self.api_error(401, "Unknown setup key", "invalid_api_key")
             return
-        if secret is None:
-            self.relay.flag(consumer, "reused_key", self.client_ip())
+        if secret == "expired":
+            self.api_error(401, "This setup key has expired. Ask the admin for a new one.", "invalid_api_key")
+            return
+        if secret == "used":
+            self.relay.flag(consumer, "reused_key", ip)
             self.api_error(409, "This setup key was already used on another device. "
                                 "Ask the admin for a new one.", "invalid_api_key")
             return
@@ -1845,6 +1991,7 @@ class Handler(BaseHTTPRequestHandler):
                 donor.paused = action == "pause"
                 if action == "resume":
                     donor.limited_until = {}
+                    donor.limit_strikes = {}
                 relay.save()
                 relay.lock.notify_all()
         if donor is None:
@@ -1871,6 +2018,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             write(f"event: hello\ndata: {json.dumps(self.relay.snapshot())}\n\n")
             while True:
+                if not self.is_admin():
+                    break  # logged out or expired: the stream ends with the login
                 try:
                     kind, data = q.get(timeout=15)
                 except queue.Empty:
@@ -2267,7 +2416,8 @@ def main():
     relay = Relay(data_dir / "state.json", public_url)
     Handler.relay = relay
     Handler.admin_token = admin
-    Handler.admin_cookie = hmac.new(admin.encode(), b"relay-admin-session", hashlib.sha256).hexdigest()
+    Handler.sessions = AdminSessions()
+    Handler.attempts = Attempts()
     threading.Thread(target=state_pusher, args=(relay,), daemon=True).start()
     # Donors poll and send heartbeats and a swarm of agents can connect at once: a deeper
     # listen backlog than the default 5 keeps the kernel from dropping connects (a dropped

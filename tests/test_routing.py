@@ -496,6 +496,120 @@ class Owner(unittest.TestCase):
         self.assertEqual(server.donor_fault(503, {"relay-reason": "donor_paused"}), "paused")
 
 
+class Limits(unittest.TestCase):
+    """A provider limit benches a donor until the limit it hit lifts, not until the latest reset."""
+
+    def bench(self, d, meta, t):
+        relay = Relay(Path(tempfile.mkdtemp()) / "state.json", "http://relay.test")
+        relay.donors[d.id] = d
+        return relay.bench(d, "claude", meta, t)
+
+    def claude_meta(self, five, week, t):
+        return {"anthropic-ratelimit-unified-5h-utilization": str(five),
+                "anthropic-ratelimit-unified-7d-utilization": str(week),
+                "anthropic-ratelimit-unified-5h-reset": str(int(t + 3600)),
+                "anthropic-ratelimit-unified-7d-reset": str(int(t + 5 * 86400))}
+
+    def test_a_full_five_hour_window_lifts_at_its_own_reset(self):
+        d, t = donor("a", providers=("claude",)), time.time()
+        self.assertEqual(self.bench(d, self.claude_meta(1.0, 0.4, t), t), int(t + 3600))
+
+    def test_a_full_week_waits_for_the_weekly_reset(self):
+        d, t = donor("a", providers=("claude",)), time.time()
+        self.assertEqual(self.bench(d, self.claude_meta(1.0, 1.0, t), t), int(t + 5 * 86400))
+
+    def test_retry_after_decides_when_no_window_is_full(self):
+        d, t = donor("a", providers=("claude",)), time.time()
+        meta = {**self.claude_meta(0.5, 0.4, t), "retry-after": "120"}
+        self.assertEqual(self.bench(d, meta, t), t + 120)
+
+    def test_without_a_hint_the_wait_starts_short_and_doubles(self):
+        d, t = donor("a", providers=("claude",)), time.time()
+        first = self.bench(d, {}, t)
+        second = self.bench(d, {}, t)
+        self.assertEqual((first - t, second - t), (server.LIMIT_BACKOFF_SECONDS, 2 * server.LIMIT_BACKOFF_SECONDS))
+        for _ in range(20):
+            last = self.bench(d, {}, t)
+        self.assertEqual(last - t, server.EXHAUSTED_FALLBACK_SECONDS)
+
+    def test_the_donors_own_stop_at_waits_for_the_week(self):
+        d, t = donor("a", providers=("claude",)), time.time()
+        d.windows["claude"]["week"] = {"base": 10.0, "pct": 80.0, "reset_at": t + 2 * 86400}
+        self.assertEqual(self.bench(d, {"relay-reason": "donor_limit"}, t), t + 2 * 86400)
+
+
+class OwnDonor(unittest.TestCase):
+    """A consumer linked to the donor on their own machine is never sent there."""
+
+    def relay(self, donors):
+        relay = Relay(Path(tempfile.mkdtemp()) / "state.json", "http://relay.test")
+        relay.donors = {d.id: d for d in donors}
+        return relay
+
+    def test_requests_skip_the_consumers_own_donor(self):
+        mine, other = donor("mine", donated=0), donor("other", donated=15)
+        relay = self.relay([mine, other])
+        me = Consumer("csm_me", "me", "", 0.0, donor_id="mine")
+        for n in range(5):
+            job = Job(me, "codex", "/responses", f"s-{n}", {}, b"x" * 4000)
+            relay.assign(job)
+            self.assertIs(job.donor, other)
+
+    def test_with_only_their_own_donor_nothing_is_routed(self):
+        relay = self.relay([donor("mine")])
+        me = Consumer("csm_me", "me", "", 0.0, donor_id="mine")
+        job = Job(me, "codex", "/responses", "s", {}, b"x")
+        self.assertIsNone(relay.assign(job))
+        self.assertIsNone(job.donor)
+
+    def test_a_queued_request_is_not_taken_by_their_own_donor(self):
+        mine = donor("mine")
+        relay = self.relay([mine])
+        me = Consumer("csm_me", "me", "", 0.0, donor_id="mine")
+        job = Job(me, "codex", "/responses", "s", {}, b"x")
+        relay.waiting.append(job)
+        self.assertIsNone(relay._next_for(mine, time.time()))
+
+
+class Access(unittest.TestCase):
+    """Admin logins, failed attempts and setup keys."""
+
+    def test_a_logout_ends_the_session(self):
+        sessions = server.AdminSessions()
+        sid = sessions.start()
+        self.assertTrue(sessions.valid(sid))
+        self.assertFalse(sessions.valid(sid + "x"))
+        sessions.end(sid)
+        self.assertFalse(sessions.valid(sid))
+        self.assertFalse(sessions.valid(""))
+
+    def test_a_session_expires(self):
+        sessions = server.AdminSessions()
+        sid = sessions.start()
+        with mock.patch.object(server, "now", return_value=time.time() + server.ADMIN_SESSION_SECONDS + 1):
+            self.assertFalse(sessions.valid(sid))
+
+    def test_repeated_failures_block_an_address_for_a_while(self):
+        attempts = server.Attempts()
+        for _ in range(server.MAX_FAILED_ATTEMPTS):
+            self.assertFalse(attempts.blocked("1.2.3.4"))
+            attempts.fail("1.2.3.4")
+        self.assertTrue(attempts.blocked("1.2.3.4"))
+        self.assertFalse(attempts.blocked("5.6.7.8"))
+        with mock.patch.object(server, "now", return_value=time.time() + server.FAILED_WINDOW_SECONDS + 1):
+            self.assertFalse(attempts.blocked("1.2.3.4"))
+
+    def test_a_setup_key_expires_unused(self):
+        relay = Relay(Path(tempfile.mkdtemp()) / "state.json", "http://relay.test")
+        consumer, token = relay.add_consumer("c", dict(server.DEFAULT_BUDGET))
+        with mock.patch.object(server, "now", return_value=time.time() + server.SETUP_KEY_SECONDS + 1):
+            self.assertEqual(relay.enroll(token, "ip"), (consumer, "expired"))
+        got, secret = relay.enroll(token, "ip")
+        self.assertIs(got, consumer)
+        self.assertEqual(len(secret), 43)
+        self.assertEqual(relay.enroll(token, "ip"), (consumer, "used"))
+
+
 class Ceiling(unittest.TestCase):
     """C: the account's own total use caps the relay, whatever the share says."""
 
@@ -771,6 +885,13 @@ class Policy(unittest.TestCase):
         with self.assertRaises(Refused):
             apply_policy("codex", "/responses", {"model": "gpt-6.1-sol", "stream": True, "background": True})
 
+    def test_nothing_is_capped_by_default(self):
+        body = self.claude(max_tokens=500000, output_config={"effort": "max"})
+        self.assertEqual(apply_policy("claude", "/v1/messages", body), [])
+        self.assertEqual((body["max_tokens"], body["output_config"]["effort"]), (500000, "max"))
+
+    @mock.patch.object(server, "MAX_OUTPUT_TOKENS", 64000)
+    @mock.patch.object(server, "MAX_EFFORT", "high")
     def test_caps_are_applied(self):
         body = self.claude(max_tokens=500000, output_config={"effort": "max"},
                            thinking={"type": "enabled", "budget_tokens": 400000})

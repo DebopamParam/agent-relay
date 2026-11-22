@@ -136,9 +136,9 @@ What each hop changes:
 | Hop | Changes |
 | --- | --- |
 | Proxy | Removes the local key, `Host`, `Content-Length`, `Accept-Encoding` and other hop-by-hop headers. Adds the 4 signature headers. Body untouched. |
-| Gateway | Checks the signature, then **rebuilds**: header allowlist per provider (`PROVIDERS[...]["headers"]`), body field allowlist, duplicate JSON keys refused, effort capped at `RELAY_MAX_EFFORT`, Claude `max_tokens` capped at `RELAY_MAX_OUTPUT_TOKENS`, Codex `store` forced to `false` and `service_tier` dropped, hosted tools other than search refused. Re-encodes the body so the provider gets exactly what was checked. Adds `X-Relay-Adjusted` to the response if it changed anything. |
+| Gateway | Checks the signature, then **rebuilds**: header allowlist per provider (`PROVIDERS[...]["headers"]`), body field allowlist, duplicate JSON keys refused, effort and Claude `max_tokens` capped if the operator set `RELAY_MAX_EFFORT` or `RELAY_MAX_OUTPUT_TOKENS` (no caps by default), Codex `store` forced to `false` and `service_tier` dropped, hosted tools other than search refused. Re-encodes the body so the provider gets exactly what was checked. Adds `X-Relay-Adjusted` to the response if it changed anything. |
 | Donor | Checks path, fields and model family again (it trusts the gateway no more than it must). Keeps only its own header allowlist. Adds its login: **Codex** `Authorization: Bearer <access_token>` + `ChatGPT-Account-ID`. **Claude** `Authorization: Bearer <OAuth accessToken>` and appends `oauth-2025-04-20` to `anthropic-beta`, which is what lets the API take a subscription token. Sends to the fixed upstream (`chatgpt.com/backend-api/codex` or `api.anthropic.com`). |
-| Way back | Donor passes the status, the stream and only the quota headers (`x-codex-*`, `anthropic-ratelimit-unified-*`). On an error it scrubs every string of its login from the body first. Gateway reads token usage from the stream and the usage percents from the headers. |
+| Way back | Donor passes the status, the stream and only the quota headers (`x-codex-*`, `anthropic-ratelimit-unified-*`, and Claude's `retry-after`). On an error it scrubs every string of its login from the body first. Gateway reads token usage from the stream and the usage percents from the headers. |
 
 What the provider sees, then: the donor's account, coming from the donor's IP, with the consumer's real CLI `user-agent` and session ids, so prompt caching works per session. It never sees the relay key, the device secret or the consumer's IP.
 
@@ -156,7 +156,7 @@ flowchart TD
   PIN -- "yes, warm" --> SLOT{"free slot there?"}
   SLOT -- yes --> GO1["pinned: same donor, cache hits"]
   SLOT -- "no, wait up to 30 s" --> MOVE["move to a free donor"]
-  PIN -- "no, or idle more than 5 min" --> E["eligible donors:<br/>share this agent · online · signed in<br/>share left · owner below 90% ceiling"]
+  PIN -- "no, or idle more than 5 min" --> E["eligible donors:<br/>share this agent · online · signed in<br/>share left · owner below 90% ceiling<br/>not the consumer's own donor"]
   E -- none --> F429["429 no capacity"]
   E --> FREE{"any with a free slot?"}
   FREE -- no --> QUEUE["wait in queue, oldest first<br/>up to RELAY_QUEUE_SECONDS"]
@@ -166,6 +166,8 @@ flowchart TD
   FAULT -- yes --> E
   FAULT -- no --> STREAM["stream to consumer"]
 ```
+
+A provider limit benches that agent on that donor only until the window that is full resets: a 5-hour limit does not wait for the weekly reset. Without a full window, the provider's `retry-after` or a short, doubling wait decides.
 
 The share the router reads is the lower of the admin's and the donor owner's. The owner sets theirs on a page the donor serves on its own device, and the donor sends it with every poll:
 
