@@ -516,18 +516,6 @@ dialog.wizard:has(.wz.pooled) { width: min(27rem, calc(100vw - 2rem)); }
 .threat .pill { align-self: flex-start; font-size: clamp(0.95rem, 1vw, 1.3rem); height: 2rem; padding: 0 0.9rem; }
 .threat p { font-size: clamp(1.25rem, 1.7vw, 2.15rem); line-height: 1.16; letter-spacing: -0.015em; }
 
-/* decision */
-.paths { flex: 1; display: grid; grid-template-columns: 1fr 1.3fr 1fr; gap: 1.1vw; margin-top: 5vh; max-height: 50vh; }
-.path { background: var(--surface); border-radius: 22px; padding: 2.4vw 2.2vw; display: flex; flex-direction: column; gap: 1.6vh; }
-.path h3 { font-size: clamp(1.8rem, 2.9vw, 3.7rem); font-weight: 500; letter-spacing: -0.035em; line-height: 1.04; }
-.path p { color: var(--muted); font-size: clamp(1.1rem, 1.5vw, 1.9rem); line-height: 1.28; margin-top: auto; }
-.path ul { list-style: none; margin: auto 0 0; padding: 0; display: grid; gap: 1vh; color: #3b3f45; font-size: clamp(1.1rem, 1.5vw, 1.9rem); }
-.path ul li::before { content: ""; display: inline-block; width: 0.45rem; height: 0.45rem; border-radius: 50%; background: #0b0c0e; margin-right: 0.7rem; vertical-align: 0.22rem; }
-.path.rec { background: var(--text); color: #0b0c0e; }
-.path.rec p { color: #3b3f45; }
-.path .rec-pill { align-self: flex-start; background: #0b0c0e; color: var(--res); font-size: clamp(0.95rem, 1vw, 1.3rem); height: 2rem; padding: 0 0.9rem; }
-.path .gate { color: var(--warning); }
-
 @media (prefers-reduced-motion: reduce) {
   .slide, .slide.on { transition: opacity 200ms ease; transform: none; }
   .slide .stagger > * { opacity: 1; transform: none; }

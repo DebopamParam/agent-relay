@@ -77,7 +77,6 @@
       <div class="threat" style="--i:1"><span class="pill high">High</span><p>Donor login token is a bearer secret on the donor device</p></div>
       <div class="threat" style="--i:2"><span class="pill high">High</span><p>Gateway sees prompts and code in plaintext</p></div>
       <div class="threat" style="--i:3"><span class="pill med">Medium</span><p>Copied device secret gives use within that consumer’s budget</p></div>
-      <div class="threat" style="--i:4"><span class="pill high">High</span><p>Donor account can be suspended</p></div>
       <div class="threat" style="--i:5"><span class="pill high">High</span><p>Compromised gateway can redirect traffic</p></div>
       <div class="threat" style="--i:6"><span class="pill med">Medium</span><p>Consumer prompts and data pass through the donor device</p></div>
       <div class="threat" style="--i:7"><span class="pill med">Medium</span><p>A modified client can spend its budget outside an agent session</p></div>
@@ -87,24 +86,6 @@
   </section>
 
 
-  <section class="slide s-decide" aria-label="Decision">
-    <div class="stagger"><h2 style="--i:0">Decision</h2></div>
-    <div class="paths stagger">
-      <div class="path" style="--i:1">
-        <h3>Stop here</h3>
-        <p>Keep it as a prototype. No new risk.</p>
-      </div>
-      <div class="path rec" style="--i:2">
-        <span class="pill rec-pill">Recommended</span>
-        <h3>Pilot on company API accounts</h3>
-        <ul><li>Per-user OpenAI and Anthropic API keys</li><li>Same gateway</li><li>Sticky routing keeps the cache warm</li></ul>
-      </div>
-      <div class="path" style="--i:3">
-        <h3>Pursue pooled subscriptions</h3>
-        <p class="gate">Only with OpenAI’s and Anthropic’s written approval</p>
-      </div>
-    </div>
-  </section>
 
 </main>
 <footer class="deck-chrome">
