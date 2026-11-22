@@ -1,6 +1,6 @@
 # Agent Relay v2: build plan
 
-Status: M0 done (notes in `docs/design/spikes/`); M1 in progress. Decisions come from the v2 architecture notes; this file orders the work.
+Status: M0 and M1 done (notes in `docs/design/spikes/`, crates in `crates/`); M2 in progress. Decisions come from the v2 architecture notes; this file orders the work.
 
 ## 1. Goal
 
@@ -42,7 +42,7 @@ One WebSocket per app at `wss://relay.example.com/v2/ws`. Text frames are JSON c
 | --- | --- | --- |
 | `POST /v2/join` (HTTP) | app → gw | Invite token + new Ed25519 public key + device name. Invite works once, expires after 7 days, same lockout as setup keys (10 bad tries / 15 min / IP). Returns `device_id`, person, roles, own-donor link. |
 | `challenge` | gw → app | Sent on connect: 32-byte nonce, server time, minimum version and its deadline. |
-| `hello` | app → gw | `device_id`, app version, OS, Ed25519 signature over `"relay-v2" ‖ nonce ‖ device_id ‖ time`. Clock skew limit 300 s. |
+| `hello` | app → gw | `device_id`, app version, OS, Ed25519 signature over `"relay-v2-hello" ‖ nonce ‖ device_id ‖ time`. Clock skew limit 300 s. |
 | `welcome` / `refused` | gw → app | Welcome carries person, roles, admin shares, policy. Refused carries a reason; the socket closes. |
 | `upgrade_required` | gw → app | The 426 equivalent: close code 4426 with the minimum version. Sent at hello when the admin chose "now", or after the 24 h deadline. Before the deadline the app gets `welcome` plus a warning. |
 | `status` | app → gw | Every 5 s and on change: logins, slots (≤64), owner settings (pause, lower shares), app version. Replaces heartbeat headers. Offline after 15 s without one. WS ping/pong every 10 s for dead sockets. |

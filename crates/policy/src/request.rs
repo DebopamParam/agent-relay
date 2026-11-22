@@ -1,0 +1,575 @@
+//! Consumer request checks: `canonical_body`, `apply_policy`, `anomalies`, `session_ids`,
+//! `session_key`, `prefix_chain`, `request_cost` from server.py, and [`vet_request`], the
+//! order in which `Handler.consumer_request` runs them.
+
+use crate::config::Config;
+use crate::consts::{CACHE_WEIGHT, EFFORTS, MAX_BODY, MIN_REQUEST_TOKENS};
+use crate::json::{self, py_prefix, py_repr_str, Int, Json, JsonError, Object};
+use crate::spec::{self, clean_headers, client_allowed, model_allowed, printable_ascii, Headers};
+use provider::Provider;
+use sha2::{Digest, Sha256};
+use std::fmt;
+
+/// A request the gateway will not relay: HTTP status, message for the client, reason to log.
+///
+/// The message may quote a field name, model or tool type the client sent (never the body),
+/// as server.py does; `why` is a fixed word safe for logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub code: u16,
+    pub message: String,
+    pub why: &'static str,
+}
+
+impl Refused {
+    pub fn new(code: u16, message: impl Into<String>, why: &'static str) -> Refused {
+        Refused {
+            code,
+            message: message.into(),
+            why,
+        }
+    }
+}
+
+impl fmt::Debug for Refused {
+    // The message can carry client text; Debug output goes to logs, so it shows only the reason.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Refused")
+            .field("code", &self.code)
+            .field("why", &self.why)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "refused ({}, {})", self.code, self.why)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Parse a request body strictly and re-encode it. The provider gets exactly what was checked.
+///
+/// Returns (parsed object, bytes to forward). Refuses anything but one JSON object without
+/// duplicate keys or non-finite numbers, and bodies over [`MAX_BODY`].
+pub fn canonical_body(body: &[u8]) -> Result<(Object, Vec<u8>), JsonError> {
+    if body.len() > MAX_BODY {
+        return Err(JsonError::Syntax(MAX_BODY));
+    }
+    match json::parse(body)? {
+        Json::Object(o) => {
+            let out = Json::Object(o.clone()).dumps().into_bytes();
+            Ok((o, out))
+        }
+        _ => Err(JsonError::Syntax(0)),
+    }
+}
+
+fn effort_rank(value: &str) -> Option<usize> {
+    EFFORTS.iter().position(|e| *e == value)
+}
+
+fn cap_effort(cfg: &Config, value: &Json, adjusted: &mut Vec<String>, label: &str) -> Json {
+    let (Some(v), Some(max)) = (
+        value.as_str().and_then(effort_rank),
+        effort_rank(&cfg.max_effort),
+    ) else {
+        return value.clone();
+    };
+    if v > max {
+        adjusted.push(format!("{label} {}->{}", EFFORTS[v], cfg.max_effort));
+        return Json::Str(cfg.max_effort.clone());
+    }
+    value.clone()
+}
+
+fn check_tools(provider: Provider, tools: Option<&Json>, where_: &str) -> Result<(), Refused> {
+    let tools = match tools {
+        None | Some(Json::Null) => return Ok(()),
+        Some(Json::Array(tools)) => tools,
+        Some(_) => {
+            return Err(Refused::new(
+                400,
+                format!("{where_} must be a list"),
+                "tools",
+            ))
+        }
+    };
+    let s = spec::spec(provider);
+    for tool in tools {
+        let Json::Object(tool) = tool else {
+            return Err(Refused::new(
+                400,
+                format!("{where_} entries must be objects"),
+                "tools",
+            ));
+        };
+        let kind = tool.get("type");
+        if provider == Provider::Claude && matches!(kind, None | Some(Json::Null)) {
+            continue; // an ordinary tool Claude Code runs on the consumer's machine
+        }
+        if let Some(Json::Str(k)) = kind {
+            if s.local_tools
+                .iter()
+                .chain(s.hosted_tools)
+                .any(|p| k.starts_with(p))
+            {
+                continue;
+            }
+        }
+        let shown = kind.map(Json::py_str).unwrap_or_else(|| "None".into());
+        return Err(Refused::new(
+            400,
+            format!(
+                "Tool type {} is not relayed",
+                py_repr_str(py_prefix(&shown, 40))
+            ),
+            "tools",
+        ));
+    }
+    Ok(())
+}
+
+/// Python iterates `body.get("input") or []`: a list's items, a string's characters, a dict's
+/// keys. Only dict items matter here, so a string or object yields nothing. A number or `true`
+/// makes Python raise (the handler dies); here it is refused.
+fn input_items(v: Option<&Json>) -> Result<&[Json], Refused> {
+    match v {
+        Some(Json::Array(items)) => Ok(items),
+        Some(x) if !x.truthy() => Ok(&[]),
+        None | Some(Json::Str(_)) | Some(Json::Object(_)) => Ok(&[]),
+        Some(_) => Err(Refused::new(400, "input must be a list", "field")),
+    }
+}
+
+/// Holds a parsed request to what the real agent sends and caps what costs the donor.
+///
+/// Changes the body in place and returns what it adjusted. The family model rule is checked
+/// before this ([`model_allowed`]); this checks fields, the admin's allowlist and the caps.
+pub fn apply_policy(
+    cfg: &Config,
+    provider: Provider,
+    path: &str,
+    body: &mut Object,
+) -> Result<Vec<String>, Refused> {
+    let s = spec::spec(provider);
+    let mut unknown: Vec<&str> = body.keys().filter(|k| !s.field_allowed(k)).collect();
+    unknown.sort_unstable();
+    if let Some(first) = unknown.first() {
+        return Err(Refused::new(
+            400,
+            format!("Field {} is not relayed", py_repr_str(py_prefix(first, 40))),
+            "field",
+        ));
+    }
+    if let Some(list) = cfg.allowlist(provider) {
+        let model = body.get("model");
+        let ok = matches!(model, Some(Json::Str(m)) if list.allows(m));
+        if !ok {
+            let shown = model.map(Json::py_str).unwrap_or_else(|| "None".into());
+            return Err(Refused::new(
+                400,
+                format!(
+                    "Model {} is not enabled on this relay",
+                    py_repr_str(py_prefix(&shown, 60))
+                ),
+                "model",
+            ));
+        }
+    }
+    let mut adjusted: Vec<String> = Vec::new();
+    match provider {
+        Provider::Codex => {
+            if body.get("stream") != Some(&Json::Bool(true)) {
+                return Err(Refused::new(400, "Codex requests must stream", "stream"));
+            }
+            if body.get("store").is_some_and(Json::truthy) {
+                adjusted.push("store off".into());
+            }
+            body.insert("store", Json::Bool(false)); // nothing is kept on the donor's account
+            let tier = body.remove("service_tier");
+            if !matches!(tier, None | Some(Json::Null))
+                && !matches!(
+                    tier.as_ref().and_then(Json::as_str),
+                    Some("auto" | "default")
+                )
+            {
+                adjusted.push("service tier".into());
+            }
+            if let Some(Json::Object(reasoning)) = body.get("reasoning") {
+                if let Some(effort) = reasoning.get("effort") {
+                    let capped = cap_effort(cfg, effort, &mut adjusted, "effort");
+                    if let Some(Json::Object(r)) = body.get_mut("reasoning") {
+                        r.insert("effort", capped);
+                    }
+                }
+            }
+            check_tools(provider, body.get("tools"), "tools")?;
+            for item in input_items(body.get("input"))? {
+                if let Json::Object(item) = item {
+                    if item.contains_key("tools") {
+                        check_tools(provider, item.get("tools"), "input tools")?;
+                    }
+                }
+            }
+        }
+        Provider::Claude => {
+            match body.get("metadata") {
+                None | Some(Json::Null) => {}
+                Some(Json::Object(m)) if m.keys().all(|k| k == "user_id") => {}
+                Some(_) => {
+                    return Err(Refused::new(
+                        400,
+                        "Only metadata.user_id is relayed",
+                        "field",
+                    ))
+                }
+            }
+            if path.starts_with("/v1/messages/count_tokens") {
+                body.remove("max_tokens");
+            } else {
+                let max = body.get("max_tokens").and_then(Json::py_int);
+                match max {
+                    Some(m) if m >= Int::from_i64(1) => {
+                        let cap = Int::from_u64(cfg.max_output_tokens);
+                        if cfg.max_output_tokens > 0 && m > cap {
+                            adjusted.push(format!(
+                                "max_tokens {}->{}",
+                                m.as_str(),
+                                cfg.max_output_tokens
+                            ));
+                            body.insert("max_tokens", Json::Int(cap));
+                        }
+                    }
+                    _ => return Err(Refused::new(400, "max_tokens is required", "field")),
+                }
+            }
+            let max_tokens = body.get("max_tokens").and_then(Json::py_int);
+            if let (Some(max), Some(Json::Object(thinking))) =
+                (max_tokens, body.get_mut("thinking"))
+            {
+                if let Some(budget) = thinking.get("budget_tokens").and_then(Json::py_int) {
+                    if budget >= max {
+                        thinking.insert("budget_tokens", Json::Int(max.minus_one()));
+                    }
+                }
+            }
+            if let Some(Json::Object(output)) = body.get("output_config") {
+                if let Some(effort) = output.get("effort") {
+                    let capped = cap_effort(cfg, effort, &mut adjusted, "effort");
+                    if let Some(Json::Object(o)) = body.get_mut("output_config") {
+                        o.insert("effort", capped);
+                    }
+                }
+            }
+            check_tools(provider, body.get("tools"), "tools")?;
+            // server.py's prefix_chain then runs list(messages): a number or true there makes
+            // the handler raise, so nothing is relayed. Refused here instead.
+            if matches!(
+                body.get("messages"),
+                Some(Json::Int(_) | Json::Float(_) | Json::Bool(true))
+            ) {
+                let truthy = body.get("messages").is_some_and(Json::truthy);
+                if truthy {
+                    return Err(Refused::new(400, "messages must be a list", "field"));
+                }
+            }
+        }
+    }
+    Ok(adjusted)
+}
+
+/// Signs that a request did not come from an ordinary agent session. Reported, not refused.
+pub fn anomalies(
+    provider: Provider,
+    path: &str,
+    headers: &(impl Headers + ?Sized),
+    body: &Object,
+) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let set = |name: &str| headers.header(name).is_some_and(|v| !v.is_empty());
+    match provider {
+        Provider::Codex => {
+            if !(set("session_id") || set("session-id")) {
+                found.push("no_session");
+            }
+            let roles = match body.get("input") {
+                Some(Json::Array(items)) => items
+                    .iter()
+                    .filter_map(|i| i.as_object()?.get("role")?.as_str())
+                    .any(|r| r == "developer" || r == "system"),
+                _ => false,
+            };
+            if !body.get("instructions").is_some_and(Json::truthy) && !roles {
+                found.push("no_system");
+            }
+        }
+        Provider::Claude => {
+            if !set("x-claude-code-session-id") {
+                found.push("no_session");
+            }
+            if !body.get("system").is_some_and(Json::truthy)
+                && !path.starts_with("/v1/messages/count_tokens")
+            {
+                found.push("no_system");
+            }
+        }
+    }
+    found
+}
+
+/// sha256 hex of a string, as server.py's `digest`.
+pub fn digest(token: &str) -> String {
+    hex(&Sha256::digest(token.as_bytes()))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// A session id value as Python would use it: the text, and whether it was a string (a
+/// number from the body never equals a header string in Python's `sub == raw`).
+fn id_text(v: &Json) -> Option<(String, bool)> {
+    v.truthy().then(|| (v.py_str(), matches!(v, Json::Str(_))))
+}
+
+/// (session id, sub-agent id) as the agent sent them. Either can be None.
+///
+/// Both agents send one session id per conversation, and sub-agents send their parent's.
+/// Codex adds a thread id of the sub-agent's own (the main thread's equals the session id).
+/// Claude Code adds an agent id that the main thread does not send.
+pub fn session_ids(
+    provider: Provider,
+    headers: &(impl Headers + ?Sized),
+    body: Option<&Object>,
+) -> (Option<String>, Option<String>) {
+    let h = |name: &str| {
+        headers
+            .header(name)
+            .filter(|v| !v.is_empty())
+            .map(|v| (v.to_string(), true))
+    };
+    let body = body.filter(|b| !b.is_empty());
+    let raw = match provider {
+        Provider::Codex => h("session_id")
+            .or_else(|| h("session-id"))
+            .or_else(|| h("conversation_id"))
+            .or_else(|| {
+                body.and_then(|b| b.get("prompt_cache_key"))
+                    .and_then(id_text)
+            }),
+        Provider::Claude => {
+            h("x-claude-code-session-id").or_else(|| match body.and_then(|b| b.get("metadata")) {
+                Some(Json::Object(m)) => m.get("user_id").and_then(id_text),
+                _ => None,
+            })
+        }
+    };
+    let sub = h(spec::spec(provider).subagent)
+        .map(|(s, _)| s)
+        .filter(|s| {
+            let same = matches!(&raw, Some((r, true)) if r == s);
+            !same && s.chars().count() <= 128 && printable_ascii(s)
+        });
+    (raw.map(|(r, _)| r), sub)
+}
+
+/// The key a request's session is pinned under. The consumer and the agent are part of it,
+/// so two consumers, or a Codex and a Claude Code session, never share one. A sub-agent gets
+/// a key of its own. With no session id the consumer's `default` session is used.
+pub fn session_key(
+    consumer_id: &str,
+    provider: Provider,
+    headers: &(impl Headers + ?Sized),
+    body: Option<&Object>,
+) -> String {
+    let (raw, sub) = session_ids(provider, headers, body);
+    let raw = raw.unwrap_or_else(|| "default".into());
+    match sub {
+        Some(sub) => digest(&format!("{consumer_id}:{provider}:{raw}\n{sub}")),
+        None => digest(&format!("{consumer_id}:{provider}:{raw}")),
+    }
+}
+
+/// One mark along a prompt: a hash of everything up to here, and the tokens so far.
+pub type Mark = [u8; 8];
+
+fn plain(node: &Json) -> Json {
+    match node {
+        Json::Object(o) => Json::Object(Object::from_pairs(
+            o.iter()
+                .filter(|(k, _)| *k != "cache_control")
+                .map(|(k, v)| (k.to_string(), plain(v))),
+        )),
+        Json::Array(a) => Json::Array(a.iter().map(plain).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Marks along a prompt, in the order the provider caches it: [(hash of everything so far,
+/// tokens so far)]. Two prompts share a cached start exactly as far as their marks agree.
+///
+/// server.py hashes with an 8-byte BLAKE2b; this uses the first 8 bytes of SHA-256. The marks
+/// never leave memory, so only their equality matters. Token counts are the same as Python's
+/// (a quarter of the compact JSON length of each part).
+pub fn prefix_chain(provider: Provider, body: Option<&Object>) -> Vec<(Mark, f64)> {
+    let Some(body) = body else { return Vec::new() };
+    let mut parts: Vec<Json> = Vec::new();
+    let items = |key: &str| -> Vec<Json> {
+        match body.get(key) {
+            Some(Json::Array(a)) => a.clone(),
+            Some(Json::Str(s)) => s.chars().map(|c| Json::Str(c.to_string())).collect(),
+            Some(Json::Object(o)) => o.keys().map(|k| Json::Str(k.to_string())).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let get = |key: &str| body.get(key).cloned().unwrap_or(Json::Null);
+    match provider {
+        Provider::Codex => {
+            parts.push(get("instructions"));
+            parts.push(get("tools"));
+            parts.extend(items("input"));
+        }
+        Provider::Claude => {
+            parts.push(get("tools"));
+            parts.push(get("system"));
+            parts.extend(items("messages"));
+        }
+    }
+    let model = body
+        .get("model")
+        .map(Json::py_str)
+        .unwrap_or_else(|| "None".into());
+    let mut running = Sha256::new();
+    running.update(format!("{provider}\n{model}\n").as_bytes());
+    let mut chain = Vec::with_capacity(parts.len());
+    let mut size = 0usize;
+    for part in &parts {
+        let piece = plain(part).dumps();
+        running.update(piece.as_bytes());
+        running.update(b"\n");
+        size += piece.len();
+        let full = running.clone().finalize();
+        let mut mark = [0u8; 8];
+        mark.copy_from_slice(&full[..8]);
+        chain.push((mark, size as f64 / 4.0));
+    }
+    chain
+}
+
+/// What a prompt of this size costs a donor that already has `cached` tokens of it cached.
+pub fn request_cost(cfg: &Config, size: f64, cached: f64) -> f64 {
+    MIN_REQUEST_TOKENS.max(size - cfg.cache_affinity * (1.0 - CACHE_WEIGHT) * size.min(cached))
+}
+
+/// A consumer request that passed every check, ready to queue.
+#[derive(Clone)]
+pub struct Vetted {
+    /// The checked, capped body, parsed.
+    pub parsed: Object,
+    /// The gateway's re-encoding of it: what the donor and provider receive.
+    pub body: Vec<u8>,
+    /// Allowlisted headers to forward (Codex gets `accept: text/event-stream` if it sent none).
+    pub headers: Vec<(String, String)>,
+    /// What the policy changed, for `X-Relay-Adjusted`.
+    pub adjusted: Vec<String>,
+    /// Signs of a request outside an agent session, to flag (not refuse).
+    pub anomalies: Vec<&'static str>,
+    /// The model, for events.
+    pub model: String,
+}
+
+impl fmt::Debug for Vetted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vetted")
+            .field("body_len", &self.body.len())
+            .field("model", &self.model)
+            .field("adjusted", &self.adjusted)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Every check `Handler.consumer_request` makes on a signed request, in the same order and
+/// with the same refusals: endpoint, client, encoding, body, model family, policy, headers.
+/// Signatures, budgets and routing are not part of this.
+///
+/// `upstream_path` is the provider path with its query (`/v1/messages?beta=true`).
+pub fn vet_request(
+    cfg: &Config,
+    provider: Provider,
+    upstream_path: &str,
+    headers: &(impl Headers + ?Sized),
+    body: &[u8],
+) -> Result<Vetted, Refused> {
+    let s = spec::spec(provider);
+    if body.len() > MAX_BODY {
+        return Err(Refused::new(413, "Request too large", "size"));
+    }
+    let (path, query) = spec::split_query(upstream_path);
+    if !s.path_allowed(path, query) {
+        return Err(Refused::new(404, "Endpoint not relayed", "path"));
+    }
+    if !client_allowed(cfg, provider, headers) {
+        return Err(Refused::new(
+            403,
+            format!("This route only serves the {} client.", s.name),
+            "client",
+        ));
+    }
+    if headers
+        .header("content-encoding")
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err(Refused::new(
+            415,
+            "Compressed request bodies are not accepted",
+            "encoding",
+        ));
+    }
+    let (mut parsed, _) = canonical_body(body).map_err(|_| {
+        Refused::new(
+            400,
+            "Body must be one JSON object without duplicate keys",
+            "body",
+        )
+    })?;
+    let model = parsed.get("model").cloned();
+    if !model_allowed(provider, model.as_ref()) {
+        let shown = model
+            .as_ref()
+            .map(Json::py_str)
+            .unwrap_or_else(|| "None".into());
+        return Err(Refused::new(
+            400,
+            format!(
+                "{} through Agent Relay can only use {} models, not {}.",
+                s.name,
+                s.family,
+                py_repr_str(py_prefix(&shown, 60))
+            ),
+            "model",
+        ));
+    }
+    let adjusted = apply_policy(cfg, provider, path, &mut parsed)?;
+    let out = Json::Object(parsed.clone()).dumps().into_bytes();
+    let mut forward = clean_headers(provider, headers)
+        .ok_or_else(|| Refused::new(400, "Malformed header", "header"))?;
+    let anomalies = anomalies(provider, path, headers, &parsed);
+    if provider == Provider::Codex && !forward.iter().any(|(k, _)| k == "accept") {
+        forward.push(("accept".into(), "text/event-stream".into()));
+    }
+    Ok(Vetted {
+        parsed,
+        body: out,
+        headers: forward,
+        adjusted,
+        anomalies,
+        model: model.as_ref().map(Json::py_str).unwrap_or_default(),
+    })
+}

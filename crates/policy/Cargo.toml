@@ -1,0 +1,22 @@
+[package]
+name = "policy"
+description = "Agent Relay policy: pure logic, no I/O, no clock. Ported from gateway/server.py and donor/donor.py."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+provider = { path = "../provider" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+protocol = { path = "../protocol" }
+base64 = { workspace = true }
+
+[lints]
+workspace = true

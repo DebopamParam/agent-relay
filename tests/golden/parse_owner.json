@@ -1,0 +1,22 @@
+[
+{"raw":"{\"shares\": {\"codex\": {\"5h\": 5}}}","owner":{"paused":[],"shares":{"codex":{"5h":5.0}}}},
+{"raw":"{\"paused\": [\"codex\", \"claude\", \"codex\"]}","owner":{"paused":["claude","codex"],"shares":{}}},
+{"raw":"{\"paused\": [\"codex\", \"gemini\", 3], \"shares\": {\"codex\": {\"5h\": 10, \"week\": 101, \"day\": 5}, \"claude\": {\"5h\": true}, \"x\": {\"5h\": 1}}}","owner":{"paused":["codex"],"shares":{"codex":{"5h":10.0}}}},
+{"raw":"[]","owner":null},
+{"raw":"nope","owner":null},
+{"raw":"{\"paused\": \"codex\"}","owner":null},
+{"raw":"{\"shares\": []}","owner":null},
+{"raw":"{                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        }","owner":null},
+{"raw":"{}","owner":{"paused":[],"shares":{}}},
+{"raw":"null","owner":null},
+{"raw":"{\"shares\": {\"claude\": {\"5h\": 0, \"week\": 100}}}","owner":{"paused":[],"shares":{"claude":{"5h":0.0,"week":100.0}}}},
+{"raw":"{\"shares\": {\"claude\": {\"5h\": -0.1}}}","owner":{"paused":[],"shares":{}}},
+{"raw":"{\"shares\": {\"codex\": {\"5h\": 50.5}}, \"paused\": []}","owner":{"paused":[],"shares":{"codex":{"5h":50.5}}}},
+{"raw":"{\"shares\": {\"codex\": []}}","owner":{"paused":[],"shares":{}}},
+{"raw":"{\"shares\": {\"codex\": {\"5h\": \"5\"}}}","owner":{"paused":[],"shares":{}}},
+{"raw":"{\"extra\": 1}","owner":{"paused":[],"shares":{}}},
+{"raw":"{\"paused\": null}","owner":null},
+{"raw":"{\"shares\": null}","owner":null},
+{"raw":"{\"shares\": {\"codex\": {\"5h\": 1e400}}}","owner":{"paused":[],"shares":{}}},
+{"raw":"{\"shares\": {\"codex\": {\"5h\": NaN}}}","owner":{"paused":[],"shares":{}}}
+]

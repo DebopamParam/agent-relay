@@ -1,0 +1,407 @@
+//! The JSON control messages of the v2 WebSocket (text frames), and the `POST /v2/join` bodies.
+//!
+//! Every message has a `type`. Unknown fields are ignored, so a newer app can add some without
+//! breaking an older gateway; unknown types and anything over the caps are refused. Nothing in
+//! a message is trusted: [`Control::decode`] checks sizes and character sets, and the gateway
+//! still runs its full policy on every request.
+
+use crate::frame::{RequestId, MAX_BODY};
+use provider::{Meta, Provider};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use thiserror::Error;
+
+/// Largest control message, in bytes.
+pub const MAX_CONTROL: usize = 64 * 1024;
+/// Most slots a donor may claim.
+pub const MAX_SLOTS: u32 = 64;
+/// Most headers on a `req` or `job`.
+pub const MAX_HEADERS: usize = 32;
+/// Longest header value (as the gateway's header cleaning).
+pub const MAX_HEADER_VALUE: usize = 2048;
+/// Most `res_head` meta entries.
+pub const MAX_META: usize = 64;
+/// Longest short text field: ids, names, OS, reasons.
+pub const MAX_SHORT: usize = 128;
+/// Longest path or query.
+pub const MAX_PATH: usize = 256;
+/// Longest notice text.
+pub const MAX_NOTICE: usize = 1000;
+/// Longest owner settings, serialized (as `X-Donor-Owner`).
+pub const MAX_OWNER: usize = 2048;
+
+/// What a person may do in the pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Shares their own logins (donor).
+    Shares,
+    /// Uses the pool (consumer).
+    Uses,
+}
+
+/// Tokens of a finished request, as `UsageScanner::tokens`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeKind {
+    UpdateAvailable,
+    ShareChanged,
+    LoginNotRenewed,
+    ComeOnline,
+}
+
+/// One control message.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Control {
+    /// gw → app on connect: a fresh nonce (base64, 32 bytes), the server time, the minimum
+    /// version and when it applies (None: never; `i64::MIN`: now).
+    Challenge {
+        nonce: String,
+        time: i64,
+        min_version: Option<String>,
+        deadline: Option<i64>,
+    },
+    /// app → gw: who it is, signed over the challenge (see `handshake`).
+    Hello {
+        device_id: String,
+        version: String,
+        os: String,
+        time: i64,
+        signature: String,
+    },
+    /// gw → app: the person, roles, admin shares and policy; `warning` when the app is below
+    /// a minimum that applies later.
+    Welcome {
+        person: String,
+        roles: Vec<Role>,
+        #[serde(default)]
+        shares: serde_json::Value,
+        #[serde(default)]
+        policy: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    },
+    /// gw → app: the socket closes.
+    Refused { reason: String },
+    /// gw → app: then close code 4426.
+    UpgradeRequired { min_version: String },
+    /// app → gw every 5 s and on change: logins, slots, the owner's settings, version.
+    Status {
+        logins: Vec<Provider>,
+        slots: u32,
+        #[serde(default)]
+        owner: serde_json::Value,
+        version: String,
+    },
+    /// app (relay account) → gw, then `body_len` bytes of binary frames.
+    Req {
+        id: RequestId,
+        provider: Provider,
+        path: String,
+        #[serde(default)]
+        query: String,
+        headers: Vec<(String, String)>,
+        body_len: u64,
+    },
+    /// gw → app (sharing), then the re-encoded body as binary frames.
+    Job {
+        id: RequestId,
+        provider: Provider,
+        path: String,
+        headers: Vec<(String, String)>,
+        body_len: u64,
+    },
+    /// donor → gw → consumer: upstream status and quota meta (with `relay-reason`).
+    ResHead {
+        id: RequestId,
+        status: u16,
+        meta: Meta,
+    },
+    /// donor → gw → consumer: the stream is complete.
+    ResEnd {
+        id: RequestId,
+        usage: Usage,
+        first_byte_ms: Option<u64>,
+    },
+    /// donor → gw → consumer: the provider stream broke.
+    ResAbort { id: RequestId, reason: String },
+    /// Either way: drop the request.
+    Cancel { id: RequestId, reason: String },
+    /// gw → app.
+    Notice { kind: NoticeKind, text: String },
+    /// gw → app: upload logs, only after a person or admin pressed "Send logs".
+    LogsRequest { upload_id: String },
+}
+
+/// Debug shows the type and request id only: headers, meta and signatures stay out of logs.
+impl fmt::Debug for Control {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.request_id() {
+            Some(id) => write!(f, "Control::{}({id})", self.kind()),
+            None => write!(f, "Control::{}", self.kind()),
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum MessageError {
+    #[error("control message of {0} bytes is over the limit")]
+    TooLarge(usize),
+    /// serde's message can quote input, so only the position is kept.
+    #[error("malformed control message at line {0} column {1}")]
+    Malformed(usize, usize),
+    #[error("field {0} is out of bounds")]
+    Bounds(&'static str),
+}
+
+fn short(s: &str, max: usize) -> bool {
+    s.len() <= max && s.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+fn check(ok: bool, field: &'static str) -> Result<(), MessageError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(MessageError::Bounds(field))
+    }
+}
+
+fn check_headers(headers: &[(String, String)]) -> Result<(), MessageError> {
+    check(headers.len() <= MAX_HEADERS, "headers")?;
+    for (k, v) in headers {
+        let name = !k.is_empty()
+            && k.len() <= 64
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+        check(name, "headers")?;
+        check(short(v, MAX_HEADER_VALUE), "headers")?;
+    }
+    Ok(())
+}
+
+impl Control {
+    /// The `type` value.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Control::Challenge { .. } => "challenge",
+            Control::Hello { .. } => "hello",
+            Control::Welcome { .. } => "welcome",
+            Control::Refused { .. } => "refused",
+            Control::UpgradeRequired { .. } => "upgrade_required",
+            Control::Status { .. } => "status",
+            Control::Req { .. } => "req",
+            Control::Job { .. } => "job",
+            Control::ResHead { .. } => "res_head",
+            Control::ResEnd { .. } => "res_end",
+            Control::ResAbort { .. } => "res_abort",
+            Control::Cancel { .. } => "cancel",
+            Control::Notice { .. } => "notice",
+            Control::LogsRequest { .. } => "logs_request",
+        }
+    }
+
+    pub fn request_id(&self) -> Option<RequestId> {
+        match self {
+            Control::Req { id, .. }
+            | Control::Job { id, .. }
+            | Control::ResHead { id, .. }
+            | Control::ResEnd { id, .. }
+            | Control::ResAbort { id, .. }
+            | Control::Cancel { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The caps every received message must meet.
+    pub fn validate(&self) -> Result<(), MessageError> {
+        match self {
+            Control::Challenge {
+                nonce, min_version, ..
+            } => {
+                check(nonce.len() <= 64, "nonce")?;
+                check(
+                    min_version
+                        .as_deref()
+                        .is_none_or(|v| short(v, crate::version::MAX_VERSION_LEN)),
+                    "min_version",
+                )
+            }
+            Control::Hello {
+                device_id,
+                version,
+                os,
+                signature,
+                ..
+            } => {
+                check(
+                    !device_id.is_empty() && short(device_id, MAX_SHORT),
+                    "device_id",
+                )?;
+                check(short(version, crate::version::MAX_VERSION_LEN), "version")?;
+                check(short(os, MAX_SHORT), "os")?;
+                check(signature.len() <= 128, "signature")
+            }
+            Control::Welcome {
+                person,
+                roles,
+                warning,
+                ..
+            } => {
+                check(short(person, MAX_SHORT), "person")?;
+                check(roles.len() <= 2, "roles")?;
+                check(
+                    warning.as_deref().is_none_or(|w| w.len() <= MAX_NOTICE),
+                    "warning",
+                )
+            }
+            Control::Refused { reason }
+            | Control::ResAbort { reason, .. }
+            | Control::Cancel { reason, .. } => check(short(reason, MAX_SHORT), "reason"),
+            Control::UpgradeRequired { min_version } => check(
+                short(min_version, crate::version::MAX_VERSION_LEN),
+                "min_version",
+            ),
+            Control::Status {
+                logins,
+                slots,
+                owner,
+                version,
+            } => {
+                check(logins.len() <= Provider::ALL.len(), "logins")?;
+                check((1..=MAX_SLOTS).contains(slots), "slots")?;
+                check(
+                    owner.is_null() || owner.to_string().len() <= MAX_OWNER,
+                    "owner",
+                )?;
+                check(short(version, crate::version::MAX_VERSION_LEN), "version")
+            }
+            Control::Req {
+                path,
+                query,
+                headers,
+                body_len,
+                ..
+            } => {
+                check(
+                    short(path, MAX_PATH) && path.starts_with('/') && !path.contains('?'),
+                    "path",
+                )?;
+                check(short(query, MAX_PATH), "query")?;
+                check(*body_len <= MAX_BODY as u64, "body_len")?;
+                check_headers(headers)
+            }
+            Control::Job {
+                path,
+                headers,
+                body_len,
+                ..
+            } => {
+                check(short(path, MAX_PATH) && path.starts_with('/'), "path")?;
+                check(*body_len <= MAX_BODY as u64, "body_len")?;
+                check_headers(headers)
+            }
+            Control::ResHead { status, meta, .. } => {
+                check((100..=599).contains(status), "status")?;
+                check(meta.len() <= MAX_META, "meta")?;
+                check(
+                    meta.iter()
+                        .all(|(k, v)| short(k, MAX_SHORT) && short(v, MAX_HEADER_VALUE)),
+                    "meta",
+                )
+            }
+            Control::ResEnd { .. } => Ok(()),
+            Control::Notice { text, .. } => check(text.len() <= MAX_NOTICE, "text"),
+            Control::LogsRequest { upload_id } => check(short(upload_id, MAX_SHORT), "upload_id"),
+        }
+    }
+
+    /// A received text frame: size cap, parse, then [`Control::validate`].
+    pub fn decode(text: &str) -> Result<Control, MessageError> {
+        if text.len() > MAX_CONTROL {
+            return Err(MessageError::TooLarge(text.len()));
+        }
+        let msg: Control = serde_json::from_str(text)
+            .map_err(|e| MessageError::Malformed(e.line(), e.column()))?;
+        msg.validate()?;
+        Ok(msg)
+    }
+
+    /// The text frame for this message.
+    pub fn encode(&self) -> String {
+        serde_json::to_string(self).expect("control messages always serialize")
+    }
+}
+
+/// `POST /v2/join` request body.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct JoinRequest {
+    /// The invite token from the link.
+    pub invite: String,
+    /// The new device key, base64.
+    pub public_key: String,
+    /// Ed25519 over `"relay-v2-join" ‖ sha256(invite) ‖ public key`, base64.
+    pub proof: String,
+    pub name: String,
+}
+
+impl fmt::Debug for JoinRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JoinRequest")
+            .field("invite", &"[redacted]")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JoinRequest {
+    pub fn validate(&self) -> Result<(), MessageError> {
+        check(
+            !self.invite.is_empty() && short(&self.invite, MAX_SHORT),
+            "invite",
+        )?;
+        check(self.public_key.len() <= 64, "public_key")?;
+        check(self.proof.len() <= 128, "proof")?;
+        check(
+            !self.name.trim().is_empty()
+                && self.name.chars().count() <= 64
+                && !self.name.chars().any(char::is_control),
+            "name",
+        )
+    }
+
+    /// Checks the caps and the proof; returns the key to enroll.
+    pub fn verify(&self) -> Result<ed25519_dalek::VerifyingKey, JoinError> {
+        self.validate()?;
+        Ok(crate::handshake::verify_join(
+            &self.invite,
+            &self.public_key,
+            &self.proof,
+        )?)
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum JoinError {
+    #[error(transparent)]
+    Message(#[from] MessageError),
+    #[error(transparent)]
+    Handshake(#[from] crate::handshake::HandshakeError),
+}
+
+/// `POST /v2/join` answer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JoinResponse {
+    pub device_id: String,
+    pub person: String,
+    pub roles: Vec<Role>,
+    /// The donor on this person's machine, which their own requests never use.
+    pub own_donor: Option<String>,
+}

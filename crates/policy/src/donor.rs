@@ -1,0 +1,810 @@
+//! `Donor` from server.py: shares, usage windows, the token-per-percent estimate, headroom,
+//! the account ceiling, faults, owner settings and state. Every method takes the time.
+
+use crate::config::Config;
+use crate::consts::*;
+use crate::request::Mark;
+use provider::{py_round, Provider, Quota, Window};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+/// One usage window of one provider on one donor, as the relay last saw it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindowState {
+    /// Account usage when the relay first used this window.
+    pub base: f64,
+    /// Latest reported usage.
+    pub pct: f64,
+    pub reset_at: Option<f64>,
+    /// When the latest reading came. None for a window from an older state file.
+    pub read_at: Option<f64>,
+    /// When the window's first reading came; requests started later are measured against it.
+    pub since: Option<f64>,
+    /// Tokens of requests that were running at the first reading.
+    pub pre: f64,
+    /// (finished at, weighted tokens) of requests not surely in the latest reading.
+    pub recent: Vec<(f64, f64)>,
+    /// Best learned tokens-per-point bound.
+    pub floor: f64,
+    /// Some bound spans STRONG_POINTS points.
+    pub strong: bool,
+}
+
+impl WindowState {
+    /// A window as an older state file (or a test) holds it: base, pct and reset only.
+    pub fn plain(base: f64, pct: f64, reset_at: Option<f64>) -> WindowState {
+        WindowState {
+            base,
+            pct,
+            reset_at,
+            ..WindowState::default()
+        }
+    }
+}
+
+/// Readings and finished requests of one window, for the rate bound. In memory only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sample {
+    pub since: Option<f64>,
+    /// (time, percent): the first reading at each percent, last 8.
+    pub bases: Vec<(f64, f64)>,
+    /// (started, finished, weighted tokens), last 64.
+    pub done: Vec<(f64, f64, f64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultState {
+    LoginRejected,
+    Unreachable,
+}
+
+impl FaultState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FaultState::LoginRejected => "login_rejected",
+            FaultState::Unreachable => "unreachable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fault {
+    pub state: FaultState,
+    pub until: f64,
+    /// The donor left the login out of its report since the fault.
+    pub dropped: bool,
+}
+
+/// The device owner's own settings. They can only lower the admin's.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Owner {
+    pub paused: Vec<Provider>,
+    pub shares: BTreeMap<Provider, BTreeMap<Window, f64>>,
+}
+
+impl Owner {
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut paused: Vec<&str> = self.paused.iter().map(|p| p.as_str()).collect();
+        paused.sort_unstable();
+        let shares: serde_json::Map<String, serde_json::Value> = self
+            .shares
+            .iter()
+            .map(|(p, ws)| {
+                let ws: serde_json::Map<String, serde_json::Value> = ws
+                    .iter()
+                    .map(|(w, v)| (w.as_str().to_string(), serde_json::json!(v)))
+                    .collect();
+                (p.as_str().to_string(), serde_json::Value::Object(ws))
+            })
+            .collect();
+        serde_json::json!({"paused": paused, "shares": shares})
+    }
+}
+
+fn owner_from_value(data: &serde_json::Map<String, serde_json::Value>) -> Owner {
+    let mut owner = Owner::default();
+    if let Some(serde_json::Value::Object(shares)) = data.get("shares") {
+        for (p, windows) in shares {
+            let (Some(provider), serde_json::Value::Object(windows)) =
+                (Provider::parse(p), windows)
+            else {
+                continue;
+            };
+            let got: BTreeMap<Window, f64> = windows
+                .iter()
+                .filter_map(|(w, v)| {
+                    let w = Window::parse(w)?;
+                    let v = v.as_f64().filter(|_| v.is_number())?;
+                    (0.0..=100.0).contains(&v).then_some((w, v))
+                })
+                .collect();
+            if !got.is_empty() {
+                owner.shares.insert(provider, got);
+            }
+        }
+    }
+    if let Some(serde_json::Value::Array(paused)) = data.get("paused") {
+        let mut ps: Vec<Provider> = paused
+            .iter()
+            .filter_map(|p| p.as_str().and_then(Provider::parse))
+            .collect();
+        ps.sort_by_key(|p| p.as_str());
+        ps.dedup();
+        owner.paused = ps;
+    }
+    owner
+}
+
+/// The owner's settings from `X-Donor-Owner` (or v2 `status.owner`), or None if malformed.
+/// Unknown agents, windows and values outside 0..100 are dropped. Nothing here can raise
+/// what the admin set.
+///
+/// Python's parser also takes `NaN` and `1e400`, which then fail the 0..100 check; this one
+/// refuses the whole header for them, so the previous settings stay.
+pub fn parse_owner(raw: &str) -> Option<Owner> {
+    if raw.len() > 2048 {
+        return None;
+    }
+    let data: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = data.as_object()?;
+    if obj.get("paused").is_some_and(|v| !v.is_array())
+        || obj.get("shares").is_some_and(|v| !v.is_object())
+    {
+        return None;
+    }
+    Some(owner_from_value(obj))
+}
+
+/// `clean_owner` in donor.py: the owner's settings with anything unknown dropped. Never fails.
+pub fn clean_owner(data: &serde_json::Value) -> Owner {
+    match data.as_object() {
+        Some(obj) => owner_from_value(obj),
+        None => Owner::default(),
+    }
+}
+
+/// A provider's state on one donor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderState {
+    Off,
+    Paused,
+    LoginRejected,
+    Unreachable,
+    NoLogin,
+    Exhausted,
+    Ceiling,
+    Ok,
+}
+
+impl ProviderState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderState::Off => "off",
+            ProviderState::Paused => "paused",
+            ProviderState::LoginRejected => "login_rejected",
+            ProviderState::Unreachable => "unreachable",
+            ProviderState::NoLogin => "no_login",
+            ProviderState::Exhausted => "exhausted",
+            ProviderState::Ceiling => "ceiling",
+            ProviderState::Ok => "ok",
+        }
+    }
+}
+
+/// A donor's state as the dashboard shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DonorState {
+    Ready,
+    Busy,
+    Exhausted,
+    Ceiling,
+    Paused,
+    Offline,
+    LoginRejected,
+    Unreachable,
+    NoLogin,
+}
+
+impl DonorState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DonorState::Ready => "ready",
+            DonorState::Busy => "busy",
+            DonorState::Exhausted => "exhausted",
+            DonorState::Ceiling => "ceiling",
+            DonorState::Paused => "paused",
+            DonorState::Offline => "offline",
+            DonorState::LoginRejected => "login_rejected",
+            DonorState::Unreachable => "unreachable",
+            DonorState::NoLogin => "no_login",
+        }
+    }
+}
+
+/// One donor device, with everything the relay knows and guesses about it.
+#[derive(Clone, Debug)]
+pub struct Donor {
+    pub id: String,
+    pub name: String,
+    pub token_sha: String,
+    pub created_at: f64,
+    /// Per provider, the percent of each window the relay may use.
+    pub shares: BTreeMap<Provider, BTreeMap<Window, f64>>,
+    pub used_tokens: i64,
+    pub requests: i64,
+    pub paused: bool,
+    /// provider -> time the provider said to wait until.
+    pub limited_until: BTreeMap<Provider, f64>,
+    /// provider -> limits in a row without a full window. In memory only.
+    pub limit_strikes: BTreeMap<Provider, u32>,
+    pub windows: BTreeMap<Provider, BTreeMap<Window, WindowState>>,
+    /// provider -> tokens relayed.
+    pub tokens: BTreeMap<Provider, i64>,
+    /// Providers signed in on the device, as it last reported. None: never reported.
+    pub logins: Option<Vec<Provider>>,
+    pub last_seen: f64,
+    pub quota: BTreeMap<Provider, Quota>,
+    pub active_jobs: i64,
+    /// Requests queued on this donor, oldest first (job ids).
+    pub jobs: VecDeque<String>,
+    pub slots: i64,
+    /// Sends heartbeats (or v2 status), so it is alive while every slot is busy.
+    pub beats: bool,
+    /// provider -> expected tokens of requests it holds.
+    pub inflight: BTreeMap<Provider, f64>,
+    pub faults: BTreeMap<Provider, Fault>,
+    pub samples: BTreeMap<(Provider, Window), Sample>,
+    /// provider -> (tokens served, fading, as of time).
+    pub recent: BTreeMap<Provider, (f64, f64)>,
+    /// provider -> tokens expected from requests now placed here.
+    pub pending: BTreeMap<Provider, f64>,
+    /// provider -> {prompt prefix mark: time this login last sent it}.
+    pub warm: BTreeMap<Provider, HashMap<Mark, f64>>,
+    pub owner: Owner,
+}
+
+fn get0(m: &BTreeMap<Provider, f64>, p: Provider) -> f64 {
+    m.get(&p).copied().unwrap_or(0.0)
+}
+
+/// Python's `bool(x)` for an optional number: None and 0 are false.
+fn truthy(x: Option<f64>) -> Option<f64> {
+    x.filter(|v| *v != 0.0)
+}
+
+impl Donor {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        token_sha: impl Into<String>,
+        created_at: f64,
+        shares: BTreeMap<Provider, BTreeMap<Window, f64>>,
+    ) -> Donor {
+        Donor {
+            id: id.into(),
+            name: name.into(),
+            token_sha: token_sha.into(),
+            created_at,
+            shares,
+            used_tokens: 0,
+            requests: 0,
+            paused: false,
+            limited_until: BTreeMap::new(),
+            limit_strikes: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            tokens: BTreeMap::new(),
+            logins: None,
+            last_seen: 0.0,
+            quota: BTreeMap::new(),
+            active_jobs: 0,
+            jobs: VecDeque::new(),
+            slots: DEFAULT_SLOTS,
+            beats: false,
+            inflight: BTreeMap::new(),
+            faults: BTreeMap::new(),
+            samples: BTreeMap::new(),
+            recent: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            warm: BTreeMap::new(),
+            owner: Owner::default(),
+        }
+    }
+
+    /// Tokens this donor served lately, fading over time, plus what its placed requests should cost.
+    pub fn load(&self, provider: Provider, t: f64) -> f64 {
+        let (value, at) = self.recent.get(&provider).copied().unwrap_or((0.0, t));
+        value * 0.5f64.powf((t - at).max(0.0) / LOAD_HALF_LIFE_SECONDS)
+            + get0(&self.pending, provider)
+    }
+
+    pub fn note_load(&mut self, provider: Provider, tokens: f64, t: f64) {
+        let v = self.load(provider, t) - get0(&self.pending, provider) + tokens;
+        self.recent.insert(provider, (v, t));
+    }
+
+    /// Tokens at the start of a prompt that this donor's login sent recently, so the provider
+    /// has them cached.
+    pub fn cached_prefix(
+        &self,
+        cfg: &Config,
+        provider: Provider,
+        chain: &[(Mark, f64)],
+        t: f64,
+    ) -> f64 {
+        if let Some(seen) = self.warm.get(&provider).filter(|s| !s.is_empty()) {
+            for (mark, tokens) in chain.iter().rev() {
+                let at = seen.get(mark).copied().unwrap_or(-cfg.cache_ttl_seconds);
+                if t - at < cfg.cache_ttl_seconds {
+                    return *tokens;
+                }
+            }
+        }
+        0.0
+    }
+
+    pub fn note_prefix(&mut self, cfg: &Config, provider: Provider, chain: &[(Mark, f64)], t: f64) {
+        let seen = self.warm.entry(provider).or_default();
+        let last = chain.len().saturating_sub(1);
+        for (i, (mark, _)) in chain.iter().enumerate() {
+            // enough marks to find a shared start, without one per message
+            if i < 32 || i % 8 == 0 || i == last {
+                seen.insert(*mark, t);
+            }
+        }
+        if seen.len() > 20000 {
+            seen.retain(|_, at| t - *at < cfg.cache_ttl_seconds);
+        }
+    }
+
+    /// The admin's share, or the owner's own limit when that is lower. The admin's is the hard cap.
+    pub fn share(&self, provider: Provider, window: Window) -> f64 {
+        let admin = self
+            .shares
+            .get(&provider)
+            .and_then(|s| s.get(&window))
+            .copied()
+            .unwrap_or(0.0);
+        match self
+            .owner
+            .shares
+            .get(&provider)
+            .and_then(|s| s.get(&window))
+        {
+            Some(own) => admin.min(*own),
+            None => admin,
+        }
+    }
+
+    pub fn owner_paused(&self, provider: Provider) -> bool {
+        self.owner.paused.contains(&provider)
+    }
+
+    pub fn current(&self, provider: Provider, window: Window, t: f64) -> Option<&WindowState> {
+        let w = self.windows.get(&provider)?.get(&window)?;
+        match truthy(w.reset_at) {
+            Some(reset) if t >= reset => None,
+            _ => Some(w),
+        }
+    }
+
+    fn current_mut(
+        &mut self,
+        provider: Provider,
+        window: Window,
+        t: f64,
+    ) -> Option<&mut WindowState> {
+        let w = self.windows.get_mut(&provider)?.get_mut(&window)?;
+        match truthy(w.reset_at) {
+            Some(reset) if t >= reset => None,
+            _ => Some(w),
+        }
+    }
+
+    /// Points of this window's limit used since the relay started using it, as last reported.
+    /// The provider reports usage for the whole account, so the owner's own use counts too.
+    pub fn donated(&self, provider: Provider, window: Window, t: f64) -> f64 {
+        self.current(provider, window, t)
+            .map_or(0.0, |w| (w.pct - w.base).max(0.0))
+    }
+
+    /// A low estimate of how many weighted tokens move this window by one percent point.
+    /// See server.py for the reasoning; the numbers are the same.
+    pub fn tokens_per_pct(&self, provider: Provider, window: Window, t: f64) -> f64 {
+        match self.current(provider, window, t) {
+            Some(w) if w.strong => w.floor.max(1.0),
+            Some(w) => w.floor.max(COLD_TOKENS_PER_PCT),
+            None => COLD_TOKENS_PER_PCT,
+        }
+    }
+
+    /// (points used since the relay started, account percent) this window will show once what
+    /// the relay already sent is reported. The percent is None while nothing is reported.
+    /// `settled` asks for the reported numbers alone.
+    pub fn predicted(
+        &self,
+        provider: Provider,
+        window: Window,
+        t: f64,
+        settled: bool,
+    ) -> (f64, Option<f64>) {
+        let w = self.current(provider, window, t);
+        let mut busy = get0(&self.inflight, provider);
+        let mut unreported = w.map_or(0.0, |w| {
+            w.pre + w.recent.iter().fold(0.0, |a, (_, n)| a + n)
+        });
+        let lapsed = w.is_some_and(|w| t - w.read_at.unwrap_or(t) > GUESS_SECONDS);
+        if settled || (busy <= 0.0 && lapsed) {
+            busy = 0.0;
+            unreported = 0.0;
+        }
+        let mut extra = 0.0;
+        if busy + unreported > 0.0 {
+            extra = (unreported + busy) / self.tokens_per_pct(provider, window, t);
+        }
+        match w {
+            None => (extra, None),
+            Some(w) => ((w.pct - w.base).max(0.0) + extra, Some(w.pct + extra)),
+        }
+    }
+
+    pub fn headroom(&self, provider: Provider, t: f64, settled: bool) -> f64 {
+        Window::ALL
+            .iter()
+            .map(|w| self.share(provider, *w) - self.predicted(provider, *w, t, settled).0)
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Whether a request of this expected cost still fits the share next to what the donor
+    /// runs. A donor that runs nothing for the provider may always take one.
+    pub fn fits(&self, provider: Provider, cost: f64, t: f64) -> bool {
+        if get0(&self.inflight, provider) <= 0.0 {
+            return true;
+        }
+        Window::ALL.iter().all(|w| {
+            self.share(provider, *w)
+                - self.predicted(provider, *w, t, false).0
+                - cost / self.tokens_per_pct(provider, *w, t)
+                >= 0.0
+        })
+    }
+
+    pub fn over_ceiling(&self, cfg: &Config, provider: Provider, t: f64, settled: bool) -> bool {
+        Window::ALL.iter().any(|w| {
+            self.predicted(provider, *w, t, settled)
+                .1
+                .is_some_and(|pct| pct >= cfg.account_ceiling)
+        })
+    }
+
+    /// A usage reading from the provider's response headers.
+    pub fn note_quota(&mut self, provider: Provider, quota: &Quota, t: f64) {
+        self.windows.entry(provider).or_default();
+        for window in Window::ALL {
+            let Some(pct) = quota.pct(window) else {
+                continue;
+            };
+            let reset = quota.reset_at(window);
+            let fresh = match self.current(provider, window, t) {
+                None => true,
+                Some(w) => pct < w.pct - 1.0,
+            };
+            if fresh {
+                let w = WindowState {
+                    base: pct,
+                    pct,
+                    reset_at: reset,
+                    read_at: Some(t),
+                    since: Some(t),
+                    ..WindowState::default()
+                };
+                bound(&mut self.samples, provider, window, &w, t);
+                self.windows.entry(provider).or_default().insert(window, w);
+                continue;
+            }
+            let Some(w) = self.current_mut(provider, window, t) else {
+                continue;
+            };
+            w.since.get_or_insert(t);
+            if t - w.read_at.unwrap_or(t) > GUESS_SECONDS {
+                w.pre = 0.0; // the guess lapsed and the donor went by the reported numbers
+            }
+            // Finished well before this reading: in it, or worth less than a point.
+            w.recent.retain(|(end, _)| *end > t - METER_LAG_SECONDS);
+            w.read_at = Some(t);
+            w.pct = if pct > w.pct { pct } else { w.pct };
+            w.reset_at = truthy(reset).or(w.reset_at);
+            let snapshot = w.clone();
+            let (b, strong) = bound(&mut self.samples, provider, window, &snapshot, t);
+            if let Some(w) = self.current_mut(provider, window, t) {
+                if b > w.floor {
+                    w.floor = b;
+                }
+                w.strong = w.strong || strong;
+            }
+        }
+    }
+
+    /// A finished request's weighted tokens, for tokens_per_pct() and predicted().
+    pub fn note_sent(&mut self, provider: Provider, weighted: f64, started_at: f64, t: f64) {
+        for window in Window::ALL {
+            let Some(w) = self.current_mut(provider, window, t) else {
+                continue;
+            };
+            let Some(since) = w.since else {
+                continue; // a window from an older state file: wait for its next reading
+            };
+            if started_at < since {
+                // Running when the window's first reading came: it may be in the base, so it
+                // counts on top of the reported points (conservative).
+                w.pre += weighted;
+            } else {
+                w.recent.push((t, weighted));
+                let n = w.recent.len();
+                if n > 256 {
+                    w.recent.drain(..n - 256);
+                }
+                if let Some(sample) = self.samples.get_mut(&(provider, window)) {
+                    if sample.since == Some(since) {
+                        sample.done.push((started_at, t, weighted));
+                        let n = sample.done.len();
+                        if n > 64 {
+                            sample.done.drain(..n - 64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The logins the donor device reports. True if anything changed. A rejected login is
+    /// cleared when the donor lists it again after having left it out.
+    pub fn note_logins(&mut self, found: Vec<Provider>, _t: f64) -> bool {
+        let mut changed = self.logins.as_ref() != Some(&found);
+        for (provider, fault) in self.faults.iter_mut() {
+            if fault.state != FaultState::LoginRejected {
+                continue;
+            }
+            if !found.contains(provider) {
+                fault.dropped = true;
+            }
+        }
+        let before = self.faults.len();
+        self.faults.retain(|p, f| {
+            !(f.state == FaultState::LoginRejected && found.contains(p) && f.dropped)
+        });
+        changed |= self.faults.len() != before;
+        self.logins = Some(found);
+        changed
+    }
+
+    pub fn note_fault(&mut self, provider: Provider, state: FaultState, t: f64) {
+        let seconds = match state {
+            FaultState::LoginRejected => LOGIN_RETRY_SECONDS,
+            FaultState::Unreachable => UNREACHABLE_SECONDS,
+        };
+        let dropped = self.logins.as_ref().is_some_and(|l| !l.contains(&provider));
+        self.faults.insert(
+            provider,
+            Fault {
+                state,
+                until: t + seconds,
+                dropped,
+            },
+        );
+    }
+
+    pub fn alive(&self, t: f64) -> bool {
+        t - self.last_seen
+            <= if self.beats {
+                HEARTBEAT_STALE_SECONDS
+            } else {
+                DONOR_STALE_SECONDS
+            }
+    }
+
+    pub fn free_slots(&self) -> i64 {
+        self.slots - self.active_jobs - self.jobs.len() as i64
+    }
+
+    pub fn provider_state(
+        &self,
+        cfg: &Config,
+        provider: Provider,
+        t: f64,
+        settled: bool,
+    ) -> ProviderState {
+        if !self.shares.contains_key(&provider) {
+            return ProviderState::Off;
+        }
+        if self.owner_paused(provider) {
+            return ProviderState::Paused;
+        }
+        if let Some(fault) = self.faults.get(&provider) {
+            if fault.until > t {
+                return match fault.state {
+                    FaultState::LoginRejected => ProviderState::LoginRejected,
+                    FaultState::Unreachable => ProviderState::Unreachable,
+                };
+            }
+        }
+        if self.logins.as_ref().is_some_and(|l| !l.contains(&provider)) {
+            return ProviderState::NoLogin;
+        }
+        if self.limited_until.get(&provider).copied().unwrap_or(0.0) > t {
+            return ProviderState::Exhausted;
+        }
+        if self.over_ceiling(cfg, provider, t, settled) {
+            return ProviderState::Ceiling;
+        }
+        if self.headroom(provider, t, settled) <= 0.0 {
+            return ProviderState::Exhausted;
+        }
+        ProviderState::Ok
+    }
+
+    /// "admin", "owner" (every shared agent paused on the device), or None.
+    pub fn paused_by(&self) -> Option<&'static str> {
+        if self.paused {
+            return Some("admin");
+        }
+        if !self.shares.is_empty() && self.shares.keys().all(|p| self.owner_paused(*p)) {
+            return Some("owner");
+        }
+        None
+    }
+
+    pub fn state(&self, cfg: &Config, t: f64) -> DonorState {
+        if self.paused_by().is_some() {
+            return DonorState::Paused;
+        }
+        if !self.alive(t) {
+            return DonorState::Offline;
+        }
+        let states: Vec<ProviderState> = self
+            .shares
+            .keys()
+            .map(|p| self.provider_state(cfg, *p, t, false))
+            .collect();
+        if !states.contains(&ProviderState::Ok) {
+            let faults = [
+                (ProviderState::LoginRejected, DonorState::LoginRejected),
+                (ProviderState::Unreachable, DonorState::Unreachable),
+                (ProviderState::NoLogin, DonorState::NoLogin),
+            ];
+            if !states.is_empty() && states.iter().all(|s| faults.iter().any(|(f, _)| f == s)) {
+                // the most telling of them
+                if let Some((_, d)) = faults.iter().find(|(f, _)| states.contains(f)) {
+                    return *d;
+                }
+            }
+            if states.contains(&ProviderState::Ceiling)
+                && !states.contains(&ProviderState::Exhausted)
+            {
+                return DonorState::Ceiling; // the owner's own use, not the relay's, keeps it out
+            }
+            return DonorState::Exhausted;
+        }
+        if self.active_jobs != 0 {
+            DonorState::Busy
+        } else {
+            DonorState::Ready
+        }
+    }
+
+    pub fn eligible(&self, cfg: &Config, provider: Provider, t: f64) -> bool {
+        matches!(self.state(cfg, t), DonorState::Ready | DonorState::Busy)
+            && self.provider_state(cfg, provider, t, false) == ProviderState::Ok
+    }
+
+    /// Kept out only by expected costs while it runs requests: their answers bring readings
+    /// that may show the estimate was high, so a request may wait for it.
+    pub fn eligible_soon(&self, cfg: &Config, provider: Provider, t: f64) -> bool {
+        self.paused_by().is_none()
+            && self.alive(t)
+            && get0(&self.inflight, provider) > 0.0
+            && self.provider_state(cfg, provider, t, true) == ProviderState::Ok
+    }
+
+    /// The donor object of `/api/state` (see docs/API.md).
+    pub fn public(&self, cfg: &Config, t: f64) -> serde_json::Value {
+        use serde_json::json;
+        let mut providers = serde_json::Map::new();
+        for (p, admin) in &self.shares {
+            let mut donation = serde_json::Map::new();
+            for w in Window::ALL {
+                let (expected, pct) = self.predicted(*p, w, t, false);
+                donation.insert(
+                    w.as_str().into(),
+                    json!({
+                        "share": self.share(*p, w),
+                        "admin_share": admin.get(&w).copied().unwrap_or(0.0),
+                        "owner_share": self.owner.shares.get(p).and_then(|s| s.get(&w)),
+                        "donated": py_round(self.donated(*p, w, t), 2),
+                        "expected": py_round(expected, 2),
+                        "account_pct": pct.map(|v| py_round(v, 2)),
+                        "base": self.current(*p, w, t).map(|w| w.base),
+                    }),
+                );
+            }
+            providers.insert(
+                p.as_str().into(),
+                json!({
+                    "name": p.name(),
+                    "state": self.provider_state(cfg, *p, t, false).as_str(),
+                    "donation": donation,
+                    "quota": self.quota.get(p),
+                    "load": self.load(*p, t).round_ties_even() as i64,
+                    "inflight_tokens": get0(&self.inflight, *p).round_ties_even() as i64,
+                    "used_tokens": self.tokens.get(p).copied().unwrap_or(0),
+                }),
+            );
+        }
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "state": self.state(cfg, t).as_str(),
+            "paused_by": self.paused_by(),
+            "providers": providers,
+            "logins": self.logins.as_ref().map(|l| l.iter().map(|p| p.as_str()).collect::<Vec<_>>()),
+            "used_tokens": self.used_tokens,
+            "last_seen": if self.last_seen != 0.0 { Some(self.last_seen) } else { None },
+            "active_jobs": self.active_jobs,
+            "slots": self.slots,
+            "queued": self.jobs.len(),
+            "heartbeat": self.beats,
+            "requests": self.requests,
+        })
+    }
+}
+
+/// `Donor._bound`: the best rate bound this reading gives (see tokens_per_pct), whether some
+/// bound spans STRONG_POINTS points, and keep this reading as a base.
+fn bound(
+    samples: &mut BTreeMap<(Provider, Window), Sample>,
+    provider: Provider,
+    window: Window,
+    w: &WindowState,
+    t: f64,
+) -> (f64, bool) {
+    let sample = samples.entry((provider, window)).or_default();
+    if sample.since != w.since
+        || (sample.bases.is_empty() && sample.done.is_empty() && sample.since.is_none())
+    {
+        *sample = Sample {
+            since: w.since,
+            bases: Vec::new(),
+            done: Vec::new(),
+        };
+    }
+    let (mut best, mut strong) = (0.0f64, false);
+    for (at, pct) in &sample.bases {
+        let tokens = sample
+            .done
+            .iter()
+            .filter(|(s, e, _)| s >= at && *e <= t)
+            .fold(0.0, |a, (_, _, n)| a + n);
+        let points = w.pct - pct + 1.0;
+        if points <= 0.0 {
+            continue; // Python divides by zero here (two windows begun at the same instant)
+        }
+        let b = tokens / points;
+        if b > best {
+            best = b;
+        }
+        strong = strong || (tokens > 0.0 && w.pct - pct >= STRONG_POINTS);
+    }
+    if sample.bases.last().is_none_or(|(_, last)| w.pct > *last) {
+        sample.bases.push((t, w.pct)); // the first reading at each percent is the best base
+        let n = sample.bases.len();
+        if n > 8 {
+            sample.bases.drain(..n - 8);
+        }
+    }
+    (best, strong)
+}
+
+/// Sorts reported logins as server.py does (by name), keeping only known providers.
+pub fn parse_logins(header: &str) -> Vec<Provider> {
+    let mut found: Vec<Provider> = header.split(',').filter_map(Provider::parse).collect();
+    found.sort_by_key(|p| p.as_str());
+    found
+}

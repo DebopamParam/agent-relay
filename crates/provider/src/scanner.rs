@@ -1,0 +1,210 @@
+//! `UsageScanner` from server.py: finds the usage blocks in a provider's SSE stream without
+//! keeping the stream. The bytes themselves pass through untouched; this only reads alongside.
+
+use crate::Provider;
+use serde_json::{Map, Value};
+
+/// Finds the usage blocks in a provider's SSE stream without keeping the stream.
+#[derive(Debug)]
+pub struct UsageScanner {
+    provider: Provider,
+    buffer: Vec<u8>,
+    usage: Map<String, Value>,
+}
+
+impl UsageScanner {
+    /// A block longer than this without an end is dropped, as in server.py.
+    pub const LIMIT: usize = 8 * 1024 * 1024;
+
+    pub fn new(provider: Provider) -> UsageScanner {
+        UsageScanner {
+            provider,
+            buffer: Vec::new(),
+            usage: Map::new(),
+        }
+    }
+
+    fn markers(&self) -> &'static [&'static [u8]] {
+        match self.provider {
+            Provider::Codex => &[b"response.completed", b"response.incomplete"],
+            Provider::Claude => &[b"message_start", b"message_delta"],
+        }
+    }
+
+    /// Feeds the next piece of the stream.
+    ///
+    /// Python re-normalises `\r\n` over the whole buffer on every call; this normalises only
+    /// the new bytes and the one before them, which is the same for any stream that does not
+    /// contain `\r\r\n` split across feeds.
+    pub fn feed(&mut self, chunk: &[u8]) {
+        let start = self.buffer.len().saturating_sub(1);
+        self.buffer.extend_from_slice(chunk);
+        normalize_crlf(&mut self.buffer, start);
+        let mut from = start.saturating_sub(1);
+        while let Some(pos) = find(&self.buffer[from..], b"\n\n").map(|p| p + from) {
+            let rest = self.buffer.split_off(pos + 2);
+            let mut block = std::mem::replace(&mut self.buffer, rest);
+            block.truncate(pos);
+            if self.markers().iter().any(|m| find(&block, m).is_some()) {
+                self.parse(&block);
+            }
+            from = 0;
+        }
+        if self.buffer.len() > Self::LIMIT {
+            self.buffer.clear();
+        }
+    }
+
+    fn parse(&mut self, block: &[u8]) {
+        let data: Vec<&[u8]> = block
+            .split(|b| *b == b'\n')
+            .filter(|line| line.starts_with(b"data:"))
+            .map(|line| strip(&line[5..]))
+            .collect();
+        let data = data.join(&b'\n');
+        let Ok(Value::Object(event)) = serde_json::from_slice::<Value>(&data) else {
+            return;
+        };
+        let usage = match self.provider {
+            Provider::Codex => match event.get("response") {
+                Some(Value::Object(response)) => response.get("usage"),
+                _ => None,
+            },
+            Provider::Claude
+                if event.get("type").and_then(Value::as_str) == Some("message_start") =>
+            {
+                match event.get("message") {
+                    Some(Value::Object(message)) => message.get("usage"),
+                    _ => None,
+                }
+            }
+            Provider::Claude => event.get("usage"),
+        };
+        if let Some(Value::Object(usage)) = usage {
+            // Claude sends input counts at the start and the final output count at the end.
+            for (k, v) in usage {
+                self.usage.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    /// (input tokens including cached, cached input tokens, output tokens)
+    pub fn tokens(&self) -> (i64, i64, i64) {
+        let n = |key: &str| py_int(self.usage.get(key)).unwrap_or(0);
+        match self.provider {
+            Provider::Codex => {
+                let cached = match self.usage.get("input_tokens_details") {
+                    Some(Value::Object(details)) => py_int_cast(details.get("cached_tokens")),
+                    _ => 0,
+                };
+                (n("input_tokens"), cached, n("output_tokens"))
+            }
+            Provider::Claude => {
+                let cached = n("cache_read_input_tokens");
+                (
+                    n("input_tokens")
+                        .saturating_add(cached)
+                        .saturating_add(n("cache_creation_input_tokens")),
+                    cached,
+                    n("output_tokens"),
+                )
+            }
+        }
+    }
+}
+
+/// `v if isinstance(v, int) else 0`: integers and booleans (a Python bool is an int).
+fn py_int(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Bool(b) => Some(i64::from(*b)),
+        Value::Number(n) if n.is_i64() => n.as_i64(),
+        Value::Number(n) if n.is_u64() => Some(i64::MAX),
+        _ => None,
+    }
+}
+
+/// `int(x or 0)` for Codex's cached count. Python truncates floats and parses numeric
+/// strings, and raises on anything else; here anything else counts as 0.
+fn py_int_cast(value: Option<&Value>) -> i64 {
+    match value {
+        Some(Value::Number(n)) if n.is_f64() => {
+            let f = n.as_f64().unwrap_or(0.0);
+            if f.is_finite() {
+                f.trunc() as i64
+            } else {
+                0
+            }
+        }
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+        other => py_int(other).unwrap_or(0),
+    }
+}
+
+fn strip(mut s: &[u8]) -> &[u8] {
+    let ws = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+    while s.first().is_some_and(ws) {
+        s = &s[1..];
+    }
+    while s.last().is_some_and(ws) {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Replaces `\r\n` with `\n` in `buf[start..]`, left to right, without overlap.
+fn normalize_crlf(buf: &mut Vec<u8>, start: usize) {
+    if find(&buf[start..], b"\r\n").is_none() {
+        return;
+    }
+    let mut out = Vec::with_capacity(buf.len());
+    out.extend_from_slice(&buf[..start]);
+    let mut i = start;
+    while i < buf.len() {
+        if buf[i] == b'\r' && buf.get(i + 1) == Some(&b'\n') {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(buf[i]);
+            i += 1;
+        }
+    }
+    *buf = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_usage_from_the_completed_event() {
+        let mut s = UsageScanner::new(Provider::Codex);
+        s.feed(b"event: response.created\ndata: {\"type\":\"response.created\"}\n\n");
+        s.feed(
+            b"event: response.completed\r\ndata: {\"type\":\"response.completed\",\"response\":",
+        );
+        s.feed(b"{\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40},\"output_tokens\":7}}}\r\n\r\n");
+        assert_eq!(s.tokens(), (100, 40, 7));
+    }
+
+    #[test]
+    fn claude_usage_merges_start_and_delta() {
+        let mut s = UsageScanner::new(Provider::Claude);
+        s.feed(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":5,\"output_tokens\":1}}}\n\n");
+        s.feed(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n");
+        assert_eq!(s.tokens(), (45, 30, 42));
+    }
+
+    #[test]
+    fn an_endless_block_is_dropped() {
+        let mut s = UsageScanner::new(Provider::Claude);
+        s.feed(&vec![b'x'; UsageScanner::LIMIT + 1]);
+        assert!(s.buffer.is_empty());
+    }
+}
