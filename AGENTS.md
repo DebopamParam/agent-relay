@@ -18,7 +18,6 @@ Reproduce a bug before you fix it, fix the root cause, keep changes small, and v
 | `docs/ARCHITECTURE.md` | Diagrams of the parts, one request hop by hop, routing, and use from other apps. |
 | `docs/API.md` | Wire contract between all parts. |
 | `docs/SECURITY.md` | Threat model. |
-| `docs/COMPLIANCE.md` | Provider-terms issues for the decision makers. |
 | `tests/` | End-to-end test, sub-agent fan-out test, routing unit tests, stand-in providers, and a dashboard fixture server. |
 
 ## Commands

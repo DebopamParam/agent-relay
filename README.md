@@ -5,7 +5,7 @@ Use Codex or Claude Code on one device with the login of another. A gateway on a
 ![Dashboard with live traffic: consumers and donors joined through the gateway, one donor selected so only the consumers it serves stay lit, with its shares, relations and activity beside the map](docs/images/dashboard.png)
 
 > [!WARNING]
-> This is a demo. Pooling personal ChatGPT or Claude subscriptions breaks both providers' terms, whatever the gateway enforces. Read [docs/COMPLIANCE.md](docs/COMPLIANCE.md) and [docs/SECURITY.md](docs/SECURITY.md) before going further. For production, run the same gateway in front of company API keys.
+> This is a demo. Read [docs/SECURITY.md](docs/SECURITY.md) before going further.
 
 ## How it works
 
