@@ -516,6 +516,7 @@ impl Engine {
             "start_error": st.start_error,
             "proxy_error": st.proxy_error,
             "host_name": config::host_name(),
+            "misplaced": misplaced(),
         });
         drop(st);
         let mut v = base;
@@ -698,6 +699,22 @@ fn downloads_dir() -> Option<PathBuf> {
     d.is_dir().then_some(d)
 }
 
+/// macOS: the app runs from its disk image, or from a copy macOS moved to a random read-only
+/// folder (App Translocation: a quarantined app that Finder did not move, such as one copied
+/// in Terminal). From there updates cannot replace it, and start at login and the `relay`
+/// command would point at a folder that goes away, so the window asks to move it first.
+pub fn misplaced() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::current_exe()
+            .map(|p| misplaced_path(&p))
+            .unwrap_or(false)
+}
+
+fn misplaced_path(exe: &std::path::Path) -> bool {
+    let s = exe.to_string_lossy();
+    s.starts_with("/Volumes/") || s.contains("/AppTranslocation/")
+}
+
 /// The `relay` command: on the PATH (the .deb puts it in /usr/bin), or shipped next to the
 /// app (the AppImage) and not installed yet.
 pub fn cli_state() -> Value {
@@ -809,6 +826,22 @@ fn install_mac_cli(from: &std::path::Path, to: &std::path::Path) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The paths seen on macOS 26: run from the mounted dmg, and from a translocated copy.
+    #[test]
+    fn a_disk_image_or_translocated_copy_is_misplaced() {
+        let p = std::path::Path::new;
+        assert!(misplaced_path(p(
+            "/Volumes/Agent Relay/Agent Relay.app/Contents/MacOS/agent-relay"
+        )));
+        assert!(misplaced_path(p("/private/var/folders/p7/f_99/T/AppTranslocation/E1740D56-15CA/d/Agent Relay.app/Contents/MacOS/agent-relay")));
+        assert!(!misplaced_path(p(
+            "/Applications/Agent Relay.app/Contents/MacOS/agent-relay"
+        )));
+        assert!(!misplaced_path(p(
+            "/Users/sam/Applications/Agent Relay.app/Contents/MacOS/agent-relay"
+        )));
+    }
 
     /// macOS: the link goes straight into a writable folder (no prompt) and follows the app.
     #[cfg(target_os = "macos")]
