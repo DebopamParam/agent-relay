@@ -266,7 +266,6 @@ function RelayAccount({ v, act, setTab }) {
 // The apps the prompt names, and the Codex client name each sends when it runs
 // `codex app-server` (null: the Codex CLI's own, or not known).
 const APPS = [['T3 Code', 'T3 Code'], ['herdr', null], ['Conductor', null], ['Zed', null], ['VS Code / Cursor', null], ['Other', null]];
-const SKILL_FOR = [['claude', 'Claude Code', '--claude'], ['codex', 'Codex', '--codex'], ['opencode', 'OpenCode', '--opencode']];
 const MASK = 'relay-local-••••••••';
 
 // The status of the local proxy and `relay account check`, with what to do about a failure.
@@ -292,11 +291,15 @@ function AccountCheck({ v, act, client }) {
 function OtherApps({ v, act }) {
   const [app, setApp] = useState('T3 Code');
   const [agent, setAgent] = useState('claude');
-  const [skill, setSkill] = useState('claude');
   const [reveal, setReveal] = useState(false);
+  // The whole skill, for agents that cannot read files on this computer.
+  const [skillText, setSkillText] = useState('');
+  useEffect(() => { call('skill_text').then(setSkillText, () => {}); }, []);
   const gw = v.device.gateway.replace(/\/$/, '');
   const target = app === 'Other' ? 'the app I run coding agents in (ask me which)' : app;
-  const prompt = `Read ${gw}/get/skill and set up Agent Relay as a separate account in ${target}.`;
+  // The skill lives in this app's folder; the prompt names it (quoted when it has spaces).
+  const path = / /.test(v.skill) ? `"${v.skill}"` : v.skill;
+  const prompt = `Read the skill at ${path} and follow it to set up Agent Relay as a separate account in ${target}.`;
   const client = APPS.find(([k]) => k === app)[1];
   const cli = v.cli;
   const a = v.accounts?.[agent];
@@ -307,9 +310,8 @@ function OtherApps({ v, act }) {
       <p class="note">Give this to Claude Code, Codex or another agent on this computer. It adds the relay as a separate account in your app; your own accounts stay as they are.</p>
       <${Chips} id="app-chips" items=${APPS.map(([k]) => [k, k])} value=${app} set=${setApp} />
       <${Cmd} id="agent-prompt" block text=${prompt} />
-      <p class="lab">Or install the skill in your agent</p>
-      <${Chips} id="skill-chips" items=${SKILL_FOR.map(([k, l]) => [k, l])} value=${skill} set=${setSkill} />
-      <${Cmd} id="skill-command" text=${`relay skill install ${SKILL_FOR.find(([k]) => k === skill)[2]}`} />
+      <div class="row"><span class="grow note">The skill is kept in this app's folder and stays current with it. For an agent that cannot read files here, copy it instead.</span>
+        <span id="copy-skill">${skillText && html`<${Copy} text=${skillText} label="Copy skill" />`}</span></div>
       ${cli.installed ? html`<p class="note">Both use the relay command at <code>${cli.path}</code>.</p>`
         : cli.bundled ? html`<p class="note" id="cli-missing">Your agent runs the relay command, which is not installed yet.</p>
           <button class="main" id="install-cli" onClick=${() => act('install_cli')}>Install the relay command</button>`

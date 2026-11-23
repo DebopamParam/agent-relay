@@ -41,10 +41,7 @@
     $('openlink').href = link;
     $('paste').textContent = `${gateway}/join#${token}`;
     $('open').hidden = false;
-    if (v.uses) {
-      $('prompt').textContent = `Read ${gateway}/get/skill and set up Agent Relay as a separate account in the app I run coding agents in (ask me which).`;
-      $('apps').hidden = false;
-    }
+    if (v.uses) $('apps').hidden = false;
   }
 
   function showGone(text) {
@@ -149,7 +146,6 @@
     }
   });
   copyButton('copy', 'paste');
-  copyButton('copyprompt', 'prompt');
   lookUp();
   downloads();
 })();
