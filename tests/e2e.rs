@@ -1308,10 +1308,25 @@ impl E2e {
         );
     }
 
-    /// `relay serve`: a fixed proxy that apps which start the CLI themselves point at.
+    /// `relay serve`: a fixed proxy that apps which start the CLI themselves point at, and
+    /// `relay account`, which hands out its accounts: the real CLIs run with exactly the home
+    /// and environment it prints, as a separate home, and `relay account check` passes.
     fn serve_checks(&self, cenv: &[(String, String)], app_home: &Path, device: &Device) {
         let tmp = &self.tmp;
         let port = s(SERVE);
+        let check = |args: &[&str]| {
+            let out = run(self.relay_cmd(args, cenv), 60);
+            let v = serde_json::from_str::<Value>(&out.stdout).unwrap_or_default();
+            (out.code, v, out.tail())
+        };
+        let (code, v, tail) = check(&["account", "check", "--json", "--port", &port]);
+        self.check(
+            "account check without a proxy says to start one (exit 4)",
+            code == 4
+                && v["failed"] == "proxy"
+                && v["checks"].to_string().contains("relay serve --port"),
+            (code, tail),
+        );
         let serve = self.procs.spawn(
             self.relay_cmd(&["serve", "--port", &port], cenv),
             Some(&tmp.join("serve.log")),
@@ -1344,58 +1359,138 @@ impl E2e {
             profile.contains(&format!("base_url = \"http://127.0.0.1:{SERVE}/v1\"")),
             &profile,
         );
-        let app_env: Vec<(String, String)> = cenv
-            .iter()
-            .filter(|(k, _)| k != "OPENAI_API_KEY" && k != "ANTHROPIC_API_KEY")
-            .cloned()
-            .collect();
+        // No --port: relay account finds the port serve recorded.
+        let out = run(self.relay_cmd(&["account", "--json"], cenv), 60);
+        let account = serde_json::from_str::<Value>(&out.stdout).unwrap_or_default();
+        let url = format!("http://127.0.0.1:{SERVE}");
+        self.check(
+            "relay account --json gives the proxy and both accounts",
+            out.code == 0
+                && account["version"] == 1
+                && account["proxy"]["url"] == url.as_str()
+                && account["proxy"]["state"] == "ready"
+                && account["accounts"]["claude"]["env"]["ANTHROPIC_AUTH_TOKEN"] == key.as_str()
+                && account["accounts"]["claude"]["env"]["ANTHROPIC_BASE_URL"]
+                    == format!("{url}/anthropic").as_str()
+                && account["accounts"]["claude"]["env"]["ANTHROPIC_API_KEY"] == ""
+                && account["accounts"]["claude"]["home"]
+                    == s(app_home.join("claude").display()).as_str()
+                && account["accounts"]["codex"]["env"]["CODEX_HOME"]
+                    == s(app_home.join("codex-serve").display()).as_str()
+                && account["accounts"]["codex"]["env"]["AGENT_RELAY_KEY"] == key.as_str(),
+            out.tail(),
+        );
+        // An app's environment: the account's variables over the person's own, with the
+        // ones it must not inherit removed.
+        let app_env = |agent: &str, extra: &[(&str, String)]| -> Vec<(String, String)> {
+            let a = &account["accounts"][agent];
+            let unset: Vec<&str> = a["unset"]
+                .as_array()
+                .map(|u| u.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let base: Vec<(String, String)> = cenv
+                .iter()
+                .filter(|(k, _)| !unset.contains(&k.as_str()) && k != "ANTHROPIC_API_KEY")
+                .cloned()
+                .collect();
+            let mut vars: Vec<(&str, String)> = a["env"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| (k.as_str(), s(v.as_str().unwrap_or(""))))
+                        .collect()
+                })
+                .unwrap_or_default();
+            vars.extend(extra.iter().cloned());
+            with(&base, &vars)
+        };
         if which("claude") {
-            let env = with(
-                &app_env,
-                &[
-                    ("CLAUDE_CONFIG_DIR", s(app_home.join("claude").display())),
-                    (
-                        "ANTHROPIC_BASE_URL",
-                        format!("http://127.0.0.1:{SERVE}/anthropic"),
-                    ),
-                    ("ANTHROPIC_AUTH_TOKEN", key.clone()),
-                    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", s(1)),
-                    ("CLAUDE_CODE_ENTRYPOINT", s("sdk-ts")),
-                ],
-            );
-            let mut cmd = command("claude", &["-p", "Say hello"], &env);
-            cmd.current_dir(&tmp.0);
-            let out = run(cmd, 120);
-            self.check(
-                "Claude Code started by an app answers through serve",
-                out.stdout.contains("RELAY_OK"),
-                out.tail(),
-            );
+            for (label, extra) in [
+                (
+                    "Claude Code in a terminal answers with the relay account",
+                    vec![],
+                ),
+                (
+                    "Claude Code started by an app answers with the relay account",
+                    vec![("CLAUDE_CODE_ENTRYPOINT", s("sdk-ts"))],
+                ),
+            ] {
+                let mut cmd = command("claude", &["-p", "Say hello"], &app_env("claude", &extra));
+                cmd.current_dir(&tmp.0);
+                let out = run(cmd, 120);
+                self.check(label, out.stdout.contains("RELAY_OK"), out.tail());
+            }
         } else {
             self.check(
-                "Claude Code started by an app answers through serve",
+                "Claude Code answers with the relay account",
                 false,
                 "claude not installed",
             );
         }
-        let named = "Codex app-server named in RELAY_CODEX_CLIENTS answers through serve";
+        let named = "Codex app-server named in RELAY_CODEX_CLIENTS answers with the relay account";
         if which("codex") {
-            let env = with(
-                &app_env,
-                &[
-                    ("CODEX_HOME", s(app_home.join("codex-serve").display())),
-                    ("AGENT_RELAY_KEY", key.clone()),
-                ],
+            let mut cmd = command(
+                "codex",
+                &["exec", "--skip-git-repo-check", "--ephemeral", "Say hello"],
+                &app_env("codex", &[]),
             );
-            let answer = app_server_turn(&env, "T3 Code", &tmp.0);
+            cmd.current_dir(&tmp.0);
+            let out = run(cmd, 120);
+            self.check(
+                "codex exec answers with the relay account",
+                out.stdout.contains("RELAY_OK"),
+                out.tail(),
+            );
+            let answer = app_server_turn(&app_env("codex", &[]), "T3 Code", &tmp.0);
             self.check(
                 named,
                 answer.contains("turn/completed") && answer.contains("RELAY_OK"),
                 &answer[answer.len().saturating_sub(600)..],
             );
+            let answer = app_server_turn(&app_env("codex", &[]), "Other App", &tmp.0);
+            self.check(
+                "Codex app-server with a name the gateway does not know gets no answer",
+                !answer.contains("RELAY_OK") && answer.contains("only serves the Codex client"),
+                &answer[answer.len().saturating_sub(600)..],
+            );
         } else {
             self.check(named, false, "codex not installed");
         }
+        let (code, v, tail) = check(&["account", "check", "--client-name", "T3 Code", "--json"]);
+        self.check(
+            "account check passes for both agents and a named Codex app",
+            code == 0
+                && v["ok"] == true
+                && [
+                    "joined",
+                    "proxy",
+                    "gateway",
+                    "client:claude",
+                    "client:codex",
+                ]
+                .iter()
+                .all(|id| {
+                    v["checks"]
+                        .to_string()
+                        .contains(&format!("\"id\":\"{id}\""))
+                }),
+            (code, tail),
+        );
+        let (code, v, tail) = check(&[
+            "account",
+            "check",
+            "codex",
+            "--client-name",
+            "Other App",
+            "--json",
+        ]);
+        self.check(
+            "account check names the line for the admin when the gateway refuses an app (exit 6)",
+            code == 6
+                && v["failed"] == "client:codex"
+                && v["admin_line"] == "RELAY_CODEX_CLIENTS=Other App",
+            (code, tail),
+        );
         let body = json!({"model": "gpt-6.1-sol", "stream": true, "input": []});
         self.check(
             "a Codex app not named in RELAY_CODEX_CLIENTS is refused",
