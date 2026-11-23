@@ -591,6 +591,16 @@ impl Engine {
         v["offline_for"] = json!(status.offline_for.as_secs());
         v["fatal"] = json!(link.as_ref().and_then(|l| l.fatal()).map(|f| f.message()));
         v["warning"] = json!(welcome.as_ref().and_then(|w| w.warning.clone()));
+        // Slack alerts for this person (null from a gateway without them), and the notices
+        // that ask the person to do something.
+        v["alerts"] = json!(welcome.as_ref().and_then(|w| w.alerts.clone()));
+        v["notices"] = json!(link
+            .as_ref()
+            .map(|l| l.notices())
+            .unwrap_or_default()
+            .iter()
+            .map(|n| json!({"kind": n.kind, "text": n.text, "at": n.at}))
+            .collect::<Vec<_>>());
         v["upgrade"] = json!(match link.as_ref().and_then(|l| l.fatal()) {
             Some(Fatal::Upgrade(min)) => Some(min),
             _ => None,
@@ -692,6 +702,18 @@ impl Engine {
             "{failed} Saved to {} instead; send this file to your admin.",
             path.display()
         ))
+    }
+
+    /// "Ask donors to come online": the gateway posts to the relay's Slack channel. Returns
+    /// the gateway's answer, `{"outcome", "retry_at", "muted_until"}`, which the window words
+    /// in local time.
+    pub async fn ask_donors(&self) -> Result<Value, String> {
+        let link = self.lock().session.as_ref().map(|s| s.link.clone());
+        let Some(link) = link else {
+            return Err("The app is not connected to the relay.".into());
+        };
+        let r = link.ask_donors().await?;
+        Ok(json!({"outcome": r.outcome, "retry_at": r.retry_at, "muted_until": r.muted_until}))
     }
 
     /// The app's log and a short info file in one zip, saved on this computer.

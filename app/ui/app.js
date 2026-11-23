@@ -17,6 +17,8 @@ const ago = (t) => {
   return s < 90 ? 'just now' : s < 5400 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`;
 };
 const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+// A time up to a week ahead, in local time: "Tue 09:30".
+const when = (t) => new Date(t * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
 
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* fall back */ }
@@ -244,6 +246,7 @@ function RelayAccount({ v, act, setTab }) {
     <section class="card"><header class="card-head"><h2>Relay account</h2><span class="grow"></span>
       <${Pill} tone=${v.fatal ? 'bad' : v.connected ? 'ok' : 'live'} id="account-state">${v.fatal ? 'Stopped' : v.connected ? 'Ready' : 'Connecting'}<//></header>
       <p class="note">A second account from the pool, for when your own limit runs out.</p></section>
+    <${AskDonors} v=${v} />
     <section class="card"><header><h2>Use it in a terminal</h2></header>
       <div class="cmds"><${Cmd} text="relay claude" /><${Cmd} text="relay codex" /></div>
       ${cli.installed ? html`<p class="note">The relay command is at <code>${cli.path}</code>.</p>`
@@ -259,6 +262,50 @@ function RelayAccount({ v, act, setTab }) {
       <div class="figures" id="used"><div><span>Requests</span><b class="num">${u.requests}</b></div>
         <div><span>Tokens</span><b class="num">${tokens(u.input + u.output)}</b></div></div>
       <p class="note">All time: ${tokens(total)} tokens. Counts only; prompts are never kept.</p></section>`;
+}
+
+// Slack alerts: why the button is off, and the gateway's answer, in local time.
+const paused = (until) => (until ? `Your admin has paused your Slack alerts until ${when(until)}.` : 'Your admin has paused your Slack alerts for now.');
+const ASKED = {
+  sent: () => 'Asked on Slack. Donors who are not sharing were told too.',
+  cooldown: (r) => (r.retry_at ? `You asked recently. Next possible at ${when(r.retry_at)}.` : 'You asked recently. Try again later.'),
+  muted: (r) => paused(r.muted_until),
+  not_set_up: () => 'Slack is not set up on this relay.',
+  not_allowed: () => 'Only a computer that uses the pool can ask donors to come online.',
+  failed: () => 'Slack did not take the message. Nothing was counted; try again later.',
+};
+
+// "Ask donors to come online": posts to the relay's Slack channel, at most once per 12 hours.
+// Hidden with a gateway that has no Slack alerts.
+function AskDonors({ v }) {
+  const [said, setSaid] = useState('');
+  const [busy, setBusy] = useState(false);
+  const a = v.alerts;
+  if (!a) return null;
+  const why = !a.slack ? ASKED.not_set_up()
+    : !a.allowed ? ASKED.not_allowed()
+    : a.muted ? paused(a.muted_until)
+    : a.next_at && a.next_at > Date.now() / 1000 ? ASKED.cooldown({ retry_at: a.next_at }) : '';
+  const ask = async () => {
+    setBusy(true);
+    setSaid('');
+    try { const r = await call('ask_donors'); setSaid((ASKED[r.outcome] || ASKED.failed)(r)); } catch (x) { setSaid(String(x)); }
+    setBusy(false);
+    window.dispatchEvent(new Event('relay-refresh'));
+  };
+  return html`<section class="card"><header><h2>No donor free?</h2></header>
+    <p class="note" id="ask-why">${why || 'Posts to the relay\'s Slack channel and tells donors who are not sharing. Once every 12 hours.'}</p>
+    <button id="ask-donors" disabled=${busy || !!why || !v.connected} onClick=${ask}>${busy ? 'Asking…' : 'Ask donors to come online'}</button>
+    ${said && html`<p class="note" id="ask-result">${said}</p>`}</section>`;
+}
+
+// Notices that ask the person to do something (come online, sign in again), until dismissed.
+function Notices({ v }) {
+  const [gone, setGone] = useState([]);
+  const key = (n) => `${n.kind}:${n.at}`;
+  return (v.notices || []).filter((n) => !gone.includes(key(n))).map((n) => html`<p class="notice" id=${`notice-${n.kind}`}>
+    <span class="grow">${n.text} <span class="sub">${clock(n.at)}</span></span>
+    <button class="small" onClick=${() => setGone([...gone, key(n)])}>Dismiss</button></p>`);
 }
 
 // --- Other apps: the relay as a separate account -------------------------------------------
@@ -404,6 +451,7 @@ function Main({ v }) {
     ${v.fatal && html`<p class="err">${v.fatal}</p>`}
     ${v.warning && html`<p class="err">${v.warning}</p>`}
     ${v.start_error && html`<p class="err">${v.start_error}</p>`}
+    <${Notices} v=${v} />
     <nav class="tabs" role="tablist">${tabs.map(([k, t]) => html`<button class=${tab === k ? 'on' : ''} id=${`tab-${k}`} role="tab" aria-selected=${tab === k} onClick=${() => setTab(k)}>${t}</button>`)}</nav>
     ${tab === 'computer' && html`<${ThisComputer} v=${v} act=${act} />`}
     ${tab === 'account' && html`<${RelayAccount} v=${v} act=${act} setTab=${setTab} />`}

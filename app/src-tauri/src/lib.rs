@@ -244,6 +244,12 @@ async fn send_logs(engine: State<'_, Arc<Engine>>) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn ask_donors(engine: State<'_, Arc<Engine>>) -> Result<Value, String> {
+    let engine = engine.inner().clone();
+    engine.ask_donors().await
+}
+
+#[tauri::command]
 async fn account_check(
     engine: State<'_, Arc<Engine>>,
     client_name: Option<String>,
@@ -335,6 +341,7 @@ pub fn run() {
             check_update,
             install_update,
             send_logs,
+            ask_donors,
             account_check,
             skill_text,
             retry_proxy,
