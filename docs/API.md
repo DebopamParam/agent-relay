@@ -400,7 +400,79 @@ The gateway keeps uploads in `$RELAY_DATA/logs/` (`<id>.zip` and `<id>.json`, mo
 
 The CLIs talk to the app's proxy on 127.0.0.1: `POST /v1/responses` (Codex), `POST /anthropic/<path>` (Claude Code) and `GET /v1/whoami`, with a local key as `Authorization: Bearer` or `x-api-key`. `relay serve` uses port 47800 and keeps its key in `local.json` (mode 600) in the app's home (`$RELAY_APP_HOME`, else `$XDG_CONFIG_HOME/agent-relay`, else `~/.config/agent-relay`); `relay codex` and `relay claude` start one on a random port with a new key. Requests on the socket are not signed one by one: the device key proved the device at the handshake, and TLS protects the socket after it (C2 in `docs/SECURITY.md`). `GET /v1/whoami` is 401 once the gateway refused or removed the device.
 
-The local key is the agent's proof to the proxy, which refuses any other with a 401 and never passes it on. The proxy listens on 127.0.0.1 only; `--new-key` replaces the key of `relay serve`. `relay serve` prints the home folder and environment each app's account needs.
+The local key is the agent's proof to the proxy, which refuses any other with a 401 and never passes it on. The proxy listens on 127.0.0.1 only; `--new-key` replaces the key of `relay serve`. `relay serve` prints the home folder and environment each app's account needs, and records its port in `local.json` as `port` (absent means 47800), so `relay account` finds a proxy started with `--port`.
+
+### relay account
+
+`relay account [claude|codex] [--port N] [--json]` describes the relay account other apps add next to their own: one per agent, or the one named. It makes the agents' relay profiles if they are missing and never changes the person's own homes (`~/.claude`, `~/.codex`). It probes the proxy with `GET /v1/whoami`. `--json` prints, with `version` 1:
+
+```json
+{
+  "version": 1,
+  "relay_version": "0.1.0",
+  "home": "/home/riya/.config/agent-relay",
+  "joined": true,
+  "gateway": "https://relay.example.com",
+  "person": "Riya",
+  "device_id": "dev_…",
+  "skill_url": "https://relay.example.com/get/skill",
+  "proxy": {
+    "url": "http://127.0.0.1:47800", "port": 47800,
+    "running": true,
+    "state": "ready",
+    "detail": null, "hint": null,
+    "start": {"app_installed": true, "app": "Open the Agent Relay app …", "command": "relay serve", "background": "nohup relay serve >/dev/null 2>&1 &"}
+  },
+  "accounts": {
+    "claude": {
+      "agent": "claude", "name": "Claude (relay)",
+      "home": "/home/riya/.config/agent-relay/claude", "home_env": "CLAUDE_CONFIG_DIR",
+      "env": {"CLAUDE_CONFIG_DIR": "…/claude", "ANTHROPIC_BASE_URL": "http://127.0.0.1:47800/anthropic", "ANTHROPIC_AUTH_TOKEN": "relay-local-…",
+              "ANTHROPIC_API_KEY": "", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"},
+      "unset": ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"],
+      "cli": {"name": "claude", "path": "/usr/local/bin/claude", "install": "npm install -g @anthropic-ai/claude-code"},
+      "command": "env -u CLAUDE_CODE_OAUTH_TOKEN … CLAUDE_CONFIG_DIR=… ANTHROPIC_AUTH_TOKEN=relay-local-… claude",
+      "launcher": "relay claude",
+      "caveats": ["Keep the local proxy running …", "…"]
+    },
+    "codex": {
+      "agent": "codex", "name": "Codex (relay)",
+      "home": "/home/riya/.config/agent-relay/codex-serve", "home_env": "CODEX_HOME",
+      "env": {"CODEX_HOME": "…/codex-serve", "AGENT_RELAY_KEY": "relay-local-…"},
+      "unset": ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"],
+      "…": "…"
+    }
+  }
+}
+```
+
+- `proxy.state` is `ready`, `not_running`, `wrong_key` (another process holds the port), `refused` (the gateway refused or removed this device), `offline` (the proxy runs but has no socket to the gateway) or `error`. When it is not `ready`, `detail` says what is wrong and `hint` what to do; `start` says how to start the proxy (the app when installed, else `command`, or `background` to keep it running after the terminal closes).
+- Each account is a home folder (`home`, named by the variable `home_env`) and the variables `env`, which include it. `unset` are variables to remove, since they would override the account. `command` is the same as one shell line; `launcher` starts the agent without the proxy (its own connection). `cli.path` is null when the CLI is not on the `PATH`. `caveats` are sentences for the person.
+- `env` and `command` hold the local key (see A9 in `docs/SECURITY.md`).
+- Not joined, or joined without using the pool: `{"version": 1, "joined": false, "error", "hint"}` and exit 3.
+
+Without `--json`, the same for a person. Fields may be added within `version` 1; a change to an existing field raises it.
+
+`relay account check [claude|codex] [--port N] [--client-name NAME] [--json]` checks that the account works, spending no tokens: `{"version": 1, "ok", "exit", "failed", "checks": [{"id", "status", "detail", "hint"}], "admin_line"}`. Checks, in order, stopping at the first that fails: `joined`, `uses`, `profiles`, `proxy`, `key` (the proxy on the port is another one), `gateway`, then per agent `cli:<agent>` (`warn` only when the CLI is not on the `PATH`; an app may bring its own) and `client:<agent>`. `status` is `ok`, `warn` or `fail`; `failed` is the id of the failure, or null; each failure has a `hint`. `--client-name` is the Codex client name an app sends (1 to 64 characters; default `codex_exec`, which is always accepted). When the gateway refuses it, `admin_line` is the line for the relay admin, `RELAY_CODEX_CLIENTS=<name>`.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Everything works. |
+| 1 | Something else (unreadable files, bad arguments). |
+| 3 | Not set up: not joined, or this device does not use the pool. |
+| 4 | The proxy is not running. |
+| 5 | The proxy runs but cannot be used: another one on the port, refused by the gateway, or offline. |
+| 6 | The gateway does not accept the client name. |
+
+`relay skill install [--claude] [--codex] [--opencode] [--dir DIR]… [--print]` writes the skill below into `<skills>/agent-relay-account/` and nothing else: Claude Code's `$CLAUDE_CONFIG_DIR/skills` or `~/.claude/skills`, Codex's `~/.agents/skills`, OpenCode's `$XDG_CONFIG_HOME/opencode/skills` or `~/.config/opencode/skills`, or `DIR`. Without a target, Claude Code. `--print` prints the files instead.
+
+### The skill
+
+`GET /get/skill` is the `agent-relay-account` skill's `SKILL.md`; `GET /get/skill/references/<app>.md` its other files (`t3code`, `herdr`, `conductor`, `zed`, `vscode`, `shell`). `text/plain; charset=utf-8`, `Cache-Control: no-cache`, public, the same files the `relay` binary embeds (`skills/agent-relay-account/` in the repository). 404 for any other path. It holds no gateway address or key: the agent reads those from `relay account --json`.
+
+### Client check
+
+A `req` with the header `x-relay-check: client` asks whether the gateway accepts the request's client, and nothing else. The gateway checks only the client (see What a consumer can send) and answers at once, without a body, a donor, a budget or a count: `res_head` 200 with `{"ok": true, "provider", "client"}`, or the 403 a refused client gets, `{"type": "error", "error": {"message": "This route only serves the Codex client.", …}}` (the Claude Code client for Claude). The log line is `client_check` with `rid`, `provider`, `client` and `ok`. `relay account check` sends it with the body `{}`. A gateway older than this ignores the header and refuses the empty body after the client passed, with a 400; the check counts a 400 as accepted.
 
 ### Login refresh
 

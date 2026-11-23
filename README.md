@@ -100,17 +100,33 @@ relay share --serve                                # both at once, over one sock
 relay status                                       # connected, refused or offline; --json for scripts
 relay owner pause codex                            # the owner's own controls
 relay send-logs                                    # send this computer's log to the relay admin
+relay account                                      # the relay account for other apps: home, environment, shell line; --json
+relay account check                                # is everything in place? no tokens spent; --json, --client-name
+relay skill install --claude                       # the agent-relay-account skill for your coding agent (--codex, --opencode, --dir)
 ```
 
 `relay codex` starts the normal Codex CLI with its own relay profile, and `relay claude` the same for Claude Code. Either way the agent talks to the app's local proxy on 127.0.0.1, which sends each request over the app's socket. Plain `codex` and `claude` on the same computer still use its own logins.
 
 #### Use the relay from another app
 
-Apps such as T3 Code start Codex or Claude Code themselves, with an account made of a home folder and environment variables. Give them a relay account:
+Apps such as T3 Code, herdr, Conductor or Zed start Codex or Claude Code themselves. The relay goes in as a **separate** account next to the person's own: its own home folder and environment variables, pointing at the local proxy. Their own logins stay as they are.
 
-1. Keep the local proxy running: `relay serve` (or the app). It listens on 127.0.0.1:47800 (`--port` to change) and prints the home folder and environment for each agent. The key it prints stays the same across restarts; `--new-key` replaces it.
-2. Add an account in the app with the printed home and environment.
-3. For Codex, the gateway must accept the app's client name. Set it on the gateway, for example `RELAY_CODEX_CLIENTS=T3 Code`, and restart it. A refused app shows in the gateway log as `client_unknown` with the name it sent.
+##### Give your agent the skill
+
+The easy way is to let a coding agent do it. The app's **Other apps** tab has a prompt to copy, filled in with the gateway, for example:
+
+```text
+Read https://relay.example.com/get/skill and set up Agent Relay as a separate account in T3 Code.
+```
+
+Give it to Claude Code, Codex, OpenCode or any agent on that computer. The gateway serves the `agent-relay-account` skill at `/get/skill` (public, no secrets), and the agent follows it: it reads `relay account --json`, finds the app's settings, backs up each file it edits and shows the diff, adds the account and ends with `relay account check`. Or install the skill in the agent once, so it is there by name: `relay skill install --claude` (or `--codex`, `--opencode`, `--dir <skills folder>`; `--print` to see it). The skill's recipes, and what each was checked against, are in [skills/agent-relay-account/](skills/agent-relay-account/).
+
+##### Set it up by hand
+
+1. Keep the local proxy running: the app, or `relay serve` (127.0.0.1:47800; `--port` to change, and `relay account` finds it). Its key stays the same across restarts; `--new-key` replaces it.
+2. `relay account` prints, for each agent, the home folder, the environment and a one-line shell command (`--json` for scripts; schema in [docs/API.md](docs/API.md#relay-account)). The app shows the same under **Other apps → Set it up by hand**, the key hidden until **Show key**. Add an account in the app with them.
+3. `relay account check` checks the join, the profiles, the proxy, the key and the gateway, and asks the gateway whether it accepts each agent's client name, without spending tokens. Each failure comes with what to do.
+4. For Codex, the gateway must accept the app's client name. Codex's own CLI is always accepted; an app that runs `codex app-server` sends its own name (T3 Code sends `T3 Code`). `relay account check codex --client-name 'T3 Code'` tells you, and prints the line for the relay admin, for example `RELAY_CODEX_CLIENTS=T3 Code`; the admin adds it to the gateway's settings and restarts it. A refused app also shows in the gateway log as `client_unknown` with the name it sent.
 
 ### Updates
 

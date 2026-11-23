@@ -230,3 +230,5 @@ flowchart LR
 - The proxy accepts only requests with its local key. The key lives in `local.json` (mode 600), next to the device key, so it opens nothing that folder did not already open. See A9 in [SECURITY.md](SECURITY.md).
 
 Everything after the proxy is the same path as above: allowlists, caps, budgets, routing.
+
+Setting this up differs from app to app, so a coding agent can do it. `relay account --json` gives the rows above as data (with the proxy's state and how to start it), the `agent-relay-account` skill (`skills/agent-relay-account/`, served at `<gateway>/get/skill` and installed with `relay skill install`) says where each app keeps its accounts, and `relay account check` proves the result without spending tokens: it walks the join, the proxy and the key, then asks the gateway with `x-relay-check: client` whether it accepts each agent's client name. The app's **Other apps** tab shows the prompt to give the agent, the same rows, and the check.
