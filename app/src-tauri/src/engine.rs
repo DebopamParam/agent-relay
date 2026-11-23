@@ -701,10 +701,28 @@ fn downloads_dir() -> Option<PathBuf> {
 /// The `relay` command: on the PATH (the .deb puts it in /usr/bin), or shipped next to the
 /// app (the AppImage) and not installed yet.
 pub fn cli_state() -> Value {
+    // macOS: apps do not see the Terminal's PATH, so look where the app puts the command.
+    if let Some(to) = mac_cli_link().filter(|p| p.exists()) {
+        return json!({"installed": true, "path": to});
+    }
     if let Some(p) = launch::which("relay") {
         return json!({"installed": true, "path": p});
     }
-    json!({"installed": false, "bundled": bundled_cli().is_some(), "target": user_bin().map(|d| d.join("relay"))})
+    let target = mac_cli_link().or_else(|| user_bin().map(|d| d.join("relay")));
+    json!({"installed": false, "bundled": bundled_cli().is_some(), "target": target})
+}
+
+/// macOS: where the `relay` command goes, `/usr/local/bin/relay` (on the Terminal's PATH from
+/// /etc/paths), or `RELAY_CLI_DIR` (tests). None elsewhere.
+fn mac_cli_link() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let dir = std::env::var_os("RELAY_CLI_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/local/bin"));
+    Some(dir.join("relay"))
 }
 
 fn bundled_cli() -> Option<PathBuf> {
@@ -721,9 +739,14 @@ fn user_bin() -> Option<PathBuf> {
     )
 }
 
-/// Copies the bundled `relay` into `~/.local/bin` (for the AppImage, which installs nothing).
+/// Installs the bundled `relay`: on macOS a link to it in `/usr/local/bin` (see
+/// [`install_mac_cli`]); elsewhere a copy in `~/.local/bin` (for the AppImage, which installs
+/// nothing).
 pub fn install_cli() -> Result<PathBuf, String> {
     let from = bundled_cli().ok_or("This copy of the app has no relay command to install.")?;
+    if let Some(to) = mac_cli_link() {
+        return install_mac_cli(&from, &to).map(|_| to);
+    }
     let dir = user_bin().ok_or("No home folder.")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let to = dir.join("relay");
@@ -739,9 +762,68 @@ pub fn install_cli() -> Result<PathBuf, String> {
     Ok(to)
 }
 
+/// macOS: a symbolic link `to` → the `relay` inside the app, so an update of the app updates
+/// the command too. Made directly when the folder is writable, else by
+/// `do shell script … with administrator privileges`, which shows macOS's own password
+/// prompt. The paths go to the script as arguments (`quoted form of`), never into its text.
+fn install_mac_cli(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    let dir = to.parent().ok_or("No folder for the relay command.")?;
+    let direct = std::fs::create_dir_all(dir).and_then(|_| {
+        let tmp = dir.join(".relay.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(from, &tmp)?;
+        std::fs::rename(&tmp, to)
+    });
+    match direct {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => return Err(e.to_string()),
+        Err(_) => {}
+    }
+    let script = [
+        "on run argv",
+        "do shell script \"/bin/mkdir -p \" & quoted form of item 1 of argv & \" && /bin/ln -sfn \" & quoted form of item 2 of argv & \" \" & quoted form of item 3 of argv with prompt \"Agent Relay wants to install the relay command.\" with administrator privileges",
+        "end run",
+    ];
+    let mut cmd = std::process::Command::new("/usr/bin/osascript");
+    for line in script {
+        cmd.args(["-e", line]);
+    }
+    let out = cmd
+        .arg(dir)
+        .arg(from)
+        .arg(to)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("Cannot ask for the password: {e}"))?;
+    if out.status.success() && to.exists() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&out.stderr);
+    if why.contains("-128") {
+        return Err("Not installed: the password prompt was cancelled.".into());
+    }
+    Err(format!("Cannot install the relay command: {}", why.trim()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// macOS: the link goes straight into a writable folder (no prompt) and follows the app.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_relay_command_is_a_link_into_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("Agent Relay.app/Contents/MacOS/relay");
+        std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+        std::fs::write(&from, "#!/bin/sh\n").unwrap();
+        let to = dir.path().join("bin/relay");
+        install_mac_cli(&from, &to).unwrap();
+        assert_eq!(std::fs::read_link(&to).unwrap(), from);
+        install_mac_cli(&from, &to).unwrap(); // again: replaces the link
+        assert_eq!(std::fs::read_link(&to).unwrap(), from);
+    }
 
     #[test]
     fn hosts_from_gateway_urls() {

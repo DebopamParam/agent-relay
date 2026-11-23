@@ -12,35 +12,66 @@
 # the gateway's server or into the repository.
 #
 # --no-build stages the bundles already in target/release/bundle (they must be signed).
+#
+# --macos <dir> stages a macOS build instead: <dir> is what app/build-macos.sh wrote on a Mac
+# (the .dmg, the updater's .app.tar.gz and build.json), copied here. The updater file is
+# signed here with TAURI_SIGNING_PRIVATE_KEY, bound to the version, and listed for
+# darwin-aarch64 and darwin-x86_64 (it is one universal app).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 build=1
+macos=""
 if [ "${1:-}" = "--no-build" ]; then build=0; shift; fi
-[ $# -ge 1 ] || { echo "usage: app/release.sh [--no-build] <out-dir> [notes]" >&2; exit 2; }
+if [ "${1:-}" = "--macos" ]; then build=0; macos=$2; shift 2; fi
+[ $# -ge 1 ] || { echo "usage: app/release.sh [--no-build | --macos <dir>] <out-dir> [notes]" >&2; exit 2; }
 out=$1
 notes=${2:-}
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$here/../Cargo.toml")
 [ -n "$version" ] || { echo "No version in Cargo.toml [workspace.package]" >&2; exit 1; }
+if [ -n "$macos" ]; then
+  [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || { echo "Set TAURI_SIGNING_PRIVATE_KEY (and _PASSWORD) to the updater's private key." >&2; exit 1; }
+  updater="$macos/agent-relay_${version}_universal.app.tar.gz"
+  [ -f "$updater" ] || { echo "Missing $updater: build version $version on the Mac with app/build-macos.sh" >&2; exit 1; }
+  [ -x "$here/node_modules/.bin/tauri" ] || (cd "$here" && npm ci --no-audit --no-fund)
+  rm -f "$updater.sig"
+  "$here/node_modules/.bin/tauri" signer sign --app-version "$version" "$updater" >/dev/null
+fi
 if [ $build = 1 ]; then
   [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || { echo "Set TAURI_SIGNING_PRIVATE_KEY (and _PASSWORD) to the updater's private key." >&2; exit 1; }
   [ -n "${RELAY_UPDATER_PUBKEY:-}" ] || { echo "Set RELAY_UPDATER_PUBKEY to the updater's public key." >&2; exit 1; }
   "$here/build-linux.sh"
 fi
 mkdir -p "$out"
-python3 - "$here/../target/release/bundle" "$out" "$version" "$notes" <<'PY'
+python3 - "$here/../target/release/bundle" "$out" "$version" "$notes" "$macos" <<'PY'
 import datetime, hashlib, json, os, platform, shutil, sys
 from pathlib import Path
 
-bundle, out, version, notes = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
-arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine(), platform.machine())
-debarch = {"aarch64": "arm64", "x86_64": "amd64"}.get(arch, arch)
-# Tauri names the AppImage after the Debian arch on x86_64 (amd64) but not on arm64 (aarch64).
-appimage = next((p for p in (bundle / "appimage" / f"Agent Relay_{version}_{a}.AppImage" for a in (arch, debarch))
-                 if p.is_file()), bundle / "appimage" / f"Agent Relay_{version}_{arch}.AppImage")
-found = {
-    "appimage": (appimage, f"agent-relay_{version}_{arch}.AppImage"),
-    "deb": (bundle / "deb" / f"Agent Relay_{version}_{debarch}.deb", f"agent-relay_{version}_{debarch}.deb"),
-}
+bundle, out, version, notes, macos = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+if macos:
+    # One universal app: the .dmg to download, the .app.tar.gz for the updater on both arches.
+    system, arch = "macos", "universal"
+    built = json.loads((Path(macos) / "build.json").read_text())
+    if built.get("version") != version:
+        sys.exit(f"{macos} holds version {built.get('version')}, not {version}")
+    found = {
+        "dmg": (Path(macos) / f"agent-relay_{version}_universal.dmg", f"agent-relay_{version}_universal.dmg"),
+        "app": (Path(macos) / f"agent-relay_{version}_universal.app.tar.gz", f"agent-relay_{version}_universal.app.tar.gz"),
+    }
+    updater_keys = {"app": ["darwin-aarch64", "darwin-x86_64", "darwin-aarch64-app", "darwin-x86_64-app"]}
+    signed = {"app"}
+else:
+    system = "linux"
+    arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine(), platform.machine())
+    debarch = {"aarch64": "arm64", "x86_64": "amd64"}.get(arch, arch)
+    # Tauri names the AppImage after the Debian arch on x86_64 (amd64) but not on arm64 (aarch64).
+    appimage = next((p for p in (bundle / "appimage" / f"Agent Relay_{version}_{a}.AppImage" for a in (arch, debarch))
+                     if p.is_file()), bundle / "appimage" / f"Agent Relay_{version}_{arch}.AppImage")
+    found = {
+        "appimage": (appimage, f"agent-relay_{version}_{arch}.AppImage"),
+        "deb": (bundle / "deb" / f"Agent Relay_{version}_{debarch}.deb", f"agent-relay_{version}_{debarch}.deb"),
+    }
+    updater_keys = {"appimage": [f"linux-{arch}-appimage", f"linux-{arch}"], "deb": [f"linux-{arch}-deb"]}
+    signed = {"appimage", "deb"}
 manifest_path = out / "latest.json"
 try:
     manifest = json.loads(manifest_path.read_text())
@@ -49,25 +80,26 @@ except (OSError, ValueError):
 if manifest.get("version") != version:  # a new version: other platforms' entries are old
     manifest = {}
 platforms = manifest.get("platforms", {})
-downloads = [d for d in manifest.get("downloads", []) if not (d.get("os") == "linux" and d.get("arch") == arch)]
+downloads = [d for d in manifest.get("downloads", []) if not (d.get("os") == system and d.get("arch") == arch)]
 for kind, (src, name) in found.items():
-    sig = Path(str(src) + ".sig")
     if not src.is_file():
         sys.exit(f"Missing {src}: build first")
-    if not sig.is_file():
-        sys.exit(f"Missing {sig}: build with TAURI_SIGNING_PRIVATE_KEY and RELAY_UPDATER_PUBKEY set")
-    signature = sig.read_text().strip()
-    import base64
-    trusted = base64.b64decode(signature).decode().splitlines()[2]
-    if f"version:{version}" not in trusted:
-        sys.exit(f"{sig} was not signed for version {version}: {trusted}")
+    if kind in signed:
+        sig = Path(str(src) + ".sig")
+        if not sig.is_file():
+            sys.exit(f"Missing {sig}: build with TAURI_SIGNING_PRIVATE_KEY and RELAY_UPDATER_PUBKEY set")
+        signature = sig.read_text().strip()
+        import base64
+        trusted = base64.b64decode(signature).decode().splitlines()[2]
+        if f"version:{version}" not in trusted:
+            sys.exit(f"{sig} was not signed for version {version}: {trusted}")
     shutil.copyfile(src, out / name)
     data = (out / name).read_bytes()
-    platforms[f"linux-{arch}-{kind}"] = {"url": name, "signature": signature}
-    if kind == "appimage":
-        platforms[f"linux-{arch}"] = {"url": name, "signature": signature}
-    downloads.append({"os": "linux", "arch": arch, "kind": kind, "file": name, "size": len(data),
-                      "sha256": hashlib.sha256(data).hexdigest()})
+    for key in updater_keys.get(kind, []):
+        platforms[key] = {"url": name, "signature": signature}
+    if kind != "app":  # the updater's archive is no download for people
+        downloads.append({"os": system, "arch": arch, "kind": kind, "file": name, "size": len(data),
+                          "sha256": hashlib.sha256(data).hexdigest()})
     print(f"{name}  {len(data)} bytes")
 manifest = {
     "version": version,

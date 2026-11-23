@@ -8,11 +8,18 @@
 //! - [`update`]: updates from the gateway the app joined, checked against the built-in key.
 //!
 //! Plugins: single instance first (a second launch forwards its `relay://` link and shows
-//! the window), deep link, autostart (`--hidden` at login), and the updater when the build
-//! has a public key (`app/build-linux.sh` sets it).
+//! the window), deep link, autostart (`--hidden` at login; a LaunchAgent on macOS), and the
+//! updater when the build has a public key (`app/build-linux.sh` and `app/build-macos.sh`
+//! set it).
+//!
+//! On macOS the tray is a menu-bar item with template icons (`tray-mac-*.png`, black and
+//! alpha only, which macOS tints for a light or dark menu bar), the Dock icon shows only
+//! while the window is open, and clicking the app in Finder or the Dock opens the window.
 
 pub mod engine;
 pub mod logic;
+#[cfg(debug_assertions)]
+mod testhook;
 pub mod update;
 pub use relay_core::zip;
 
@@ -27,9 +34,17 @@ use tauri::{AppHandle, Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
 use tauri_plugin_deep_link::DeepLinkExt as _;
 
-const MAIN: &str = "main";
+pub(crate) const MAIN: &str = "main";
 
 fn tray_icon(state: logic::Tray) -> Image<'static> {
+    #[cfg(target_os = "macos")]
+    let bytes: &[u8] = match state {
+        logic::Tray::Sharing => include_bytes!("../icons/tray-mac-sharing.png"),
+        logic::Tray::Paused => include_bytes!("../icons/tray-mac-paused.png"),
+        logic::Tray::Attention => include_bytes!("../icons/tray-mac-attention.png"),
+        logic::Tray::Offline => include_bytes!("../icons/tray-mac-offline.png"),
+    };
+    #[cfg(not(target_os = "macos"))]
     let bytes: &[u8] = match state {
         logic::Tray::Sharing => include_bytes!("../icons/tray-sharing.png"),
         logic::Tray::Paused => include_bytes!("../icons/tray-paused.png"),
@@ -40,15 +55,20 @@ fn tray_icon(state: logic::Tray) -> Image<'static> {
 }
 
 /// The tray and its menu items, to change their text as the state changes.
-struct Tray {
-    icon: TrayIcon,
+pub(crate) struct Tray {
+    pub(crate) icon: TrayIcon,
     headline: MenuItem<tauri::Wry>,
     pause: MenuItem<tauri::Wry>,
     last: Mutex<Option<(logic::Tray, String, bool)>>,
 }
 
+/// Whether the tray icons are macOS template images.
+const TEMPLATE_ICONS: bool = cfg!(target_os = "macos");
+
 fn show(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(MAIN) {
+        #[cfg(target_os = "macos")]
+        let _ = app.set_dock_visibility(true);
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
@@ -87,6 +107,9 @@ fn refresh_tray(app: &AppHandle) {
         *last = Some(now);
     }
     let _ = tray.icon.set_icon(Some(tray_icon(state)));
+    if TEMPLATE_ICONS {
+        let _ = tray.icon.set_icon_as_template(true);
+    }
     let _ = tray
         .icon
         .set_tooltip(Some(format!("Agent Relay · {headline}")));
@@ -97,6 +120,30 @@ fn refresh_tray(app: &AppHandle) {
         "Pause sharing"
     });
     let _ = tray.pause.set_enabled(status.shares && status.running);
+}
+
+/// A tray menu item was clicked.
+fn menu_event(app: &AppHandle, id: &str) {
+    match id {
+        "open" => show(app),
+        "pause" => {
+            let engine = app.state::<Arc<Engine>>();
+            let _ = engine.set_paused(!engine.paused());
+        }
+        "quit" => quit(app),
+        _ => {}
+    }
+}
+
+/// Stops sharing cleanly, then exits.
+fn quit(app: &AppHandle) {
+    let app = app.clone();
+    let engine = app.state::<Arc<Engine>>().inner().clone();
+    tauri::async_runtime::spawn(async move {
+        relay_core::say("■ quit");
+        engine.stop().await;
+        app.exit(0);
+    });
 }
 
 // --- Commands the window calls --------------------------------------------------------
@@ -203,9 +250,16 @@ async fn install_cli() -> Result<String, String> {
 
 #[tauri::command]
 fn hide_window(app: AppHandle) {
+    hide(&app);
+}
+
+/// Hides the window; the app stays in the tray (on macOS in the menu bar, out of the Dock).
+fn hide(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(MAIN) {
         let _ = w.hide();
     }
+    #[cfg(target_os = "macos")]
+    let _ = app.set_dock_visibility(false);
 }
 
 pub fn run() {
@@ -263,13 +317,15 @@ pub fn run() {
             install_update,
             send_logs,
             install_cli,
-            hide_window
+            hide_window,
+            #[cfg(debug_assertions)]
+            testhook::test_hook_put
         ])
         .on_window_event(|window, event| {
             // Closing the window keeps the app (and sharing) running in the tray.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                hide(window.app_handle());
             }
         })
         .setup(move |app| {
@@ -291,26 +347,11 @@ pub fn run() {
             )?;
             let icon = TrayIconBuilder::with_id("main")
                 .icon(tray_icon(logic::Tray::Attention))
+                .icon_as_template(TEMPLATE_ICONS)
                 .tooltip("Agent Relay")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id().as_ref() {
-                    "open" => show(app),
-                    "pause" => {
-                        let engine = app.state::<Arc<Engine>>();
-                        let _ = engine.set_paused(!engine.paused());
-                    }
-                    "quit" => {
-                        let app = app.clone();
-                        let engine = app.state::<Arc<Engine>>().inner().clone();
-                        tauri::async_runtime::spawn(async move {
-                            relay_core::say("■ quit");
-                            engine.stop().await;
-                            app.exit(0);
-                        });
-                    }
-                    _ => {}
-                })
+                .on_menu_event(|app, event| menu_event(app, event.id().as_ref()))
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -382,11 +423,30 @@ pub fn run() {
                     .await;
                 }
             });
+            #[cfg(debug_assertions)]
+            testhook::start(&handle);
             if !hidden {
                 show(&handle);
+            } else {
+                #[cfg(target_os = "macos")]
+                let _ = handle.set_dock_visibility(false);
             }
             Ok(())
         })
-        .run(context)
-        .expect("Agent Relay could not start");
+        .build(context)
+        .expect("Agent Relay could not start")
+        .run(|app, event| match event {
+            // Quit from the app menu (⌘Q) or the Dock: stop sharing cleanly first, as the
+            // tray's Quit does. `app.exit` below comes back here with a code and goes through.
+            tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } => {
+                api.prevent_exit();
+                quit(app);
+            }
+            // macOS: the app opened again from Finder, Launchpad or the Dock.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => show(app),
+            _ => {}
+        });
 }
