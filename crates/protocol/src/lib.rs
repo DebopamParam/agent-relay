@@ -4,15 +4,12 @@
 //! - [`frame`]: binary frames (16-byte request id + chunk, at most 256 KiB) and body assembly.
 //! - [`handshake`]: Ed25519 device keys, the join proof, and the challenge/hello signature.
 //! - [`version`]: app versions and the minimum-version rule (close code 4426).
-//! - [`skill`]: the `agent-relay-account` Agent Skill, served by the gateway and installed by
-//!   the app.
 //!
 //! Nothing here reads the clock: times are parameters (Unix seconds).
 
 pub mod frame;
 pub mod handshake;
 pub mod messages;
-pub mod skill;
 pub mod version;
 
 pub use frame::{BodyAssembler, FrameError, RequestId, MAX_CHUNK, MAX_FRAME, WINDOW};

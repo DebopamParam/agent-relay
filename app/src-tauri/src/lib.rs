@@ -251,6 +251,12 @@ async fn account_check(
     Ok(engine.account_check(client_name).await)
 }
 
+/// The whole skill as one text, for "Copy skill" (agents that cannot read files).
+#[tauri::command]
+fn skill_text() -> String {
+    relay_core::skill::text()
+}
+
 #[tauri::command]
 async fn retry_proxy(engine: State<'_, Arc<Engine>>) -> Result<(), String> {
     engine.inner().clone().retry_proxy().await
@@ -330,6 +336,7 @@ pub fn run() {
             install_update,
             send_logs,
             account_check,
+            skill_text,
             retry_proxy,
             install_cli,
             hide_window,

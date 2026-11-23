@@ -127,6 +127,8 @@ impl Engine {
 
     /// At launch: carry on where the person left off.
     pub async fn boot(self: &Arc<Self>) {
+        // The skill in the app's home matches this version (Other apps names its path).
+        let _ = relay_core::skill::ensure(&self.paths);
         if self.joined().is_none() {
             return;
         }
@@ -633,10 +635,8 @@ impl Engine {
             v["accounts"] = json!({"claude": one(Provider::Claude), "codex": one(Provider::Codex)});
             v["local_key"] = json!(key);
         }
-        v["skill_url"] = json!(format!(
-            "{}/get/skill",
-            device.gateway.trim_end_matches('/')
-        ));
+        // The skill the person's coding agent reads, kept current by boot().
+        v["skill"] = json!(relay_core::skill::dir(&self.paths).join("SKILL.md"));
         v["cli"] = cli_state();
         v
     }

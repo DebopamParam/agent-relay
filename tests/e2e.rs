@@ -1422,6 +1422,19 @@ impl E2e {
                 && account["accounts"]["codex"]["env"]["AGENT_RELAY_KEY"] == key.as_str(),
             out.tail(),
         );
+        let skill = app_home.join("skills/agent-relay-account/SKILL.md");
+        self.check(
+            "relay account names the skill in the app's home, written there for this version",
+            account["skill"] == s(skill.display()).as_str()
+                && std::fs::read_to_string(&skill).is_ok_and(|t| {
+                    t == std::fs::read_to_string(
+                        Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("../skills/agent-relay-account/SKILL.md"),
+                    )
+                    .unwrap_or_default()
+                }),
+            &account["skill"],
+        );
         // An app's environment: the account's variables over the person's own, with the
         // ones it must not inherit removed.
         let app_env = |agent: &str, extra: &[(&str, String)]| -> Vec<(String, String)> {

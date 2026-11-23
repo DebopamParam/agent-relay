@@ -1,8 +1,8 @@
 //! Agent Relay app core (v2, build plan M3): the library under the headless `relay` binary,
 //! and later under the desktop app.
 //!
-//! - [`account`]: `relay account` (the relay as a separate account in other apps), its
-//!   check, and `relay skill`.
+//! - [`account`]: `relay account` (the relay as a separate account in other apps) and its
+//!   check.
 //! - [`config`]: the app home, the device it joined as, its key (mode 600).
 //! - [`join`]: `relay join <invite link>`.
 //! - [`link`]: the one WebSocket to the gateway, with reconnect, status and flow control.
@@ -12,6 +12,7 @@
 //! - [`launch`]: the relay profiles and starting an agent.
 //! - [`panel`]: the owner's page on the device.
 //! - [`usage`]: this device's own use of the pool.
+//! - [`skill`]: the `agent-relay-account` skill, kept in the app's home for coding agents.
 //! - [`session`]: one running session (link, sharing, local proxy), as `relay share` and the
 //!   desktop app start it.
 //! - [`obs`]: error reports (scrubbed, queued, sent over the socket).
@@ -32,6 +33,7 @@ pub mod panel;
 pub mod proxy;
 pub mod refresh;
 pub mod session;
+pub mod skill;
 pub mod usage;
 pub mod zip;
 

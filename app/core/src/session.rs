@@ -161,6 +161,7 @@ impl Session {
 
         let mut served = None;
         if opts.serve {
+            let _ = crate::skill::ensure(paths);
             let local = config::local_settings(paths, opts.new_key)
                 .map_err(|e| StartError::Other(format!("Cannot save the local key: {e}")))?;
             let listener = match proxy::bind(opts.port).await {

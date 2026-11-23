@@ -1,4 +1,4 @@
-//! `relay account`, `relay account check` and `relay skill`: the relay as a separate Claude
+//! `relay account` and `relay account check`: the relay as a separate Claude
 //! Code or Codex account in apps that start the CLI themselves (T3 Code, herdr, Zed, editor
 //! extensions, a shell alias), for people and for their coding agents.
 //!
@@ -207,6 +207,8 @@ pub fn prepare(paths: &Paths, port: u16) -> Result<(String, String), String> {
     let url = format!("http://127.0.0.1:{port}");
     launch::codex_serve_profile(paths, &url)
         .map_err(|e| format!("Cannot write the Codex profile: {e}"))?;
+    // The skill an agent reads to set the account up, current with this version.
+    let _ = crate::skill::ensure(paths);
     Ok((url, local.local_key))
 }
 
@@ -271,7 +273,7 @@ pub fn account_json(
         "gateway": gateway,
         "person": person,
         "device_id": device.device_id,
-        "skill_url": format!("{gateway}/get/skill"),
+        "skill": crate::skill::dir(paths).join("SKILL.md"),
         "proxy": {
             "url": url,
             "port": port,
@@ -325,9 +327,9 @@ pub fn account_text(v: &Value, accounts: &[Account]) -> String {
         }
     }
     out.push_str(&format!(
-        "\nThe key only opens the proxy on this computer ({}/local.json). Give your coding agent the skill: relay skill install --claude (or --codex, --opencode), or {}\n",
+        "\nThe key only opens the proxy on this computer ({}/local.json). To let a coding agent set an app up: \"Read the skill at {} and follow it to set up Agent Relay as a separate account in <app>.\"\n",
         s(&v["home"]),
-        s(&v["skill_url"])
+        s(&v["skill"])
     ));
     out
 }
@@ -757,71 +759,6 @@ pub async fn check(
     r
 }
 
-// --- relay skill -----------------------------------------------------------------------------
-
-/// The agents `relay skill install` knows.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SkillTarget {
-    Claude,
-    Codex,
-    OpenCode,
-    /// A skills folder named by the person.
-    Dir(PathBuf),
-}
-
-fn env_dir(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-/// The skills folder of `target`: the skill goes in a folder of its own inside it.
-///
-/// - Claude Code: `$CLAUDE_CONFIG_DIR/skills`, else `~/.claude/skills`;
-/// - Codex: `~/.agents/skills`, its user skills folder for every Codex home;
-/// - OpenCode: `$XDG_CONFIG_HOME/opencode/skills`, else `~/.config/opencode/skills`.
-pub fn skills_dir(target: &SkillTarget) -> Result<PathBuf, String> {
-    let home = || env_dir("HOME").ok_or_else(|| "HOME is not set".to_string());
-    Ok(match target {
-        SkillTarget::Claude => match env_dir("CLAUDE_CONFIG_DIR") {
-            Some(d) => d.join("skills"),
-            None => home()?.join(".claude").join("skills"),
-        },
-        // Codex reads `~/.agents/skills` whatever its CODEX_HOME (and `$CODEX_HOME/skills`).
-        SkillTarget::Codex => home()?.join(".agents").join("skills"),
-        SkillTarget::OpenCode => match env_dir("XDG_CONFIG_HOME") {
-            Some(d) => d.join("opencode").join("skills"),
-            None => home()?.join(".config").join("opencode").join("skills"),
-        },
-        SkillTarget::Dir(d) => d.clone(),
-    })
-}
-
-/// Writes the skill's files into `skills/<name>/`, and nothing else. Returns its folder.
-pub fn install_skill(skills: &Path) -> std::io::Result<PathBuf> {
-    let dir = skills.join(protocol::skill::NAME);
-    for (rel, text) in protocol::skill::FILES {
-        let path = dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, text)?;
-    }
-    Ok(dir)
-}
-
-/// Every file of the skill, for `relay skill install --print`.
-pub fn skill_text() -> String {
-    let mut out = String::new();
-    for (i, (rel, text)) in protocol::skill::FILES.iter().enumerate() {
-        if i > 0 {
-            out.push_str(&format!("\n\n===== {rel} =====\n\n"));
-        }
-        out.push_str(text);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1023,46 +960,6 @@ mod tests {
         assert!(
             v["checks"].to_string().contains("relay serve --port"),
             "{v}"
-        );
-    }
-
-    #[test]
-    fn the_skill_installs_into_its_own_folder_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let skills = dir.path().join("skills");
-        std::fs::create_dir_all(skills.join("other")).unwrap();
-        std::fs::write(skills.join("other/SKILL.md"), "keep").unwrap();
-        std::fs::write(skills.join("notes.txt"), "keep").unwrap();
-        let got = install_skill(&skills).unwrap();
-        assert_eq!(got, skills.join("agent-relay-account"));
-        let skill = std::fs::read_to_string(got.join("SKILL.md")).unwrap();
-        assert!(
-            skill.starts_with("---\nname: agent-relay-account\n"),
-            "{skill}"
-        );
-        for (rel, _) in protocol::skill::FILES {
-            assert!(got.join(rel).is_file(), "{rel}");
-        }
-        assert_eq!(
-            std::fs::read_to_string(skills.join("other/SKILL.md")).unwrap(),
-            "keep"
-        );
-        assert_eq!(
-            std::fs::read_to_string(skills.join("notes.txt")).unwrap(),
-            "keep"
-        );
-        let mut names: Vec<_> = std::fs::read_dir(&skills)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["agent-relay-account", "notes.txt", "other"]);
-        // Installing again overwrites its own files.
-        install_skill(&skills).unwrap();
-        assert!(skill_text().contains("===== references/"));
-        assert_eq!(
-            skills_dir(&SkillTarget::Dir(dir.path().into())).unwrap(),
-            dir.path()
         );
     }
 }

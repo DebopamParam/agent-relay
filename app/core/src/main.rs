@@ -8,7 +8,7 @@
 //! relay status [--json]
 //! relay account [claude|codex] [--json] [--port P]
 //! relay account check [claude|codex] [--client-name NAME] [--json] [--port P]
-//! relay skill install [--claude] [--codex] [--opencode] [--dir PATH] [--print]
+//! relay skill path | print
 //! relay owner [pause|resume <codex|claude>]
 //! ```
 //!
@@ -40,8 +40,8 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
                        the relay as a separate account for other apps: home, env, proxy state
   relay account check [claude|codex] [--client-name NAME] [--json] [--port P]
                        check that account end to end, without spending tokens
-  relay skill install [--claude] [--codex] [--opencode] [--dir PATH] [--print]
-                       give a coding agent the skill that sets the account up in an app
+  relay skill path     the folder of the skill a coding agent reads to set the account up in
+                       an app (kept current in the app's home); relay skill print: its text
   relay send-logs      send this device's log to the relay admin
   relay owner [pause|resume <codex|claude>]
 
@@ -137,7 +137,7 @@ fn main() -> ExitCode {
             "serve" => cmd_share(Args { rest }, &paths, false).await,
             "status" => cmd_status(Args { rest }, &paths).await,
             "account" => cmd_account(Args { rest }, &paths).await,
-            "skill" => cmd_skill(Args { rest }),
+            "skill" => cmd_skill(Args { rest }, &paths),
             "send-logs" => cmd_send_logs(Args { rest }, &paths).await,
             "owner" => cmd_owner(rest, &paths),
             "version" | "--version" | "-V" => {
@@ -465,6 +465,7 @@ async fn cmd_status(mut args: Args, paths: &Paths) -> ExitCode {
     // Which account each agent's login belongs to, for the person reading this. Files only:
     // a status must not make macOS ask for the keychain.
     let logins = Logins::from_env().files_only();
+    let _ = relay_core::skill::ensure(paths);
     let accounts: Vec<(provider::Provider, relay_core::donor::Identity)> = provider::Provider::ALL
         .iter()
         .map(|p| (*p, logins.identity(*p)))
@@ -632,66 +633,28 @@ async fn cmd_account_check(mut args: Args, paths: &Paths) -> ExitCode {
     ExitCode::from(report.exit)
 }
 
-/// `relay skill install`: the `agent-relay-account` skill into coding agents' skills folders.
-fn cmd_skill(mut args: Args) -> ExitCode {
-    let usage =
-        "usage: relay skill install [--claude] [--codex] [--opencode] [--dir PATH] [--print]";
-    if args.rest.first().map(String::as_str) != Some("install") {
-        return fail(format!("{usage}\n\n{HELP}"));
-    }
-    args.rest.remove(0);
-    let parsed = (|| -> Result<_, String> {
-        let print = args.flag("--print");
-        let mut targets = Vec::new();
-        for (flag, t) in [
-            ("--claude", account::SkillTarget::Claude),
-            ("--codex", account::SkillTarget::Codex),
-            ("--opencode", account::SkillTarget::OpenCode),
-        ] {
-            if args.flag(flag) {
-                targets.push(t);
+/// `relay skill path` and `relay skill print`: the `agent-relay-account` skill, which a
+/// coding agent reads to add the relay as an account in another app. `path` makes sure the
+/// copy in the app's home is this version's and prints its folder.
+fn cmd_skill(args: Args, paths: &Paths) -> ExitCode {
+    let usage = "usage: relay skill path | relay skill print";
+    match args.rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["path"] => match relay_core::skill::ensure(paths) {
+            Ok(dir) => {
+                println!("{}", dir.display());
+                ExitCode::SUCCESS
             }
+            Err(e) => fail(format!(
+                "Cannot write the skill into {}: {e}",
+                relay_core::skill::dir(paths).display()
+            )),
+        },
+        ["print"] => {
+            print!("{}", relay_core::skill::text());
+            ExitCode::SUCCESS
         }
-        while let Some(d) = args.value("--dir")? {
-            targets.push(account::SkillTarget::Dir(d.into()));
-        }
-        args.done()?;
-        Ok((print, targets))
-    })();
-    let (print, targets) = match parsed {
-        Ok(p) => p,
-        Err(e) => return fail(e),
-    };
-    if print {
-        print!("{}", account::skill_text());
-        return ExitCode::SUCCESS;
+        _ => fail(format!("{usage}\n\n{HELP}")),
     }
-    if targets.is_empty() {
-        return fail(format!(
-            "Name the agent: --claude, --codex, --opencode or --dir PATH (or --print).\n{usage}"
-        ));
-    }
-    for t in &targets {
-        let dir = match account::skills_dir(t) {
-            Ok(d) => d,
-            Err(e) => return fail(e),
-        };
-        match account::install_skill(&dir) {
-            Ok(at) => println!(
-                "Installed the {} skill in {}",
-                protocol::skill::NAME,
-                at.display()
-            ),
-            Err(e) => {
-                return fail(format!(
-                    "Cannot write the skill into {}: {e}",
-                    dir.display()
-                ))
-            }
-        }
-    }
-    println!("Ask your agent: \"Set up Agent Relay as a separate account in <app>\" (for example T3 Code).");
-    ExitCode::SUCCESS
 }
 
 /// `relay owner`: the owner's settings from the command line. A running `relay share`

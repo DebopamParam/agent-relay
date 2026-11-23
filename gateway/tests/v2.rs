@@ -1851,36 +1851,12 @@ fn scratch_files(gw: &Gateway, sub: &str) -> Vec<(String, u32)> {
 
 /// `relay account check`: a request with `x-relay-check: client` learns whether the gateway
 /// accepts its client (RELAY_CODEX_CLIENTS for apps that run `codex app-server`), and is never
-/// routed, counted or flagged. The skill it sets up with is served to anyone, as plain text.
+/// routed, counted or flagged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn client_checks_spend_nothing_and_the_skill_is_public() {
+async fn client_checks_spend_nothing() {
     let gw = Gateway::start("check", &[("RELAY_CODEX_CLIENTS", "T3 Code")]);
-    for (path, file) in [
-        ("/get/skill", "SKILL.md"),
-        ("/get/skill/", "SKILL.md"),
-        ("/get/skill/SKILL.md", "SKILL.md"),
-        ("/get/skill/references/t3code.md", "references/t3code.md"),
-    ] {
-        let (status, head, body) = gw.call("GET", path, None, &[]);
-        assert_eq!(status, 200, "{path}");
-        assert!(
-            head.to_ascii_lowercase()
-                .contains("text/plain; charset=utf-8"),
-            "{head}"
-        );
-        assert_eq!(
-            body,
-            protocol::skill::file(file).unwrap().as_bytes(),
-            "{path}"
-        );
-    }
-    for path in [
-        "/get/skill/nope.md",
-        "/get/skill/../Cargo.toml",
-        "/get/skills",
-    ] {
-        assert_ne!(gw.call("GET", path, None, &[]).0, 200, "{path}");
-    }
+    // The gateway serves no skill: the app keeps it in its own folder.
+    assert_ne!(gw.call("GET", "/get/skill", None, &[]).0, 200);
 
     let c = gw.consumer("Ada");
     let d = gw.donor("Desk");
