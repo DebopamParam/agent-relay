@@ -419,7 +419,7 @@ The local key is the agent's proof to the proxy, which refuses any other with a 
   "gateway": "https://relay.example.com",
   "person": "Riya",
   "device_id": "dev_…",
-  "skill_url": "https://relay.example.com/get/skill",
+  "skill": "/home/riya/.config/agent-relay/skills/agent-relay-account/SKILL.md",
   "proxy": {
     "url": "http://127.0.0.1:47800", "port": 47800,
     "running": true,
@@ -468,11 +468,11 @@ Without `--json`, the same for a person. Fields may be added within `version` 1;
 | 5 | The proxy runs but cannot be used: another one on the port, refused by the gateway, or offline. |
 | 6 | The gateway does not accept the client name. |
 
-`relay skill install [--claude] [--codex] [--opencode] [--dir DIR]… [--print]` writes the skill below into `<skills>/agent-relay-account/` and nothing else: Claude Code's `$CLAUDE_CONFIG_DIR/skills` or `~/.claude/skills`, Codex's `~/.agents/skills`, OpenCode's `$XDG_CONFIG_HOME/opencode/skills` or `~/.config/opencode/skills`, or `DIR`. Without a target, Claude Code. `--print` prints the files instead.
+`skill` is the `agent-relay-account` skill's `SKILL.md` in the app's home, which `relay account` makes current first.
 
 ### The skill
 
-`GET /get/skill` is the `agent-relay-account` skill's `SKILL.md`; `GET /get/skill/references/<app>.md` its other files (`t3code`, `herdr`, `conductor`, `zed`, `vscode`, `shell`). `text/plain; charset=utf-8`, `Cache-Control: no-cache`, public, the same files the `relay` binary embeds (`skills/agent-relay-account/` in the repository). 404 for any other path. It holds no gateway address or key: the agent reads those from `relay account --json`.
+The app and `relay` keep the skill (`SKILL.md` and `references/<app>.md` for `t3code`, `herdr`, `conductor`, `zed`, `vscode`, `shell`; `skills/agent-relay-account/` in the repository, built in) in `<app home>/skills/agent-relay-account/`. They write it there, matching their version, when the app starts and on `relay serve`, `relay share`, `relay status` and `relay account`, and remove files an older version left in that folder; nothing else is written. `relay skill path` makes sure of it and prints the folder; `relay skill print` prints the whole skill as one text (`SKILL.md`, then each reference after a `===== references/<app>.md =====` line), as the app's **Copy skill** does. The gateway does not serve it. It holds no address, key or invite: the agent reads those from `relay account --json`.
 
 ### Client check
 

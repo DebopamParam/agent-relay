@@ -104,7 +104,7 @@ relay owner pause codex                            # the owner's own controls
 relay send-logs                                    # send this computer's log to the relay admin
 relay account                                      # the relay account for other apps: home, environment, shell line; --json
 relay account check                                # is everything in place? no tokens spent; --json, --client-name
-relay skill install --claude                       # the agent-relay-account skill for your coding agent (--codex, --opencode, --dir)
+relay skill path                                   # where the skill for your coding agent is (relay skill print: its text)
 ```
 
 `relay codex` starts the normal Codex CLI with its own relay profile, and `relay claude` the same for Claude Code. Either way the agent talks to the app's local proxy on 127.0.0.1, which sends each request over the app's socket. Plain `codex` and `claude` on the same computer still use its own logins.
@@ -115,13 +115,13 @@ Apps such as T3 Code, herdr, Conductor or Zed start Codex or Claude Code themsel
 
 ##### Give your agent the skill
 
-The easy way is to let a coding agent do it. The app's **Other apps** tab has a prompt to copy, filled in with the gateway, for example:
+The easy way is to let a coding agent do it. The app keeps the `agent-relay-account` skill in its own folder (`<app home>/skills/agent-relay-account/`, current with the app), and its **Other apps** tab has a prompt to copy that names it, for example:
 
 ```text
-Read https://relay.example.com/get/skill and set up Agent Relay as a separate account in T3 Code.
+Read the skill at /home/riya/.config/agent-relay/skills/agent-relay-account/SKILL.md and follow it to set up Agent Relay as a separate account in T3 Code.
 ```
 
-Give it to Claude Code, Codex, OpenCode or any agent on that computer. The gateway serves the `agent-relay-account` skill at `/get/skill` (public, no secrets), and the agent follows it: it reads `relay account --json`, finds the app's settings, backs up each file it edits and shows the diff, adds the account and ends with `relay account check`. Or install the skill in the agent once, so it is there by name: `relay skill install --claude` (or `--codex`, `--opencode`, `--dir <skills folder>`; `--print` to see it). The skill's recipes, and what each was checked against, are in [skills/agent-relay-account/](skills/agent-relay-account/).
+Give it to Claude Code, Codex, OpenCode or any agent on that computer. The agent reads `relay account --json`, finds the app's settings, backs up each file it edits and shows the diff, adds the account and ends with `relay account check`. Nothing is installed into the agent's own folders. In a terminal, `relay skill path` prints the folder; for an agent that cannot read files, **Copy skill** in the app (or `relay skill print`) gives the whole text. The recipes, and what each was checked against, are in [skills/agent-relay-account/](skills/agent-relay-account/).
 
 ##### Set it up by hand
 
