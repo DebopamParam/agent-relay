@@ -159,6 +159,7 @@ impl Renewer {
             }
         }
         let _ = std::fs::remove_dir_all(&empty);
+        crate::keychain::forget_reads(); // the CLI may have renewed the keychain's copy
     }
 }
 
@@ -227,6 +228,7 @@ printf '{{"claudeAiOauth":{{"accessToken":"sk-ant-oat-test-456","expiresAt":{lat
         let logins = Logins {
             codex_home: dir.path().join("codex-home"),
             claude_dir: claude_dir.clone(),
+            items: None,
         };
 
         let mut r = Renewer::new(

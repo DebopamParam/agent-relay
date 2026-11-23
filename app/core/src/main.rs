@@ -115,7 +115,7 @@ fn main() -> ExitCode {
         "share" | "serve" | "codex" | "run" | "claude" | "send-logs"
     ) {
         // The log "Send logs" uploads: the same lines as on the terminal.
-        let _ = relay_core::log_to(&paths.home.join("relay.log"));
+        let _ = relay_core::log_to(&paths.relay_log());
     }
     rt.block_on(async move {
         match command.as_str() {
@@ -184,7 +184,7 @@ async fn cmd_join(mut args: Args, paths: &Paths) -> ExitCode {
     );
     println!(
         "The device key is in {} and never leaves this device.",
-        paths.key().display()
+        config::key_place(paths)
     );
     if device.uses() {
         println!("Your own ~/.codex and ~/.claude logins and settings are untouched.");

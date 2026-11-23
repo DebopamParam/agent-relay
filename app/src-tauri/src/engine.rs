@@ -94,7 +94,7 @@ impl Engine {
     }
 
     pub fn log_path(&self) -> PathBuf {
-        self.paths.home.join("logs").join("app.log")
+        self.paths.logs().join("app.log")
     }
 
     fn joined(&self) -> Option<(Device, protocol::DeviceKey)> {
@@ -661,7 +661,7 @@ impl Engine {
             device.as_ref().map_or("-", |d| d.device_id.as_str()),
         );
         let zip = crate::zip::store(&[("app.log", &log), ("info.txt", info.as_bytes())]);
-        let dir = downloads_dir().unwrap_or_else(|| self.paths.home.join("logs"));
+        let dir = downloads_dir().unwrap_or_else(|| self.paths.logs());
         let stamp = config::now() as u64;
         let path = dir.join(format!("agent-relay-logs-{stamp}.zip"));
         config::private_write(&path, &zip).map_err(|e| format!("Cannot save the logs: {e}"))?;

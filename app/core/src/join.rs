@@ -130,7 +130,8 @@ pub async fn join(paths: &Paths, link: &str, name: &str) -> Result<Device, Strin
         own_donor: joined.own_donor,
     };
     config::make_dir(&paths.home).map_err(|e| e.to_string())?;
-    config::save_key(&paths.key(), &key).map_err(|e| format!("Cannot save the device key: {e}"))?;
+    config::store_device_key(paths, &key)
+        .map_err(|e| format!("Cannot save the device key: {e}"))?;
     config::write_json(&paths.device(), &device).map_err(|e| e.to_string())?;
     Ok(device)
 }
