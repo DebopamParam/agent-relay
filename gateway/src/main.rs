@@ -15,6 +15,9 @@ fn main() {
         Ok(c) => c,
         Err(e) => exit(&e.to_string()),
     };
+    // Slack alerts when RELAY_SLACK_BOT_TOKEN and RELAY_SLACK_CHANNEL are set (before the
+    // error tracker, which drops the token by value).
+    relay_gateway::slack::init();
     // Error reports go to Bugsink (or any Sentry-protocol tracker) when RELAY_SENTRY_DSN is
     // set; the guard flushes them when the process ends.
     let _errors = relay_gateway::obs::init(&settings.admin_token);

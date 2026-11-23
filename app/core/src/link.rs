@@ -21,7 +21,7 @@ use crate::net::{self, Target};
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use protocol::frame::{self, MAX_FRAME};
-use protocol::messages::{Role, Usage};
+use protocol::messages::{Alerts, AskOutcome, NoticeKind, Role, Usage};
 use protocol::{close, handshake, Control, DeviceKey, RequestId};
 use provider::{Meta, Provider};
 use std::collections::HashMap;
@@ -94,7 +94,32 @@ pub struct Welcomed {
     pub shares: serde_json::Value,
     /// The gateway takes error reports (`error_report`).
     pub errors: bool,
+    /// Slack alerts for this device's person; None from a gateway without them (do not send
+    /// `ask_donors` then).
+    pub alerts: Option<Alerts>,
 }
+
+/// The gateway's answer to `ask_donors`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskReply {
+    pub outcome: AskOutcome,
+    /// For `cooldown`: when the next ask is possible (Unix seconds).
+    pub retry_at: Option<i64>,
+    /// For `muted`: until when; None for "until the admin turns it back on".
+    pub muted_until: Option<i64>,
+}
+
+/// A notice from the gateway the window shows (`come_online`, `login_not_renewed`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub text: String,
+    /// When it came (Unix seconds).
+    pub at: i64,
+}
+
+/// How many notices the link keeps for the window.
+const NOTICES: usize = 5;
 
 /// One response stream on the consumer side.
 #[derive(Debug)]
@@ -120,6 +145,10 @@ struct State {
     logs_waiter: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
     /// An upload is running.
     uploading: bool,
+    /// [`Link::ask_donors`] waiting for `ask_donors_result`.
+    ask_waiter: Option<tokio::sync::oneshot::Sender<AskReply>>,
+    /// The latest notices worth showing in the window, oldest first.
+    notices: std::collections::VecDeque<Notice>,
 }
 
 pub struct Link {
@@ -202,6 +231,64 @@ impl Link {
                 self.lock().logs_waiter = None;
                 Err("The gateway did not ask for the logs. Try again in a minute.".into())
             }
+        }
+    }
+
+    /// "Ask donors to come online", pressed by the person: asks the gateway to post to the
+    /// relay's Slack channel, and returns its answer. Errors are for the person.
+    pub async fn ask_donors(self: &Arc<Self>) -> Result<AskReply, String> {
+        const OFFLINE: &str = "Not connected to the relay gateway. Try again once connected.";
+        if !self.wait_up(Duration::from_secs(10)).await {
+            return Err(OFFLINE.into());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let out = {
+            let mut s = self.lock();
+            if !s.welcome.as_ref().is_some_and(|w| w.alerts.is_some()) {
+                return Err("This relay gateway cannot post to Slack yet.".into());
+            }
+            if s.ask_waiter.is_some() {
+                return Err("Already asking. Wait for the answer.".into());
+            }
+            s.ask_waiter = Some(tx);
+            s.out.clone()
+        };
+        let sent = match out {
+            Some(out) => send(&out, &Control::AskDonors {}).await,
+            None => false,
+        };
+        if !sent {
+            self.lock().ask_waiter = None;
+            return Err(OFFLINE.into());
+        }
+        match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(r)) => Ok(r),
+            Ok(Err(_)) | Err(_) => {
+                self.lock().ask_waiter = None;
+                Err("The gateway did not answer. Try again in a minute.".into())
+            }
+        }
+    }
+
+    /// The latest notices worth showing, oldest first.
+    pub fn notices(&self) -> Vec<Notice> {
+        self.lock().notices.iter().cloned().collect()
+    }
+
+    /// A notice from the gateway: on the terminal, and kept for the window if it asks the
+    /// person to do something.
+    fn notice(&self, kind: NoticeKind, text: String) {
+        self.say(&text);
+        if matches!(kind, NoticeKind::ComeOnline | NoticeKind::LoginNotRenewed) {
+            let mut s = self.lock();
+            if s.notices.len() >= NOTICES {
+                s.notices.pop_front();
+            }
+            s.notices.push_back(Notice {
+                kind,
+                text,
+                at: crate::config::now() as i64,
+            });
         }
     }
 
@@ -473,6 +560,7 @@ impl Link {
                     warning,
                     shares,
                     errors,
+                    alerts,
                     ..
                 }))) => {
                     break Welcomed {
@@ -481,6 +569,7 @@ impl Link {
                         warning,
                         shares,
                         errors,
+                        alerts,
                     }
                 }
                 Ok(Ok(Ok(Control::Refused { reason }))) => {
@@ -491,7 +580,7 @@ impl Link {
                     self.stop(Fatal::Upgrade(min_version));
                     return Ok(None);
                 }
-                Ok(Ok(Ok(Control::Notice { text, .. }))) => self.say(&text),
+                Ok(Ok(Ok(Control::Notice { kind, text }))) => self.notice(kind, text),
                 Ok(Err(code)) => return Ok(code),
                 _ => return Err("no welcome".into()),
             }
@@ -680,7 +769,7 @@ impl Link {
                     d.set_view(view);
                 }
             }
-            Control::Notice { text, .. } => self.say(&text),
+            Control::Notice { kind, text } => self.notice(kind, text),
             Control::UpgradeRequired { min_version } => {
                 self.stop(Fatal::Upgrade(min_version));
                 return false;
@@ -695,6 +784,7 @@ impl Link {
                 warning,
                 shares,
                 errors,
+                alerts,
                 ..
             } => {
                 self.lock().welcome = Some(Welcomed {
@@ -703,7 +793,22 @@ impl Link {
                     warning,
                     shares,
                     errors,
+                    alerts,
                 });
+            }
+            Control::AskDonorsResult {
+                outcome,
+                retry_at,
+                muted_until,
+            } => {
+                let waiter = self.lock().ask_waiter.take();
+                if let Some(w) = waiter {
+                    let _ = w.send(AskReply {
+                        outcome,
+                        retry_at,
+                        muted_until,
+                    });
+                }
             }
             Control::LogsRequest { upload_id, token } => {
                 if token.starts_with("lgt_") {
@@ -714,6 +819,7 @@ impl Link {
             | Control::Hello { .. }
             | Control::Status { .. }
             | Control::LogsOffer {}
+            | Control::AskDonors {}
             | Control::ErrorReport { .. } => return false,
             Control::Req { .. } => return false,
         }

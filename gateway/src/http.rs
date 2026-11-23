@@ -444,6 +444,15 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     if path == "/api/models" {
         return crate::people::set_models(relay, req).await;
     }
+    if path == "/api/slack/ask" {
+        return crate::slack::admin_ask(relay, req).await;
+    }
+    if path == "/api/slack/mute" {
+        return crate::slack::set_mute(relay, req).await;
+    }
+    if path == "/api/slack/user" {
+        return crate::slack::set_user(relay, req).await;
+    }
     if path == "/api/test-error" {
         return test_error(&req);
     }

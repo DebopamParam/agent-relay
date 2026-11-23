@@ -1932,3 +1932,521 @@ async fn client_checks_spend_nothing() {
     cc.close().await;
     da.close().await;
 }
+
+// --- Slack alerts (M9) ----------------------------------------------------------------------
+
+const SLACK_TOKEN: &str = concat!("xoxb-", "1111111111-2222222222-SlackStandInTokenValue");
+
+/// One request the stand-in Slack API saw: method, path with query, Authorization, body.
+#[derive(Clone, Debug)]
+struct SlackCall {
+    path: String,
+    auth: String,
+    body: Value,
+}
+
+/// A stand-in for Slack's Web API: `chat.postMessage` and `users.list` in two pages. It
+/// answers `invalid_auth` to any other bearer token, and `channel_not_found` to posts while
+/// `fail` is set.
+#[derive(Clone, Default)]
+struct StandInSlack {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<SlackCall>>>,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StandInSlack {
+    fn start() -> (StandInSlack, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let s = StandInSlack::default();
+        let me = s.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let me = me.clone();
+                std::thread::spawn(move || me.serve(conn));
+            }
+        });
+        (s, port)
+    }
+
+    fn serve(&self, mut conn: TcpStream) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 65536];
+        loop {
+            let head_end = loop {
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i;
+                }
+                match conn.read(&mut tmp) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let path = head.split(' ').nth(1).unwrap_or("").to_string();
+            let header = |name: &str| {
+                head.lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default()
+            };
+            let len: usize = header("content-length").parse().unwrap_or(0);
+            let start = head_end + 4;
+            while buf.len() < start + len {
+                match conn.read(&mut tmp) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            let body = serde_json::from_slice(&buf[start..start + len]).unwrap_or(Value::Null);
+            buf.drain(..start + len);
+            let auth = header("authorization");
+            self.calls.lock().unwrap().push(SlackCall {
+                path: path.clone(),
+                auth: auth.clone(),
+                body,
+            });
+            let answer = if auth != format!("Bearer {SLACK_TOKEN}") {
+                json!({"ok": false, "error": "invalid_auth"})
+            } else if path.starts_with("/api/chat.postMessage") {
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    json!({"ok": false, "error": "channel_not_found"})
+                } else {
+                    json!({"ok": true, "channel": "C0TEST", "ts": "1.2"})
+                }
+            } else if path.starts_with("/api/users.list") && path.contains("cursor=next%3D") {
+                json!({"ok": true, "members": [
+                    {"id": "U0BO", "name": "bo", "profile": {"display_name": "Bo", "real_name": "Bo Chen"}},
+                    {"id": "U0SAM1", "name": "sam.k", "profile": {"display_name": "Sam", "real_name": "Sam K"}},
+                ], "response_metadata": {"next_cursor": ""}})
+            } else if path.starts_with("/api/users.list") {
+                json!({"ok": true, "members": [
+                    {"id": "U0ANA", "name": "ana", "profile": {"display_name": "Ana", "real_name": "Ana Lima"}},
+                    {"id": "U0SAM2", "name": "sam.r", "profile": {"display_name": "Sam", "real_name": "Sam R"}},
+                ], "response_metadata": {"next_cursor": "next="}})
+            } else {
+                json!({"ok": false, "error": "unknown_method"})
+            };
+            let text = answer.to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                text.len()
+            );
+            if conn.write_all(reply.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn calls(&self) -> Vec<SlackCall> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    /// The texts posted to the channel so far.
+    fn posts(&self) -> Vec<String> {
+        self.calls()
+            .iter()
+            .filter(|c| c.path.starts_with("/api/chat.postMessage"))
+            .filter_map(|c| c.body["text"].as_str().map(String::from))
+            .collect()
+    }
+
+    /// Waits for a post that contains `needle`; returns it.
+    fn wait_post(&self, needle: &str) -> String {
+        let until = Instant::now() + 10 * SECOND;
+        loop {
+            if let Some(p) = self.posts().into_iter().find(|p| p.contains(needle)) {
+                return p;
+            }
+            assert!(
+                Instant::now() < until,
+                "no post with {needle:?}; got {:?}",
+                self.posts()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Gateway {
+    /// A device of `person` from an invite of its own.
+    fn member(&self, person: &str, name: &str, invite: Value) -> Device {
+        let mut body = invite;
+        body["person"] = json!(person);
+        body["name"] = json!(name);
+        let token = self.invite(body);
+        self.join(&token, name).expect("joins")
+    }
+}
+
+/// The status of an app that is not sharing, with the logins it could not renew.
+fn renew_status(failed: Vec<Provider>) -> Control {
+    Control::Status {
+        logins: vec![],
+        slots: 1,
+        owner: Value::Null,
+        version: VERSION.into(),
+        share: false,
+        renew_failed: failed,
+    }
+}
+
+/// The `alerts` of the next `welcome` on the socket.
+async fn next_alerts(ws: &mut Ws) -> protocol::messages::Alerts {
+    let Msg::Text(Control::Welcome { alerts, .. }) = ws
+        .expect("welcome", 10 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::Welcome { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    alerts.expect("alerts in the welcome")
+}
+
+/// Sends `ask_donors` and returns the `ask_donors_result`.
+async fn ask(ws: &mut Ws) -> (protocol::messages::AskOutcome, Option<i64>, Option<i64>) {
+    ws.send(&Control::AskDonors {}).await;
+    let Msg::Text(Control::AskDonorsResult {
+        outcome,
+        retry_at,
+        muted_until,
+    }) = ws
+        .expect("ask_donors_result", 15 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::AskDonorsResult { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    (outcome, retry_at, muted_until)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_alerts_ask_donors_and_report_logins_once() {
+    use protocol::messages::AskOutcome;
+    let (slack, slack_port) = StandInSlack::start();
+    let (store, store_port) = Collector::start();
+    let api = format!("http://127.0.0.1:{slack_port}/api");
+    let logs = format!("http://127.0.0.1:{store_port}/insert/jsonline");
+    let gw = Gateway::start(
+        "slack",
+        &[
+            ("RELAY_SLACK_BOT_TOKEN", SLACK_TOKEN),
+            ("RELAY_SLACK_CHANNEL", "C0TEST"),
+            ("RELAY_SLACK_API", &api),
+            ("RELAY_LOG_URL", &logs),
+        ],
+    );
+    let codex = json!({"shares": {"codex": {"5h": 100, "week": 100}}});
+    let claude = json!({"shares": {"claude": {"5h": 100, "week": 100}}});
+    let ana = gw.member("Ana", "Ana laptop", json!({"uses": true}));
+    let dee = gw.member("Dee", "Dee laptop", json!({"uses": true}));
+    let bo = gw.member("Bo", "Desk <!channel>", codex);
+    let _cy = gw.member("Cy", "Cy PC", claude);
+    let only_shares = gw.member(
+        "Eve",
+        "Eve PC",
+        json!({"shares": {"codex": {"5h": 10, "week": 10}}}),
+    );
+
+    // Slack users: a name on the second page of users.list, a member id as it is, and the
+    // refusals.
+    let (status, got) = gw.json(
+        "POST",
+        "/api/slack/user",
+        json!({"person": "Bo", "user": "@BO"}),
+    );
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["slack"]["user_id"], "U0BO");
+    assert_eq!(got["slack"]["user_name"], "Bo");
+    let lists: Vec<SlackCall> = slack
+        .calls()
+        .into_iter()
+        .filter(|c| c.path.starts_with("/api/users.list"))
+        .collect();
+    assert_eq!(lists.len(), 2, "both pages read: {lists:?}");
+    assert!(lists[1].path.contains("cursor=next%3D"), "{lists:?}");
+    assert!(lists
+        .iter()
+        .all(|c| c.auth == format!("Bearer {SLACK_TOKEN}")));
+    let (status, got) = gw.json(
+        "POST",
+        "/api/slack/user",
+        json!({"person": "Cy", "user": "U0CY00"}),
+    );
+    assert_eq!(
+        (status, got["slack"]["user_id"].clone()),
+        (200, json!("U0CY00"))
+    );
+    let (status, got) = gw.json(
+        "POST",
+        "/api/slack/user",
+        json!({"person": "Dee", "user": "sam"}),
+    );
+    assert_eq!(status, 409, "two people are called Sam: {got}");
+    let (status, _) = gw.json(
+        "POST",
+        "/api/slack/user",
+        json!({"person": "Dee", "user": "nobody"}),
+    );
+    assert_eq!(status, 404);
+    let (status, _) = gw.json(
+        "POST",
+        "/api/slack/user",
+        json!({"person": "Zed", "user": "ana"}),
+    );
+    assert_eq!(status, 404, "not a person of this relay");
+    let (status, _, _) = gw.call(
+        "POST",
+        "/api/slack/user",
+        Some(br#"{"person":"Bo","user":"bo"}"#),
+        &[("Cookie", gw.cookie.clone())],
+    );
+    assert_eq!(status, 415, "JSON only");
+
+    // Ana's app learns about Slack in its welcome.
+    let (welcome, mut a1) = hello(gw.port, &ana.id, &ana.key, VERSION, 0)
+        .await
+        .welcomed();
+    let Control::Welcome {
+        alerts: Some(alerts),
+        ..
+    } = welcome
+    else {
+        panic!("no alerts in the welcome");
+    };
+    assert!(alerts.slack && alerts.allowed && !alerts.muted && alerts.next_at.is_none());
+    // Bo's computer is connected and not sharing; Cy's is not connected.
+    let mut b1 = connect(&gw, &bo).await;
+    b1.send(&renew_status(vec![])).await;
+
+    // Ana asks: Slack has the message, with Bo and Cy mentioned, and Bo's app is told.
+    let t0 = now();
+    assert_eq!(ask(&mut a1).await.0, AskOutcome::Sent);
+    let post = slack.wait_post("Ana asks donors");
+    assert_eq!(
+        post,
+        "Ana asks donors to come online: no Codex or Claude donor is free right now. <@U0BO> <@U0CY00>"
+    );
+    let call = slack
+        .calls()
+        .into_iter()
+        .find(|c| c.path.starts_with("/api/chat.postMessage"))
+        .unwrap();
+    assert_eq!(call.auth, format!("Bearer {SLACK_TOKEN}"));
+    assert_eq!(call.body["channel"], "C0TEST");
+    let Msg::Text(Control::Notice { text, .. }) = b1
+        .expect("come_online", 10 * SECOND, |m| {
+            matches!(
+                m,
+                Msg::Text(Control::Notice {
+                    kind: protocol::messages::NoticeKind::ComeOnline,
+                    ..
+                })
+            )
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert!(text.starts_with("Ana asks donors to come online"), "{text}");
+    // A second ask within 12 hours, from a new socket: the cooldown, nothing posted. The
+    // welcome already says when the next one is possible.
+    let (welcome, mut a2) = hello(gw.port, &ana.id, &ana.key, VERSION, 0)
+        .await
+        .welcomed();
+    let Control::Welcome {
+        alerts: Some(alerts),
+        ..
+    } = welcome
+    else {
+        panic!("no alerts in the welcome");
+    };
+    let next = alerts.next_at.expect("a cooldown");
+    assert!(!alerts.muted && alerts.allowed);
+    assert!((next - (t0 + 43200)).abs() <= 5, "{next}");
+    let (outcome, retry_at, _) = ask(&mut a2).await;
+    assert_eq!((outcome, retry_at), (AskOutcome::Cooldown, Some(next)));
+    // The same socket again at once: held back by the socket's own guard.
+    assert_eq!(ask(&mut a2).await.0, AskOutcome::Cooldown);
+    assert_eq!(slack.posts().len(), 1);
+
+    // The admin mutes Ana for 24 hours, then until turned back on, then turns it off.
+    let (status, got) = gw.json(
+        "POST",
+        "/api/slack/mute",
+        json!({"person": "Ana", "mute": "24h"}),
+    );
+    assert_eq!(status, 200, "{got}");
+    let until = got["slack"]["muted_until"].as_i64().unwrap();
+    assert!((until - (now() + 86400)).abs() <= 5);
+    let a = next_alerts(&mut a1).await;
+    assert!(a.muted && a.muted_until == Some(until));
+    let mut a3 = connect(&gw, &ana).await;
+    assert_eq!(ask(&mut a3).await, (AskOutcome::Muted, None, Some(until)));
+    let (status, got) = gw.json(
+        "POST",
+        "/api/slack/mute",
+        json!({"person": "Ana", "mute": "on"}),
+    );
+    assert_eq!((status, got["slack"]["muted"].clone()), (200, json!(true)));
+    assert_eq!(got["slack"]["muted_until"], Value::Null);
+    let mut a4 = connect(&gw, &ana).await;
+    assert_eq!(ask(&mut a4).await, (AskOutcome::Muted, None, None));
+    let (status, _) = gw.json(
+        "POST",
+        "/api/slack/mute",
+        json!({"person": "Ana", "mute": "off"}),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = gw.json(
+        "POST",
+        "/api/slack/mute",
+        json!({"person": "Ana", "mute": "forever"}),
+    );
+    assert_eq!(status, 400);
+    let mut a5 = connect(&gw, &ana).await;
+    assert_eq!(
+        ask(&mut a5).await.0,
+        AskOutcome::Cooldown,
+        "unmuted, still cooling down"
+    );
+
+    // A computer that only shares may not ask.
+    let mut e1 = connect(&gw, &only_shares).await;
+    assert_eq!(ask(&mut e1).await.0, AskOutcome::NotAllowed);
+
+    // Slack refuses Dee's message: Dee's ask is not counted, and the next one goes out.
+    slack.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut d1 = connect(&gw, &dee).await;
+    assert_eq!(ask(&mut d1).await.0, AskOutcome::Failed);
+    slack.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut d2 = connect(&gw, &dee).await;
+    assert_eq!(ask(&mut d2).await.0, AskOutcome::Sent);
+    slack.wait_post("Dee asks donors");
+
+    // The admin's button skips the cooldown but not a double click.
+    let (status, got) = gw.json("POST", "/api/slack/ask", json!({}));
+    assert_eq!(
+        (status, got["outcome"].clone()),
+        (200, json!("sent")),
+        "{got}"
+    );
+    slack.wait_post("The relay admin asks donors");
+    let (status, got) = gw.json("POST", "/api/slack/ask", json!({}));
+    assert_eq!((status, got["outcome"].clone()), (429, json!("cooldown")));
+    assert!(gw.state()["v2"]["slack"]["admin_next_at"]
+        .as_i64()
+        .is_some());
+
+    // Bo's Codex login could not be renewed: one message, with Bo mentioned and the device
+    // name escaped, and a notice on Bo's computer. Failing again soon after posts nothing.
+    let renew = renew_status;
+    b1.send(&renew(vec![Provider::Codex])).await;
+    let post = slack.wait_post("could not be renewed");
+    assert_eq!(
+        post,
+        "Desk &lt;!channel&gt; (Bo): the Codex login could not be renewed. Open Codex once on that computer to sign in again. <@U0BO>"
+    );
+    b1.expect("login_not_renewed", 10 * SECOND, |m| {
+        matches!(
+            m,
+            Msg::Text(Control::Notice {
+                kind: protocol::messages::NoticeKind::LoginNotRenewed,
+                ..
+            })
+        )
+    })
+    .await;
+    b1.send(&renew(vec![])).await;
+    b1.send(&renew(vec![Provider::Codex])).await;
+    let mut b2 = connect(&gw, &bo).await;
+    b2.send(&renew(vec![])).await;
+    b2.send(&renew(vec![Provider::Codex])).await;
+    std::thread::sleep(2 * SECOND);
+    let renewals = slack
+        .posts()
+        .into_iter()
+        .filter(|p| p.contains("renewed"))
+        .count();
+    assert_eq!(renewals, 1, "{:?}", slack.posts());
+
+    // The dashboard sees whether Slack is on and each person's state, never the token; the
+    // state file and the log hold no token either.
+    let state = gw.state();
+    let s = &state["v2"]["slack"];
+    assert_eq!(s["enabled"], true);
+    assert_eq!(s["people"]["Bo"]["user_id"], "U0BO");
+    assert_eq!(s["people"]["Ana"]["next_at"], json!(next));
+    assert!(!state.to_string().contains(SLACK_TOKEN));
+    let saved = std::fs::read_to_string(gw.data.join("state.json")).unwrap();
+    assert!(saved.contains("\"slack\""), "the cooldown is saved");
+    assert!(!saved.contains(SLACK_TOKEN) && !saved.contains("xoxb-"));
+    store.wait_for(
+        "/insert/jsonline",
+        &["\"event\":\"slack_sent\"", "\"kind\":\"login_not_renewed\""],
+        10 * SECOND,
+    );
+    store.wait_for(
+        "/insert/jsonline",
+        &[
+            "\"event\":\"slack_failed\"",
+            "\"error\":\"channel_not_found\"",
+        ],
+        10 * SECOND,
+    );
+    let all = store.everything();
+    assert!(
+        !all.contains(SLACK_TOKEN) && !all.contains("xoxb-"),
+        "the token reached the log"
+    );
+
+    // The sockets end with the test.
+    for ws in [a1, a2, a3, a4, a5, b1, b2, d1, d2, e1] {
+        ws.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_slack_nothing_is_sent_and_apps_are_told() {
+    use protocol::messages::AskOutcome;
+    let gw = Gateway::start("noslack", &[]);
+    let ana = gw.member("Ana", "Ana laptop", json!({"uses": true}));
+    let (welcome, mut a1) = hello(gw.port, &ana.id, &ana.key, VERSION, 0)
+        .await
+        .welcomed();
+    let Control::Welcome {
+        alerts: Some(alerts),
+        ..
+    } = welcome
+    else {
+        panic!("no alerts in the welcome");
+    };
+    assert!(!alerts.slack && alerts.allowed);
+    assert_eq!(ask(&mut a1).await.0, AskOutcome::NotSetUp);
+    let (status, got) = gw.json("POST", "/api/slack/ask", json!({}));
+    assert_eq!((status, got["outcome"].clone()), (409, json!("not_set_up")));
+    // A member id can be kept without Slack; a name cannot be looked up.
+    let (status, _) = gw.json(
+        "POST",
+        "/api/slack/user",
+        json!({"person": "Ana", "user": "U0ANA"}),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = gw.json(
+        "POST",
+        "/api/slack/user",
+        json!({"person": "Ana", "user": "ana"}),
+    );
+    assert_eq!(status, 409);
+    let state = gw.state();
+    assert_eq!(state["v2"]["slack"]["enabled"], false);
+    assert_eq!(
+        state["v2"]["slack"]["people"]["Ana"]["next_at"],
+        Value::Null
+    );
+    a1.close().await;
+}

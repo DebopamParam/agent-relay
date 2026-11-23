@@ -112,6 +112,9 @@ pub struct V2 {
     /// Model allowlists the admin set in the dashboard, over `RELAY_*_MODELS`. An empty list
     /// allows the whole family.
     pub models: BTreeMap<Provider, Vec<String>>,
+    /// Slack alerts: each person's Slack user, last ask and mute, and the last "login could
+    /// not be renewed" per device and agent.
+    pub slack: crate::slack::Book,
 }
 
 impl V2 {
@@ -212,6 +215,7 @@ pub fn load(data: &Value) -> V2 {
         });
     }
     v2.min_version = data.get("min_version").and_then(min_version_from);
+    v2.slack = crate::slack::load(data.get("slack"));
     if let Some(models) = data.get("model_allowlist").and_then(Value::as_object) {
         for (p, list) in models {
             let (Some(p), Some(list)) = (Provider::parse(p), list.as_array()) else {
@@ -293,6 +297,9 @@ pub fn saved(v2: &V2) -> Map<String, Value> {
             .collect();
         out.insert("model_allowlist".into(), Value::Object(models));
     }
+    if v2.slack != crate::slack::Book::default() {
+        out.insert("slack".into(), crate::slack::saved(&v2.slack));
+    }
     out
 }
 
@@ -332,6 +339,7 @@ pub fn snapshot(inner: &Inner, t: f64) -> Value {
         "min_version": inner.v2.min_version.as_ref().map(min_version_json),
         "usage": inner.usage.usage_view(t),
         "models": inner.usage.models_view(t),
+        "slack": crate::slack::snapshot(inner, t),
     })
 }
 

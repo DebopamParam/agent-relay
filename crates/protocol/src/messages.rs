@@ -61,6 +61,45 @@ pub enum NoticeKind {
     ComeOnline,
 }
 
+/// The person's Slack alerts (M9), in `welcome` from gateways that send them. An app shows
+/// "Ask donors to come online" only when this is present.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alerts {
+    /// The gateway has Slack set up.
+    #[serde(default)]
+    pub slack: bool,
+    /// This device may ask (it uses the pool).
+    #[serde(default)]
+    pub allowed: bool,
+    /// The person asked recently: the next ask is possible from this Unix time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_at: Option<i64>,
+    /// The admin paused the person's alerts.
+    #[serde(default)]
+    pub muted: bool,
+    /// Until when (Unix time); None while `muted` means until the admin turns them back on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted_until: Option<i64>,
+}
+
+/// How an `ask_donors` ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskOutcome {
+    /// Posted to Slack; donors' apps got a `come_online` notice.
+    Sent,
+    /// The person asked in the last 12 hours: `retry_at`.
+    Cooldown,
+    /// The admin paused the person's alerts: `muted_until`, or until turned back on.
+    Muted,
+    /// The gateway has no Slack.
+    NotSetUp,
+    /// The device does not use the pool.
+    NotAllowed,
+    /// Slack did not take the message; nothing counted, try again later.
+    Failed,
+}
+
 /// One control message.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -95,6 +134,10 @@ pub enum Control {
         /// The gateway takes `error_report`s (it has an error tracker configured).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         errors: bool,
+        /// The person's Slack alerts; None from gateways before M9. A new `welcome` follows
+        /// every change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alerts: Option<Alerts>,
     },
     /// gw → app: the socket closes.
     Refused { reason: String },
@@ -176,6 +219,18 @@ pub enum Control {
     /// app → gw: one error event (Sentry's event JSON), already scrubbed on the device. The
     /// gateway scrubs it again and forwards it to its error tracker, if it has one.
     ErrorReport { event: serde_json::Value },
+    /// app → gw: the person pressed "Ask donors to come online". Sent only when `welcome`
+    /// carried `alerts`; the gateway answers with `ask_donors_result`.
+    AskDonors {},
+    /// gw → app: how the `ask_donors` ended. `retry_at` with `cooldown`, `muted_until` with
+    /// `muted` (None: until the admin turns alerts back on).
+    AskDonorsResult {
+        outcome: AskOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        muted_until: Option<i64>,
+    },
 }
 
 /// Debug shows the type and request id only: headers, meta and signatures stay out of logs.
@@ -246,6 +301,8 @@ impl Control {
             Control::LogsRequest { .. } => "logs_request",
             Control::LogsOffer {} => "logs_offer",
             Control::ErrorReport { .. } => "error_report",
+            Control::AskDonors {} => "ask_donors",
+            Control::AskDonorsResult { .. } => "ask_donors_result",
         }
     }
 
@@ -375,7 +432,9 @@ impl Control {
                 check(short(upload_id, MAX_SHORT), "upload_id")?;
                 check(short(token, MAX_SHORT), "token")
             }
-            Control::LogsOffer {} => Ok(()),
+            Control::LogsOffer {} | Control::AskDonors {} | Control::AskDonorsResult { .. } => {
+                Ok(())
+            }
             // The whole message is capped at MAX_CONTROL; the event must be an object.
             Control::ErrorReport { event } => check(event.is_object(), "event"),
         }

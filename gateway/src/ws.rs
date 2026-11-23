@@ -407,6 +407,7 @@ async fn run(relay: Arc<Relay>, socket: WebSocket, ip: String) {
         running: Arc::new(Mutex::new(HashMap::new())),
         renew_failed: device.renew_failed.clone(),
         reports: Default::default(),
+        asked: None,
     };
     let why = session.read_loop(&mut stream, &done).await;
     session.cleanup();
@@ -478,6 +479,8 @@ struct Session {
     /// When this socket's recent `error_report`s arrived (at most [`ERROR_REPORTS`] per
     /// [`ERROR_WINDOW`]).
     reports: std::collections::VecDeque<Instant>,
+    /// When this socket last sent `ask_donors`.
+    asked: Option<Instant>,
 }
 
 /// Error reports one socket may send per [`ERROR_WINDOW`]; more are dropped.
@@ -509,6 +512,28 @@ impl Session {
             device = self.device_id.as_str(),
             sent = sent
         );
+    }
+
+    /// "Ask donors to come online": answered with `ask_donors_result` once Slack has the
+    /// message (or why not). The read loop does not wait for Slack.
+    fn ask_donors(&mut self) {
+        let guard = Duration::from_secs_f64(crate::slack::SOCKET_GUARD);
+        if let Some(at) = self.asked.filter(|at| at.elapsed() < guard) {
+            let left = guard.saturating_sub(at.elapsed()).as_secs() as i64 + 1;
+            let reply = Control::AskDonorsResult {
+                outcome: protocol::messages::AskOutcome::Cooldown,
+                retry_at: Some(now_i64() + left),
+                muted_until: None,
+            };
+            let _ = self.out.try_send(Out::Text(reply.encode()));
+            return;
+        }
+        self.asked = Some(Instant::now());
+        let (relay, out, device) = (self.relay.clone(), self.out.clone(), self.device_id.clone());
+        tokio::spawn(async move {
+            let reply = crate::slack::ask(&relay, crate::slack::Asker::Device(device)).await;
+            let _ = out.send(Out::Text(reply.to_control().encode())).await;
+        });
     }
 
     async fn read_loop(&mut self, stream: &mut Stream, done: &Notify) -> &'static str {
@@ -614,6 +639,10 @@ impl Session {
             }
             Control::ErrorReport { event } => {
                 self.error_report(event);
+                Ok(())
+            }
+            Control::AskDonors {} => {
+                self.ask_donors();
                 Ok(())
             }
             Control::Ack { id, bytes } => {
@@ -724,6 +753,14 @@ impl Session {
                 device = self.device_id.as_str(),
                 x_json = %json!(names)
             );
+            let gained: Vec<Provider> = renew_failed
+                .iter()
+                .copied()
+                .filter(|p| !self.renew_failed.contains(p))
+                .collect();
+            if !gained.is_empty() {
+                crate::slack::login_not_renewed(&self.relay, &self.device_id, &gained);
+            }
             self.renew_failed = renew_failed;
             self.relay.mark_dirty();
         }
@@ -1175,6 +1212,7 @@ fn welcome_for(
         policy: inner.pool.cfg.policy_view(),
         warning,
         errors: crate::obs::enabled(),
+        alerts: Some(crate::slack::alerts_for(inner, device, crate::now())),
     }
 }
 

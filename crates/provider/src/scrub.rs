@@ -476,6 +476,24 @@ mod tests {
     }
 
     #[test]
+    fn slack_tokens_are_removed() {
+        // A bot token as the gateway holds it, a user token, and one passed as a known secret
+        // inside an error from the Slack call.
+        let bot = concat!("xoxb-", "1234567890-0987654321-AbCdEfGhIjKlMnOpQrStUv");
+        let t = clean(&format!(
+            "chat.postMessage failed with {bot} (channel C0123ABC)"
+        ));
+        assert!(!t.contains("xoxb-") && !t.contains("AbCdEf"), "{t}");
+        assert!(t.contains("C0123ABC"), "{t}");
+        let t = clean("users.list as xoxp-1111-2222-3333-abcdef0123 refused");
+        assert!(!t.contains("xoxp-") && !t.contains("abcdef0123"), "{t}");
+        let t = clean(&format!("Authorization: Bearer {bot}"));
+        assert!(!t.contains("xoxb-"), "{t}");
+        let t = scrub_text_with(&format!("slack said {bot}."), &[bot]);
+        assert!(!t.contains("AbCdEf"), "{t}");
+    }
+
+    #[test]
     fn short_ids_stay() {
         let t = clean("request req_a1b2c3d4e5f6 on dnr_a1b2c3 for csm_d4e5f6 device dev_1a2b3c");
         assert_eq!(

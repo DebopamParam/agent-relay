@@ -4,7 +4,7 @@ use protocol::frame::{self, ID_LEN, MAX_BODY};
 use protocol::handshake::{
     self, new_nonce, nonce_b64, parse_nonce, verify_hello, verify_join, HandshakeError,
 };
-use protocol::messages::{JoinRequest, Role, Usage, MAX_CONTROL};
+use protocol::messages::{Alerts, AskOutcome, JoinRequest, Role, Usage, MAX_CONTROL};
 use protocol::version::Enforce;
 use protocol::*;
 use provider::{Meta, Provider};
@@ -295,6 +295,13 @@ fn every_message_round_trips() {
             policy: serde_json::json!({"account_ceiling": 90}),
             warning: None,
             errors: true,
+            alerts: Some(Alerts {
+                slack: true,
+                allowed: true,
+                next_at: Some(NOW + 3600),
+                muted: false,
+                muted_until: None,
+            }),
         },
         Control::Refused {
             reason: "unknown_device".into(),
@@ -365,9 +372,63 @@ fn every_message_round_trips() {
         Control::ErrorReport {
             event: serde_json::json!({"message": "boom", "tags": {"request_id": "req_0123456789abcdef"}}),
         },
+        Control::AskDonors {},
+        Control::AskDonorsResult {
+            outcome: AskOutcome::Cooldown,
+            retry_at: Some(NOW + 43200),
+            muted_until: None,
+        },
+        Control::AskDonorsResult {
+            outcome: AskOutcome::Muted,
+            retry_at: None,
+            muted_until: None,
+        },
+        Control::Notice {
+            kind: NoticeKind::LoginNotRenewed,
+            text: "The Claude login could not be renewed.".into(),
+        },
     ] {
         round_trip(msg);
     }
+}
+
+/// The Slack alert frames on the wire, as docs/API.md shows them; a welcome without
+/// `alerts` (a gateway before M9) leaves them None, so the app hides its button.
+#[test]
+fn slack_alert_frames_have_their_documented_shape() {
+    assert_eq!(Control::AskDonors {}.encode(), r#"{"type":"ask_donors"}"#);
+    let r = Control::AskDonorsResult {
+        outcome: AskOutcome::NotSetUp,
+        retry_at: None,
+        muted_until: None,
+    };
+    assert_eq!(
+        r.encode(),
+        r#"{"type":"ask_donors_result","outcome":"not_set_up"}"#
+    );
+    let text = r#"{"type":"ask_donors_result","outcome":"cooldown","retry_at":1793500000}"#;
+    assert_eq!(
+        Control::decode(text).unwrap(),
+        Control::AskDonorsResult {
+            outcome: AskOutcome::Cooldown,
+            retry_at: Some(1_793_500_000),
+            muted_until: None
+        }
+    );
+    let old = r#"{"type":"welcome","person":"Ada","roles":["uses"]}"#;
+    assert!(matches!(
+        Control::decode(old),
+        Ok(Control::Welcome { alerts: None, .. })
+    ));
+    let new = r#"{"type":"welcome","person":"Ada","roles":["uses"],"alerts":{"slack":true,"allowed":true,"muted":true}}"#;
+    let Ok(Control::Welcome {
+        alerts: Some(a), ..
+    }) = Control::decode(new)
+    else {
+        panic!("alerts did not decode");
+    };
+    assert!(a.slack && a.allowed && a.muted && a.muted_until.is_none() && a.next_at.is_none());
+    assert!(Control::decode(r#"{"type":"ask_donors_result","outcome":"maybe"}"#).is_err());
 }
 
 use protocol::messages::NoticeKind;

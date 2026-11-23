@@ -90,6 +90,8 @@ pub struct Inner {
     pub usage: crate::usage::Book,
     /// Log uploads from devices, and the tokens out for them.
     pub logs: crate::logs::Uploads,
+    /// When the admin last pressed "Ask donors to come online" (kept in memory only).
+    pub slack_admin_at: Option<f64>,
 }
 
 /// A message on the event bus: the SSE event name and its JSON text.
@@ -164,6 +166,7 @@ impl Relay {
                         .parent()
                         .map_or_else(|| PathBuf::from("logs"), |p| p.join("logs")),
                 ),
+                slack_admin_at: None,
             }),
             changed: Notify::new(),
             dirty: Notify::new(),

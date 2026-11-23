@@ -2,7 +2,7 @@
 //! `error_report`s, go to Bugsink (or any Sentry-protocol tracker) when `RELAY_SENTRY_DSN` is
 //! set. Every event passes [`provider::scrub::scrub_event`] in `before_send`: no request,
 //! user, address or host name, no breadcrumbs or source lines, only allowlisted tags, and
-//! token-like text replaced, plus the admin token by value. Nothing is sent without a DSN.
+//! token-like text replaced, plus the admin token and the Slack bot token by value. Nothing is sent without a DSN.
 
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -33,7 +33,8 @@ pub fn init(admin_token: &str) -> Option<sentry::ClientInitGuard> {
             return None;
         }
     };
-    let known: Vec<String> = vec![admin_token.to_string()];
+    let mut known: Vec<String> = vec![admin_token.to_string()];
+    known.extend(crate::slack::token().map(String::from));
     let environment = std::env::var("RELAY_SENTRY_ENVIRONMENT")
         .ok()
         .filter(|e| !e.trim().is_empty())

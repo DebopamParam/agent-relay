@@ -17,6 +17,7 @@ pub mod obs;
 pub mod people;
 pub mod relay;
 pub mod releases;
+pub mod slack;
 pub mod store;
 pub mod usage;
 pub mod ws;
