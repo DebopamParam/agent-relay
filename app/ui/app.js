@@ -251,7 +251,7 @@ function UpdateRequired({ v }) {
       ${u.error && html`<p class="err" id="update-error">${u.error}</p>`}
       ${!u.enabled && html`<p class="note">Download the new version from the gateway's page and install it over this one:</p><${Cmd} text=${page} />`}
     </section>
-    ${err && html`<p class="err">${err}</p>`}
+    ${err && err !== u.error && html`<p class="err">${err}</p>`}
     <div class="foot">Agent Relay ${v.version}</div>
   </main>`;
 }
@@ -301,7 +301,7 @@ function Main({ v }) {
     ${tab === 'computer' && html`<${ThisComputer} v=${v} act=${act} />`}
     ${tab === 'account' && html`<${RelayAccount} v=${v} act=${act} />`}
     ${tab === 'settings' && html`<${Settings} v=${v} act=${act} />`}
-    ${err && html`<p class="err">${err}</p>`}
+    ${err && err !== v.update?.error && html`<p class="err">${err}</p>`}
     <div class="foot">Agent Relay ${v.version}${v.settings.autostart ? ' · starts with this computer' : ''}</div>
   </main>`;
 }
