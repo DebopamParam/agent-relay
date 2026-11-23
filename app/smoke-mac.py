@@ -222,7 +222,11 @@ def main():
     # Claude Code's login in a TEST keychain item shaped as Claude Code writes its own:
     # service, account = the user, the JSON as hex through `security -i`. No file.
     claude_login = json.dumps({"claudeAiOauth": {"accessToken": "sk-ant-oat-smoke-login-0123456789",
-                                                 "expiresAt": int((time.time() + 7200) * 1000)}})
+                                                 "expiresAt": int((time.time() + 7200) * 1000),
+                                                 "subscriptionType": "max", "rateLimitTier": "default_claude_max_5x"}})
+    # The account's email is in Claude Code's settings file on disk, also on macOS.
+    (logins / ".claude" / ".claude.json").write_text(json.dumps({"oauthAccount": {
+        "accountUuid": "00000000-0000-4000-8000-000000000001", "emailAddress": smoke.EMAIL}}))
     made = security("-i", stdin=f'add-generic-password -U -a "{user}" -s "{CLAUDE_ITEM}" -X {claude_login.encode().hex()}\n')
     check("a test Claude Code login goes into the login keychain", made.returncode == 0 and not made.stderr, made.stderr)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX", "CLAUDE", "ANTHROPIC", "RELAY_"))}
@@ -302,6 +306,8 @@ def main():
         page = text("main") or ""
         check("the Claude Code login is read from its keychain item", "Codex · not signed in" in page
               and "Claude Code · not signed in" not in page, page[:400])
+        check("first run shows whose Claude login it is: email from the file, plan from the keychain item",
+              text("#account-claude") == f"{smoke.EMAIL} · Claude Max 5x", text("#account-claude"))
         js("const a = document.querySelector('#autostart'); if (a && !a.checked) a.click(); return true;")
         shot("2-first-run")
         click("#start")

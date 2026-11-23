@@ -111,7 +111,10 @@ function Logins({ v, compact }) {
     const text = l.renew_failed ? 'could not be renewed. Open it on this computer once to sign in again.'
       : l.found ? (l.expires ? `signed in · fresh until ${clock(l.expires)}` : 'signed in')
       : 'not signed in';
+    // Whose login it is, from the agent's own files; it stays on this computer.
+    const account = l.found && [l.email, l.plan].filter(Boolean).join(' · ');
     return html`<li><${Agent} p=${l.provider} name="" /><span class="what"><span><b>${l.name}</b> · <span class=${`t-${tone}`}>${text}</span></span>
+      ${account && html`<span class="acct" id=${`account-${l.provider}`} title=${account}>${account}</span>`}
       ${!l.found && l.shared && !compact && html`<span class="note">Sharing starts by itself once you sign in to ${l.name} here.</span>`}</span></li>`;
   })}</ul>`;
 }

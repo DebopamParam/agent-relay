@@ -552,9 +552,15 @@ impl Engine {
             .iter()
             .map(|p| {
                 let read = logins.read(*p);
+                // The account's email and plan stay in this window (never in a log or report).
+                let id = read
+                    .as_ref()
+                    .map(|_| logins.identity(*p))
+                    .unwrap_or_default();
                 json!({
                     "provider": p.as_str(), "name": p.name(),
                     "found": read.is_ok(),
+                    "email": id.email, "plan": id.plan,
                     "problem": read.as_ref().err(),
                     "expires": read.as_ref().ok().and_then(|l| l.expires),
                     "renew_failed": renew_failed.iter().any(|r| r == p.as_str()),

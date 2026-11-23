@@ -204,6 +204,7 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px co
 .list .what { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .list .what > span { color: var(--muted); }
 .list .what b { color: var(--text); font-weight: 500; }
+.list .what > .acct { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list .t-warn { color: var(--warn); }
 .list .t-bad { color: var(--bad); }
 .list .note { color: var(--faint); }
