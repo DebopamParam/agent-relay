@@ -34,8 +34,11 @@ from pathlib import Path
 bundle, out, version, notes = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
 arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine(), platform.machine())
 debarch = {"aarch64": "arm64", "x86_64": "amd64"}.get(arch, arch)
+# Tauri names the AppImage after the Debian arch on x86_64 (amd64) but not on arm64 (aarch64).
+appimage = next((p for p in (bundle / "appimage" / f"Agent Relay_{version}_{a}.AppImage" for a in (arch, debarch))
+                 if p.is_file()), bundle / "appimage" / f"Agent Relay_{version}_{arch}.AppImage")
 found = {
-    "appimage": (bundle / "appimage" / f"Agent Relay_{version}_{arch}.AppImage", f"agent-relay_{version}_{arch}.AppImage"),
+    "appimage": (appimage, f"agent-relay_{version}_{arch}.AppImage"),
     "deb": (bundle / "deb" / f"Agent Relay_{version}_{debarch}.deb", f"agent-relay_{version}_{debarch}.deb"),
 }
 manifest_path = out / "latest.json"

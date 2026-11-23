@@ -7,10 +7,13 @@
 FROM rust:1.91-slim-bookworm AS build
 WORKDIR /src
 COPY . .
+# One compile job at the lowest priority by default, so a build on a shared server leaves the
+# other services their CPU (RELAY_BUILD_JOBS in deploy/relay raises it on a build machine).
+ARG CARGO_BUILD_JOBS=1
 # --locked: exactly the versions in Cargo.lock.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p relay-gateway \
+    nice -n 19 cargo build --release --locked -j "$CARGO_BUILD_JOBS" -p relay-gateway \
     && install -m 755 target/release/relay-gateway /relay-gateway
 
 FROM debian:bookworm-slim

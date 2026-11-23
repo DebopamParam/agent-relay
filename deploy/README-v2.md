@@ -116,6 +116,8 @@ git pull
 deploy/relay update     # backs up first, then pulls the pinned images, rebuilds the gateway and restarts
 ```
 
+The gateway image is built on the server with one compile job at the lowest priority, so a shared server's other services keep their CPU; it takes a few minutes. `up` builds it only when it is missing. On a dedicated machine, `RELAY_BUILD_JOBS=4 deploy/relay update` builds faster.
+
 Image versions are pinned in `compose.yaml`; a newer Caddy, Bugsink or VictoriaLogs arrives with a change to that file. App releases go into `/srv/agent-relay/gateway/releases/` (see `app/README.md`).
 
 Other commands: `deploy/relay down` stops everything (the data stays), `deploy/relay logs [service]` follows logs, `deploy/relay status` shows health, memory and disk.

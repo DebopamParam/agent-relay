@@ -137,7 +137,9 @@ cmd_up() {
 		toolbox 'test -s /d/caddy/data/certs/origin.pem && test -s /d/caddy/data/certs/origin.key' ||
 			die "RELAY_EDGE=cloudflare needs Cloudflare's origin certificate in $(data_dir)/caddy/data/certs/origin.pem and origin.key (deploy/README-v2.md, section 5)."
 	fi
-	compose up -d --build --wait --wait-timeout 300
+	# Builds the gateway image only when it is missing; `update` rebuilds it.
+	docker image inspect "$(compose config --images gateway | head -1)" >/dev/null 2>&1 || build_gateway
+	compose up -d --wait --wait-timeout 300
 	ensure_dsn
 	compose up -d --wait --wait-timeout 120
 	say "Up: $(envget RELAY_PUBLIC_URL)"
@@ -248,10 +250,15 @@ cmd_restore() {
 	cmd_up
 }
 
+# One compile job by default (see deploy/Dockerfile); RELAY_BUILD_JOBS=4 on a dedicated machine.
+build_gateway() {
+	compose build "$@" --build-arg "CARGO_BUILD_JOBS=${RELAY_BUILD_JOBS:-1}" gateway
+}
+
 cmd_update() {
 	cmd_backup >/dev/null && say "Backed up first."
 	compose pull caddy bugsink victorialogs
-	compose build --pull gateway
+	build_gateway --pull
 	compose up -d --wait --wait-timeout 300
 	say "Updated."
 }
