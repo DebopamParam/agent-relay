@@ -150,6 +150,76 @@ def tray(wd):
     return wd.js("const e = document.querySelector('#tray-state'); return e ? e.dataset.state : null;")
 
 
+# Copies go to a list instead of the clipboard, so the run can read what a Copy button gave.
+SPY = """window.__copied = [];
+  const w = async (t) => { window.__copied.push(t); };
+  try { navigator.clipboard.writeText = w; } catch (_) { }
+  if (!navigator.clipboard || navigator.clipboard.writeText !== w) Object.defineProperty(navigator, 'clipboard', { value: { writeText: w }, configurable: true });
+  return true;"""
+
+
+def copied(js, field):
+    """Clicks the Copy button of the field `field` (a CSS selector); what it copied."""
+    js(f"window.__copied = []; document.querySelector({json.dumps(field + ' .copy')}).click(); return true;")
+    wait_for(lambda: js("return window.__copied.length") > 0, 5)
+    return js("return window.__copied[0] || null;")
+
+
+def other_apps(js, click, text, shot, key, check=check):
+    """The Other apps tab: the prompt for the person's agent with their gateway, the skill
+    install command, the account to set up by hand with its key masked until shown (Copy
+    always gives the real key), and the check, which names the line for the admin when the
+    gateway does not know the app's Codex client name. smoke-mac.py runs it too, with its own
+    `check`."""
+    gw = f"http://127.0.0.1:{GW}"
+    click("#tab-apps")
+    check("the Other apps tab opens", wait_for(lambda: text("#agent-prompt") is not None), text("main")[:200] if text("main") else None)
+    js(SPY)
+    prompt = f"Read {gw}/get/skill and set up Agent Relay as a separate account in T3 Code."
+    check("the prompt names this gateway's skill and the app", text("#agent-prompt code") == prompt, text("#agent-prompt code"))
+    check("Copy gives the prompt", copied(js, "#agent-prompt") == prompt)
+    # T3 Code runs codex app-server as "T3 Code", which this gateway does not list.
+    check("the check names the line for the admin", wait_for(lambda: text("#admin-line code") == "RELAY_CODEX_CLIENTS=T3 Code", 30),
+          text("#check-result"))
+    check("Copy gives the admin line", copied(js, "#admin-line") == "RELAY_CODEX_CLIENTS=T3 Code")
+    js("document.querySelector('#admin-line').scrollIntoView({block: 'center'}); return true;")
+    time.sleep(1.6)  # the Copy buttons say Copy again
+    shot("10a-other-apps-check")
+    js("window.scrollTo(0, 0); return true;")
+    check("the local address shows running", text("#apps-proxy-state") == "Running", text("#apps-proxy-state"))
+    time.sleep(1.6)  # the Copy buttons say Copy again
+    shot("10-other-apps")
+    click('#app-chips [data-k="Zed"]')
+    check("picking an app changes the prompt", wait_for(lambda: (text("#agent-prompt code") or "").endswith("account in Zed.")),
+          text("#agent-prompt code"))
+    click('#app-chips [data-k="Other"]')
+    check("with the Codex CLI's own name every check passes",
+          wait_for(lambda: js("return document.querySelector('#check-result').dataset.ok") == "true", 30), text("#check-result"))
+    click('#skill-chips [data-k="opencode"]')
+    check("the skill command follows the agent", wait_for(lambda: text("#skill-command code") == "relay skill install --opencode"),
+          text("#skill-command code"))
+    check("Copy gives the skill command", copied(js, "#skill-command") == "relay skill install --opencode")
+    block = text("#account-block code") or ""
+    check("the account's key is masked", "ANTHROPIC_AUTH_TOKEN=relay-local-••••" in block and key not in block, block)
+    real = copied(js, "#account-block") or ""
+    check("Copy gives the account with the real key", f"ANTHROPIC_AUTH_TOKEN={key}" in real and real.startswith("home ")
+          and "ANTHROPIC_API_KEY=" in real and "CLAUDE_CONFIG_DIR=" in real, real)
+    command = copied(js, "#account-command") or ""
+    check("Copy gives the shell command with the real key", command.startswith("env -u") and f"ANTHROPIC_AUTH_TOKEN={key}" in command
+          and command.endswith(" claude"), command)
+    click("#reveal")
+    check("Show key shows it", wait_for(lambda: key in (text("#account-block code") or "")))
+    click('#agent-chips [data-k="codex"]')
+    check("the Codex account has its home and key", wait_for(lambda: f"AGENT_RELAY_KEY={key}" in (text("#account-block code") or "")
+                                                             and "CODEX_HOME=" in (text("#account-block code") or "")))
+    click("#reveal")
+    check("Hide key masks it again", wait_for(lambda: key not in (text("#account-block code") or "")))
+    js("window.scrollTo(0, document.body.scrollHeight); return true;")
+    time.sleep(0.3)
+    shot("10b-other-apps-setup")
+    js("window.scrollTo(0, 0); return true;")
+
+
 def main():
     if not all(Path(p).exists() for p in (GATEWAY, APP, STAND_IN)) or not Path(DRIVER).exists():
         print(f"build first: {GATEWAY}, {APP}, {STAND_IN}, and tauri-driver ({DRIVER})")
@@ -296,6 +366,8 @@ def main():
         check("a request through the app is served by another person's computer", status == 200 and seen
               and all("sam-login" in (h.get("authorization") or "") for h in seen),
               (status, raw[:200], [h.get("authorization") for h in seen]))
+
+        other_apps(wd.js, wd.click, wd.text, wd.shot, key)
 
         wd.click("#tab-computer")
         wd.click("#pause")

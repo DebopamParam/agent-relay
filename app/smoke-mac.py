@@ -43,6 +43,8 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import smoke  # app/smoke.py: the Other apps checks
+
 ROOT = Path(__file__).resolve().parent.parent
 GATEWAY = os.environ.get("RELAY_GATEWAY_BIN") or str(ROOT / "target/debug/relay-gateway")
 STAND_IN = os.environ.get("RELAY_STAND_IN_BIN") or str(ROOT / "target/debug/stand-in")  # tests/src/bin/stand-in.rs
@@ -350,6 +352,8 @@ def main():
         check("a request through the local proxy is served by another person's computer", status == 200 and seen
               and all("sam-login" in (h.get("authorization") or "") for h in seen),
               (status, raw[:200], [h.get("authorization") for h in seen]))
+
+        smoke.other_apps(js, click, text, shot, local_key, check=check)
 
         click("#tab-computer")
         click("#pause")
