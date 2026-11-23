@@ -224,7 +224,7 @@ Every `POST` and `DELETE` must send `Content-Type: application/json`. The gatewa
 - `event: hello` with the snapshot, once on connect.
 - `event: request` with a request event, on every phase change.
 - `event: state` with the snapshot, after a request ends and whenever a donor changes state. At most every 500 ms.
-- A `: ping` comment every 15 seconds.
+- A `: ping` comment at least every 15 seconds, so proxies such as Cloudflare never see the stream quiet. `server.py` sends one after 15 seconds without an event; `relay-gateway` sends one every 15 seconds regardless.
 
 ## Relay endpoints
 
@@ -240,6 +240,8 @@ These carry agent traffic. They are not for browsers.
 | `GET /donor/poll` | Donor agent, long poll up to 25 s | `Authorization: Bearer dnr_…` |
 | `POST /donor/heartbeat` | Donor agent, every 5 s, empty body. 200 with `{"donor": <the donor object above>}` for the owner's page. | `Authorization: Bearer dnr_…` |
 | `POST /donor/result/<request id>` | Donor agent, streams the provider's response | `Authorization: Bearer dnr_…` |
+
+A relay answer carries the provider's status, its `content-type` and rate-limit headers, and its body as it streams. `relay-gateway` adds one thing: when a 200 `text/event-stream` answer has sent nothing for 30 seconds, it sends a `: keep-alive` comment, only between events, so proxies such as Cloudflare do not cut a model that is thinking. SSE readers skip comment lines. Nothing is sent before the status is known, so a request that waits more than about 100 seconds for a donor can still be cut by such a proxy.
 
 ### Device enrollment and signatures
 

@@ -153,6 +153,20 @@ python3 tests/fanout.py                 # real CLIs spawning sub-agents through 
 
 `fanout.py` runs two consumers, each with one Codex and one Claude Code thread that spawns six sub-agents, against four donors: one sharing only Codex, one only Claude Code, two sharing both. It checks that sub-agents spread over every donor, that each stays on one donor, that a sub-agent can use another model of its own provider, and that no request reaches the other provider or a donor that does not share its agent. It was checked with Codex 0.167.0 and Claude Code 2.1.322.
 
+### Rust gateway (v2, in progress)
+
+`relay-gateway` is a drop-in replacement for `gateway/server.py`, with the same routes, environment and `state.json`. The donor and consumer work against it unchanged. [gateway/PARITY.md](gateway/PARITY.md) lists where it differs on purpose.
+
+```bash
+cargo build --release -p relay-gateway
+RELAY_ADMIN_TOKEN=... target/release/relay-gateway        # as python3 gateway/server.py
+cargo test                                                # the crates and the gateway's own tests
+RELAY_GATEWAY_BIN=$PWD/target/release/relay-gateway python3 tests/e2e.py      # same for tests/fanout.py
+python3 tests/state_diff.py                               # same traffic against both gateways, /api/state compared
+```
+
+It reads one extra variable, `RELAY_WEB`, the dashboard directory, which defaults to `gateway/web` of the checkout it was built from. Behind Cloudflare it also keeps quiet streamed answers alive with `: keep-alive` SSE comments after 30 seconds without a byte.
+
 ## Working with coding agents
 
 This repo is set up for AI-assisted development. [AGENTS.md](AGENTS.md) is the brief for any coding agent, and `CLAUDE.md` points Claude Code at it.

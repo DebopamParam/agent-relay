@@ -1,0 +1,67 @@
+# Rust gateway: parity with server.py
+
+`relay-gateway` (milestone M2 of `docs/design/v2-build-plan.md`) replaces `python3 gateway/server.py` on today's HTTP protocol. The Python donor and consumer work against it unchanged, it reads the same environment, it reads and writes the same `state.json`, and it serves `gateway/web/` unchanged. The rules (routing, policy, budgets, signatures) come from the `policy`, `protocol` and `provider` crates; `crates/policy/PORTING.md` lists what differs there. This file lists what differs in the gateway itself, on purpose.
+
+## Run it
+
+```bash
+cargo build --release -p relay-gateway
+RELAY_ADMIN_TOKEN=... target/release/relay-gateway
+```
+
+Same variables as server.py (`RELAY_ADMIN_TOKEN`, `RELAY_PORT`, `RELAY_BIND`, `RELAY_PUBLIC_URL`, `RELAY_DATA`, and every policy variable), plus one:
+
+- `RELAY_WEB`: the dashboard directory. Default `gateway/web` of the checkout the binary was built from. `/get/donor.py` and `/get/consumer.py` are served from `<RELAY_WEB>/../../donor/donor.py` and `.../consumer/consumer.py`, as server.py does from its own directory.
+
+## How it was checked
+
+| Check | Command |
+| --- | --- |
+| Rust tests: enroll, signature refusal, lockout, state across a restart, event stream pings, consumer hang-up, stream keep-alive | `cargo test -p relay-gateway` |
+| The Python suites against the Rust binary | `RELAY_GATEWAY_BIN=target/release/relay-gateway python3 tests/e2e.py` and the same for `tests/fanout.py` |
+| `/api/state` key by key, same scripted traffic against both gateways | `python3 tests/state_diff.py` (0 differences) |
+| No keys in the log | part of `e2e.py` and `fanout.py` |
+
+`tests/state_diff.py` replaces ids, times and durations with placeholders and compares everything else exactly, plus the status code of every call. Its traffic covers the admin API (good and bad input), enrollment (first use, reuse, unknown key), four refusals before routing, served Codex and Claude Code turns, a pinned second turn, a provider limit, a failover after an unreachable donor, a provider error, a broken stream, pause and resume, a device reset and a removal.
+
+## Cloudflare rules (plan section 3)
+
+- **`/api/events`** sends `: ping` every 15 s whether or not events went out. server.py sends one only after 15 s without an event, which with the 5-second state pushes almost never happens. Browsers ignore comment lines.
+- **`/donor/poll`** returns within 25 s (`POLL_SECONDS`), under the 50 s limit.
+- **Streamed answers** get `: keep-alive\n\n` after 30 s without a byte from the donor, so a long silent stretch (a model thinking) does not hit Cloudflare's 100 s cut. Only when the answer is a 200 `text/event-stream`, and only between events (the last bytes passed on ended in a blank line), so a comment never lands inside an event. Both CLIs' SSE parsers skip comment lines. The keep-alive bytes are not fed to the usage scanner and do not count as the first byte or reset the gateway's 300 s idle limit.
+- **Not done: bytes before the response head.** While a request waits in the queue or for the donor's first part, nothing can be sent: the status code depends on the donor's answer, HTTP/1.1 offers no harmless bytes before the head (hyper sends no informational responses but `100 Continue`, and Python's `http.client` skips only 100), and an early 200 would change the wire. A request queued for more than about 100 s behind Cloudflare therefore still gets a 524, as with server.py. M3's WebSocket protocol removes the wait from the HTTP path.
+- **Client address.** As server.py: the socket peer, unless it is loopback, then the last `X-Forwarded-For` entry, then `CF-Connecting-IP`. `http::client_ip` is the one place that reads them, for M7's Caddy setup.
+
+## Differences
+
+### Wire
+
+| What | server.py | relay-gateway | Why it is fine |
+| --- | --- | --- | --- |
+| JSON text | `", "` and `": "` separators, non-ASCII as `\u` escapes, keys in insertion order | compact, UTF-8, keys sorted | Same values; every client parses JSON. |
+| Numbers | Python `round()` gives ints (`key_expires: 1795000000`) | floats where the type is a float (`1795000000.0`) | Same value for JSON readers, including the dashboard and the state file loader. |
+| Header names | as written | lower case (hyper) | HTTP header names are case-insensitive. |
+| `204`/`304` responses | `Content-Length: 0` | no `Content-Length` | A 204 has no body by definition. |
+| `Date` header | none | present (hyper) | Harmless. |
+| 410 from `/donor/result` | closes the connection silently | adds `Connection: close` | Same effect, stated. |
+| Other methods (`PUT`, `PATCH`, ...) | 501 with Python's HTML error page | 501 with the usual JSON error | Nothing calls them. |
+| `X-Upstream-Status` outside 100..999 | passed on as is | read as a bad part 0: 502 and empty meta | Only a broken donor sends one. |
+| Event stream lag | a reader 500 events behind loses the newest | loses the oldest (tokio broadcast) | The next state push resynchronises the page either way. |
+| JSON bodies with non-standard numbers (`NaN`, `Infinity`) on admin routes | accepted by `json.loads` | refused: 400 "Body must be a JSON object" | Not valid JSON; the dashboard never sends them. |
+| `donor_id` that is a list or object in an admin body | `TypeError`, connection dropped without a response | 400 "Unknown donor" | Fails closed with an answer. |
+
+### Behaviour
+
+| What | server.py | relay-gateway | Why |
+| --- | --- | --- | --- |
+| A request queued on, or held by, a donor the admin removes | keeps waiting until the removed donor goes stale (15 or 45 s), then is routed again | routed again on the next one-second check | The removed donor can never answer; waiting helps nobody. A held request is logged as `donor_lost` with `alive: false`. |
+| A stream whose donor is removed | ends when the donor goes stale | ends at the next 5 s check | Same reason. |
+| `donor_owner` log line on a donor's first poll with an empty `X-Donor-Owner` | logged once (`{}` differs from the parsed empty settings) | not logged (they are equal) | A log line saying nothing changed. |
+| List fields in log lines (`donor_owner`'s `paused`, `limited`) | JSON lists | JSON lists | Same; noted because they go through the `_json` field convention in `logging.rs`. |
+| Log line keys | insertion order, `at` first | sorted | Every log reader parses JSON. |
+| Request flow | a thread per connection, blocking queues | a task per request; the HTTP handler waits for the response head | Hyper drops the handler when the consumer hangs up before the head; the task sees that as server.py's `client_gone` and ends with 499 "Client went away" (tested). |
+| Order of sessions with the same `last_at` in `/api/state` | dict order | hash order | Ties only; `state_diff.py` compares sessions as a set. |
+
+### Inherited from the M1 crates
+
+See `crates/policy/PORTING.md`. The ones visible on the wire: the model rule (`claude-*` on the Claude Code route, any other well-formed model on the Codex route), and model allowlists (`RELAY_*_MODELS`) take exact names and `prefix*` only; any other glob stops the gateway at start with a message.

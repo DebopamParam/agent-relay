@@ -32,6 +32,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# RELAY_GATEWAY_BIN=<path to relay-gateway> runs the Rust gateway in place of server.py.
+GATEWAY = ([os.environ["RELAY_GATEWAY_BIN"]] if os.environ.get("RELAY_GATEWAY_BIN")
+           else [sys.executable, str(ROOT / "gateway/server.py")])
 GW, UP = 18797, 18910
 ADMIN = "test-admin-token-0123456789"
 FANOUT = 6
@@ -269,7 +272,7 @@ def main():
     try:
         procs.append(subprocess.Popen([sys.executable, __file__, "provider", str(UP)], env=env,
                                       stderr=open(tmp / "provider.log", "w")))
-        procs.append(subprocess.Popen([sys.executable, str(ROOT / "gateway/server.py")], env={
+        procs.append(subprocess.Popen(GATEWAY, env={
             **env, "RELAY_ADMIN_TOKEN": ADMIN, "RELAY_PORT": str(GW), "RELAY_DATA": str(tmp / "data"),
             "RELAY_PUBLIC_URL": f"http://127.0.0.1:{GW}", "RELAY_MAX_DONORS": str(len(DONORS))},
             stdout=open(tmp / "gateway.log", "w"), stderr=open(tmp / "gateway.err", "w")))

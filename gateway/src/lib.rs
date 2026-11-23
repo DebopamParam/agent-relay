@@ -1,0 +1,131 @@
+//! Agent Relay gateway (M2): a drop-in replacement for `python3 gateway/server.py`.
+//!
+//! It speaks today's HTTP protocol (docs/API.md) so the unchanged `donor/donor.py` and
+//! `consumer/consumer.py` work against it, reads the same environment, writes the same
+//! `state.json`, and serves `gateway/web/` unchanged. The rules come from the `policy`,
+//! `protocol` and `provider` crates; this crate adds the I/O: sockets, waiting, streams, the
+//! state file and the log. See `PARITY.md` for what differs from server.py on purpose.
+
+pub mod admin;
+pub mod consumer;
+pub mod donor;
+pub mod events;
+pub mod http;
+pub mod logging;
+pub mod relay;
+pub mod store;
+
+use relay::Relay;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Seconds since the Unix epoch, as Python's `time.time()`.
+pub fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// The settings `main()` in server.py reads, plus `RELAY_WEB`.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub data_dir: PathBuf,
+    pub admin_token: String,
+    pub port: u16,
+    pub bind: String,
+    pub public_url: String,
+    /// The dashboard files (`gateway/web`). The donor and consumer scripts are served from
+    /// `<web>/../../donor/donor.py` and `<web>/../../consumer/consumer.py`, as server.py does.
+    pub web: PathBuf,
+}
+
+/// The repository this binary was built from: the default home of `data/` and `gateway/web/`.
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+impl Settings {
+    /// From the environment, with server.py's defaults and its one refusal.
+    pub fn from_env() -> Result<Settings, String> {
+        let var = |name: &str| std::env::var(name).ok();
+        let admin_token = var("RELAY_ADMIN_TOKEN").unwrap_or_default();
+        if admin_token.chars().count() < 16 {
+            return Err(
+                "Set RELAY_ADMIN_TOKEN to a random value of at least 16 characters.".into(),
+            );
+        }
+        let port_text = var("RELAY_PORT").unwrap_or_else(|| "8787".into());
+        let port = port_text
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("RELAY_PORT is not a port number: {port_text}"))?;
+        let bind = var("RELAY_BIND").unwrap_or_else(|| "127.0.0.1".into());
+        let public_url = var("RELAY_PUBLIC_URL")
+            .unwrap_or_else(|| format!("http://{bind}:{port}"))
+            .trim_end_matches('/')
+            .to_string();
+        let data_dir = var("RELAY_DATA").map_or_else(|| repo_root().join("data"), PathBuf::from);
+        let web =
+            var("RELAY_WEB").map_or_else(|| repo_root().join("gateway").join("web"), PathBuf::from);
+        Ok(Settings {
+            data_dir,
+            admin_token,
+            port,
+            bind,
+            public_url,
+            web,
+        })
+    }
+}
+
+/// Creates the data directory (mode 700) and loads the state file.
+pub fn open(settings: &Settings, cfg: policy::Config) -> Result<Arc<Relay>, String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&settings.data_dir)
+        .map_err(|e| format!("Cannot create {}: {e}", settings.data_dir.display()))?;
+    let state_path = settings.data_dir.join("state.json");
+    let saved = store::load(&state_path)?;
+    Ok(Arc::new(Relay::new(
+        cfg,
+        saved,
+        state_path,
+        settings.public_url.clone(),
+        settings.admin_token.clone(),
+        settings.web.clone(),
+    )))
+}
+
+/// The HTTP application: one handler that routes as server.py's `Handler` does.
+pub fn app(relay: Arc<Relay>) -> axum::Router {
+    axum::Router::new()
+        .fallback(http::dispatch)
+        .with_state(relay)
+}
+
+/// Serves until the process ends.
+pub async fn serve(settings: Settings, relay: Arc<Relay>) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind((settings.bind.as_str(), settings.port))
+        .await
+        .map_err(|e| format!("Cannot listen on {}:{}: {e}", settings.bind, settings.port))?;
+    tokio::spawn(events::state_pusher(relay.clone()));
+    tracing::info!(
+        event = "ready",
+        bind = settings.bind.as_str(),
+        port = settings.port,
+        public_url = settings.public_url.as_str()
+    );
+    axum::serve(
+        listener,
+        app(relay).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|e| format!("Server stopped: {e}"))
+}

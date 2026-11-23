@@ -1,0 +1,33 @@
+[package]
+name = "relay-gateway"
+description = "Agent Relay gateway in Rust: the legacy v1 HTTP API of gateway/server.py (M2), on tokio and axum."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "relay_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "relay-gateway"
+path = "src/main.rs"
+
+[dependencies]
+policy = { path = "../crates/policy" }
+protocol = { path = "../crates/protocol" }
+provider = { path = "../crates/provider" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+bytes = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+
+[lints]
+workspace = true

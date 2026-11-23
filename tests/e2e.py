@@ -23,6 +23,9 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# RELAY_GATEWAY_BIN=<path to relay-gateway> runs the Rust gateway in place of server.py.
+GATEWAY = ([os.environ["RELAY_GATEWAY_BIN"]] if os.environ.get("RELAY_GATEWAY_BIN")
+           else [sys.executable, str(ROOT / "gateway/server.py")])
 # Below the ports the system hands out by itself (32768 and up on Linux, 16000 and up in gVisor),
 # so a client connection made during the test cannot take one first.
 GW, UP = 14787, 14900
@@ -98,7 +101,7 @@ def pool_checks(tmp, env, procs):
     single slot. The consumer must get its answer from the good donor, and a donor whose only
     slot is busy must stay online."""
     port = GW + 1
-    procs.append(subprocess.Popen([sys.executable, str(ROOT / "gateway/server.py")], env={
+    procs.append(subprocess.Popen(GATEWAY, env={
         **env, "RELAY_ADMIN_TOKEN": ADMIN, "RELAY_PORT": str(port), "RELAY_DATA": str(tmp / "data2"),
         "RELAY_MAX_DONORS": "2"}, stdout=open(tmp / "gateway2.log", "w")))
     if not wait_for(lambda: call("GET", "/health", port=port)[0] == 200):
@@ -313,7 +316,7 @@ def main():
         own_before = own_digest()
 
         procs.append(subprocess.Popen([sys.executable, str(ROOT / "tests/fake_upstream.py"), str(UP)], env=env))
-        procs.append(subprocess.Popen([sys.executable, str(ROOT / "gateway/server.py")], env={
+        procs.append(subprocess.Popen(GATEWAY, env={
             **env, "RELAY_ADMIN_TOKEN": ADMIN, "RELAY_PORT": str(GW), "RELAY_DATA": str(tmp / "data"),
             # Caps are off by default; set here so the checks below see them work.
             "RELAY_MAX_EFFORT": "high", "RELAY_MAX_OUTPUT_TOKENS": "64000",

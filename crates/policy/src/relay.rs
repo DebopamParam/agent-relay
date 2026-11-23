@@ -469,7 +469,9 @@ impl Pool {
         Some(job_id)
     }
 
-    fn claim(&mut self, donor_id: &str, job_id: &str, t: f64) {
+    /// Claims a job for a donor (the second half of [`Pool::poll`]), without counting the
+    /// call as a sign of life: a long poll that waits on calls this when work arrives.
+    pub fn claim(&mut self, donor_id: &str, job_id: &str, t: f64) {
         let Some(job) = self.jobs.get_mut(job_id) else {
             return;
         };
