@@ -33,6 +33,17 @@
       <h2><span class="j-n">1</span>Install the app</h2>
       <div class="j-downloads" id="downloads"><p class="hint">Looking for downloads…</p></div>
       <p class="hint" id="others">macOS and Windows: coming soon.</p>
+      <div class="j-invite" id="macfirst" hidden>
+        <p class="j-for">First launch on a Mac</p>
+        <p class="hint">Agent Relay is not notarized by Apple yet, so macOS asks once before it opens it.</p>
+        <ol class="hint" style="list-style: decimal; padding-left: 18px; display: flex; flex-direction: column; gap: 4px;">
+          <li>Open the downloaded <b>.dmg</b> and drag <b>Agent Relay</b> into <b>Applications</b>.</li>
+          <li>Open Agent Relay from Applications. macOS says it could not verify it: click <b>Done</b>.</li>
+          <li>Open <b>System Settings → Privacy &amp; Security</b>, scroll down to “Agent Relay was blocked”, click <b>Open Anyway</b> and confirm with your password.</li>
+          <li>Click <b>Open Anyway</b> once more. From then on it opens like any app.</li>
+        </ol>
+        <p class="hint">Or, in Terminal: <code>xattr -dr com.apple.quarantine "/Applications/Agent Relay.app"</code>, then open it.</p>
+      </div>
     </section>
 
     <section class="j-step" id="open" hidden>

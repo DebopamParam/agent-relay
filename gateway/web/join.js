@@ -67,9 +67,10 @@
   }
 
   const KINDS = { deb: 'Debian, Ubuntu (.deb)', appimage: 'Any Linux (.AppImage)', dmg: 'macOS (.dmg)', msi: 'Windows (.msi)', exe: 'Windows (.exe)' };
-  const ARCH = { x86_64: 'Intel/AMD 64-bit', aarch64: 'ARM 64-bit' };
+  const ARCH = { x86_64: 'Intel/AMD 64-bit', aarch64: 'ARM 64-bit', universal: 'Apple Silicon and Intel' };
   // This computer's system. Chrome's user agent says x86_64 on every Linux, so ask its
-  // client hints first; other browsers name the architecture in the user agent.
+  // client hints first; other browsers name the architecture in the user agent. Every Mac
+  // browser says "Intel Mac OS X", so the macOS build is one universal app.
   async function mine() {
     const ua = navigator.userAgent;
     const os = /Windows/.test(ua) ? 'windows' : /Mac OS X|Macintosh/.test(ua) ? 'macos' : /Linux|X11/.test(ua) ? 'linux' : '';
@@ -113,7 +114,7 @@
       return a;
     };
     // The builds for this computer first; the rest folded away, unless none fits.
-    const fits = list.filter((d) => d.os === me.os && d.arch === me.arch);
+    const fits = list.filter((d) => d.os === me.os && (d.arch === me.arch || d.arch === 'universal'));
     const rest = list.filter((d) => !fits.includes(d));
     fits.forEach((d, i) => box.append(button(d, i === 0)));
     if (!fits.length) rest.forEach((d) => box.append(button(d, false)));
@@ -128,7 +129,10 @@
       more.append(sum, inner);
       box.append(more);
     }
-    if (me.os && me.os !== 'linux') $('others').textContent = `${me.os === 'macos' ? 'macOS' : 'Windows'}: coming soon. These downloads are for Linux.`;
+    const mac = list.some((d) => d.os === 'macos');
+    $('others').textContent = me.os === 'windows' ? 'Windows: coming soon.' : mac ? 'Windows: coming soon.' : 'macOS and Windows: coming soon.';
+    // The macOS app is not notarized by Apple: its first launch needs a step (see below).
+    $('macfirst').hidden = !(mac && (me.os === 'macos' || !fits.length));
   }
 
   $('copy').addEventListener('click', async () => {
