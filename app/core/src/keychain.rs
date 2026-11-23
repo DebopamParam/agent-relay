@@ -180,6 +180,8 @@ fn run(args: &[String], stdin: Option<&[u8]>) -> Result<Vec<u8>, Error> {
     match status.code() {
         Some(0) if !interactive || stderr.is_empty() => Ok(stdout),
         Some(44) => Err(Error::NotFound),
+        // errSecUserCanceled (-128): Deny at the prompt, which prints nothing.
+        Some(128) => Err(Error::Denied("denied at the keychain prompt".into())),
         _ if reason.contains("could not be found") => Err(Error::NotFound),
         _ => Err(Error::Denied(reason)),
     }

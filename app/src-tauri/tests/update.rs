@@ -3,7 +3,8 @@
 //! up (`requireSignedVersion`), checks and installs from it through `agent_relay::update`.
 //!
 //! The signatures are minisign's, made here with throwaway keys, in the format the Tauri CLI
-//! writes (`version:` in the trusted comment). The install target is a stand-in AppImage file.
+//! writes (`version:` in the trusted comment). The install target is a stand-in AppImage file
+//! on Linux, and on macOS a stand-in `Agent Relay.app` that a `.app.tar.gz` replaces.
 //!
 //! - version N updates to N+1 when it is signed with the app's key;
 //! - an unsigned release is not offered, and a broken signature, another key, altered bytes
@@ -124,19 +125,96 @@ fn app(key: &Key) -> App<MockRuntime> {
         .expect("the app builds")
 }
 
-/// Writes a release into the folder: the AppImage, and `latest.json` with `signature`.
+/// The installed app this test updates, and the file the updater is pointed at: an AppImage
+/// file on Linux; on macOS the app bundle and its executable inside.
+#[cfg(not(target_os = "macos"))]
+fn install_app(dir: &Path, text: &str) -> (PathBuf, PathBuf) {
+    let installed = dir.join("Agent Relay.AppImage");
+    std::fs::write(&installed, payload(dir, text)).unwrap();
+    (installed.clone(), installed)
+}
+
+#[cfg(target_os = "macos")]
+fn install_app(dir: &Path, text: &str) -> (PathBuf, PathBuf) {
+    let installed = dir.join("Applications").join("Agent Relay.app");
+    stage_bundle(&installed, text);
+    let exe = installed.join("Contents/MacOS/agent-relay");
+    (installed, exe)
+}
+
+#[cfg(target_os = "macos")]
+fn stage_bundle(app: &Path, text: &str) {
+    let _ = std::fs::remove_dir_all(app);
+    std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    std::fs::write(app.join("Contents/MacOS/agent-relay"), appimage(text)).unwrap();
+    std::fs::write(
+        app.join("Contents/Info.plist"),
+        format!("<plist>{text}</plist>"),
+    )
+    .unwrap();
+}
+
+/// What the installed app holds now, to compare.
+fn installed_text(installed: &Path) -> Vec<u8> {
+    if installed.is_dir() {
+        std::fs::read(installed.join("Contents/MacOS/agent-relay")).unwrap()
+    } else {
+        std::fs::read(installed).unwrap()
+    }
+}
+
+/// The bytes of an update: an AppImage, or on macOS `Agent Relay.app` as a `.tar.gz` (as
+/// app/build-macos.sh makes it, with Apple's tar).
+#[cfg(not(target_os = "macos"))]
+fn payload(_dir: &Path, text: &str) -> Vec<u8> {
+    appimage(text)
+}
+
+#[cfg(target_os = "macos")]
+fn payload(dir: &Path, text: &str) -> Vec<u8> {
+    let stage = dir.join(format!("stage-{}", text.replace(' ', "-")));
+    stage_bundle(&stage.join("Agent Relay.app"), text);
+    let out = dir.join(format!("{}.tar.gz", text.replace(' ', "-")));
+    let ok = std::process::Command::new("/usr/bin/tar")
+        .env("COPYFILE_DISABLE", "1")
+        .arg("-C")
+        .arg(&stage)
+        .arg("-czf")
+        .arg(&out)
+        .arg("Agent Relay.app")
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    std::fs::read(out).unwrap()
+}
+
+/// Writes a release into the folder: the update file, and `latest.json` with `signature`.
 fn release(dir: &Path, version: &str, bytes: &[u8], signature: &str) {
-    let file = format!("agent-relay_{version}_{}.AppImage", std::env::consts::ARCH);
+    let arch = std::env::consts::ARCH;
+    let (file, keys, os) = if cfg!(target_os = "macos") {
+        let file = format!("agent-relay_{version}_universal.app.tar.gz");
+        (
+            file,
+            [format!("darwin-{arch}-app"), format!("darwin-{arch}")],
+            "macos",
+        )
+    } else {
+        let file = format!("agent-relay_{version}_{arch}.AppImage");
+        (
+            file,
+            [format!("linux-{arch}-appimage"), format!("linux-{arch}")],
+            "linux",
+        )
+    };
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join(&file), bytes).unwrap();
-    let arch = std::env::consts::ARCH;
     let manifest: Value = json!({
         "version": version, "notes": "Test release", "pub_date": "2026-11-23T10:00:00Z",
         "platforms": {
-            format!("linux-{arch}-appimage"): {"url": file, "signature": signature},
-            format!("linux-{arch}"): {"url": file, "signature": signature},
+            keys[0].clone(): {"url": file, "signature": signature},
+            keys[1].clone(): {"url": file, "signature": signature},
         },
-        "downloads": [{"os": "linux", "arch": arch, "kind": "appimage", "file": file, "size": bytes.len()}],
+        "downloads": [{"os": os, "arch": arch, "kind": "appimage", "file": file, "size": bytes.len()}],
     });
     std::fs::write(dir.join("latest.json"), manifest.to_string()).unwrap();
 }
@@ -150,16 +228,16 @@ async fn signed_updates_install_and_everything_else_is_refused() {
     let theirs = Key::new(9);
     let app = app(&ours);
     let handle = app.handle().clone();
-    let installed = tmp.path().join("Agent Relay.AppImage");
-    let old = appimage("version 0.1.0");
-    std::fs::write(&installed, &old).unwrap();
-    let exe = Some(installed.as_path());
+    let (installed, exe_path) = install_app(tmp.path(), "version 0.1.0");
+    let old_text = installed_text(&installed);
+    let old = payload(tmp.path(), "version 0.1.0");
+    let exe = Some(exe_path.as_path());
     let install = || update::install(&handle, &gw, exe);
 
     // No release on the gateway: nothing to do.
     assert_eq!(install().await, Ok(None));
 
-    let new = appimage("version 0.2.0");
+    let new = payload(tmp.path(), "version 0.2.0");
     let file = "agent-relay_0.2.0.AppImage";
 
     // Unsigned: the gateway does not offer it at all.
@@ -175,7 +253,7 @@ async fn signed_updates_install_and_everything_else_is_refused() {
         ("another key", theirs.sign(&new, file, "0.2.0")),
         (
             "altered bytes",
-            ours.sign(&appimage("something else"), file, "0.2.0"),
+            ours.sign(&payload(tmp.path(), "something else"), file, "0.2.0"),
         ),
         (
             "a signature for another version",
@@ -193,8 +271,8 @@ async fn signed_updates_install_and_everything_else_is_refused() {
         let err = got.expect_err(what);
         assert!(err.contains("signature"), "{what}: {err}");
         assert_eq!(
-            std::fs::read(&installed).unwrap(),
-            old,
+            installed_text(&installed),
+            old_text,
             "{what}: the app is unchanged"
         );
     }
@@ -206,10 +284,10 @@ async fn signed_updates_install_and_everything_else_is_refused() {
     // N+1, signed with the app's key: installed over the old file.
     release(&releases, "0.2.0", &new, &ours.sign(&new, file, "0.2.0"));
     assert_eq!(install().await, Ok(Some("0.2.0".into())));
-    assert_eq!(std::fs::read(&installed).unwrap(), new);
+    assert_eq!(installed_text(&installed), appimage("version 0.2.0"));
 
     // The window's state follows: an update offered, then none once the app is on it.
-    let updates = update::Updates::new(true).with_exe(installed.clone());
+    let updates = update::Updates::new(true).with_exe(exe_path.clone());
     let v = updates.refresh(&handle, &gw).await;
     assert_eq!(v["available"], "0.2.0");
     assert!(v["error"].is_null());
