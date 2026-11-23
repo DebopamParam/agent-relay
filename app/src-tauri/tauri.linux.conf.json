@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "linux": {
+      "deb": { "desktopTemplate": "relay.desktop.hbs" }
+    }
+  }
+}

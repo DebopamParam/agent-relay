@@ -355,7 +355,7 @@ async fn run(relay: Arc<Relay>, socket: WebSocket, ip: String) {
             .donor_id
             .as_deref()
             .and_then(|d| inner.pool.donor(d))
-            .map(|d| d.public(&inner.pool.cfg, crate::now())["shares"].clone())
+            .map(|d| crate::devices::shares_json(&d.shares))
             .unwrap_or(serde_json::Value::Null);
         (shares, inner.pool.cfg.policy_view())
     };

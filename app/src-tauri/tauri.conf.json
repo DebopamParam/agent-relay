@@ -1,0 +1,51 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Agent Relay",
+  "mainBinaryName": "agent-relay",
+  "version": "0.1.0",
+  "identifier": "dev.agentrelay.app",
+  "build": {
+    "frontendDist": "../ui",
+    "beforeBuildCommand": "cargo build --release -p relay-core --bin relay"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Agent Relay",
+        "width": 480,
+        "height": 680,
+        "minWidth": 380,
+        "minHeight": 480,
+        "visible": false,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "appimage"],
+    "createUpdaterArtifacts": false,
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png"],
+    "category": "Utility",
+    "shortDescription": "Share and use Codex and Claude Code through Agent Relay",
+    "longDescription": "Agent Relay joins a relay by invite, shares this computer's Codex and Claude Code logins up to the limits you allow, and gives you a relay account when your own runs out.",
+    "linux": {
+      "deb": {
+        "files": { "/usr/bin/relay": "../../target/release/relay" }
+      },
+      "appimage": {
+        "files": { "/usr/bin/relay": "../../target/release/relay" }
+      }
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": { "schemes": ["relay"] }
+    }
+  }
+}

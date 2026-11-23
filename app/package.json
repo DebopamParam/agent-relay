@@ -1,0 +1,11 @@
+{
+  "name": "agent-relay-app-build",
+  "private": true,
+  "description": "Build tool only: the Tauri CLI for `npx tauri build`. Nothing here is shipped; the UI in ui/ has no npm dependencies.",
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.6"
+  }
+}

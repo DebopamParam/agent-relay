@@ -59,6 +59,8 @@ pub enum Fatal {
     Upgrade(String),
     /// The admin removed the device.
     Revoked,
+    /// This process ended the link ([`Link::shutdown`]).
+    Stopped,
 }
 
 impl Fatal {
@@ -76,6 +78,7 @@ impl Fatal {
             Fatal::Revoked => {
                 "The admin removed this device from the relay. Ask for a new invite.".into()
             }
+            Fatal::Stopped => "Stopped.".into(),
         }
     }
 }
@@ -86,6 +89,9 @@ pub struct Welcomed {
     pub person: String,
     pub roles: Vec<Role>,
     pub warning: Option<String>,
+    /// The admin's shares for this device's donor, `{"claude": {"5h": 20, "week": 10}}`;
+    /// null when the device does not share.
+    pub shares: serde_json::Value,
 }
 
 /// One response stream on the consumer side.
@@ -106,6 +112,8 @@ struct State {
     /// Another app process of this device took over sharing (close 4409).
     replaced: bool,
     connects: u64,
+    /// When the socket last came up or went down; None before the first try ended.
+    since: Option<Instant>,
 }
 
 pub struct Link {
@@ -120,6 +128,8 @@ pub struct Link {
     pub up: Notify,
     pub donor: Option<Arc<Donor>>,
     quiet: bool,
+    /// Set by [`Link::shutdown`].
+    quit: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Debug)]
@@ -148,6 +158,7 @@ impl Link {
             up: Notify::new(),
             donor,
             quiet: std::env::var_os("RELAY_QUIET").is_some(),
+            quit: tokio::sync::watch::channel(false).0,
         })
     }
 
@@ -166,6 +177,37 @@ impl Link {
     pub fn connected(&self) -> bool {
         let s = self.lock();
         s.out.is_some() && s.welcome.is_some()
+    }
+
+    /// How long the link has been without a welcomed socket: zero while connected, and
+    /// counted from the first try that failed (or the last socket that closed).
+    pub fn offline_for(&self) -> Duration {
+        let s = self.lock();
+        if s.out.is_some() && s.welcome.is_some() {
+            return Duration::ZERO;
+        }
+        s.since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO)
+    }
+
+    /// Ends the link: the socket closes normally, open requests end, jobs stop, and
+    /// [`Link::run`] returns [`Fatal::Stopped`].
+    pub fn shutdown(&self) {
+        self.quit.send_replace(true);
+    }
+
+    fn quitting(&self) -> bool {
+        *self.quit.borrow()
+    }
+
+    /// Resolves once [`Link::shutdown`] was called.
+    async fn quit_called(&self) {
+        let mut rx = self.quit.subscribe();
+        let _ = rx.wait_for(|q| *q).await;
+    }
+
+    /// Whether another process of this device took over sharing (close 4409).
+    pub fn replaced(&self) -> bool {
+        self.lock().replaced
     }
 
     fn say(&self, text: &str) {
@@ -200,8 +242,18 @@ impl Link {
         let mut backoff = 1.0f64;
         loop {
             let started = Instant::now();
-            let code = self.session().await;
+            let code = if self.quitting() {
+                Ok(None)
+            } else {
+                self.session().await
+            };
             let welcomed = self.cleanup();
+            if self.quitting() {
+                self.lock().fatal = Some(Fatal::Stopped);
+                self.up.notify_waiters();
+                self.changed.notify_waiters();
+                return Fatal::Stopped;
+            }
             match code {
                 Ok(Some(c)) if c == close::REFUSED => {
                     // A refusal without a `refused` message: as unknown device.
@@ -228,7 +280,10 @@ impl Link {
             }
             // Full jitter keeps a gateway restart from being met by every app at once.
             let wait = backoff * (0.5 + jitter() * 0.5);
-            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                _ = self.quit_called() => {}
+            }
             backoff = (backoff * 2.0).min(30.0);
         }
     }
@@ -244,6 +299,9 @@ impl Link {
             let mut s = self.lock();
             s.out = None;
             let welcomed = s.welcome.take().is_some();
+            if welcomed || s.since.is_none() {
+                s.since = Some(Instant::now());
+            }
             (std::mem::take(&mut s.requests), welcomed)
         };
         for tx in requests.into_values() {
@@ -306,12 +364,14 @@ impl Link {
                     person,
                     roles,
                     warning,
+                    shares,
                     ..
                 }))) => {
                     break Welcomed {
                         person,
                         roles,
                         warning,
+                        shares,
                     }
                 }
                 Ok(Ok(Ok(Control::Refused { reason }))) => {
@@ -336,6 +396,7 @@ impl Link {
             let mut s = self.lock();
             s.out = Some(out.clone());
             s.welcome = Some(welcome);
+            s.since = Some(Instant::now());
             s.connects += 1;
             s.connects
         };
@@ -382,7 +443,19 @@ impl Link {
 
         let mut code = None;
         loop {
-            match tokio::time::timeout(IDLE, stream.next()).await {
+            let next = tokio::select! {
+                n = tokio::time::timeout(IDLE, stream.next()) => n,
+                _ = self.quit_called() => {
+                    let _ = out
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Normal,
+                            reason: "app stopped".into(),
+                        })))
+                        .await;
+                    break;
+                }
+            };
+            match next {
                 Err(_) => {
                     self.say("the gateway went quiet, reconnecting");
                     break;
@@ -509,12 +582,14 @@ impl Link {
                 person,
                 roles,
                 warning,
+                shares,
                 ..
             } => {
                 self.lock().welcome = Some(Welcomed {
                     person,
                     roles,
                     warning,
+                    shares,
                 });
             }
             // TODO(M5): log upload after a person pressed "Send logs".

@@ -1,0 +1,730 @@
+//! The app's work, in-process: joining, the first-run preview, and one [`Session`] of
+//! relay-core (sharing and the local proxy) on the app's tokio runtime. The window and tray
+//! only read [`Engine::view`] and call the methods here; nothing in this file knows about
+//! Tauri.
+
+use crate::logic::{self, Shares};
+use policy::{Owner, Provider, Window};
+use relay_core::config::{self, Device, Paths};
+use relay_core::donor::Logins;
+use relay_core::link::{Fatal, Link};
+use relay_core::session::{Options, Session, StartError};
+use relay_core::{join, launch, usage};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+/// `app.json` in the app home: what the app itself remembers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppFile {
+    /// First run finished: Start was pressed.
+    #[serde(default)]
+    pub started: bool,
+    /// Renew a shared login near its expiry. On by default (spike a).
+    #[serde(default = "yes")]
+    pub keep_fresh: bool,
+    /// The name this computer joined as.
+    #[serde(default)]
+    pub name: String,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for AppFile {
+    fn default() -> AppFile {
+        AppFile {
+            started: false,
+            keep_fresh: true,
+            name: String::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct St {
+    /// An invite that arrived by deep link before this computer joined.
+    hint: Option<String>,
+    /// Links already offered.
+    seen: Vec<String>,
+    joining: bool,
+    join_error: Option<String>,
+    /// One line for the person, such as "This computer already joined".
+    notice: Option<String>,
+    /// The link of first run: welcome only (the admin's shares), no sharing yet.
+    preview: Option<Arc<Link>>,
+    session: Option<Session>,
+    starting: bool,
+    start_error: Option<String>,
+    proxy_error: Option<String>,
+    /// The admin's shares from the last welcome, kept while the gateway is away.
+    admin_seen: Shares,
+}
+
+pub struct Engine {
+    pub paths: Paths,
+    st: Mutex<St>,
+    /// Something the tray should look at now.
+    pub changed: Notify,
+}
+
+impl Engine {
+    pub fn new(paths: Paths) -> Arc<Engine> {
+        Arc::new(Engine {
+            paths,
+            st: Mutex::new(St::default()),
+            changed: Notify::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, St> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn app_file(&self) -> AppFile {
+        config::read_json(&self.paths.home.join("app.json")).unwrap_or_default()
+    }
+
+    fn save_app_file(&self, f: &AppFile) -> Result<(), String> {
+        config::write_json(&self.paths.home.join("app.json"), f).map_err(|e| e.to_string())
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.paths.home.join("logs").join("app.log")
+    }
+
+    fn joined(&self) -> Option<(Device, protocol::DeviceKey)> {
+        config::load(&self.paths).ok()
+    }
+
+    /// At launch: carry on where the person left off.
+    pub async fn boot(self: &Arc<Self>) {
+        if self.joined().is_none() {
+            return;
+        }
+        if self.app_file().started {
+            if let Err(e) = self.start_session().await {
+                self.lock().start_error = Some(e);
+            }
+        } else {
+            self.start_preview();
+        }
+    }
+
+    /// A `relay://join/...` link from the browser, or a second launch. Joins at once when
+    /// this computer has not joined yet: opening the link was the person's choice, and
+    /// nothing is shared before they press Start.
+    pub async fn offer_link(self: &Arc<Self>, link: String) {
+        {
+            // The same link can arrive twice at start-up (argv and the deep-link event).
+            let mut st = self.lock();
+            if st.seen.contains(&link) {
+                return;
+            }
+            st.seen.push(link.clone());
+        }
+        if self.joined().is_some() {
+            self.lock().notice = Some(
+                "This computer already joined a relay, so the new invite was not used.".into(),
+            );
+            return;
+        }
+        if join::parse_link(&link).is_err() {
+            self.lock().join_error = Some("That link is not an Agent Relay invite.".into());
+            return;
+        }
+        self.lock().hint = Some(link.clone());
+        self.changed.notify_one();
+        let _ = self.join(link, config::host_name()).await;
+    }
+
+    pub async fn join(self: &Arc<Self>, link: String, name: String) -> Result<(), String> {
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).collect();
+        let name = if name.is_empty() {
+            config::host_name()
+        } else {
+            name.chars().take(40).collect()
+        };
+        {
+            let mut st = self.lock();
+            if st.joining {
+                return Err("Already joining.".into());
+            }
+            if self.joined().is_some() {
+                return Err("This computer already joined a relay.".into());
+            }
+            st.joining = true;
+            st.join_error = None;
+        }
+        let result = join::join(&self.paths, &link, &name).await;
+        let out = match result {
+            Ok(device) => {
+                if device.uses() {
+                    let _ = launch::ensure_profiles(&self.paths, config::DEFAULT_MODEL);
+                }
+                let mut f = self.app_file();
+                f.name = name.clone();
+                f.started = false;
+                let _ = self.save_app_file(&f);
+                relay_core::say(&format!(
+                    "joined {} as {} (device {})",
+                    device.gateway, name, device.device_id
+                ));
+                self.start_preview();
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        let mut st = self.lock();
+        st.joining = false;
+        st.hint = None;
+        if let Err(e) = &out {
+            st.join_error = Some(e.clone());
+        }
+        drop(st);
+        self.changed.notify_one();
+        out
+    }
+
+    /// First run's link: no sharing, only the welcome with the admin's shares.
+    fn start_preview(self: &Arc<Self>) {
+        let Some((device, key)) = self.joined() else {
+            return;
+        };
+        let Ok(link) = Link::new(device, key, None) else {
+            return;
+        };
+        let link = Arc::new(link);
+        self.lock().preview = Some(link.clone());
+        tokio::spawn(link.run());
+    }
+
+    /// The admin's shares, from whichever link has welcomed, or the last ones seen while
+    /// the gateway is away.
+    pub fn admin(&self) -> Shares {
+        let st = self.lock();
+        let link = st
+            .session
+            .as_ref()
+            .map(|s| s.link.clone())
+            .or(st.preview.clone());
+        drop(st);
+        match link.and_then(|l| l.welcome()) {
+            Some(w) => {
+                let admin = logic::admin_shares(&w.shares);
+                self.lock().admin_seen = admin.clone();
+                admin
+            }
+            None => self.lock().admin_seen.clone(),
+        }
+    }
+
+    fn owner(&self) -> Owner {
+        if let Some(d) = self.lock().session.as_ref().and_then(|s| s.donor.clone()) {
+            return d.owner();
+        }
+        let data: Value = config::read_json(&self.paths.owner()).unwrap_or(Value::Null);
+        policy::clean_owner(&data)
+    }
+
+    /// Saves the owner's settings: through the donor when sharing (the gateway hears at once),
+    /// else into `owner.json` for the session to read when it starts.
+    fn save_owner(&self, owner: &Owner) -> Result<(), String> {
+        if let Some(d) = self.lock().session.as_ref().and_then(|s| s.donor.clone()) {
+            d.set_owner(&owner.to_json());
+            return Ok(());
+        }
+        let old: Value = config::read_json(&self.paths.owner()).unwrap_or(Value::Null);
+        let mut saved = owner.to_json();
+        if let Some(k) = old.get("key") {
+            saved["key"] = k.clone();
+        }
+        config::write_json(&self.paths.owner(), &saved).map_err(|e| e.to_string())
+    }
+
+    /// Start on first run: the person's shares (lowered or as the admin set), then sharing
+    /// and the relay account.
+    pub async fn start(self: &Arc<Self>, shares: Value, keep_fresh: bool) -> Result<(), String> {
+        let admin = self.admin();
+        let wanted = policy::clean_owner(&json!({"shares": shares}));
+        let mut owner = self.owner();
+        owner.shares = wanted.shares;
+        let owner = logic::clamp_owner(&owner, &admin);
+        self.save_owner(&owner)?;
+        let mut f = self.app_file();
+        f.started = true;
+        f.keep_fresh = keep_fresh;
+        self.save_app_file(&f)?;
+        let preview = self.lock().preview.take();
+        if let Some(p) = preview {
+            p.shutdown();
+        }
+        let out = self.start_session().await;
+        self.changed.notify_one();
+        out
+    }
+
+    async fn start_session(self: &Arc<Self>) -> Result<(), String> {
+        let (device, key) = self
+            .joined()
+            .ok_or("This computer has not joined a relay yet.")?;
+        {
+            let mut st = self.lock();
+            if st.starting || st.session.is_some() {
+                return Ok(());
+            }
+            st.starting = true;
+        }
+        let f = self.app_file();
+        let mut opts = Options {
+            share: device.shares(),
+            serve: device.uses(),
+            refresh: f.keep_fresh,
+            require_login: false,
+            ..Options::default()
+        };
+        let mut proxy_error = None;
+        let mut result = Session::start(&self.paths, device, key, &opts).await;
+        if let (Err(StartError::Port(port, _)), Some((device, key))) = (&result, self.joined()) {
+            // Another `relay serve` holds the port: share anyway, and say so.
+            proxy_error = Some(format!(
+                "Port {port} is in use by another program, so the local address is off. Stop `relay serve` and restart the app."
+            ));
+            opts.serve = false;
+            result = Session::start(&self.paths, device, key, &opts).await;
+        }
+        let mut st = self.lock();
+        st.starting = false;
+        st.proxy_error = proxy_error;
+        let out = match result {
+            Ok(s) => {
+                st.session = Some(s);
+                st.start_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                st.start_error = Some(e.to_string());
+                Err(e.to_string())
+            }
+        };
+        drop(st);
+        relay_core::say(if out.is_ok() {
+            "● app session started"
+        } else {
+            "! app session did not start"
+        });
+        self.changed.notify_one();
+        out
+    }
+
+    /// Ends the session (and a first-run preview). Used on quit and to apply a setting.
+    pub async fn stop(&self) {
+        let (session, preview) = {
+            let mut st = self.lock();
+            (st.session.take(), st.preview.take())
+        };
+        if let Some(p) = preview {
+            p.shutdown();
+        }
+        if let Some(s) = session {
+            s.stop().await;
+        }
+    }
+
+    /// The agents this device shares (from the invite).
+    fn shared_agents(&self) -> Vec<Provider> {
+        let admin = self.admin();
+        if admin.is_empty() {
+            return Provider::ALL.to_vec();
+        }
+        admin.keys().copied().collect()
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<(), String> {
+        let owner = logic::set_paused(&self.owner(), &self.shared_agents(), paused);
+        relay_core::say(if paused {
+            "■ sharing paused by the owner"
+        } else {
+            "● sharing resumed by the owner"
+        });
+        self.save_owner(&owner)?;
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    pub fn paused(&self) -> bool {
+        let owner = self.owner();
+        let agents = self.shared_agents();
+        !agents.is_empty() && agents.iter().all(|p| owner.paused.contains(p))
+    }
+
+    /// Lowers (or gives back up to the admin's mark) one share.
+    pub fn set_share(&self, provider: &str, window: &str, value: f64) -> Result<(), String> {
+        let (Some(p), Some(w)) = (Provider::parse(provider), Window::parse(window)) else {
+            return Err("Unknown agent or window.".into());
+        };
+        let next = logic::lower_share(&self.owner(), &self.admin(), p, w, value)
+            .ok_or("The admin does not share that, so there is nothing to lower.")?;
+        self.save_owner(&next)
+    }
+
+    pub async fn set_keep_fresh(self: &Arc<Self>, on: bool) -> Result<(), String> {
+        let mut f = self.app_file();
+        if f.keep_fresh == on {
+            return Ok(());
+        }
+        f.keep_fresh = on;
+        self.save_app_file(&f)?;
+        if f.started {
+            // The renewal runs inside the session: restart it with the new setting.
+            let session = self.lock().session.take();
+            if let Some(s) = session {
+                s.stop().await;
+            }
+            self.start_session().await?;
+        }
+        Ok(())
+    }
+
+    /// The inputs of the tray state.
+    pub fn status(&self) -> logic::Status {
+        let joined = self.joined();
+        let f = self.app_file();
+        let st = self.lock();
+        let session = st.session.as_ref();
+        let link = session.map(|s| s.link.clone());
+        let donor = session.and_then(|s| s.donor.clone());
+        let start_error = st.start_error.is_some();
+        drop(st);
+        let view = donor
+            .as_ref()
+            .map(|d| d.page_state())
+            .unwrap_or(Value::Null);
+        let owner = self.owner();
+        let agents = self.shared_agents();
+        logic::Status {
+            running: joined.is_some() && f.started && link.is_some() && !start_error,
+            fatal: link.as_ref().is_some_and(|l| l.fatal().is_some()),
+            offline_for: link.as_ref().map_or(Duration::ZERO, |l| l.offline_for()),
+            renew_failed: view["renew_failed"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            shares: joined.as_ref().is_some_and(|(d, _)| d.shares()),
+            paused_by_owner: !agents.is_empty() && agents.iter().all(|p| owner.paused.contains(p)),
+            paused_by_admin: view["view"]["paused_by"] == "admin",
+        }
+    }
+
+    /// The tray's first menu line.
+    pub fn headline(&self) -> String {
+        let status = self.status();
+        let gateway = self
+            .joined()
+            .map(|(d, _)| host_of(&d.gateway))
+            .unwrap_or_default();
+        let name = self.app_file().name;
+        match logic::tray_state(&status) {
+            logic::Tray::Offline => format!("Can't reach {gateway} · retrying"),
+            logic::Tray::Paused if status.paused_by_admin => "Paused by the admin".into(),
+            logic::Tray::Paused => "Paused by you".into(),
+            logic::Tray::Attention if !status.running => {
+                if self.joined().is_none() {
+                    "Open the invite link to join".into()
+                } else {
+                    "Press Start to finish setting up".into()
+                }
+            }
+            logic::Tray::Attention if status.fatal => self.fatal_message(),
+            logic::Tray::Attention => "A login could not be renewed · sign in again".into(),
+            logic::Tray::Sharing if status.shares => format!("Sharing · {name}"),
+            logic::Tray::Sharing => format!("Ready · {name}"),
+        }
+    }
+
+    fn fatal_message(&self) -> String {
+        let link = self.lock().session.as_ref().map(|s| s.link.clone());
+        match link.and_then(|l| l.fatal()) {
+            Some(Fatal::Upgrade(_)) => "Update Agent Relay to keep using the relay".into(),
+            Some(Fatal::Revoked) => "Removed from the relay · ask for a new invite".into(),
+            Some(f) => f.message(),
+            None => String::new(),
+        }
+    }
+
+    /// Everything the window shows. `midnight` is the person's local midnight (Unix
+    /// seconds), so "today" is their day.
+    pub fn view(&self, midnight: f64) -> Value {
+        let joined = self.joined();
+        let f = self.app_file();
+        let status = self.status();
+        let tray = logic::tray_state(&status);
+        let st = self.lock();
+        let phase = match (&joined, f.started) {
+            (None, _) => "join",
+            (Some(_), false) => "welcome",
+            (Some(_), true) => "main",
+        };
+        let hint_gateway = st
+            .hint
+            .as_deref()
+            .and_then(|l| join::parse_link(l).ok())
+            .map(|(g, _)| g);
+        let link = st
+            .session
+            .as_ref()
+            .map(|s| s.link.clone())
+            .or(st.preview.clone());
+        let donor = st.session.as_ref().and_then(|s| s.donor.clone());
+        let served = st.session.as_ref().and_then(|s| s.served.clone());
+        let base = json!({
+            "version": config::version(),
+            "phase": phase,
+            "tray": tray.as_str(),
+            "joining": st.joining,
+            "hint_gateway": hint_gateway,
+            "join_error": st.join_error,
+            "notice": st.notice,
+            "starting": st.starting,
+            "start_error": st.start_error,
+            "proxy_error": st.proxy_error,
+            "host_name": config::host_name(),
+        });
+        drop(st);
+        let mut v = base;
+        v["headline"] = json!(self.headline());
+        v["settings"] = json!({"keep_fresh": f.keep_fresh});
+        v["log_path"] = json!(self.log_path());
+        let Some((device, _)) = joined else {
+            return v;
+        };
+        let welcome = link.as_ref().and_then(|l| l.welcome());
+        let admin = self.admin();
+        let owner = self.owner();
+        let mut effective = serde_json::Map::new();
+        for (p, ws) in &admin {
+            let m: serde_json::Map<String, Value> = ws
+                .keys()
+                .map(|w| {
+                    (
+                        w.as_str().to_string(),
+                        json!(logic::effective(&owner, &admin, *p, *w)),
+                    )
+                })
+                .collect();
+            effective.insert(p.as_str().into(), Value::Object(m));
+        }
+        let logins = Logins::from_env();
+        let renew_failed: Vec<String> = donor
+            .as_ref()
+            .map(|d| d.page_state()["renew_failed"].clone())
+            .and_then(|r| serde_json::from_value(r).ok())
+            .unwrap_or_default();
+        let login_list: Vec<Value> = Provider::ALL
+            .iter()
+            .map(|p| {
+                let read = logins.read(*p);
+                json!({
+                    "provider": p.as_str(), "name": p.name(),
+                    "found": read.is_ok(),
+                    "problem": read.as_ref().err(),
+                    "expires": read.as_ref().ok().and_then(|l| l.expires),
+                    "renew_failed": renew_failed.iter().any(|r| r == p.as_str()),
+                    "shared": admin.contains_key(p),
+                })
+            })
+            .collect();
+        let store = usage::load(&self.paths);
+        let page = donor
+            .as_ref()
+            .map(|d| d.page_state())
+            .unwrap_or(Value::Null);
+        let last_served = page["history"]
+            .as_array()
+            .and_then(|h| h.first())
+            .map(|e| e["at"].clone());
+        v["device"] = json!({
+            "gateway": device.gateway, "gateway_host": host_of(&device.gateway),
+            "device_id": device.device_id,
+            "person": welcome.as_ref().map(|w| w.person.clone()).unwrap_or(device.person.clone()),
+            "name": if f.name.is_empty() { config::host_name() } else { f.name.clone() },
+            "shares": device.shares(), "uses": device.uses(),
+        });
+        v["connected"] = json!(link.as_ref().is_some_and(|l| l.connected()));
+        v["welcomed"] = json!(welcome.is_some());
+        v["offline_for"] = json!(status.offline_for.as_secs());
+        v["fatal"] = json!(link.as_ref().and_then(|l| l.fatal()).map(|f| f.message()));
+        v["warning"] = json!(welcome.as_ref().and_then(|w| w.warning.clone()));
+        v["admin"] = shares_json(&admin);
+        v["effective"] = Value::Object(effective);
+        v["owner"] = owner.to_json();
+        v["paused"] = json!(status.paused_by_owner);
+        v["paused_by_admin"] = json!(status.paused_by_admin);
+        v["logins"] = json!(login_list);
+        v["donor_view"] = page["view"].clone();
+        v["sharing"] = json!(donor.is_some());
+        v["served_today"] = json!(store.served_since(midnight));
+        v["used_today"] = json!(store.used_since(midnight));
+        v["used_total"] = json!(store.totals);
+        v["last_served"] = json!(last_served);
+        v["proxy"] = match &served {
+            Some(s) => json!({"url": s.url, "running": true}),
+            None => {
+                json!({"url": format!("http://127.0.0.1:{}", config::SERVE_PORT), "running": false})
+            }
+        };
+        if let Some(s) = &served {
+            v["accounts"] = json!({
+                "claude": {
+                    "home": self.paths.claude(),
+                    "env": [
+                        ["ANTHROPIC_BASE_URL", format!("{}/anthropic", s.url)],
+                        ["ANTHROPIC_AUTH_TOKEN", s.key],
+                        ["ANTHROPIC_API_KEY", ""],
+                        ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"],
+                    ],
+                },
+                "codex": {
+                    "home": self.paths.codex_serve(),
+                    "env": [[config::TOKEN_ENV, s.key]],
+                },
+            });
+        }
+        v["cli"] = cli_state();
+        v
+    }
+
+    /// "Send logs": the app's log and a short info file in one zip, saved on this computer.
+    /// Uploading it to the gateway comes later (build plan M6).
+    pub fn collect_logs(&self) -> Result<PathBuf, String> {
+        let log = std::fs::read(self.log_path()).unwrap_or_default();
+        let device = self.joined().map(|(d, _)| d);
+        let info = format!(
+            "Agent Relay {}\nos {}\ngateway {}\ndevice {}\n",
+            config::version(),
+            config::os(),
+            device.as_ref().map_or("-", |d| d.gateway.as_str()),
+            device.as_ref().map_or("-", |d| d.device_id.as_str()),
+        );
+        let zip = crate::zip::store(&[("app.log", &log), ("info.txt", info.as_bytes())]);
+        let dir = downloads_dir().unwrap_or_else(|| self.paths.home.join("logs"));
+        let stamp = config::now() as u64;
+        let path = dir.join(format!("agent-relay-logs-{stamp}.zip"));
+        config::private_write(&path, &zip).map_err(|e| format!("Cannot save the logs: {e}"))?;
+        relay_core::say("logs collected for sending");
+        Ok(path)
+    }
+}
+
+fn shares_json(s: &Shares) -> Value {
+    let m: serde_json::Map<String, Value> = s
+        .iter()
+        .map(|(p, ws)| {
+            let w: serde_json::Map<String, Value> = ws
+                .iter()
+                .map(|(w, v)| (w.as_str().to_string(), json!(v)))
+                .collect();
+            (p.as_str().to_string(), Value::Object(w))
+        })
+        .collect();
+    Value::Object(m)
+}
+
+/// `relay.example.com` from `https://relay.example.com/base`.
+pub fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split('/').next().unwrap_or(rest).to_string()
+}
+
+fn downloads_dir() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let d = std::env::var_os("XDG_DOWNLOAD_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("Downloads"));
+    d.is_dir().then_some(d)
+}
+
+/// The `relay` command: on the PATH (the .deb puts it in /usr/bin), or shipped next to the
+/// app (the AppImage) and not installed yet.
+pub fn cli_state() -> Value {
+    if let Some(p) = launch::which("relay") {
+        return json!({"installed": true, "path": p});
+    }
+    json!({"installed": false, "bundled": bundled_cli().is_some(), "target": user_bin().map(|d| d.join("relay"))})
+}
+
+fn bundled_cli() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let p = exe.parent()?.join("relay");
+    p.is_file().then_some(p)
+}
+
+fn user_bin() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("HOME")?)
+            .join(".local")
+            .join("bin"),
+    )
+}
+
+/// Copies the bundled `relay` into `~/.local/bin` (for the AppImage, which installs nothing).
+pub fn install_cli() -> Result<PathBuf, String> {
+    let from = bundled_cli().ok_or("This copy of the app has no relay command to install.")?;
+    let dir = user_bin().ok_or("No home folder.")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let to = dir.join("relay");
+    let tmp = dir.join(".relay.tmp");
+    std::fs::copy(&from, &tmp).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, &to).map_err(|e| e.to_string())?;
+    Ok(to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_from_gateway_urls() {
+        assert_eq!(host_of("https://relay.example.com"), "relay.example.com");
+        assert_eq!(host_of("http://127.0.0.1:14787/base"), "127.0.0.1:14787");
+    }
+
+    #[test]
+    fn app_file_defaults_keep_logins_fresh() {
+        let f: AppFile = serde_json::from_str("{}").unwrap();
+        assert!(f.keep_fresh && !f.started);
+        assert!(AppFile::default().keep_fresh);
+    }
+
+    /// Pause and share changes before Start land in owner.json, keep the page key, and a
+    /// share is never saved above the admin's (no admin shares known: nothing to lower).
+    #[tokio::test]
+    async fn owner_changes_before_start_go_to_owner_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        config::write_json(&paths.owner(), &json!({"key": "k".repeat(30)})).unwrap();
+        let e = Engine::new(paths.clone());
+        e.set_paused(true).unwrap();
+        assert!(e.paused());
+        let saved: Value = config::read_json(&paths.owner()).unwrap();
+        assert_eq!(saved["key"], "k".repeat(30));
+        assert_eq!(saved["paused"], json!(["claude", "codex"]));
+        assert!(e.set_share("claude", "5h", 5.0).is_err());
+        e.set_paused(false).unwrap();
+        assert!(!e.paused());
+        let v = e.view(0.0);
+        assert_eq!(v["phase"], "join");
+        assert_eq!(v["tray"], "attention");
+    }
+}

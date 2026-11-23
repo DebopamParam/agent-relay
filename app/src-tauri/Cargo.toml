@@ -1,0 +1,41 @@
+[package]
+name = "agent-relay"
+description = "Agent Relay desktop app: joins a gateway by invite, shares this computer's Codex and Claude Code logins and gives a relay account, on the relay-core library."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+default-run = "agent-relay"
+
+[[bin]]
+name = "agent-relay"
+path = "src/main.rs"
+
+[lib]
+name = "agent_relay"
+path = "src/lib.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+relay-core = { path = "../core" }
+policy = { path = "../../crates/policy" }
+protocol = { path = "../../crates/protocol" }
+provider = { path = "../../crates/provider" }
+serde = { workspace = true }
+# tauri::generate_context! needs serde_json by this name in the app's own crate (spike c).
+serde_json = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-deep-link = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+tauri-plugin-updater = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

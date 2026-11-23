@@ -96,9 +96,9 @@ impl Logins {
             Err(e) => {
                 #[cfg(target_os = "macos")]
                 if provider == Provider::Claude && e.kind() == std::io::ErrorKind::NotFound {
-                    // TODO(M4): Claude Code on macOS keeps the login in the keychain
+                    // TODO: Claude Code on macOS keeps the login in the keychain
                     // ("Claude Code-credentials"); read it with Security.framework.
-                    return Err("no Claude Code login file (keychain support comes in M4)".into());
+                    return Err("no Claude Code login file (keychain support comes later)".into());
                 }
                 Err(format!("no login file ({})", e.kind()))
             }
@@ -859,6 +859,7 @@ impl JobRun {
             first_byte_ms: first.map(|f| f.as_millis() as u64),
         })
         .await;
+        crate::usage::record_served(&d.paths, usage);
         let pct = d.lock().weekly_pct.get(&provider).copied();
         crate::say(&format!(
             "✓ {id}  {name}  first token {}  total {:.1}s  {:.0} KB{}",

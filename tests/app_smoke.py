@@ -1,0 +1,282 @@
+"""UI smoke run of the Agent Relay desktop app (build plan M4), on Linux under Xvfb.
+
+    cargo build --release -p relay-gateway && (cd app && ./build-linux.sh --no-bundle)
+    python3 tests/app_smoke.py [--shots docs/design/app-shots]
+
+It starts the Rust gateway and a stand-in provider, makes a real invite through the admin
+API, and drives the built app (target/release/agent-relay) over WebDriver (tauri-driver and
+WebKitWebDriver): the join screen, then a launch with the invite as a relay:// deep link,
+first run with a lowered share, Start, the three tabs, pause and resume, Send logs, and the
+offline state once the gateway stops. Throwaway homes only: HOME, XDG_*, CODEX_HOME and
+CLAUDE_CONFIG_DIR point into a temporary folder holding stand-in logins.
+
+Needs: Xvfb, dbus-run-session, WebKitWebDriver (apt: webkitgtk-webdriver) and tauri-driver
+(cargo install tauri-driver). Exit code 0 means every check passed.
+"""
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GATEWAY = os.environ.get("RELAY_GATEWAY_BIN") or str(ROOT / "target/release/relay-gateway")
+APP = os.environ.get("RELAY_APP_BIN") or str(ROOT / "target/release/agent-relay")
+DRIVER = shutil.which("tauri-driver") or str(Path.home() / ".cargo/bin/tauri-driver")
+SHOTS = Path(sys.argv[sys.argv.index("--shots") + 1]) if "--shots" in sys.argv else None
+GW, UP, WD = 15787, 15900, 15444
+ADMIN = "smoke-admin-token-0123456789"
+results = []
+
+
+def check(name, ok, detail=""):
+    ok = bool(ok)
+    results.append(ok)
+    print(("PASS " if ok else "FAIL ") + name + (f"  ({detail})" if detail and not ok else ""), flush=True)
+    return ok
+
+
+def call(method, path, body=None, headers=None, port=GW, timeout=30):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    raw = json.dumps(body).encode() if body is not None else None
+    conn.request(method, path, body=raw, headers={"Content-Type": "application/json", **(headers or {})})
+    resp = conn.getresponse()
+    data = resp.read()
+    conn.close()
+    return resp.status, data, resp
+
+
+def wait_for(fn, seconds=20, step=0.25):
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            if fn():
+                return True
+        except Exception:  # noqa: BLE001 - a poll that fails is a poll that is not ready yet
+            pass
+        time.sleep(step)
+    return False
+
+
+class WebDriver:
+    """The few W3C WebDriver calls the run needs, over plain HTTP."""
+
+    def __init__(self, port):
+        self.port, self.sid = port, None
+
+    def req(self, method, path, body=None):
+        status, raw, _ = call(method, path, body, port=self.port, timeout=120)
+        data = json.loads(raw or b"{}")
+        if status >= 400:
+            raise RuntimeError(f"webdriver {method} {path}: {status} {data.get('value')}")
+        return data.get("value")
+
+    def start(self, args):
+        caps = {"capabilities": {"alwaysMatch": {"tauri:options": {"application": APP, "args": args}}}}
+        self.sid = self.req("POST", "/session", caps)["sessionId"]
+
+    def quit(self):
+        if self.sid:
+            try:
+                self.req("DELETE", f"/session/{self.sid}")
+            except Exception:  # noqa: BLE001
+                pass
+            self.sid = None
+
+    def js(self, script, *args):
+        return self.req("POST", f"/session/{self.sid}/execute/sync", {"script": script, "args": list(args)})
+
+    def click(self, css):
+        return self.js("const e = document.querySelector(arguments[0]); if (!e) return false; e.click(); return true;", css)
+
+    def text(self, css):
+        return self.js("const e = document.querySelector(arguments[0]); return e ? e.textContent : null;", css)
+
+    def shot(self, name):
+        if SHOTS is None:
+            return
+        SHOTS.mkdir(parents=True, exist_ok=True)
+        png = base64.b64decode(self.req("GET", f"/session/{self.sid}/screenshot"))
+        path = SHOTS / f"{name}.png"
+        path.write_bytes(png)
+        # Small files: 8-bit palette when ImageMagick is there.
+        if shutil.which("convert"):
+            subprocess.run(["convert", str(path), "-strip", "-colors", "128", f"PNG8:{path}"], check=False)
+        print(f"     screenshot {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}", flush=True)
+
+
+def phase(wd):
+    return wd.js("return document.body.dataset.phase || null;")
+
+
+def main():
+    if not all(Path(p).exists() for p in (GATEWAY, APP)) or not Path(DRIVER).exists():
+        print(f"build first: {GATEWAY}, {APP}, and tauri-driver ({DRIVER})")
+        return 2
+    tmp = Path(tempfile.mkdtemp(prefix="relay-app-smoke-"))
+    home = tmp / "home"
+    for d in (".config", ".local/share", ".cache", "Downloads", ".codex", ".claude"):
+        (home / d).mkdir(parents=True)
+    # Stand-in logins (never real ones): Claude valid for two hours, Codex absent.
+    (home / ".claude" / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-ant-oat-smoke-login-0123456789", "expiresAt": int((time.time() + 7200) * 1000)}}))
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX", "CLAUDE", "ANTHROPIC", "RELAY_", "XDG_"))}
+    env.update({
+        "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local/share"),
+        "XDG_CACHE_HOME": str(home / ".cache"), "XDG_DOWNLOAD_DIR": str(home / "Downloads"),
+        "CODEX_HOME": str(home / ".codex"), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+        "AGENT_RELAY_CODEX_UPSTREAM": f"http://127.0.0.1:{UP}", "AGENT_RELAY_CLAUDE_UPSTREAM": f"http://127.0.0.1:{UP}",
+        "RELAY_CODEX_BIN": "/bin/false", "RELAY_CLAUDE_BIN": "/bin/false",
+        "NO_AT_BRIDGE": "1", "LIBGL_ALWAYS_SOFTWARE": "1", "WEBKIT_DISABLE_COMPOSITING_MODE": "1",
+    })
+    app_home = home / ".config" / "agent-relay"
+    procs = []
+    wd = WebDriver(WD)
+    try:
+        procs.append(subprocess.Popen([sys.executable, str(ROOT / "tests/fake_upstream.py"), str(UP)], env=env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        gw = subprocess.Popen([GATEWAY], env={**env, "RELAY_ADMIN_TOKEN": ADMIN, "RELAY_PORT": str(GW),
+                                               "RELAY_DATA": str(tmp / "data"), "RELAY_PUBLIC_URL": f"http://127.0.0.1:{GW}"},
+                              stdout=open(tmp / "gateway.log", "w"), stderr=subprocess.STDOUT)
+        procs.append(gw)
+        check("gateway starts", wait_for(lambda: call("GET", "/health")[0] == 200))
+        cookie = call("POST", "/api/login", {"token": ADMIN})[2].getheader("Set-Cookie").split(";")[0]
+        admin = {"Cookie": cookie}
+        status, raw, _ = call("POST", "/api/invites", {
+            "name": "Desk PC", "person": "Riya", "uses": True,
+            "shares": {"claude": {"5h": 20, "week": 10}, "codex": {"5h": 30, "week": 20}}}, admin)
+        invite = json.loads(raw)
+        check("invite made through the admin API", status == 201, raw[:200])
+        deep = "relay://join/{}?gateway={}".format(invite["token"], urllib.parse.quote(f"http://127.0.0.1:{GW}", safe=""))
+
+        display = ":%d" % (90 + os.getpid() % 9)
+        procs.append(subprocess.Popen(["Xvfb", display, "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        env["DISPLAY"] = display
+        time.sleep(1)
+        # Its own process group: stopping dbus-run-session alone leaves the driver running.
+        procs.append(subprocess.Popen(["dbus-run-session", "--", DRIVER, "--port", str(WD), "--native-port", str(WD + 1)],
+                                      env=env, stdout=open(tmp / "driver.log", "w"), stderr=subprocess.STDOUT,
+                                      start_new_session=True))
+        check("tauri-driver starts", wait_for(lambda: call("GET", "/status", port=WD)[0] == 200))
+
+        # 1. Without a link: the join screen.
+        wd.start([])
+        check("the app opens on the join screen", wait_for(lambda: phase(wd) == "join"), phase(wd))
+        check("the join screen asks for the invite link", wait_for(lambda: wd.text("#invite") is not None
+                                                                     or wd.js("return !!document.querySelector('#invite')")))
+        wd.shot("1-join")
+        wd.quit()
+        wait_for(lambda: False, 1)
+
+        # 2. Launched with the invite as a deep link, as the browser would: joins by itself.
+        wd.start([deep])
+        check("the deep link joins and shows first run", wait_for(lambda: phase(wd) == "welcome", 30), phase(wd))
+        check("first run greets the person from the invite", wait_for(lambda: "Riya" in (wd.text("#welcome") or "")),
+              wd.text("#welcome"))
+        check("the device key is mode 600", (app_home / "device.key").stat().st_mode & 0o777 == 0o600)
+        check("the admin's shares arrive for first run", wait_for(lambda: wd.js(
+            "return document.querySelectorAll('input[type=range]').length") == 4, 15))
+        maxes = wd.js("return [...document.querySelectorAll('input[type=range]')].map(r => [r.dataset.p, r.dataset.w, r.max])")
+        check("each slider stops at the admin's mark", sorted(maxes) == sorted(
+            [["claude", "5h", "20"], ["claude", "week", "10"], ["codex", "5h", "30"], ["codex", "week", "20"]]), maxes)
+        # Lower Claude's 5-hour share to 15; try to raise Codex's weekly past the admin's 20.
+        wd.js("""for (const [p, w, v] of [['claude', '5h', 15], ['codex', 'week', 60]]) {
+                   const r = document.querySelector(`input[data-p="${p}"][data-w="${w}"]`);
+                   r.value = v; r.dispatchEvent(new Event('input', {bubbles: true})); r.dispatchEvent(new Event('change', {bubbles: true}));
+                 } return true;""")
+        check("the slider shows the lowered share", wait_for(lambda: wd.text("#share-claude-5h") == "15%"), wd.text("#share-claude-5h"))
+        check("a slider cannot go past the admin's share", wd.text("#share-codex-week") == "20%", wd.text("#share-codex-week"))
+        check("Codex shows as not signed in", "Codex · not signed in" in (wd.text("main") or ""))
+        wd.shot("2-first-run")
+        wd.js("window.scrollTo(0, document.body.scrollHeight); return true;")
+        time.sleep(0.3)
+        wd.shot("2b-first-run-start")
+        wd.click("#start")
+        check("Start opens the tabs", wait_for(lambda: phase(wd) == "main", 20), phase(wd))
+        check("the app shows sharing", wait_for(lambda: wd.js("return document.querySelector('#tray-state').dataset.state") == "sharing", 30),
+              wd.text("#headline"))
+
+        def donor():
+            state = json.loads(call("GET", "/api/state", headers=admin)[1])
+            return next(d for d in state["donors"] if d["name"] == "Desk PC")
+        check("the gateway sees the donor ready", wait_for(lambda: donor()["state"] == "ready", 20), donor().get("state"))
+        check("the lowered share reaches the gateway", wait_for(
+            lambda: donor()["providers"]["claude"]["donation"]["5h"]["share"] == 15), donor()["providers"]["claude"]["donation"])
+        check("an untouched share stays the admin's", donor()["providers"]["codex"]["donation"]["week"]["share"] == 20)
+        owner = json.loads((app_home / "owner.json").read_text())
+        check("the owner's share is never above the admin's", owner["shares"] == {"claude": {"5h": 15.0}}, owner["shares"])
+        wait_for(lambda: "used of" in (wd.text("main") or ""), 5)
+        wd.shot("3-this-computer")
+
+        wd.click("#tab-account")
+        check("the relay account is ready", wait_for(lambda: wd.text("#account-state") == "Ready"), wd.text("#account-state"))
+        check("the local proxy runs", wd.text("#proxy-state") == "Running")
+        key = json.loads((app_home / "local.json").read_text())["local_key"]
+        check("the local proxy answers whoami", wait_for(lambda: call(
+            "GET", "/v1/whoami", headers={"Authorization": "Bearer " + key}, port=47800)[0] == 200))
+        wd.shot("4-relay-account")
+
+        wd.click("#tab-computer")
+        wd.click("#pause")
+        check("pause shows in the app", wait_for(lambda: wd.js("return document.querySelector('#tray-state').dataset.state") == "paused"))
+        check("pause reaches the gateway", wait_for(lambda: donor()["state"] == "paused" or donor()["paused_by"] == "owner", 15),
+              donor().get("state"))
+        wd.shot("5-paused")
+        wd.click("#pause")
+        check("resume shows sharing again", wait_for(lambda: wd.js("return document.querySelector('#tray-state').dataset.state") == "sharing"))
+        check("resume reaches the gateway", wait_for(lambda: donor()["state"] == "ready", 15), donor().get("state"))
+
+        wd.click("#tab-settings")
+        check("settings show the gateway", wait_for(lambda: wd.text("#gateway") == f"http://127.0.0.1:{GW}"))
+        wd.click("#send-logs")
+        check("Send logs saves a zip", wait_for(lambda: "Saved to" in (wd.text("#logs-result") or "")), wd.text("#logs-result"))
+        zips = list((home / "Downloads").glob("agent-relay-logs-*.zip"))
+        if check("the zip is in Downloads", len(zips) == 1):
+            z = zipfile.ZipFile(zips[0])
+            log = z.read("app.log").decode()
+            check("the zip holds the app log and no login", "app session started" in log
+                  and "sk-ant-oat" not in log and invite["token"] not in log, log[-300:])
+        wd.shot("6-settings")
+
+        # The gateway goes away: after a minute the app says offline.
+        gw.terminate()
+        gw.wait(10)
+        wd.click("#tab-computer")
+        check("a lost gateway shows as offline after a minute", wait_for(
+            lambda: wd.js("return document.querySelector('#tray-state').dataset.state") == "offline", 90, 1))
+        check("the shares stay on screen while offline", "used of 15%" in (wd.text("main") or ""))
+        wd.shot("7-offline")
+    except Exception as e:  # noqa: BLE001
+        check("smoke run finished", False, repr(e))
+    finally:
+        wd.quit()
+        for p in reversed(procs):
+            try:
+                os.killpg(p.pid, 15) if os.getpgid(p.pid) == p.pid else p.terminate()
+            except OSError:
+                pass
+        for p in procs:
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        if all(results):
+            shutil.rmtree(tmp, ignore_errors=True)
+        else:
+            print(f"kept {tmp} for a look")
+    print(f"{sum(results)}/{len(results)} passed")
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

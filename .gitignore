@@ -8,3 +8,7 @@ __pycache__/
 
 # Rust build output
 /target/
+
+# Tauri app: generated schemas, npm dev tool, local bundles
+/app/src-tauri/gen/
+/app/node_modules/

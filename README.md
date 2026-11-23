@@ -182,7 +182,19 @@ relay status                                       # connected, refused or offli
 relay owner pause codex                            # the owner's own limits, also on http://127.0.0.1:47900
 ```
 
-It reads logins from `~/.codex/auth.json` and `~/.claude/.credentials.json` (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`), never copies them, and when one expires within 5 minutes renews it in place with the agent's own CLI, reporting "login could not be renewed" when that does not work. The macOS keychain, the desktop app and Windows come in M4. The tests run the same checks with it: `python3 tests/e2e.py --client rust` and `python3 tests/fanout.py --client rust` (or `RELAY_CLIENT=rust`), against the Rust gateway.
+It reads logins from `~/.codex/auth.json` and `~/.claude/.credentials.json` (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`), never copies them, and when one expires within 5 minutes renews it in place with the agent's own CLI, reporting "login could not be renewed" when that does not work. The macOS keychain and Windows come later. The tests run the same checks with it: `python3 tests/e2e.py --client rust` and `python3 tests/fanout.py --client rust` (or `RELAY_CLIENT=rust`), against the Rust gateway.
+
+### The desktop app (v2, Linux)
+
+**Agent Relay** (`app/src-tauri`, `app/ui`) is `relay` with a window and a tray icon, for people who do not use a terminal. On Linux, install the `.deb` (or run the `.AppImage`):
+
+```bash
+sudo apt install ./Agent\ Relay_0.1.0_arm64.deb   # the app, plus relay in /usr/bin
+```
+
+**How a person joins.** The admin makes an invite for them (`POST /api/invites`) and sends the link. They click it, which opens the app through a `relay://join/…` link, or paste it into the app. The app shows the gateway, their name and what they are invited to do, and lets them lower (never raise) each share before they press **Start**. Nothing is shared before that. From then on the app starts with the computer, sits in the tray (sharing, paused, needs attention, offline) and keeps logins fresh. Closing the window keeps it running; Quit in the tray menu stops it.
+
+Build steps, the smoke test and screens: [app/README.md](app/README.md), [docs/design/app-shots](docs/design/app-shots).
 
 ## Working with coding agents
 

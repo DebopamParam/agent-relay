@@ -1,0 +1,337 @@
+//! Agent Relay desktop app (build plan M4): a window with first run and three tabs, a tray
+//! icon with four states, and relay-core's sharing and local proxy running in-process.
+//!
+//! - [`engine`]: the work (join, first-run preview, one relay-core session).
+//! - [`logic`]: share lowering and the tray state, with no UI in them.
+//! - [`zip`]: the archive "Send logs" saves.
+//!
+//! Plugins: single instance first (a second launch forwards its `relay://` link and shows
+//! the window), deep link, autostart (`--hidden` at login), and the updater when a public
+//! key is configured (M5 wires the checks and the manifest).
+
+pub mod engine;
+pub mod logic;
+pub mod zip;
+
+use engine::Engine;
+use relay_core::config::{self, Paths};
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
+use tauri_plugin_deep_link::DeepLinkExt as _;
+
+const MAIN: &str = "main";
+
+fn tray_icon(state: logic::Tray) -> Image<'static> {
+    let bytes: &[u8] = match state {
+        logic::Tray::Sharing => include_bytes!("../icons/tray-sharing.png"),
+        logic::Tray::Paused => include_bytes!("../icons/tray-paused.png"),
+        logic::Tray::Attention => include_bytes!("../icons/tray-attention.png"),
+        logic::Tray::Offline => include_bytes!("../icons/tray-offline.png"),
+    };
+    Image::from_bytes(bytes).expect("tray icons are valid PNG files")
+}
+
+/// The tray and its menu items, to change their text as the state changes.
+struct Tray {
+    icon: TrayIcon,
+    headline: MenuItem<tauri::Wry>,
+    pause: MenuItem<tauri::Wry>,
+    last: Mutex<Option<(logic::Tray, String, bool)>>,
+}
+
+fn show(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(MAIN) {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+fn is_join_link(url: &str) -> bool {
+    url.starts_with("relay://join/")
+}
+
+fn offer(app: &AppHandle, url: String) {
+    if !is_join_link(&url) {
+        return;
+    }
+    let engine = app.state::<Arc<Engine>>().inner().clone();
+    tauri::async_runtime::spawn(async move { engine.offer_link(url).await });
+    show(app);
+}
+
+/// Redraws the tray when the state, the first line or pause changed. Called only from the
+/// tray loop, off the main thread: the tray calls wait for the main thread, so a command or
+/// menu handler (which run on it) only wakes the loop through `Engine::changed`.
+fn refresh_tray(app: &AppHandle) {
+    let engine = app.state::<Arc<Engine>>();
+    let tray = app.state::<Tray>();
+    let status = engine.status();
+    let state = logic::tray_state(&status);
+    let headline = engine.headline();
+    let paused = status.paused_by_owner;
+    let now = (state, headline.clone(), paused);
+    {
+        let mut last = tray.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref() == Some(&now) {
+            return;
+        }
+        *last = Some(now);
+    }
+    let _ = tray.icon.set_icon(Some(tray_icon(state)));
+    let _ = tray
+        .icon
+        .set_tooltip(Some(format!("Agent Relay · {headline}")));
+    let _ = tray.headline.set_text(&headline);
+    let _ = tray.pause.set_text(if paused {
+        "Resume sharing"
+    } else {
+        "Pause sharing"
+    });
+    let _ = tray.pause.set_enabled(status.shares && status.running);
+}
+
+// --- Commands the window calls --------------------------------------------------------
+
+// Commands are async so they run on the async runtime, never on the main thread the window
+// and the tray need.
+
+#[tauri::command]
+async fn view(
+    engine: State<'_, Arc<Engine>>,
+    app: AppHandle,
+    midnight: f64,
+) -> Result<Value, String> {
+    let mut v = engine.view(midnight);
+    v["settings"]["autostart"] = Value::Bool(app.autolaunch().is_enabled().unwrap_or(false));
+    Ok(v)
+}
+
+#[tauri::command]
+async fn join(engine: State<'_, Arc<Engine>>, link: String, name: String) -> Result<(), String> {
+    engine.inner().clone().join(link, name).await
+}
+
+#[tauri::command]
+async fn start(
+    engine: State<'_, Arc<Engine>>,
+    app: AppHandle,
+    shares: Value,
+    keep_fresh: bool,
+    autostart: bool,
+) -> Result<(), String> {
+    let _ = if autostart {
+        app.autolaunch().enable()
+    } else {
+        app.autolaunch().disable()
+    };
+    engine.inner().clone().start(shares, keep_fresh).await
+}
+
+#[tauri::command]
+async fn set_paused(engine: State<'_, Arc<Engine>>, paused: bool) -> Result<(), String> {
+    engine.set_paused(paused)
+}
+
+#[tauri::command]
+async fn set_share(
+    engine: State<'_, Arc<Engine>>,
+    provider: String,
+    window: String,
+    value: f64,
+) -> Result<(), String> {
+    engine.set_share(&provider, &window, value)
+}
+
+#[tauri::command]
+async fn set_keep_fresh(engine: State<'_, Arc<Engine>>, on: bool) -> Result<(), String> {
+    engine.inner().clone().set_keep_fresh(on).await
+}
+
+#[tauri::command]
+async fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
+    let a = app.autolaunch();
+    if on { a.enable() } else { a.disable() }.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn send_logs(engine: State<'_, Arc<Engine>>) -> Result<String, String> {
+    engine
+        .collect_logs()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn install_cli() -> Result<String, String> {
+    engine::install_cli().map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn hide_window(app: AppHandle) {
+    if let Some(w) = app.get_webview_window(MAIN) {
+        let _ = w.hide();
+    }
+}
+
+pub fn run() {
+    let paths = Paths::from_env();
+    let engine = Engine::new(paths);
+    if let Err(e) = relay_core::log_to(&engine.log_path()) {
+        eprintln!("no log file: {e}");
+    }
+    relay_core::say(&format!(
+        "Agent Relay {} starting on {}",
+        config::version(),
+        config::os()
+    ));
+    let hidden = std::env::args().any(|a| a == "--hidden");
+
+    let context = tauri::generate_context!();
+    let updater = context
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|u| u.get("pubkey"))
+        .and_then(Value::as_str)
+        .is_some_and(|k| !k.is_empty());
+
+    let mut builder = tauri::Builder::default()
+        // First, so a second launch hands over its link and exits before anything else.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            show(app)
+        }))
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ));
+    if updater {
+        // TODO(M5): check the gateway's manifest and offer the update in Settings.
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+    builder
+        .manage(engine.clone())
+        .invoke_handler(tauri::generate_handler![
+            view,
+            join,
+            start,
+            set_paused,
+            set_share,
+            set_keep_fresh,
+            set_autostart,
+            send_logs,
+            install_cli,
+            hide_window
+        ])
+        .on_window_event(|window, event| {
+            // Closing the window keeps the app (and sharing) running in the tray.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let headline = MenuItem::with_id(app, "headline", "Agent Relay", false, None::<&str>)?;
+            let open = MenuItem::with_id(app, "open", "Open Agent Relay", true, None::<&str>)?;
+            let pause = MenuItem::with_id(app, "pause", "Pause sharing", false, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &headline,
+                    &PredefinedMenuItem::separator(app)?,
+                    &open,
+                    &pause,
+                    &PredefinedMenuItem::separator(app)?,
+                    &quit,
+                ],
+            )?;
+            let icon = TrayIconBuilder::with_id("main")
+                .icon(tray_icon(logic::Tray::Attention))
+                .tooltip("Agent Relay")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => show(app),
+                    "pause" => {
+                        let engine = app.state::<Arc<Engine>>();
+                        let _ = engine.set_paused(!engine.paused());
+                    }
+                    "quit" => {
+                        let app = app.clone();
+                        let engine = app.state::<Arc<Engine>>().inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            relay_core::say("■ quit");
+                            engine.stop().await;
+                            app.exit(0);
+                        });
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            app.manage(Tray {
+                icon,
+                headline,
+                pause,
+                last: Mutex::new(None),
+            });
+
+            // Links: the one this process started with, and later ones (a click in the
+            // browser, or a second launch forwarded by the single-instance plugin).
+            let cold: Vec<String> = app
+                .deep_link()
+                .get_current()
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .iter()
+                .map(|u| u.to_string())
+                .collect();
+            let h = handle.clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    offer(&h, url.to_string());
+                }
+            });
+
+            let engine = engine.clone();
+            let h = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                engine.boot().await;
+                for url in cold {
+                    offer(&h, url);
+                }
+                loop {
+                    refresh_tray(&h);
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        engine.changed.notified(),
+                    )
+                    .await;
+                }
+            });
+            if !hidden {
+                show(&handle);
+            }
+            Ok(())
+        })
+        .run(context)
+        .expect("Agent Relay could not start");
+}

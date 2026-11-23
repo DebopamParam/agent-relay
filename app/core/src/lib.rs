@@ -10,6 +10,8 @@
 //! - [`launch`]: the relay profiles and starting an agent.
 //! - [`panel`]: the owner's page on the device.
 //! - [`usage`]: this device's own use of the pool.
+//! - [`session`]: one running session (link, sharing, local proxy), as `relay share` and the
+//!   desktop app start it.
 
 pub mod config;
 pub mod donor;
@@ -20,10 +22,49 @@ pub mod net;
 pub mod panel;
 pub mod proxy;
 pub mod refresh;
+pub mod session;
 pub mod usage;
+
+use std::io::Write as _;
+use std::sync::{Mutex, OnceLock};
+
+/// The log file of the desktop app, when [`log_to`] set one.
+static LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+/// A log file is cut to its last half when it grows past this.
+pub const LOG_LIMIT: u64 = 2 * 1024 * 1024;
+
+/// Also writes every [`say`] line to `path` (mode 600), for "Send logs". The lines carry ids,
+/// counts and timings, never prompts or secrets, as on the terminal.
+pub fn log_to(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        config::make_dir(dir)?;
+    }
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > LOG_LIMIT {
+        let old = std::fs::read(path)?;
+        let keep = &old[old.len() / 2..];
+        let cut = keep.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+        config::private_write(path, &keep[cut..])?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    let _ = LOG.set(Mutex::new(file));
+    Ok(())
+}
 
 /// A line on the terminal, with the time (UTC), as donor.py's `say`.
 pub fn say(text: &str) {
     let t = config::now() as u64 % 86400;
-    println!("{:02}:{:02}:{:02} {text}", t / 3600, (t / 60) % 60, t % 60);
+    let line = format!("{:02}:{:02}:{:02} {text}", t / 3600, (t / 60) % 60, t % 60);
+    println!("{line}");
+    if let Some(log) = LOG.get() {
+        if let Ok(mut f) = log.lock() {
+            let _ = writeln!(f, "{line}");
+        }
+    }
 }

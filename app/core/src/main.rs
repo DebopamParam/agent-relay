@@ -12,10 +12,11 @@
 //! One process may share and serve at once, over one socket.
 
 use relay_core::config::{self, Paths};
-use relay_core::donor::{Donor, Logins, Settings};
+use relay_core::donor::Logins;
 use relay_core::link::Link;
 use relay_core::proxy::{self, Proxy};
-use relay_core::{join, launch, panel, refresh, say, usage};
+use relay_core::session::{self, Session};
+use relay_core::{join, launch, say, usage};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -227,44 +228,33 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
         Ok(d) => d,
         Err(e) => return fail(e),
     };
-    if share && !device.shares() {
-        return fail(
-            "This device was not invited to share. Ask the admin for an invite that shares.",
-        );
-    }
-    if serve && !device.uses() {
-        return fail(
-            "This device was not invited to use the pool. Ask the admin for an invite that does.",
-        );
-    }
-
-    let donor = if share {
+    let slots = slots.clamp(1, protocol::messages::MAX_SLOTS);
+    if share && device.shares() {
         let logins = Logins::from_env();
-        let mut found = Vec::new();
         for p in provider::Provider::ALL {
             match logins.read(p) {
-                Ok(_) => {
-                    println!("  {} login on this device: found", p.name());
-                    found.push(p);
-                }
+                Ok(_) => println!("  {} login on this device: found", p.name()),
                 Err(e) => println!("  {} login on this device: missing ({e})", p.name()),
             }
         }
-        if found.is_empty() {
-            return fail(
-                "No Codex or Claude Code login on this device. Sign in to at least one first.",
-            );
-        }
-        let names: Vec<&str> = found.iter().map(|p| p.name()).collect();
-        let donor = match Donor::new(
-            paths.clone(),
-            device.gateway.clone(),
-            logins,
-            Settings { slots, stop_at },
-        ) {
-            Ok(d) => Arc::new(d),
-            Err(e) => return fail(e),
-        };
+    }
+    let opts = session::Options {
+        share,
+        serve,
+        slots,
+        stop_at,
+        port,
+        panel_port,
+        new_key,
+        refresh: true,
+        require_login: true,
+    };
+    let mut running = match Session::start(paths, device.clone(), key, &opts).await {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    if let Some(donor) = &running.donor {
+        let names: Vec<&str> = donor.current_logins().iter().map(|p| p.name()).collect();
         say(&format!(
             "● sharing {} through {}  ({slots} slots{})",
             names.join(" + "),
@@ -275,61 +265,16 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
                 String::new()
             }
         ));
-        Some(donor)
-    } else {
-        None
-    };
-
-    let link = match Link::new(device.clone(), key, donor.clone()) {
-        Ok(l) => Arc::new(l),
-        Err(e) => return fail(e),
-    };
-
-    if let Some(donor) = &donor {
-        tokio::spawn(refresh::watch(donor.clone()));
-        let d = donor.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                d.reload_owner();
-            }
-        });
-        if let Some(pp) = panel_port {
-            match tokio::net::TcpListener::bind(("127.0.0.1", pp)).await {
-                Ok(l) => {
-                    say(&format!(
-                        "● control this device at http://127.0.0.1:{pp}/#{}",
-                        donor.panel_key()
-                    ));
-                    tokio::spawn(panel::serve(l, donor.clone(), pp));
-                }
-                Err(e) => say(&format!("! owner page not started: port {pp}: {e}")),
-            }
+        if let Some(pp) = running.panel_port {
+            say(&format!(
+                "● control this device at http://127.0.0.1:{pp}/#{}",
+                donor.panel_key()
+            ));
         }
     }
-
-    if serve {
-        let mut local: config::Local = config::read_json(&paths.local()).unwrap_or_default();
-        if new_key || !local.local_key.starts_with("relay-local-") {
-            local.local_key = config::new_local_key();
-            if let Err(e) = config::write_json(&paths.local(), &local) {
-                return fail(format!("Cannot save the local key: {e}"));
-            }
-        }
-        let listener = match proxy::bind(port).await {
-            Ok(l) => l,
-            Err(e) => {
-                return fail(format!(
-                    "Cannot listen on 127.0.0.1:{port} ({e}). Is serve already running? Choose another port with --port."
-                ))
-            }
-        };
-        let url = format!("http://127.0.0.1:{port}");
-        let _ = launch::ensure_profiles(paths, config::DEFAULT_MODEL);
-        if let Err(e) = launch::codex_serve_profile(paths, &url) {
-            return fail(format!("Cannot write the Codex profile: {e}"));
-        }
-        let k = &local.local_key;
+    if let Some(served) = &running.served {
+        let url = &served.url;
+        let k = &served.key;
         println!(
             "Local proxy on {url} for gateway {}. Apps lose the relay while it is stopped.\n",
             device.gateway
@@ -345,20 +290,11 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
         println!("  env     {}={k}", config::TOKEN_ENV);
         println!("  The gateway must list the app's Codex client name in RELAY_CODEX_CLIENTS, for example \"T3 Code\".\n");
         println!("The key is kept in {}, so these settings survive a restart. Replace it with --new-key.", paths.local().display());
-        let proxy = Arc::new(Proxy {
-            link: link.clone(),
-            key: local.local_key.clone(),
-            paths: paths.clone(),
-        });
-        tokio::spawn(async move {
-            let _ = proxy::serve(listener, proxy).await;
-        });
     }
 
-    let runner = tokio::spawn(link.clone().run());
     tokio::select! {
-        fatal = runner => {
-            if let Ok(f) = fatal {
+        fatal = running.wait() => {
+            if let Some(f) = fatal {
                 eprintln!("{}", f.message());
             }
             if !serve {

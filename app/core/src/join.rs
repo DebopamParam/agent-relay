@@ -9,12 +9,28 @@ use protocol::messages::{JoinRequest, JoinResponse};
 use protocol::DeviceKey;
 
 /// The gateway and the invite token of a join link: `https://relay.example/join#inv_...`
-/// (the token in the fragment never reaches a server log) or `.../join/inv_...`.
+/// (the token in the fragment never reaches a server log), `.../join/inv_...`, or the
+/// desktop app's deep link `relay://join/inv_...?gateway=https%3A%2F%2Frelay.example`.
 pub fn parse_link(link: &str) -> Result<(String, String), String> {
     let bad = || {
         "That is not an invite link. It looks like https://relay.example/join#inv_...".to_string()
     };
     let link = link.trim();
+    if let Some(rest) = link.strip_prefix("relay://join/") {
+        let (token, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let gateway = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("gateway="))
+            .and_then(percent_decode)
+            .ok_or_else(bad)?;
+        let gateway = gateway.trim_end_matches('/').to_string();
+        let token = token.trim_matches('/').to_string();
+        if !token.starts_with("inv_") || token.len() > 128 || token.contains(['/', '#']) {
+            return Err(bad());
+        }
+        Target::parse(&gateway)?;
+        return Ok((gateway, token));
+    }
     let (base, token) = match link.split_once('#') {
         Some((base, token)) => (base.to_string(), token.to_string()),
         None => {
@@ -30,6 +46,32 @@ pub fn parse_link(link: &str) -> Result<(String, String), String> {
     }
     Target::parse(&gateway)?;
     Ok((gateway, token))
+}
+
+/// `%XX` decoding of a query value (`+` is a space). None for a broken escape or text that
+/// is not UTF-8.
+fn percent_decode(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Joins and saves the device. `name` is what the dashboard shows.
@@ -110,5 +152,22 @@ mod tests {
         assert!(parse_link("https://relay.example/#inv_abc").is_err());
         assert!(parse_link("https://relay.example/join#dnr_abc").is_err());
         assert!(parse_link("relay.example/join#inv_abc").is_err());
+    }
+
+    #[test]
+    fn deep_links_parse() {
+        assert_eq!(
+            parse_link("relay://join/inv_abc?gateway=https%3A%2F%2Frelay.example").unwrap(),
+            ("https://relay.example".into(), "inv_abc".into())
+        );
+        assert_eq!(
+            parse_link("relay://join/inv_abc/?x=1&gateway=http://127.0.0.1:14787/").unwrap(),
+            ("http://127.0.0.1:14787".into(), "inv_abc".into())
+        );
+        assert!(parse_link("relay://join/inv_abc").is_err());
+        assert!(parse_link("relay://join/dnr_abc?gateway=https://relay.example").is_err());
+        assert!(parse_link("relay://join/inv_abc?gateway=ftp%3A%2F%2Fx").is_err());
+        assert!(parse_link("relay://join/inv_abc?gateway=%zz").is_err());
+        assert!(parse_link("relay://other/inv_abc?gateway=https://relay.example").is_err());
     }
 }

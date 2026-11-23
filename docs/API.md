@@ -308,7 +308,7 @@ The custom header means a browser must ask before sending it from another site, 
 
 ### Joining
 
-The admin makes an invite (`POST /api/invites`) and sends its link. `relay join <link>` makes an Ed25519 key on the device and sends:
+The admin makes an invite (`POST /api/invites`) and sends its link. The desktop app also takes it as `relay://join/inv_…?gateway=<URL-encoded gateway address>`, the link a browser hands to the app. `relay join <link>`, or **Join** in the app, makes an Ed25519 key on the device and sends:
 
 `POST /v2/join` with `{"invite": "inv_…", "public_key": "<base64, 32 bytes>", "proof": "<base64 signature>", "name": "<device name, at most 64 characters>"}`.
 
@@ -322,7 +322,7 @@ The admin makes an invite (`POST /api/invites`) and sends its link. `relay join 
 | 409 | The invite was already used (`invalid_api_key`), or `{"error": "pool_limit"}` when the pool is full. |
 | 429 | Ten unknown invites from one address in 15 minutes, as for setup keys. |
 
-An invite works once. The device keeps its key in a file only it can read (mode 600, in a folder of mode 700; the macOS keychain comes in M4); the key never leaves the device.
+An invite works once. The device keeps its key in a file only it can read (mode 600, in a folder of mode 700; the system keychain comes later); the key never leaves the device.
 
 ### Socket
 
@@ -333,7 +333,7 @@ An invite works once. The device keeps its key in a file only it can read (mode 
 1. The gateway sends `{"type": "challenge", "nonce": "<base64, 32 bytes>", "time": <Unix seconds>, "min_version": "2.1.0" or null, "deadline": <Unix seconds> or null}`.
 2. The app answers within 10 s with `{"type": "hello", "device_id", "version", "os", "time", "signature"}`. The signature is Ed25519 over `"relay-v2-hello" ‖ nonce ‖ device_id ‖ time (8 bytes, big-endian)`, and `time` must be within 300 s of the gateway's clock.
 3. The gateway answers with one of:
-   - `{"type": "welcome", "person", "roles", "shares", "policy", "warning"}`, where `warning` is set while the app is older than a minimum that applies later;
+   - `{"type": "welcome", "person", "roles", "shares", "policy", "warning"}`, where `shares` is the admin's share for this device in the form of `POST /api/invites` (`{"codex": {"5h": 20, "week": 10}}`, or null when it shares nothing; the app caps the owner's sliders at it) and `warning` is set while the app is older than a minimum that applies later;
    - `{"type": "refused", "reason"}` and close 4403, where `reason` is `unknown_device`, `bad_signature`, `clock_skew`, `bad_key` or `protocol`;
    - `{"type": "upgrade_required", "min_version"}` and close 4426, once the minimum applies.
 

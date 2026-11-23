@@ -127,7 +127,7 @@ impl V2 {
     }
 }
 
-fn shares_json(shares: &BTreeMap<Provider, BTreeMap<Window, f64>>) -> Value {
+pub fn shares_json(shares: &BTreeMap<Provider, BTreeMap<Window, f64>>) -> Value {
     let mut out = Map::new();
     for (p, windows) in shares {
         let w: Map<String, Value> = windows

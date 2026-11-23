@@ -701,6 +701,17 @@ async fn the_handshake_refuses_strangers() {
     );
     ws.close().await;
 
+    // A sharing device hears the admin's shares in its welcome, for the app's first run.
+    let donor = gw.donor("Bo");
+    let (welcome, ws) = hello(gw.port, &donor.id, &donor.key, VERSION, 0)
+        .await
+        .welcomed();
+    let Control::Welcome { shares, .. } = welcome else {
+        unreachable!()
+    };
+    assert_eq!(shares, json!({"codex": {"5h": 100.0, "week": 100.0}}));
+    ws.close().await;
+
     // A removed device is closed with 4401 and cannot come back.
     let mut ws = connect(&gw, &d).await;
     let (status, _) = gw.json("DELETE", &format!("/api/devices/{}", d.id), json!({}));

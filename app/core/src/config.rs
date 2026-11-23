@@ -140,7 +140,7 @@ fn open_private(path: &Path) -> io::Result<fs::File> {
 
 #[cfg(not(unix))]
 fn open_private(path: &Path) -> io::Result<fs::File> {
-    // TODO(M4): restrict the file to the user with an ACL on Windows.
+    // TODO: restrict the file to the user with an ACL on Windows.
     fs::File::create(path)
 }
 
