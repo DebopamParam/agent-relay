@@ -9,7 +9,7 @@ use relay_core::config::{self, Device, Paths};
 use relay_core::donor::Logins;
 use relay_core::link::{Fatal, Link};
 use relay_core::session::{Options, Session, StartError};
-use relay_core::{join, launch, usage};
+use relay_core::{account, join, launch, usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -605,25 +605,64 @@ impl Engine {
                 json!({"url": format!("http://127.0.0.1:{}", config::SERVE_PORT), "running": false})
             }
         };
-        if let Some(s) = &served {
-            v["accounts"] = json!({
-                "claude": {
-                    "home": self.paths.claude(),
-                    "env": [
-                        ["ANTHROPIC_BASE_URL", format!("{}/anthropic", s.url)],
-                        ["ANTHROPIC_AUTH_TOKEN", s.key],
-                        ["ANTHROPIC_API_KEY", ""],
-                        ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"],
-                    ],
-                },
-                "codex": {
-                    "home": self.paths.codex_serve(),
-                    "env": [[config::TOKEN_ENV, s.key]],
-                },
+        // The relay account for other apps, as `relay account` gives it: from this app's
+        // proxy, or the key and port another proxy of this home (`relay serve`) recorded.
+        let local: Option<config::Local> = config::read_json(&self.paths.local());
+        let proxy = served
+            .as_ref()
+            .map(|s| (s.url.clone(), s.key.clone()))
+            .or_else(|| {
+                let l = local.filter(|l| l.local_key.starts_with("relay-local-"))?;
+                let port = account::proxy_port(&self.paths, None);
+                Some((format!("http://127.0.0.1:{port}"), l.local_key))
             });
+        if let (true, Some((url, key))) = (device.uses(), proxy) {
+            let one = |p: Provider| {
+                let a = account::account(&self.paths, p, &url, &key);
+                json!({
+                    "name": a.label(), "home": a.home, "home_env": a.home_env(),
+                    "env": a.env, "command": a.command(), "launcher": format!("relay {}", p.as_str()),
+                })
+            };
+            v["accounts"] = json!({"claude": one(Provider::Claude), "codex": one(Provider::Codex)});
+            v["local_key"] = json!(key);
         }
+        v["skill_url"] = json!(format!(
+            "{}/get/skill",
+            device.gateway.trim_end_matches('/')
+        ));
         v["cli"] = cli_state();
         v
+    }
+
+    /// `relay account check` for the window: each step to the gateway, both agents, Codex as
+    /// `client_name` when the person picked an app that sends its own. No model call.
+    pub async fn account_check(&self, client_name: Option<String>) -> Value {
+        let name = client_name.filter(|n| !n.trim().is_empty() && n.len() <= 64);
+        account::check(
+            &self.paths,
+            None,
+            &[Provider::Claude, Provider::Codex],
+            name.as_deref(),
+        )
+        .await
+        .to_json()
+    }
+
+    /// Turns the local proxy on again: a session without it (its port was taken) restarts,
+    /// a session that did not start starts.
+    pub async fn retry_proxy(self: &Arc<Self>) -> Result<(), String> {
+        let running = {
+            let st = self.lock();
+            st.session.as_ref().map(|s| s.served.is_some())
+        };
+        if running == Some(true) {
+            return Ok(());
+        }
+        if running == Some(false) {
+            self.stop().await;
+        }
+        self.start_session().await
     }
 
     /// "Send logs": uploads the app's log and a short info file to the gateway for the admin

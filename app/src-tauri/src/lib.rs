@@ -244,6 +244,19 @@ async fn send_logs(engine: State<'_, Arc<Engine>>) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn account_check(
+    engine: State<'_, Arc<Engine>>,
+    client_name: Option<String>,
+) -> Result<Value, String> {
+    Ok(engine.account_check(client_name).await)
+}
+
+#[tauri::command]
+async fn retry_proxy(engine: State<'_, Arc<Engine>>) -> Result<(), String> {
+    engine.inner().clone().retry_proxy().await
+}
+
+#[tauri::command]
 async fn install_cli() -> Result<String, String> {
     engine::install_cli().map(|p| p.to_string_lossy().into_owned())
 }
@@ -316,6 +329,8 @@ pub fn run() {
             check_update,
             install_update,
             send_logs,
+            account_check,
+            retry_proxy,
             install_cli,
             hide_window,
             #[cfg(debug_assertions)]

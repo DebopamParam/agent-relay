@@ -41,6 +41,10 @@
     $('openlink').href = link;
     $('paste').textContent = `${gateway}/join#${token}`;
     $('open').hidden = false;
+    if (v.uses) {
+      $('prompt').textContent = `Read ${gateway}/get/skill and set up Agent Relay as a separate account in the app I run coding agents in (ask me which).`;
+      $('apps').hidden = false;
+    }
   }
 
   function showGone(text) {
@@ -135,15 +139,17 @@
     $('macfirst').hidden = !(mac && (me.os === 'macos' || !fits.length));
   }
 
-  $('copy').addEventListener('click', async () => {
+  const copyButton = (button, field) => $(button).addEventListener('click', async () => {
     try {
-      await navigator.clipboard.writeText($('paste').textContent);
-      $('copy').textContent = 'Copied';
-      $('copy').classList.add('done');
+      await navigator.clipboard.writeText($(field).textContent);
+      $(button).textContent = 'Copied';
+      $(button).classList.add('done');
     } catch {
-      getSelection().selectAllChildren($('paste'));
+      getSelection().selectAllChildren($(field));
     }
   });
+  copyButton('copy', 'paste');
+  copyButton('copyprompt', 'prompt');
   lookUp();
   downloads();
 })();

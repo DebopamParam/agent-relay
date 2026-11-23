@@ -28,11 +28,19 @@ async function copy(text) {
 
 function Copy({ text, label = 'Copy' }) {
   const [done, setDone] = useState(false);
-  return html`<button class=${`small${done ? ' done' : ''}`} onClick=${async () => { setDone(await copy(text)); setTimeout(() => setDone(false), 1500); }}>${done ? 'Copied' : label}</button>`;
+  return html`<button class=${`small copy${done ? ' done' : ''}`} onClick=${async () => { setDone(await copy(text)); setTimeout(() => setDone(false), 1500); }}>${done ? 'Copied' : label}</button>`;
 }
 
-function Cmd({ text }) {
-  return html`<div class="cmd"><code>${text}</code><${Copy} text=${text} /></div>`;
+// One choice of a few, as small toggles.
+function Chips({ id, items, value, set }) {
+  return html`<div class="chips" role="radiogroup" id=${id}>${items.map(([k, label]) => html`<button class=${`chip${value === k ? ' on' : ''}`}
+    role="radio" aria-checked=${value === k} data-k=${k} onClick=${() => set(k)}>${label}</button>`)}</div>`;
+}
+
+// A copy field. `shown` is what the field displays when it differs from what Copy copies
+// (a masked key).
+function Cmd({ text, shown, id, block }) {
+  return html`<div class=${`cmd${block ? ' block' : ''}`} id=${id}><code>${shown ?? text}</code><${Copy} text=${text} /></div>`;
 }
 
 // The ring mark of the dashboard and the invite page (gateway/web).
@@ -221,7 +229,7 @@ function Lower({ p, w, cap, value, act, label }) {
       onChange=${async (e) => { await act('set_share', { provider: p, window: w, value: Math.min(+e.target.value, cap) }); setDraft(null); }} /></details>`;
 }
 
-function RelayAccount({ v, act }) {
+function RelayAccount({ v, act, setTab }) {
   const d = v.device;
   if (!d.uses) {
     return html`<section class="card"><header><h2>No relay account on this computer</h2></header>
@@ -240,19 +248,80 @@ function RelayAccount({ v, act }) {
           <button onClick=${() => act('install_cli')}>Install the relay command</button>`
         : html`<p class="note">The relay command is not on this computer's PATH.</p>`}
       <p class="note">Your own claude and codex keep using your own account.</p></section>
-    <section class="card"><header class="card-head"><h2>For other apps</h2><span class="grow"></span>
+    <section class="card"><header class="card-head"><h2>In other apps</h2><span class="grow"></span>
       <${Pill} tone=${v.proxy.running ? 'ok' : 'warn'} id="proxy-state">${v.proxy.running ? 'Running' : 'Off'}<//></header>
-      <p class="note">T3 Code, herdr and other apps that start Claude Code or Codex use this computer's local address.</p>
-      <${Cmd} text=${v.proxy.url} />
-      ${v.proxy_error && html`<p class="err">${v.proxy_error}</p>`}
-      ${v.accounts && html`<details><summary>Account settings to paste into the app</summary>
-        ${['claude', 'codex'].map((p) => html`<p class="lab"><${Agent} p=${p} /></p>
-          <div class="cmds"><${Cmd} text=${`home ${v.accounts[p].home}`} />
-          ${v.accounts[p].env.map(([k, x]) => html`<${Cmd} text=${`${k}=${x}`} />`)}</div>`)}</details>`}</section>
+      <p class="note">T3 Code, herdr, Zed and other apps can use the relay as a separate account, next to your own.</p>
+      <button id="go-apps" onClick=${() => setTab('apps')}>Set up another app</button></section>
     <section class="card"><header class="card-head"><h2>Your use</h2><span class="sub">today</span></header>
       <div class="figures" id="used"><div><span>Requests</span><b class="num">${u.requests}</b></div>
         <div><span>Tokens</span><b class="num">${tokens(u.input + u.output)}</b></div></div>
       <p class="note">All time: ${tokens(total)} tokens. Counts only; prompts are never kept.</p></section>`;
+}
+
+// --- Other apps: the relay as a separate account -------------------------------------------
+
+// The apps the prompt names, and the Codex client name each sends when it runs
+// `codex app-server` (null: the Codex CLI's own, or not known).
+const APPS = [['T3 Code', 'T3 Code'], ['herdr', null], ['Conductor', null], ['Zed', null], ['VS Code / Cursor', null], ['Other', null]];
+const SKILL_FOR = [['claude', 'Claude Code', '--claude'], ['codex', 'Codex', '--codex'], ['opencode', 'OpenCode', '--opencode']];
+const MASK = 'relay-local-••••••••';
+
+// The status of the local proxy and `relay account check`, with what to do about a failure.
+function AccountCheck({ v, act, client }) {
+  const [r, setR] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const run = async () => { setBusy(true); setR(await act('account_check', { clientName: client })); setBusy(false); };
+  useEffect(() => { run(); }, [client, v.proxy.running]);
+  const bad = (r?.checks || []).filter((c) => c.status !== 'ok');
+  return html`<section class="card"><header class="card-head"><h2>Local address</h2><span class="grow"></span>
+      <${Pill} tone=${v.proxy.running ? 'ok' : 'warn'} id="apps-proxy-state">${v.proxy.running ? 'Running' : 'Off'}<//></header>
+    <p class="note">Apps reach the relay at <code>${v.proxy.url}</code> while this app runs.</p>
+    ${v.proxy_error && html`<p class="err">${v.proxy_error}</p>`}
+    ${!v.proxy.running && html`<button id="retry-proxy" onClick=${() => act('retry_proxy')}>Turn on the local address</button>`}
+    <div class="row check-row"><span class="grow note" id="check-result" data-ok=${r ? String(r.ok) : ''}>${busy && !r ? 'Checking…'
+      : !r ? '' : r.ok ? `Everything works for Claude Code and Codex${client ? ` (as "${client}")` : ''}. No tokens used.` : `${bad.length} thing${bad.length > 1 ? 's' : ''} to fix`}</span>
+      <button class="small" id="run-check" disabled=${busy} onClick=${run}>${busy ? 'Checking…' : 'Check again'}</button></div>
+    ${bad.length > 0 && html`<ul class="list" id="check-list">${bad.map((c) => html`<li><span class=${`dot ${c.status === 'fail' ? 'bad' : 'warn'}`}></span>
+      <div class="what"><b>${c.detail.charAt(0).toUpperCase() + c.detail.slice(1)}</b><span>${c.hint}</span></div></li>`)}</ul>`}
+    ${r?.admin_line && html`<p class="note">Send this line to your relay admin:</p><${Cmd} id="admin-line" text=${r.admin_line} />`}</section>`;
+}
+
+function OtherApps({ v, act }) {
+  const [app, setApp] = useState('T3 Code');
+  const [agent, setAgent] = useState('claude');
+  const [skill, setSkill] = useState('claude');
+  const [reveal, setReveal] = useState(false);
+  const gw = v.device.gateway.replace(/\/$/, '');
+  const target = app === 'Other' ? 'the app I run coding agents in (ask me which)' : app;
+  const prompt = `Read ${gw}/get/skill and set up Agent Relay as a separate account in ${target}.`;
+  const client = APPS.find(([k]) => k === app)[1];
+  const cli = v.cli;
+  const a = v.accounts?.[agent];
+  const hide = (t) => (reveal || !v.local_key ? t : t.split(v.local_key).join(MASK));
+  const block = a ? [`home ${a.home}`, ...a.env.map(([k, x]) => `${k}=${x}`)].join('\n') : '';
+  return html`
+    <section class="card"><header><h2>Ask your coding agent</h2></header>
+      <p class="note">Give this to Claude Code, Codex or another agent on this computer. It adds the relay as a separate account in your app; your own accounts stay as they are.</p>
+      <${Chips} id="app-chips" items=${APPS.map(([k]) => [k, k])} value=${app} set=${setApp} />
+      <${Cmd} id="agent-prompt" block text=${prompt} />
+      <p class="lab">Or install the skill in your agent</p>
+      <${Chips} id="skill-chips" items=${SKILL_FOR.map(([k, l]) => [k, l])} value=${skill} set=${setSkill} />
+      <${Cmd} id="skill-command" text=${`relay skill install ${SKILL_FOR.find(([k]) => k === skill)[2]}`} />
+      ${cli.installed ? html`<p class="note">Both use the relay command at <code>${cli.path}</code>.</p>`
+        : cli.bundled ? html`<p class="note" id="cli-missing">Your agent runs the relay command, which is not installed yet.</p>
+          <button class="main" id="install-cli" onClick=${() => act('install_cli')}>Install the relay command</button>`
+        : html`<p class="note" id="cli-missing">Your agent runs the relay command, which is not on this computer's PATH. Install the Agent Relay package from ${gw}/get/app.</p>`}</section>
+    <${AccountCheck} v=${v} act=${act} client=${client} />
+    <section class="card"><header class="card-head"><h2>Set it up by hand</h2><span class="grow"></span>
+      ${a && html`<button class="small" id="reveal" onClick=${() => setReveal(!reveal)}>${reveal ? 'Hide key' : 'Show key'}</button>`}</header>
+      <${Chips} id="agent-chips" items=${[['claude', NAMES.claude], ['codex', NAMES.codex]]} value=${agent} set=${setAgent} />
+      ${a ? html`<p class="note">Add an account named <b>${a.name}</b> with this home folder and environment.</p>
+        <${Cmd} id="account-block" block text=${block} shown=${hide(block)} />
+        <p class="lab">Or start it in a terminal</p>
+        <${Cmd} id="account-command" text=${a.command} shown=${hide(a.command)} />
+        ${agent === 'codex' && html`<p class="note">Apps that run Codex themselves send their own name. Your relay admin allows it; the check above shows whether it is.</p>`}
+        <p class="note">The key only opens the relay on this computer. Keep it out of chats and shared files.</p>`
+        : html`<p class="note">The account appears once the local address is on.</p>`}</section>`;
 }
 
 // --- Updates ------------------------------------------------------------------------------
@@ -322,7 +391,7 @@ function Main({ v }) {
   };
   useEffect(() => window.scrollTo(0, 0), [tab]);
   const [tone, label] = TRAY[v.tray] || TRAY.offline;
-  const tabs = [['computer', 'This computer'], ['account', 'Relay account'], ['settings', 'Settings']];
+  const tabs = [['computer', 'This computer'], ['account', 'Relay account'], ...(v.device.uses ? [['apps', 'Other apps']] : []), ['settings', 'Settings']];
   return html`<main>
     <header class="head"><div class="row"><div class="brand grow"><${Mark} /><h1 class="name">Agent Relay</h1></div>
       <${Pill} tone=${tone} id="tray-state" state=${v.tray}>${label}<//></div>
@@ -332,7 +401,8 @@ function Main({ v }) {
     ${v.start_error && html`<p class="err">${v.start_error}</p>`}
     <nav class="tabs" role="tablist">${tabs.map(([k, t]) => html`<button class=${tab === k ? 'on' : ''} id=${`tab-${k}`} role="tab" aria-selected=${tab === k} onClick=${() => setTab(k)}>${t}</button>`)}</nav>
     ${tab === 'computer' && html`<${ThisComputer} v=${v} act=${act} />`}
-    ${tab === 'account' && html`<${RelayAccount} v=${v} act=${act} />`}
+    ${tab === 'account' && html`<${RelayAccount} v=${v} act=${act} setTab=${setTab} />`}
+    ${tab === 'apps' && v.device.uses && html`<${OtherApps} v=${v} act=${act} />`}
     ${tab === 'settings' && html`<${Settings} v=${v} act=${act} />`}
     ${err && err !== v.update?.error && html`<p class="err">${err}</p>`}
     <div class="foot">Agent Relay ${v.version}${v.settings.autostart ? ' · starts with this computer' : ''}</div>

@@ -213,9 +213,22 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px co
 .cmd code { flex: 1; min-width: 0; font: 12px/1.5 var(--mono); color: var(--text); overflow-x: auto; white-space: nowrap; scrollbar-width: none; }
 .cmd code::-webkit-scrollbar { display: none; }
 .cmds { display: flex; flex-direction: column; gap: 6px; }
+.cmd.block { align-items: flex-start; padding-top: 7px; padding-bottom: 7px; }
+.cmd.block code { white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: visible; }
+.cmd.block .copy { margin-top: -2px; }
+
+/* chips: one choice of a few (the app, the agent) */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { height: 26px; padding: 0 10px; border-radius: 8px; font-size: 12px; color: var(--muted); background: var(--inset); }
+.chip.on { color: var(--text); background: var(--raise); border-color: var(--line-2); }
+.check-row { align-items: center; gap: 10px; }
+.card > .lab { font-size: 12px; font-weight: 500; color: var(--muted); margin: 4px 0 0; }
+.dot.bad { background: var(--bad); }
+.dot.warn { background: var(--warn); }
+.list li > .dot { margin-top: 6px; }
 
 /* tabs: the dashboard's segmented control, full width */
-.tabs { display: grid; grid-template-columns: repeat(3, 1fr); padding: 3px; gap: 2px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); margin-top: 4px; }
+.tabs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; padding: 3px; gap: 2px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); margin-top: 4px; }
 .tabs button {
   height: 30px; padding: 0 8px; border: 0; border-radius: 9px; background: none; color: var(--muted); font-size: 12.5px;
   transition: none; /* WebKitGTK leaves a stale tab behind when its background fades */
