@@ -64,11 +64,15 @@ impl Keychain {
         }
     }
 
-    fn file_arg(&self) -> Vec<String> {
-        self.file
-            .iter()
-            .map(|f| f.to_string_lossy().into_owned())
-            .collect()
+    /// The keychain file to name on the tool's command line, if any. A file that is not there
+    /// is refused here: given one, `security` in a desktop session quietly uses the login
+    /// keychain instead (seen on macOS 26), so a test's item would land in the person's.
+    fn file_arg(&self) -> Result<Vec<String>, Error> {
+        match &self.file {
+            None => Ok(Vec::new()),
+            Some(f) if !f.is_file() => Err(Error::Denied("the keychain file is missing".into())),
+            Some(f) => Ok(vec![f.to_string_lossy().into_owned()]),
+        }
     }
 
     /// The secret of the generic password `service` (and `account`, when given).
@@ -82,7 +86,7 @@ impl Keychain {
             args.extend(["-a".to_string(), a.to_string()]);
         }
         args.push("-w".into());
-        args.extend(self.file_arg());
+        args.extend(self.file_arg()?);
         let out = run(&args, None)?;
         Ok(printed_secret(&out))
     }
@@ -102,7 +106,7 @@ impl Keychain {
             quote(label),
             hex(secret)
         );
-        for f in self.file_arg() {
+        for f in self.file_arg()? {
             line.push(' ');
             line.push_str(&quote(&f));
         }
@@ -119,7 +123,7 @@ impl Keychain {
             "-a".into(),
             account.into(),
         ];
-        args.extend(self.file_arg());
+        args.extend(self.file_arg()?);
         match run(&args, None) {
             Ok(_) | Err(Error::NotFound) => Ok(()),
             Err(e) => Err(e),
@@ -352,6 +356,23 @@ pub fn codex_item(codex_home: &std::path::Path) -> (String, String) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A keychain file that is not there is never used: `security` would take the login
+    /// keychain in its place.
+    #[test]
+    fn a_missing_keychain_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let kc = Keychain {
+            file: Some(dir.path().join("missing.keychain-db")),
+        };
+        let refused = Err(Error::Denied("the keychain file is missing".into()));
+        assert_eq!(
+            kc.set("Agent Relay test", "a", "Agent Relay test", b"x"),
+            refused
+        );
+        assert_eq!(kc.find("Agent Relay test", Some("a")).map(|_| ()), refused);
+        assert_eq!(kc.delete("Agent Relay test", "a"), refused);
+    }
 
     #[test]
     fn names_of_the_agents_items() {
