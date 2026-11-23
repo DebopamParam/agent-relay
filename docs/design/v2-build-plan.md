@@ -1,6 +1,6 @@
 # Agent Relay v2: build plan
 
-Status: M0–M6 done (notes in `docs/design/spikes/`, crates in `crates/`, Rust gateway in `gateway/`, headless app in `app/core/`, desktop app in `app/src-tauri/` and `app/ui/`, screens in `docs/design/app-shots/`, releases by `app/release.sh`); M5 built Linux only, macOS and Windows builds still to come. M7's local part is done (`deploy/compose.yaml`, `deploy/relay`, `deploy/README-v2.md`, `tests/compose_drill.sh` passing on a local Docker host); running it on the VM beside the old service is next. Decisions come from the v2 architecture notes; this file orders the work.
+Status: M0–M8 done; macOS build in progress. M0–M7 done (notes in `docs/design/spikes/`, crates in `crates/`, Rust gateway in `gateway/`, headless app in `app/core/`, desktop app in `app/src-tauri/` and `app/ui/`, screens in `docs/design/app-shots/`, releases by `app/release.sh`, the compose stack in `deploy/` with `tests/compose_drill.sh`); M5 built Linux only, macOS and Windows builds still to come. M8's code is in: the test harness in Rust (`tests/`, checklist in `docs/design/m8-test-port.md`), the v1 HTTP protocol removed from the gateway (its routes answer 410), the v1 Python in `deprecated/`, the deploy files renamed, the docs v2 only. The new stack is live; the old service is stopped and disabled, its files kept on the server. Decisions come from the v2 architecture notes; this file orders the work.
 
 ## 1. Goal
 

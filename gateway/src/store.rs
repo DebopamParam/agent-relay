@@ -1,7 +1,9 @@
-//! `state.json`, version 1: the format `Relay.save()` and `Relay._load()` in server.py write
-//! and read. Keys are kept hashed; device secrets are kept as server.py keeps them. The file is
-//! written to `state.tmp` with mode 600 and renamed over the old one, so a crash leaves either
-//! the old or the new state.
+//! `state.json`: the format `Relay.save()` in server.py wrote, plus the v2 keys (`devices`,
+//! `invites`, `min_version`, `models`). The file is written to `state.tmp` with mode 600 and
+//! renamed over the old one, so a crash leaves either the old or the new state.
+//!
+//! Donors and consumers of the retired v1 protocol (enrolled with a key, not an app device)
+//! are dropped when the file is read, with one log line; the next save leaves them out.
 
 use policy::consumer::{AppLink, Device, Flag};
 use policy::{Budget, Consumer, Donor, WindowState};
@@ -17,7 +19,7 @@ pub struct Saved {
     pub donors: Vec<Donor>,
     pub consumers: Vec<Consumer>,
     pub totals: Map<String, Value>,
-    /// App devices, invites and the minimum version (v2; server.py ignores these keys).
+    /// App devices, invites and the minimum version.
     pub v2: crate::devices::V2,
 }
 
@@ -251,7 +253,6 @@ pub fn consumer_json(c: &Consumer) -> Value {
         "key_expires": c.key_expires, "donor_id": c.donor_id,
     });
     if let (Some(a), Value::Object(m)) = (&c.app, &mut out) {
-        // Only for v2 consumers, so a v1-only state file stays byte for byte as server.py's.
         m.insert("app".into(), json!({"id": a.id, "bound_at": a.bound_at}));
     }
     out
@@ -273,22 +274,71 @@ pub fn load(path: &Path) -> Result<Saved, String> {
             .unwrap_or_default()
     };
     let mut saved = Saved::default();
+    let (mut v1_donors, mut v1_consumers) = (0, 0);
     for d in list("donors") {
-        saved.donors.push(donor_from(&d)?);
+        let d = donor_from(&d)?;
+        if is_v2(&d.token_sha) {
+            saved.donors.push(d);
+        } else {
+            v1_donors += 1;
+        }
     }
     for c in list("consumers") {
-        saved.consumers.push(consumer_from(&c)?);
+        let c = consumer_from(&c)?;
+        if is_v2(&c.token_sha) || c.app.is_some() {
+            saved.consumers.push(c);
+        } else {
+            v1_consumers += 1;
+        }
     }
     if let Some(t) = data.get("totals").and_then(Value::as_object) {
         saved.totals = t.clone();
     }
     saved.v2 = crate::devices::load(&data);
+    if v1_donors + v1_consumers > 0 {
+        tracing::info!(
+            event = "v1_dropped",
+            donors = v1_donors,
+            consumers = v1_consumers
+        );
+        forget_dropped(&mut saved);
+    }
     Ok(saved)
 }
 
-/// `json.dumps(data, indent=1)`, as server.py writes the file.
-/// The v2 keys are written only once there is something v2 in them, so a v1-only state file
-/// stays as server.py writes it.
+/// A v2 member's key digest: `v2:<device id>` (see `devices::join`).
+fn is_v2(token_sha: &str) -> bool {
+    token_sha.starts_with("v2:")
+}
+
+/// After v1 entries were dropped: no link points at one, and a device left with no role goes.
+fn forget_dropped(saved: &mut Saved) {
+    let donors: Vec<String> = saved.donors.iter().map(|d| d.id.clone()).collect();
+    let consumers: Vec<String> = saved.consumers.iter().map(|c| c.id.clone()).collect();
+    for c in &mut saved.consumers {
+        if c.donor_id.as_ref().is_some_and(|d| !donors.contains(d)) {
+            c.donor_id = None;
+        }
+    }
+    for d in &mut saved.v2.devices {
+        if d.donor_id.as_ref().is_some_and(|x| !donors.contains(x)) {
+            d.donor_id = None;
+        }
+        if d.consumer_id
+            .as_ref()
+            .is_some_and(|x| !consumers.contains(x))
+        {
+            d.consumer_id = None;
+        }
+    }
+    saved
+        .v2
+        .devices
+        .retain(|d| d.donor_id.is_some() || d.consumer_id.is_some());
+}
+
+/// `json.dumps(data, indent=1)`, as server.py wrote the file. The v2 keys are written once
+/// there is something in them.
 pub fn encode(
     donors: &[Donor],
     consumers: &[Consumer],
@@ -334,27 +384,50 @@ pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_python_state_file_round_trips() {
-        let python = r#"{
- "donors": [{"id": "dnr_a1b2c3", "name": "Mac", "token_sha": "ab", "created_at": 1763800000.5,
+    /// A scratch directory, removed when dropped.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let dir =
+                std::env::temp_dir().join(format!("relay-store-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const V2_STATE: &str = r#"{
+ "donors": [{"id": "dnr_a1b2c3", "name": "Mac", "token_sha": "v2:app_0a0b0c", "created_at": 1763800000.5,
    "shares": {"codex": {"5h": 20.0, "week": 10.0}}, "used_tokens": 1200, "requests": 3, "paused": false,
    "limited_until": {"codex": 1763803600.0},
    "windows": {"codex": {"5h": {"base": 8.0, "pct": 12.0, "reset_at": 1763810000, "read_at": 1763800100.0,
      "since": 1763800000.0, "pre": 0.0, "recent": [[1763800090.0, 1500.0]], "floor": 2500.0, "strong": true},
      "week": {"base": 30.0, "pct": 31.0, "reset_at": null}}},
    "tokens": {"codex": 1200}}],
- "consumers": [{"id": "csm_d4e5f6", "name": "Desk", "token_sha": "cd", "created_at": 1763700000.25,
-   "last_seen": null, "requests": 0, "device": {"id": "dev_0a0b0c", "secret": "s3cr3t", "bound_at": 1763700001.0, "ip": "127.0.0.1"},
+ "consumers": [{"id": "csm_d4e5f6", "name": "Desk", "token_sha": "v2:app_0d0e0f", "created_at": 1763700000.25,
+   "last_seen": null, "requests": 0, "device": null,
    "budget": {"hour": 5000000, "day": 10000000, "parallel": 30}, "usage": [[29395000, 1234.5]],
    "flags": [{"at": 1763700002.0, "kind": "no_system", "detail": "gpt-6", "n": 2}, {"at": 1.0, "kind": "old", "detail": ""}],
-   "flag_count": 3, "last_ip": "127.0.0.1", "key_expires": null, "donor_id": "dnr_a1b2c3"}],
- "totals": {"requests": 3, "failed": 1, "input_tokens": 10, "cached_tokens": 5, "output_tokens": 2, "future": 7}
+   "flag_count": 3, "last_ip": "127.0.0.1", "key_expires": null, "donor_id": "dnr_a1b2c3",
+   "app": {"id": "app_0d0e0f", "bound_at": 1763700001.0}}],
+ "totals": {"requests": 3, "failed": 1, "input_tokens": 10, "cached_tokens": 5, "output_tokens": 2, "future": 7},
+ "devices": [
+  {"id": "app_0a0b0c", "name": "Mac", "person": "Sam", "public_key": "a2V5", "donor_id": "dnr_a1b2c3", "created_at": 1763800000.5},
+  {"id": "app_0d0e0f", "name": "Desk", "person": "Sam", "public_key": "a2V5", "consumer_id": "csm_d4e5f6", "created_at": 1763700000.25}
+ ]
 }"#;
-        let dir = std::env::temp_dir().join(format!("relay-store-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("state.json");
-        std::fs::write(&path, python).unwrap();
+
+    #[test]
+    fn a_v2_state_file_round_trips() {
+        let dir = Scratch::new("v2");
+        let path = dir.0.join("state.json");
+        std::fs::write(&path, V2_STATE).unwrap();
         let saved = load(&path).unwrap();
         assert_eq!(saved.donors.len(), 1);
         let d = &saved.donors[0];
@@ -366,9 +439,11 @@ mod tests {
         assert_eq!(w.recent, vec![(1763800090.0, 1500.0)]);
         assert_eq!(d.windows[&Provider::Codex][&Window::Week].read_at, None);
         let c = &saved.consumers[0];
-        assert_eq!(c.device.as_ref().unwrap().secret.expose(), "s3cr3t");
+        assert_eq!(c.app.as_ref().unwrap().id, "app_0d0e0f");
+        assert_eq!(c.donor_id.as_deref(), Some("dnr_a1b2c3"));
         assert_eq!(c.flags[1].n, 1);
         assert_eq!(saved.totals["future"], 7);
+        assert_eq!(saved.v2.devices.len(), 2);
 
         write(
             &path,
@@ -383,8 +458,45 @@ mod tests {
         let again = load(&path).unwrap();
         assert_eq!(donor_json(&again.donors[0]), donor_json(d));
         assert_eq!(consumer_json(&again.consumers[0]), consumer_json(c));
+        assert_eq!(again.v2, saved.v2);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("{\n \""), "indent=1 like json.dumps");
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn v1_donors_and_consumers_are_dropped_on_load() {
+        let dir = Scratch::new("v1");
+        let path = dir.0.join("state.json");
+        let mut data: Value = serde_json::from_str(V2_STATE).unwrap();
+        // A v1 donor that the v2 consumer prefers, and a v1 consumer with a device secret.
+        data["donors"].as_array_mut().unwrap().push(json!({
+            "id": "dnr_old000", "name": "Old", "token_sha": "ab", "created_at": 1.0,
+            "shares": {"claude": {"5h": 20.0, "week": 10.0}}}));
+        data["consumers"][0]["donor_id"] = json!("dnr_old000");
+        data["consumers"].as_array_mut().unwrap().push(json!({
+            "id": "csm_old000", "name": "Laptop", "token_sha": "cd", "created_at": 1.0,
+            "device": {"id": "dev_0a0b0c", "secret": "s3cr3t", "bound_at": 2.0, "ip": "127.0.0.1"},
+            "budget": {"hour": 5, "day": 10, "parallel": 1}}));
+        // A device that only used the v1 consumer goes with it.
+        data["devices"].as_array_mut().unwrap().push(json!({
+            "id": "app_0g0h0i", "name": "Old", "person": "Sam", "public_key": "a2V5",
+            "consumer_id": "csm_old000", "created_at": 1.0}));
+        std::fs::write(&path, data.to_string()).unwrap();
+        let saved = load(&path).unwrap();
+        let donors: Vec<&str> = saved.donors.iter().map(|d| d.id.as_str()).collect();
+        let consumers: Vec<&str> = saved.consumers.iter().map(|c| c.id.as_str()).collect();
+        let devices: Vec<&str> = saved.v2.devices.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(donors, ["dnr_a1b2c3"]);
+        assert_eq!(consumers, ["csm_d4e5f6"]);
+        assert_eq!(devices, ["app_0a0b0c", "app_0d0e0f"]);
+        assert_eq!(saved.consumers[0].donor_id, None);
+        let text = String::from_utf8(encode(
+            &saved.donors,
+            &saved.consumers,
+            &saved.totals,
+            &saved.v2,
+        ))
+        .unwrap();
+        assert!(!text.contains("s3cr3t") && !text.contains("_old000"));
     }
 }

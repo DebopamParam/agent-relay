@@ -39,6 +39,12 @@ impl Drop for Gateway {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // The scratch directory goes, unless a test failed (then it is kept to look at).
+        if !std::thread::panicking() {
+            if let Some(dir) = self.data.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 }
 
@@ -57,6 +63,17 @@ fn scratch(name: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
+}
+
+/// Removes a scratch directory when dropped, unless a test failed.
+struct Tidy(PathBuf);
+
+impl Drop for Tidy {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 }
 
 fn now() -> i64 {
@@ -1299,6 +1316,7 @@ async fn the_invite_page_and_the_admins_people_calls() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn updates_and_downloads_come_from_the_releases_folder() {
     let releases = scratch("releases-dir");
+    let _tidy = Tidy(releases.clone());
     let gw = Gateway::start(
         "releases",
         &[
@@ -1588,20 +1606,6 @@ async fn request_ids_errors_and_logs_reach_the_trackers() {
             5 * SECOND,
         );
     }
-
-    // A v1 request gets an id from the gateway, in the response header.
-    let (status, head, _) = gw.call(
-        "POST",
-        "/v1/responses",
-        Some(b"{}"),
-        &[("Content-Type", "application/json".into())],
-    );
-    assert_eq!(status, 401);
-    assert!(
-        head.to_ascii_lowercase()
-            .contains("x-relay-request-id: req_"),
-        "{head}"
-    );
 
     // A forced gateway error reaches the tracker with its request id, and no admin token.
     let (status, got) = gw.json("POST", "/api/test-error", json!({}));

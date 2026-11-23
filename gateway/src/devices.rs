@@ -1,11 +1,10 @@
-//! v2 devices (M3): app devices that hold an Ed25519 key, the one-time invites that enroll
-//! them (`POST /v2/join`), and the admin's minimum app version. Kept in `state.json` beside
-//! the v1 donors and consumers, under keys server.py ignores (`devices`, `invites`,
-//! `min_version`), so a state file stays readable by both gateways.
+//! App devices that hold an Ed25519 key, the one-time invites that enroll them
+//! (`POST /v2/join`), and the admin's minimum app version. Kept in `state.json` beside the
+//! donors and consumers, under the keys `devices`, `invites`, `min_version` and `models`.
 //!
 //! A device with the `shares` role owns a pool `Donor`, and one with `uses` owns a pool
-//! `Consumer`, so v1 and v2 members share one pool and one routing policy. Their key digests
-//! are `v2:<device id>`, which no v1 key can match.
+//! `Consumer`, so every member shares one pool and one routing policy. Their key digests are
+//! `v2:<device id>`; there are no other keys.
 
 use crate::http::{api_error, json_body, json_ok, py_str, send_json, Req};
 use crate::relay::{new_id, Inner, Relay};

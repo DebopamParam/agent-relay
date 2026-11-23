@@ -1,10 +1,9 @@
-//! Agent Relay gateway (M2): a drop-in replacement for `python3 gateway/server.py`.
-//!
-//! It speaks today's HTTP protocol (docs/API.md) so the unchanged `donor/donor.py` and
-//! `consumer/consumer.py` work against it, reads the same environment, writes the same
-//! `state.json`, and serves `gateway/web/` unchanged. The rules come from the `policy`,
-//! `protocol` and `provider` crates; this crate adds the I/O: sockets, waiting, streams, the
-//! state file and the log. See `PARITY.md` for what differs from server.py on purpose.
+//! Agent Relay gateway: invites and app devices (`POST /v2/join`), the app socket
+//! (`/v2/ws`), routing, budgets, the dashboard and its API (docs/API.md). It began as a
+//! drop-in port of the v1 `gateway/server.py` (now in `deprecated/`), reads the same
+//! environment and writes the same `state.json`, less the retired v1 protocol. The rules come
+//! from the `policy`, `protocol` and `provider` crates; this crate adds the I/O: sockets,
+//! waiting, streams, the state file and the log.
 
 pub mod admin;
 pub mod consumer;
@@ -43,8 +42,7 @@ pub struct Settings {
     pub port: u16,
     pub bind: String,
     pub public_url: String,
-    /// The dashboard files (`gateway/web`). The donor and consumer scripts are served from
-    /// `<web>/../../donor/donor.py` and `<web>/../../consumer/consumer.py`, as server.py does.
+    /// The dashboard files (`gateway/web`).
     pub web: PathBuf,
 }
 

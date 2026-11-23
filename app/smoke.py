@@ -1,7 +1,12 @@
 """UI smoke run of the Agent Relay desktop app (build plan M4, M5), on Linux under Xvfb.
 
-    cargo build --release -p relay-gateway && (cd app && ./build-linux.sh --no-bundle)
-    python3 tests/app_smoke.py [--shots docs/design/app-shots]
+    cargo build --release -p relay-gateway -p relay-tests
+    (cd app && ./build-linux.sh --no-bundle)
+    python3 app/smoke.py [--shots docs/design/app-shots]
+
+A dev script, kept in Python because it drives a browser and the app over WebDriver; the
+product's tests are Rust (`cargo test`). The stand-in provider is the Rust `stand-in` binary
+of the test harness (tests/src/bin/stand-in.rs).
 
 It starts the Rust gateway and a stand-in provider, makes a real invite through the admin
 API, opens the invite page in a headless browser for the Open in Agent Relay link, and drives
@@ -38,6 +43,7 @@ ROOT = Path(__file__).resolve().parent.parent
 GATEWAY = os.environ.get("RELAY_GATEWAY_BIN") or str(ROOT / "target/release/relay-gateway")
 APP = os.environ.get("RELAY_APP_BIN") or str(ROOT / "target/release/agent-relay")
 RELAY = os.environ.get("RELAY_BIN") or str(ROOT / "target/release/relay")
+STAND_IN = os.environ.get("RELAY_STAND_IN_BIN") or str(ROOT / "target/release/stand-in")
 CHROME = os.environ.get("RELAY_CHROME") or next(
     (p for p in map(shutil.which, ("chrome-headless-shell", "chromium", "chromium-browser", "google-chrome")) if p), None)
 DRIVER = shutil.which("tauri-driver") or str(Path.home() / ".cargo/bin/tauri-driver")
@@ -144,8 +150,8 @@ def tray(wd):
 
 
 def main():
-    if not all(Path(p).exists() for p in (GATEWAY, APP)) or not Path(DRIVER).exists():
-        print(f"build first: {GATEWAY}, {APP}, and tauri-driver ({DRIVER})")
+    if not all(Path(p).exists() for p in (GATEWAY, APP, STAND_IN)) or not Path(DRIVER).exists():
+        print(f"build first: {GATEWAY}, {APP}, {STAND_IN}, and tauri-driver ({DRIVER})")
         return 2
     tmp = Path(tempfile.mkdtemp(prefix="relay-app-smoke-"))
     home = tmp / "home"
@@ -167,7 +173,7 @@ def main():
     procs = []
     wd = WebDriver(WD)
     try:
-        procs.append(subprocess.Popen([sys.executable, str(ROOT / "tests/fake_upstream.py"), str(UP)], env=env,
+        procs.append(subprocess.Popen([STAND_IN, str(UP)], env=env,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         gw = subprocess.Popen([GATEWAY], env={**env, "RELAY_ADMIN_TOKEN": ADMIN, "RELAY_PORT": str(GW),
                                                "RELAY_DATA": str(tmp / "data"), "RELAY_PUBLIC_URL": f"http://127.0.0.1:{GW}"},

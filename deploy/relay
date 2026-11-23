@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Agent Relay v2 on one VM: set up, start, stop, back up, restore and update the services in
-# deploy/compose.yaml. See deploy/README-v2.md.
+# deploy/compose.yaml. See deploy/README.md.
 #
 #   deploy/relay init               write deploy/.env and deploy/bugsink.env, make the data folders
 #   deploy/relay up                 build and start everything; create Bugsink's project on first start
@@ -78,7 +78,7 @@ make_dirs() {
 
 cmd_init() {
 	[[ -f "$ENV_FILE" ]] || {
-		install -m 600 "$DIR/.env.v2.example" "$ENV_FILE"
+		install -m 600 "$DIR/.env.example" "$ENV_FILE"
 		envset RELAY_ADMIN_TOKEN "$(secret 32)"
 		say "Wrote $ENV_FILE. Set RELAY_DOMAIN and RELAY_PUBLIC_URL in it before the first start."
 	}
@@ -135,7 +135,7 @@ cmd_up() {
 	make_dirs
 	if [[ "$(envget RELAY_EDGE)" == "cloudflare" ]]; then
 		toolbox 'test -s /d/caddy/data/certs/origin.pem && test -s /d/caddy/data/certs/origin.key' ||
-			die "RELAY_EDGE=cloudflare needs Cloudflare's origin certificate in $(data_dir)/caddy/data/certs/origin.pem and origin.key (deploy/README-v2.md, section 5)."
+			die "RELAY_EDGE=cloudflare needs Cloudflare's origin certificate in $(data_dir)/caddy/data/certs/origin.pem and origin.key (deploy/README.md, section 5)."
 	fi
 	# Builds the gateway image only when it is missing; `update` rebuilds it.
 	docker image inspect "$(compose config --images gateway | head -1)" >/dev/null 2>&1 || build_gateway

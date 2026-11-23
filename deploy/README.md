@@ -1,4 +1,4 @@
-# Agent Relay v2 on one VM
+# Agent Relay on one VM
 
 Four containers from [compose.yaml](compose.yaml), looked after by one script, [relay](relay):
 
@@ -9,7 +9,7 @@ Four containers from [compose.yaml](compose.yaml), looked after by one script, [
 | `bugsink` | Error reports from the gateway and the apps, at `/bugsink/`. Admin only. | 512 MB |
 | `victorialogs` | Every gateway log line, searchable by request id, at `/logs/`. Admin only. | 384 MB |
 
-All state lives in one folder, `/srv/agent-relay` by default, one subfolder per service. The v1 files in this folder (`install-gateway.sh`, `agent-relay.service`, `Caddyfile`, the tunnel) are unchanged, and v1 donors and consumers work against the v2 gateway as they are.
+All state lives in one folder, `/srv/agent-relay` by default, one subfolder per service. The v1 gateway's files (systemd units, installer, tunnel) are in `deprecated/deploy/` for reference; v1 donor and consumer scripts get `410 Gone` from this gateway, and their users join again with an invite.
 
 ## 1. The VM
 
@@ -21,7 +21,7 @@ sudo usermod -aG docker "$USER" && newgrp docker
 git clone https://github.com/DebopamParam/agent-pooling.git agent-relay && cd agent-relay
 ```
 
-Nothing else may listen on ports 80 and 443 (`sudo ss -ltnp 'sport = :80 or sport = :443'`). The v1 gateway on 127.0.0.1:8787 can keep running beside this stack: the v2 gateway listens only inside the compose network.
+Nothing else may listen on ports 80 and 443 (`sudo ss -ltnp 'sport = :80 or sport = :443'`). An old v1 gateway on 127.0.0.1:8787 can keep running beside this stack until it is retired: this gateway listens only inside the compose network.
 
 ## 2. DNS
 
@@ -33,7 +33,7 @@ Add an `A` record (and `AAAA` for IPv6) for your subdomain, for example `relay.e
 deploy/relay init
 ```
 
-This writes `deploy/.env` (mode 600) from [.env.v2.example](.env.v2.example) with a new dashboard admin token, writes `deploy/bugsink.env` (mode 600) with Bugsink's secret key and its admin password, and makes the data folders. It prints the admin token and the Bugsink login; both stay in those files. Then edit `deploy/.env`:
+This writes `deploy/.env` (mode 600) from [.env.example](.env.example) with a new dashboard admin token, writes `deploy/bugsink.env` (mode 600) with Bugsink's secret key and its admin password, and makes the data folders. It prints the admin token and the Bugsink login; both stay in those files. Then edit `deploy/.env`:
 
 ```bash
 RELAY_DOMAIN=relay.example.com
@@ -74,7 +74,7 @@ Behind Cloudflare's proxy (orange cloud) the VM's address stays hidden. One sett
 3. In `deploy/.env` set `RELAY_EDGE=cloudflare` and keep `RELAY_QUEUE_SECONDS` below 100 (Cloudflare ends a request with no answer after 100 seconds). Then `deploy/relay up`.
 4. Turn the DNS record to **Proxied**.
 
-In this mode Caddy takes the visitor's address from `CF-Connecting-IP`, and only when the connection comes from one of Cloudflare's published ranges; it drops every other connection, so the origin cannot be reached around Cloudflare (origin lock-down). For a second wall, allow 443 at the firewall from Cloudflare's ranges only (<https://www.cloudflare.com/ips/>); the same ranges are in [Caddyfile.v2](Caddyfile.v2), to refresh when Cloudflare changes them. WebSockets and the dashboard's event stream work through Cloudflare: the gateway pings both well inside Cloudflare's 100-second idle limit.
+In this mode Caddy takes the visitor's address from `CF-Connecting-IP`, and only when the connection comes from one of Cloudflare's published ranges; it drops every other connection, so the origin cannot be reached around Cloudflare (origin lock-down). For a second wall, allow 443 at the firewall from Cloudflare's ranges only (<https://www.cloudflare.com/ips/>); the same ranges are in [Caddyfile](Caddyfile), to refresh when Cloudflare changes them. WebSockets and the dashboard's event stream work through Cloudflare: the gateway pings both well inside Cloudflare's 100-second idle limit.
 
 To go back, set `RELAY_EDGE=auto`, turn the record to **DNS only**, and `deploy/relay up`.
 

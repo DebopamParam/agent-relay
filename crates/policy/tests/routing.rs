@@ -1,4 +1,4 @@
-//! tests/test_routing.py, one Rust test per Python case, same names in snake_case.
+//! The v1 tests/test_routing.py (now deprecated/tests/test_routing.py, not run), one Rust test per Python case, same names in snake_case.
 //! Python's `time.time()` is a fixed `T` here: every function takes the time.
 //! Cases that differ on purpose are marked `PORTING:` and listed in crates/policy/PORTING.md.
 

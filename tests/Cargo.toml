@@ -1,0 +1,42 @@
+[package]
+name = "relay-tests"
+description = "Black-box tests of Agent Relay: stand-in providers, the end-to-end and fan-out tests over the real binaries and CLIs, and the dashboard fixture."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+# The integration tests are listed below; nothing under tests/ is found by name.
+autotests = false
+autobins = false
+
+[lib]
+name = "relay_tests"
+path = "src/lib.rs"
+
+[[bin]]
+name = "stand-in"
+path = "src/bin/stand-in.rs"
+
+[[bin]]
+name = "ui-fixture"
+path = "src/bin/ui-fixture.rs"
+
+[[test]]
+name = "e2e"
+path = "e2e.rs"
+
+[[test]]
+name = "fanout"
+path = "fanout.rs"
+
+[dependencies]
+serde_json = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

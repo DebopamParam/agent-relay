@@ -1,6 +1,6 @@
 //! The gateway's shared state: `Relay` in server.py. One `policy::Pool` behind one lock, plus
 //! what the pool leaves to the gateway: request bodies and result streams, recent events,
-//! totals, the nonce cache, admin logins, failed attempts, the state file and the event bus.
+//! totals, admin logins, failed attempts, the state file and the event bus.
 //!
 //! The lock is a plain mutex and is never held across an `.await`. `changed` plays the part of
 //! server.py's `Condition.notify_all()` (long polls wait on it), and `dirty` of `state_dirty`.
@@ -8,14 +8,13 @@
 use crate::store;
 use bytes::Bytes;
 use policy::{AdminSessions, Attempts, Config, Pool};
-use protocol::v1::NonceCache;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, mpsc, Notify};
 
-/// One piece of a donor's answer, as it travels from `/donor/result` to the consumer.
+/// One piece of a donor's answer, as it travels from the donor's socket to the consumer.
 #[derive(Debug)]
 pub enum Piece {
     Data(Bytes),
@@ -25,9 +24,6 @@ pub enum Piece {
     Abort,
 }
 
-/// Queue depth per attempt, as server.py's `Queue(maxsize=256)`.
-pub const CHUNK_QUEUE: usize = 256;
-
 /// What the gateway keeps for a request beside the pool's `Job`: the checked headers and body
 /// the donor receives, and where the donor's result parts go.
 pub struct Live {
@@ -35,48 +31,40 @@ pub struct Live {
     pub body: Bytes,
     /// Woken when the donor's first result part arrives (or a v2 donor's socket drops).
     pub started: Arc<Notify>,
-    /// The current attempt's queue for a v1 donor. A failover makes a new one, so late parts
-    /// of an earlier attempt cannot reach the consumer.
-    pub chunks: mpsc::Sender<Piece>,
-    /// The same for a v2 donor. Unbounded here because the window bounds it: a donor never
-    /// has more than `protocol::WINDOW` of a request unacknowledged, or the request ends.
+    /// The current attempt's queue. A failover makes a new one, so late parts of an earlier
+    /// attempt cannot reach the consumer. Unbounded here because the window bounds it: a
+    /// donor never has more than `protocol::WINDOW` of a request unacknowledged, or the
+    /// request ends.
     pub wire: mpsc::UnboundedSender<Piece>,
     /// The v2 request id this attempt has on its donor's socket.
     pub donor_wire: Option<protocol::RequestId>,
     /// The v2 donor's socket dropped before the first byte: route the request again.
     pub lost: bool,
-    pub next_part: i64,
 }
 
-/// The receiving ends of an attempt's queues (v1, v2).
-pub type Queues = (mpsc::Receiver<Piece>, mpsc::UnboundedReceiver<Piece>);
+/// The receiving end of an attempt's queue.
+pub type Queues = mpsc::UnboundedReceiver<Piece>;
 
 impl Live {
     pub fn new(headers: Vec<(String, String)>, body: Bytes) -> (Live, Queues) {
-        let (tx, rx) = mpsc::channel(CHUNK_QUEUE);
         let (wtx, wrx) = mpsc::unbounded_channel();
         let live = Live {
             headers,
             body,
             started: Arc::new(Notify::new()),
-            chunks: tx,
             wire: wtx,
             donor_wire: None,
             lost: false,
-            next_part: 0,
         };
-        (live, (rx, wrx))
+        (live, wrx)
     }
 
     /// `Job.reset()`: fresh queues for the next attempt.
     pub fn reset(&mut self) -> Queues {
-        let (tx, rx) = mpsc::channel(CHUNK_QUEUE);
         let (wtx, wrx) = mpsc::unbounded_channel();
-        self.chunks = tx;
         self.wire = wtx;
         self.lost = false;
-        self.next_part = 0;
-        (rx, wrx)
+        wrx
     }
 }
 
@@ -89,7 +77,6 @@ pub struct Inner {
     /// First-byte times of the last 200 requests, in milliseconds.
     pub first_bytes: VecDeque<i64>,
     pub totals: Map<String, Value>,
-    pub nonces: NonceCache,
     pub admin: AdminSessions,
     pub attempts: Attempts,
     /// v2 devices, invites and the minimum version (saved).
@@ -165,7 +152,6 @@ impl Relay {
                 recent: VecDeque::new(),
                 first_bytes: VecDeque::new(),
                 totals,
-                nonces: NonceCache::new(),
                 admin: AdminSessions::new(),
                 attempts: Attempts::new(),
                 v2: saved.v2,
@@ -269,24 +255,6 @@ impl Relay {
         }
         tracing::info!(event = "consumer_flag", consumer = consumer_id, kind = kind);
         self.mark_dirty();
-    }
-
-    /// The donor whose key this `Authorization` header carries (`Relay.authenticate`). Every
-    /// donor's hash is compared, in constant time.
-    pub fn donor_by_key(&self, header: &str) -> Option<String> {
-        let token = header.strip_prefix("Bearer ")?;
-        if !token.starts_with("dnr_") {
-            return None;
-        }
-        let sha = policy::request::digest(token);
-        let inner = self.lock();
-        let mut found = None;
-        for d in &inner.pool.donors {
-            if policy::access::ct_eq(d.token_sha.as_bytes(), sha.as_bytes()) && found.is_none() {
-                found = Some(d.id.clone());
-            }
-        }
-        found
     }
 }
 

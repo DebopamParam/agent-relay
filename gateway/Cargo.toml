@@ -1,6 +1,6 @@
 [package]
 name = "relay-gateway"
-description = "Agent Relay gateway in Rust: the legacy v1 HTTP API of gateway/server.py (M2), on tokio and axum."
+description = "Agent Relay gateway: invites, the app socket, routing, the dashboard API, on tokio and axum."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

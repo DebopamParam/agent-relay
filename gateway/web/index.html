@@ -15,91 +15,13 @@
 <body>
 <div id="root"></div>
 
-<dialog class="wizard" id="donor-wizard" aria-labelledby="dw-title">
+<dialog class="wizard" id="limits-dialog" aria-labelledby="cw-title">
   <div class="wz">
     <div class="wz-top">
-      <h2 id="dw-title">Add donor</h2>
-      <ol class="steps" aria-label="Steps"><li data-step="0">Name</li><li data-step="1">Share</li><li data-step="2">Connect</li></ol>
+      <h2 id="cw-title">Limits</h2>
     </div>
-
-    <div class="wz-body" data-pane="0">
-      <p class="lede">A donor serves relay requests with its own Codex or Claude Code login.</p>
-      <div class="field">
-        <label for="dw-name">Device name</label>
-        <input class="input" id="dw-name" maxlength="40" autocomplete="off" placeholder="Studio MacBook">
-        <p class="hint err" id="dw-name-err" hidden>Give the device a name.</p>
-      </div>
-    </div>
-
-    <div class="wz-body" data-pane="1" hidden>
-      <p class="lede">The share of each limit the relay may use. Sessions move to another donor once a share is used.</p>
-      <div class="presets" role="radiogroup" aria-label="Donation share">
-        <button type="button" class="preset" role="radio" aria-checked="false" data-h="10" data-w="5"><div class="p-val">10<span class="p-unit">%</span></div><div class="p-sub">of 5h · 5% weekly</div></button>
-        <button type="button" class="preset" role="radio" aria-checked="true" data-h="20" data-w="10"><div class="p-val">20<span class="p-unit">%</span></div><div class="p-sub">of 5h · 10% weekly</div></button>
-        <button type="button" class="preset" role="radio" aria-checked="false" data-h="40" data-w="20"><div class="p-val">40<span class="p-unit">%</span></div><div class="p-sub">of 5h · 20% weekly</div></button>
-      </div>
-      <div class="agents">
-        <div class="custom agent-row" data-agent="codex">
-          <button type="button" class="switch" role="switch" aria-checked="true" aria-label="Share Codex"></button>
-          <span class="a-name">Codex</span>
-          <input class="input num share" data-w="5h" inputmode="decimal" aria-label="Codex share of the 5-hour limit" value="20">
-          <span>% of 5h</span>
-          <input class="input num share" data-w="week" inputmode="decimal" aria-label="Codex share of the weekly limit" value="10">
-          <span>% weekly</span>
-        </div>
-        <div class="custom agent-row" data-agent="claude">
-          <button type="button" class="switch" role="switch" aria-checked="true" aria-label="Share Claude Code"></button>
-          <span class="a-name">Claude Code</span>
-          <input class="input num share" data-w="5h" inputmode="decimal" aria-label="Claude Code share of the 5-hour limit" value="20">
-          <span>% of 5h</span>
-          <input class="input num share" data-w="week" inputmode="decimal" aria-label="Claude Code share of the weekly limit" value="10">
-          <span>% weekly</span>
-        </div>
-      </div>
-      <p class="hint err" id="dw-cap-err" hidden>Share at least one agent, with shares between 1 and 100%.</p>
-    </div>
-
-    <div class="wz-body" data-pane="2" hidden>
-      <div id="dw-connect"></div>
-    </div>
-
-    <div class="wz-foot">
-      <span class="left" id="dw-status"></span>
-      <button class="btn btn-quiet" type="button" data-act="back">Back</button>
-      <button class="btn btn-quiet" type="button" data-act="cancel">Cancel</button>
-      <button class="btn btn-primary" type="button" data-act="next">Continue</button>
-    </div>
-    <div class="pool" id="dw-pool" hidden>
-      <div class="pool-card" role="alertdialog" aria-labelledby="pool-h" aria-describedby="pool-p">
-        <div class="ring" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.8"/><path d="M10 6.2v4.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="10" cy="13.6" r="1.05" fill="currentColor"/></svg></div>
-        <h3 id="pool-h">The pool is full</h3>
-        <p id="pool-p">For this demo, the pool is limited to one donor account.</p>
-        <div class="meter-row">
-          <div class="meter-label"><span>Donors</span><span class="pct num" id="pool-count">1 of 1</span></div>
-          <div class="track"><i id="pool-fill"></i></div>
-        </div>
-        <div class="row"><button class="btn btn-primary" type="button" data-act="pool-ok">Got it</button></div>
-      </div>
-    </div>
-  </div>
-</dialog>
-
-<dialog class="wizard" id="consumer-wizard" aria-labelledby="cw-title">
-  <div class="wz">
-    <div class="wz-top">
-      <h2 id="cw-title">Add consumer</h2>
-      <ol class="steps" aria-label="Steps"><li data-step="0">Name</li><li data-step="1">Limits</li><li data-step="2">Connect</li></ol>
-    </div>
-    <div class="wz-body" data-pane="0">
-      <p class="lede">A consumer runs Codex or Claude Code through the relay.</p>
-      <div class="field">
-        <label for="cw-name">Device name</label>
-        <input class="input" id="cw-name" maxlength="40" autocomplete="off" placeholder="Desk PC">
-        <p class="hint err" id="cw-name-err" hidden>Give the device a name.</p>
-      </div>
-    </div>
-    <div class="wz-body" data-pane="1" hidden>
-      <p class="lede">The gateway enforces these, whatever the consumer's client sends.</p>
+    <div class="wz-body">
+      <p class="lede">The gateway enforces these, whatever the device's client sends.</p>
       <div class="limits">
         <label class="limit"><span>Tokens per hour</span><span class="in"><input class="input num" id="cw-hour" inputmode="decimal" value="5"><em>M</em></span></label>
         <label class="limit"><span>Tokens per day</span><span class="in"><input class="input num" id="cw-day" inputmode="decimal" value="10"><em>M</em></span></label>
@@ -108,19 +30,15 @@
       <div class="field">
         <label for="cw-own">Their own donor</label>
         <select class="input" id="cw-own"><option value="">None</option></select>
-        <p class="hint">If this person also donates, pick that machine. Their requests never go to it.</p>
+        <p class="hint">If this person also shares, pick that computer. Their requests never go to it.</p>
       </div>
       <p class="hint" id="cw-policy"></p>
       <p class="hint err" id="cw-limit-err" hidden>Use positive limits, with the hourly limit no more than the daily one.</p>
     </div>
-    <div class="wz-body" data-pane="2" hidden>
-      <div id="cw-connect"></div>
-    </div>
     <div class="wz-foot">
-      <span class="left" id="cw-status"></span>
-      <button class="btn btn-quiet" type="button" data-act="back">Back</button>
+      <span class="left"></span>
       <button class="btn btn-quiet" type="button" data-act="cancel">Cancel</button>
-      <button class="btn btn-primary" type="button" data-act="next">Continue</button>
+      <button class="btn btn-primary" type="button" data-act="next">Save limits</button>
     </div>
   </div>
 </dialog>

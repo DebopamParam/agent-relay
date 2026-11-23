@@ -1,11 +1,10 @@
-//! Handshake, framing, messages, versions and the v1 signature.
+//! Handshake, framing, messages and versions.
 
 use protocol::frame::{self, ID_LEN, MAX_BODY};
 use protocol::handshake::{
     self, new_nonce, nonce_b64, parse_nonce, verify_hello, verify_join, HandshakeError,
 };
 use protocol::messages::{JoinRequest, Role, Usage, MAX_CONTROL};
-use protocol::v1::{self, NonceCache, Refusal, Signed};
 use protocol::version::Enforce;
 use protocol::*;
 use provider::{Meta, Provider};
@@ -577,144 +576,6 @@ fn minimum_version_never_only_warns() {
         }
     );
     assert_eq!(rule.deadline(), None);
-}
-
-// --- v1 signatures ---------------------------------------------------------------------
-
-#[test]
-fn signature_base_matches_server_py() {
-    // "\n".join((method, path, stamp, nonce, sha256(body).hexdigest())).encode()
-    let base = v1::signature_base(
-        "POST",
-        "/v1/messages?beta=true",
-        "1800000000",
-        "abcd",
-        b"{}",
-    );
-    assert_eq!(
-        String::from_utf8(base).unwrap(),
-        "POST\n/v1/messages?beta=true\n1800000000\nabcd\n44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
-    );
-    // hmac.new(b"secret", base, sha256).hexdigest() from Python
-    assert_eq!(
-        v1::sign(
-            "secret",
-            "POST",
-            "/v1/messages?beta=true",
-            "1800000000",
-            "abcd",
-            b"{}"
-        ),
-        "59883b00ee0e26351d7a62f76896b915310f497abcfc6a88e50d43342cbe44f9"
-    );
-}
-
-fn signed<'a>(sig: &'a str, stamp: &'a str, nonce: &'a str) -> Signed<'a> {
-    Signed {
-        device: "dev_1",
-        time: stamp,
-        nonce,
-        signature: sig,
-    }
-}
-
-#[test]
-fn v1_verify_checks_in_server_py_order() {
-    let t = NOW as f64;
-    let secret = |_: &str| Some("s3cret-s3cret".to_string());
-    let mut nonces = NonceCache::new();
-    let stamp = NOW.to_string();
-    let sig = v1::sign(
-        "s3cret-s3cret",
-        "POST",
-        "/v1/responses",
-        &stamp,
-        "n1",
-        b"body",
-    );
-    let ok = |n: &mut NonceCache, h: &Signed| {
-        v1::verify(h, secret, "POST", "/v1/responses", b"body", t, n)
-    };
-    assert_eq!(
-        v1::verify(&Signed::default(), secret, "POST", "/", b"", t, &mut nonces),
-        Err(Refusal::Unsigned)
-    );
-    assert_eq!(
-        v1::verify(
-            &signed(&sig, &stamp, "n1"),
-            |_| None,
-            "POST",
-            "/v1/responses",
-            b"body",
-            t,
-            &mut nonces
-        ),
-        Err(Refusal::UnknownDevice)
-    );
-    assert_eq!(
-        v1::verify(
-            &signed(&sig, &stamp, "n1"),
-            secret,
-            "POST",
-            "/v1/responses",
-            b"other",
-            t,
-            &mut nonces
-        ),
-        Err(Refusal::BadSignature)
-    );
-    assert_eq!(ok(&mut nonces, &signed(&sig, &stamp, "n1")), Ok(()));
-    assert_eq!(
-        ok(&mut nonces, &signed(&sig, &stamp, "n1")),
-        Err(Refusal::Replay)
-    );
-    // a stamp outside the skew, signed correctly
-    let old = (NOW - 301).to_string();
-    let sig_old = v1::sign(
-        "s3cret-s3cret",
-        "POST",
-        "/v1/responses",
-        &old,
-        "n2",
-        b"body",
-    );
-    assert_eq!(
-        ok(&mut nonces, &signed(&sig_old, &old, "n2")),
-        Err(Refusal::Stale)
-    );
-    let edge = (NOW - 300).to_string();
-    let sig_edge = v1::sign(
-        "s3cret-s3cret",
-        "POST",
-        "/v1/responses",
-        &edge,
-        "n3",
-        b"body",
-    );
-    assert_eq!(ok(&mut nonces, &signed(&sig_edge, &edge, "n3")), Ok(()));
-    // a stamp that is not a number, signed correctly, is a bad signature (server.py's order)
-    let sig_nan = v1::sign(
-        "s3cret-s3cret",
-        "POST",
-        "/v1/responses",
-        "soon",
-        "n4",
-        b"body",
-    );
-    assert_eq!(
-        ok(&mut nonces, &signed(&sig_nan, "soon", "n4")),
-        Err(Refusal::BadSignature)
-    );
-}
-
-#[test]
-fn nonces_expire_after_twice_the_skew() {
-    let mut nonces = NonceCache::new();
-    let t = NOW as f64;
-    assert!(nonces.check("d", "n", t));
-    assert!(!nonces.check("d", "n", t + 599.0));
-    assert!(nonces.check("other", "n", t)); // per device
-    assert!(nonces.check("d", "n", t + 600.0));
 }
 
 // --- helpers ---------------------------------------------------------------------------

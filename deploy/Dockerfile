@@ -2,7 +2,7 @@
 # root:  docker build -f deploy/Dockerfile -t agent-relay-gateway .
 #
 # Stage 1 compiles the gateway with the Rust toolchain; stage 2 is a small Debian image with
-# the binary, the dashboard files and the donor/consumer scripts, run as an unprivileged user.
+# the binary and the dashboard files, run as an unprivileged user.
 
 FROM rust:1.91-slim-bookworm AS build
 WORKDIR /src
@@ -25,10 +25,7 @@ RUN apt-get update \
     && useradd --system --uid 10001 --gid relay --home-dir /data --shell /usr/sbin/nologin relay \
     && mkdir -p /data && chown relay:relay /data && chmod 700 /data
 COPY --from=build /relay-gateway /usr/local/bin/relay-gateway
-# The gateway serves <RELAY_WEB>/../../donor/donor.py and consumer/consumer.py.
 COPY gateway/web /app/gateway/web
-COPY donor/donor.py /app/donor/donor.py
-COPY consumer/consumer.py /app/consumer/consumer.py
 ENV RELAY_WEB=/app/gateway/web \
     RELAY_DATA=/data \
     RELAY_BIND=0.0.0.0 \

@@ -20,7 +20,7 @@ The v2 desktop app (build plan M4, updates in M5). A Tauri 2 window and tray ico
 
 ![The four tray states](../docs/design/app-shots/8-tray-states.png)
 
-Screens are in [docs/design/app-shots](../docs/design/app-shots), taken by `tests/app_smoke.py`.
+Screens are in [docs/design/app-shots](../docs/design/app-shots), taken by `app/smoke.py`.
 
 The device key stays a file only the user can read (mode 600, as for `relay`). TODO: the system keychain on macOS and Windows.
 
@@ -71,10 +71,12 @@ A key change needs every computer to install the new build once by hand, since t
 ```bash
 cargo test -p agent-relay            # share lowering, tray state, zip, settings before Start, and
                                      # tests/update.rs: signed N -> N+1 installs, bad signatures refused
+cargo build --release -p relay-gateway -p relay-tests   # the gateway and the stand-in provider
+./build-linux.sh --no-bundle
 RELAY_CHROME=/path/to/chrome-headless-shell \
-python3 tests/app_smoke.py --shots docs/design/app-shots
+python3 app/smoke.py --shots docs/design/app-shots      # from the repository root
 ```
 
-`app_smoke.py` needs `target/release/relay-gateway` and `target/release/agent-relay`, plus Xvfb, `dbus-run-session`, WebKitWebDriver (`apt install xvfb dbus webkitgtk-webdriver`) and `cargo install tauri-driver`. It starts the Rust gateway with a stand-in provider, makes a real invite through the admin API, renders the invite page in headless Chrome (`RELAY_CHROME`, or `chrome-headless-shell`/`chromium` on the PATH) and checks its Open button carries the same `relay://` link, opens the app with that link and walks first run, the tabs, pause, Send logs, a request through the local proxy served by another person's computer, going offline, and the *Update required* screen after the admin sets a minimum version, checking each step against the gateway. Everything runs in throwaway homes; it never reads your own logins.
+`app/smoke.py` is a dev script, the one piece of Python outside `deprecated/`: it drives a browser and the app over WebDriver, which the Rust tests do not. It needs `target/release/relay-gateway`, `target/release/agent-relay` and `target/release/stand-in` (the Rust stand-in provider of the test harness, `tests/src/bin/stand-in.rs`), plus Xvfb, `dbus-run-session`, WebKitWebDriver (`apt install xvfb dbus webkitgtk-webdriver`) and `cargo install tauri-driver`. It starts the Rust gateway with a stand-in provider, makes a real invite through the admin API, renders the invite page in headless Chrome (`RELAY_CHROME`, or `chrome-headless-shell`/`chromium` on the PATH) and checks its Open button carries the same `relay://` link, opens the app with that link and walks first run, the tabs, pause, Send logs, a request through the local proxy served by another person's computer, going offline, and the *Update required* screen after the admin sets a minimum version, checking each step against the gateway. Everything runs in throwaway homes; it never reads your own logins.
 
 The tray itself does not show under Xvfb (there is no tray host), so the smoke test checks the same state in the window; `logic.rs` tests the tray rules.

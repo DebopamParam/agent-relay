@@ -1,10 +1,10 @@
 # Gateway API
 
-The dashboard, the deck, the donor agent and the consumer profile all talk to one gateway process. This file is the contract between them.
+The dashboard, the deck and the Agent Relay app (the desktop app and `relay`, sharing and using) all talk to one gateway process, `relay-gateway`. This file is the contract between them.
 
 ## Objects
 
-**Donor.** A device signed in to Codex, Claude Code, or both, that serves requests with those logins.
+**Donor.** A computer signed in to Codex, Claude Code, or both, that serves requests with those logins through the app.
 
 ```json
 {
@@ -43,29 +43,29 @@ The dashboard, the deck, the donor agent and the consumer profile all talk to on
 `state` is one of `ready`, `busy`, `exhausted`, `ceiling`, `paused`, `offline`, `login_rejected`, `unreachable`, `no_login`. When no agent it shares is `ok`: if every one is `login_rejected`, `unreachable` or `no_login`, the donor takes the first of those that any agent has, in that order; otherwise it is `ceiling` when some agent is at the ceiling and none is `exhausted` (the owner's own use keeps it out), and `exhausted` when the relay used a share or hit a limit. Each agent's own `state` is:
 
 - `ok`: takes new work.
-- `paused`: the device owner paused this agent on the donor's own page.
-- `exhausted`: its share is used up (`expected` reached `share` in a window), or the provider or the donor's `--stop-at` said the limit was reached.
+- `paused`: the device owner paused this agent in the app or on its owner page.
+- `exhausted`: its share is used up (`expected` reached `share` in a window), or the provider or the app's `--stop-at` said the limit was reached.
 - `ceiling`: the account's own total use (`account_pct`) reached `RELAY_ACCOUNT_CEILING` in a window, whatever the share says.
-- `login_rejected`: the provider refused the donor's login (401), or the donor could not read it. Cleared when the donor lists that login again after leaving it out, which a current donor does once the login on the device changes. A donor that never leaves it out (an older script) gets one real request again after 10 minutes.
+- `login_rejected`: the provider refused the donor's login (401), or the donor could not read it. Cleared when the app lists that login again after leaving it out, which it does once the login on the device changes (renewed by the app, or by the owner opening the CLI).
 - `unreachable`: the donor could not reach the provider. Cleared after 60 seconds.
 - `no_login`: the device does not report that login.
 
-`logins` is what the donor device last reported it can use, or `null` before it first polls.
+`logins` is what the app last reported it can use (`status`), or `null` before its first report.
 
 `paused_by` is `admin` when the dashboard paused the donor, `owner` when the device owner paused every agent it shares, and `null` otherwise. The admin's Resume lifts only the admin's pause.
 
-`slots` is how many requests the donor serves at once, from `X-Donor-Slots` (2 for a donor that does not send it). `active_jobs` is how many it holds now and `queued` how many wait on it for a slot. `heartbeat` is `true` once the donor has sent `POST /donor/heartbeat`. Such a donor is `offline` when no heartbeat, new poll or result part arrived for 15 seconds (a poll it left open does not count, as a donor that died leaves its polls open); one without heartbeats after 45 seconds, during which its open polls do count. A donor is never marked offline because it is busy.
+`slots` is how many requests the donor serves at once, from `status` (2 by default). `active_jobs` is how many it holds now and `queued` how many wait on it for a slot. `heartbeat` is `true` once the app has sent a `status`. A donor is `offline` 15 seconds after its last `status` or response frame, and at once when its sharing socket closes. A donor is never marked offline because it is busy.
 
 `quota` is `null` until the agent has served a request that returned provider rate-limit headers. Percentages are 0 to 100: for Codex from `x-codex-primary/secondary-used-percent`, for Claude from `anthropic-ratelimit-unified-5h/7d-utilization` (times 100).
 
 `donation` has one entry per usage window. `share` is the percent of that window's limit the relay may use: the lower of `admin_share`, set in the dashboard, and `owner_share`, set by the device owner (`null` when the owner set none). The owner can only lower it. `base` is the account's usage when the relay first used the window, or `null` before then. `donated` is how far the reported usage has risen since. The provider reports usage for the whole account, so the owner's own use in the same window counts too: the relay can take less than its share, never more. `expected` is `donated` plus what will add once reported: the requests the donor holds now, those that finished less than 5 seconds before the latest reading or after it (the gateway assumes the provider's meter lags at most that long; anything older is in the reading, or worth less than its rounding step), and those that were running when the window's first reading came (they may or may not be in `base`, so they count on top). `account_pct` is the account's total use counted the same way (`null` before a reading). The gateway estimates the tokens per percent point from pairs of readings and the tokens of the requests that ran wholly between them, low on purpose, so `expected` errs high. It never goes below 5,000 tokens a point (500,000 a window, far below any paid plan); what it learns can only raise that. A donor that holds nothing and has had no reading for 5 minutes goes by the reported numbers alone, so a guess that is too high cannot keep it out until the window resets; the next reading then drops that guess for good. The agent stops taking new work once `expected` reaches `share`, or `account_pct` reaches the ceiling, in either window, until that window resets. While it runs requests, it takes another only if that one's expected cost still fits in the share; a donor that runs nothing may always take one. `inflight_tokens` is the expected cost of the requests it holds. `used_tokens` counts tokens served through the relay.
 
-**Consumer.** A pair of relay profiles (Codex and Claude Code) bound to one device.
+**Consumer.** The use of the pool by one computer: its relay profiles for Codex and Claude Code, bound to that computer's app.
 
 ```json
 {
   "id": "csm_81bd02", "name": "Desk PC", "created_at": 1793500000, "last_seen": 1793600000, "requests": 17,
-  "device": { "id": "dev_4c19e0", "bound_at": 1793500300, "ip": "203.0.113.10" },
+  "device": { "id": "app_4c19e0", "bound_at": 1793500300, "ip": "203.0.113.10", "app": true },
   "budget": { "hour": 5000000, "day": 10000000, "parallel": 30 },
   "used": { "hour": 184000, "day": 912000 },
   "active": 1,
@@ -77,12 +77,12 @@ The dashboard, the deck, the donor agent and the consumer profile all talk to on
 }
 ```
 
-`last_seen` is `null` before the first request. `device` is `null` until the device runs setup, and again after the admin issues a new setup key. `key_expires` is when an unused setup key stops working (`RELAY_SETUP_KEY_DAYS`, 7 by default), and `null` once a device is bound. `donor_id` is the donor on the same person's machine, or `null`: the gateway never routes this consumer's requests to it.
+`last_seen` is `null` before the first request. `device` is the app's device and the address it last connected from. `key_expires` is always `null` (it was the v1 setup key's expiry; an invite's is in `v2.invites`). `donor_id` is a donor on the same person's computer, or `null`: the gateway never routes this consumer's requests to any computer of the same person.
 
 `budget` is set by the admin. `used` is tokens over the last hour and day, counted as fresh input plus output plus a tenth of cache reads. A request is refused with 429 once either window is used up or `parallel` requests are already running. One request can overshoot by its own size, and by its output.
 
 `flags` are the latest five signs of misuse, newest first, with repeats within five minutes folded into `n`. Kinds:
-- signature and device: `bad_signature`, `stale`, `replay`, `reused_key`, `new_network`
+- device: `new_network` (the app connected from another address)
 - refusals: `refused_model`, `refused_field`, `refused_tools`, `refused_path`, `refused_client`, `refused_body`, `refused_encoding`, `refused_stream`, `refused_header`
 - budgets: `budget_hour`, `budget_day`, `budget_parallel`
 - shape: `no_session`, `no_system`, for requests that do not look like an agent session
@@ -103,7 +103,7 @@ A sub-agent sends its parent's session id, so the gateway adds the sub-agent's o
 - `cost` is the size of the prompt, with the part the donor already has cached counted at a tenth. The gateway finds that part by comparing hashes along the prompt with those of prompts the donor served within the cache lifetime. `RELAY_CACHE_AFFINITY` (0 to 1, 1 by default) scales this discount.
 - `remaining share` is the percent points the donor still offers in its tighter window.
 
-A session idle for longer than the cache lifetime is placed the same way, but leaves its donor only when that donor scores 1.25 times the best one. Only donors that share the agent are eligible. The pool takes `RELAY_MAX_DONORS` donors, 1 by default.
+A session idle for longer than the cache lifetime is placed the same way, but leaves its donor only when that donor scores 1.25 times the best one. Only donors that share the agent are eligible. The pool takes at most `RELAY_MAX_DONORS` donors, or any number when it is 0, the default.
 
 **Slots and waiting.** A donor serves `slots` requests at once. A new session goes only to a donor with a free slot. A warm session waits for a slot on its own donor, where its cache is; after `RELAY_PIN_WAIT_SECONDS` (30 by default) it moves, but only if another donor has a slot free. When every eligible donor is full, a request waits in one queue shared by all donors and is served oldest first by whichever donor frees a slot. A request that found no slot within `RELAY_QUEUE_SECONDS` (240 by default) gets a 429. A request also waits when the only donors left are kept out by the expected cost of requests they are running, since their answers bring fresh readings. A request no donor can take at all (every donor out of share as reported, at the ceiling, signed out or offline) gets the 429 at once.
 
@@ -113,7 +113,7 @@ A session idle for longer than the cache lifetime is placed the same way, but le
 - a provider 401: marked `login_rejected`;
 - the donor could not read its login (503) or reach the provider (502): marked `login_rejected` or `unreachable`;
 - a provider 403: tried on another donor without marking. If that one serves it, the first is marked `login_rejected`; if it refuses too, the 403 goes back to the consumer, since it is about the request.
-- the donor went silent (no heartbeat) or held the request 120 seconds without answering: taken back and sent elsewhere.
+- the donor went silent (no `status`) or held the request 120 seconds without answering: taken back and sent elsewhere.
 
 If no donor is left for a request that met a login or network fault, the consumer gets a 503 or 429, never the donor's 401.
 
@@ -181,33 +181,25 @@ All need an admin login, except `/login`, `POST /api/login` and `/health`. A log
 | `POST /api/logout` | Ends the session and clears the cookie. 204. |
 | `GET /api/state` | Snapshot, described below. |
 | `GET /api/events` | Server-sent events, described below. |
-| `POST /api/donors` | Body `{"name": "...", "shares": {"codex": {"5h": 20, "week": 10}, "claude": {"5h": 20, "week": 10}}}`. At least one agent; shares in percent, above 0 and at most 100. 201 `{donor, token, commands}`, or 409 `{"error": "pool_limit", "message": "..."}` when the pool is full. There is no limit unless `RELAY_MAX_DONORS` sets one. |
 | `POST /api/donors/<id>/pause` and `/resume` | 200 `{donor}`. Resume also lifts a provider limit the gateway is waiting out. |
-| `DELETE /api/donors/<id>` | 204. Consumers linked to it are unlinked. |
-| `POST /api/consumers` | Body `{"name": "...", "budget": {"hour": 5000000, "day": 10000000, "parallel": 30}, "donor_id": "dnr_…"}`, budget and `donor_id` optional; the budget shown is the default. 201 `{consumer, token, commands}`. The token is a one-time setup key. 400 for an unknown donor. |
+| `DELETE /api/donors/<id>` | 204. Consumers linked to it are unlinked. The computer loses its sharing role, and is removed when it has no other. |
 | `POST /api/consumers/<id>/limits` | Body `{"budget": {...}, "donor_id": "dnr_…" or null}`, any subset of the budget; `donor_id` left out keeps the link. Limits are positive, `hour` at most `day`, `parallel` at most 1000. 200 `{consumer}`. |
-| `POST /api/consumers/<id>/reset` | Revokes the bound device and issues a new setup key. 200 `{consumer, token, commands}`. |
-| `DELETE /api/consumers/<id>` | 204. Revokes the device. |
-| `POST /api/invites` | v2. Body `{"name": "...", "person": "...", "uses": true, "shares": {...}, "budget": {...}}`: `person` defaults to `name`; at least one role, `uses` and/or `shares` (as in `POST /api/donors`); `budget` as in `POST /api/consumers`. 201 `{invite, token, link, commands}`; `link` is `<public URL>/join#inv_…`. See Relay app (v2) below. |
+| `DELETE /api/consumers/<id>` | 204. The computer loses its using role, and is removed (its sockets closed with 4401) when it has no other. |
+| `POST /api/invites` | v2. Body `{"name": "...", "person": "...", "uses": true, "shares": {...}, "budget": {...}}`: `person` defaults to `name`; at least one role, `uses` and/or `shares` (`{"codex": {"5h": 20, "week": 10}, "claude": {"5h": 20, "week": 10}}`: at least one agent, percent above 0 and at most 100); `budget` optional, `{"hour": 5000000, "day": 10000000, "parallel": 30}` by default. 201 `{invite, token, link, commands}`; `link` is `<public URL>/join#inv_…`. See Relay app (v2) below. |
 | `POST /api/min-version` | v2. Body `{"version": "2.1.0", "enforce": "now" \| "24h" \| "never"}`, or `{"version": null}` to clear it. 200 `{min_version}`. |
 | `DELETE /api/devices/<id>` | v2. 204. Removes the device with its donor and consumer, and closes its sockets with 4401. |
 | `DELETE /api/invites/<id>` | v2. 204: the unused invite stops working at once. 404 for an unknown id, 409 for an invite already used (remove the device instead). |
-| `POST /api/devices/<id>/shares` | v2. Body `{"shares": {"claude": {"5h": 20, "week": 10}}}`, as in `POST /api/donors`. The admin's share for a computer that shares; the next request uses it, and the app gets a new `welcome` so the owner's sliders stop at it. 200 `{donor, shares}`; 400 for bad shares or a computer that does not share, 404 for an unknown device. |
+| `POST /api/devices/<id>/shares` | v2. Body `{"shares": {"claude": {"5h": 20, "week": 10}}}`, as in `POST /api/invites`. The admin's share for a computer that shares; the next request uses it, and the app gets a new `welcome` so the owner's sliders stop at it. 200 `{donor, shares}`; 400 for bad shares or a computer that does not share, 404 for an unknown device. |
 | `POST /api/devices/<id>/logs` | v2. Body `{}`. Asks the device's app for its log: the gateway sends `logs_request` with a one-use upload token on the device's socket, and the app uploads a zip to `POST /v2/logs`. 202 `{upload_id}`; 409 when the device is offline, 404 for an unknown device. The upload shows in the snapshot's `v2.logs` when it is complete. |
 | `GET /api/logs/<id>` | v2. The uploaded zip, as an attachment. 404 for an unknown id. |
 | `DELETE /api/logs/<id>` | v2. 204. Deletes the upload now; the gateway deletes every upload 30 days after it arrived anyway. |
 | `POST /api/test-error` | v2. Body `{}`. Sends a test error to the error tracker (`RELAY_SENTRY_DSN`) and logs `event=test_error` with its request id. 200 `{"rid": "req_…", "event_id": "<32 hex>" or null, "errors": <is a tracker set>}`. |
-| `GET /auth/admin` | v2. 204 for an admin login, else 302 to `/login`. For a reverse proxy's `forward_auth`: `deploy/Caddyfile.v2` puts Bugsink (`/bugsink/`) and VictoriaLogs (`/logs/`) behind it. |
+| `GET /auth/admin` | v2. 204 for an admin login, else 302 to `/login`. For a reverse proxy's `forward_auth`: `deploy/Caddyfile` puts Bugsink (`/bugsink/`) and VictoriaLogs (`/logs/`) behind it. |
 | `POST /api/models` | v2. Body `{"provider": "codex" \| "claude", "models": ["claude-opus-*", "claude-sonnet-4-6"]}`: exact names, or a prefix ending in `*`; at most 50. An empty list allows the provider's whole family again. Saved in the state file and used over `RELAY_CODEX_MODELS` and `RELAY_CLAUDE_MODELS` from then on; enforced by the same model check as those. 200 `{policy}`; 400 for a name of the other provider's family (Claude Code takes `claude-*` only, Codex any other). |
 
-`token` is shown once and never returned again. `commands` is a list of shell lines to paste on the device, for example:
+`token` is shown once and never returned again. `commands` is a list of shell lines to paste on the computer instead of using the app, for example `["relay join 'https://relay.example/join#inv_…'"]`.
 
-```json
-["mkdir -p ~/agent-relay && cd ~/agent-relay",
- "curl -fsSLO https://relay.example/get/donor.py",
- "python3 donor.py enroll --gateway https://relay.example --token dnr_…",
- "python3 donor.py"]
-```
+`POST /api/donors`, `POST /api/consumers` and `POST /api/consumers/<id>/reset`, which made v1 donors and consumers with setup keys, answer 404.
 
 Every `POST` and `DELETE` must send `Content-Type: application/json`. The gateway rejects them otherwise, which blocks cross-site form posts.
 
@@ -243,60 +235,37 @@ An invite is `{"id", "name", "person", "roles", "shares", "budget", "created_at"
 - `event: hello` with the snapshot, once on connect.
 - `event: request` with a request event, on every phase change.
 - `event: state` with the snapshot, after a request ends and whenever a donor changes state. At most every 500 ms.
-- A `: ping` comment at least every 15 seconds, so proxies such as Cloudflare never see the stream quiet. `server.py` sends one after 15 seconds without an event; `relay-gateway` sends one every 15 seconds regardless.
+- A `: ping` comment at least every 15 seconds, so proxies such as Cloudflare never see the stream quiet. The gateway sends one every 15 seconds regardless.
 
-## Relay endpoints
+## Retired v1 routes
 
-These carry agent traffic. They are not for browsers.
+Agent traffic goes over the app's socket only (see Relay app below). The v1 HTTP relay routes, which devices used with a setup key and a signed request each, answer `410 Gone` with `{"type": "error", "error": {"message": "This address belonged to Agent Relay v1, which is retired. Install the Agent Relay app: /get/app", "type": "relay_error"}}`, whatever the method, body or headers:
 
-| Method and path | Caller | Auth |
-| --- | --- | --- |
-| `POST /v1/enroll` | `consumer.py setup`, once per device | Body `{"token": "csm_…"}` |
-| `POST /v1/responses` | Consumer's Codex CLI, through the local signing proxy | Device signature |
-| `POST /anthropic/v1/messages` (and `/count_tokens`), optionally `?beta=true` | Consumer's Claude Code, through the local signing proxy | Device signature |
-| `GET /v1/whoami` | `consumer.py status` | Device signature |
-| `GET /get/donor.py`, `GET /get/consumer.py` | Setup commands, to fetch the standalone scripts | None. The scripts hold no secrets. |
-| `GET /donor/poll` | Donor agent, long poll up to 25 s | `Authorization: Bearer dnr_…` |
-| `POST /donor/heartbeat` | Donor agent, every 5 s, empty body. 200 with `{"donor": <the donor object above>}` for the owner's page. | `Authorization: Bearer dnr_…` |
-| `POST /donor/result/<request id>` | Donor agent, streams the provider's response | `Authorization: Bearer dnr_…` |
+- `/v1/enroll`, `/v1/whoami`, `/v1/responses`, and anything under `/anthropic/`;
+- `/donor/poll`, `/donor/heartbeat`, `/donor/result/<id>`;
+- `/get/donor.py`, `/get/consumer.py`.
 
-A relay answer carries the provider's status, its `content-type` and rate-limit headers, and its body as it streams. `relay-gateway` also sends `X-Relay-Request-Id: req_<16 hex>` on every answer to these routes, refusals included (see Request ids). `relay-gateway` adds one thing: when a 200 `text/event-stream` answer has sent nothing for 30 seconds, it sends a `: keep-alive` comment, only between events, so proxies such as Cloudflare do not cut a model that is thinking. SSE readers skip comment lines. Nothing is sent before the status is known, so a request that waits more than about 100 seconds for a donor can still be cut by such a proxy.
+Nothing behind a 410 is checked, counted or routed. The v1 scripts print the message; their users install the app from `/get/app` and join with an invite.
+
+A relay answer, on the socket and from the app's local proxy to the CLI, carries the provider's status, its `content-type` and rate-limit headers, and its body as it streams. The app's proxy also sends `X-Relay-Request-Id: req_<16 hex>` on every answer, refusals included (see Request ids). The socket has its own pings (see Liveness), so a model that is thinking for a long time keeps the connection through proxies such as Cloudflare.
 
 ### Request ids
 
-`relay-gateway` gives every relay request one id, `req_` and 16 lowercase hex digits, that follows it from the consumer to the donor and back, in every log line as `rid` and in error reports as a tag:
+The gateway gives every relay request one id, `req_` and 16 lowercase hex digits, that follows it from the consumer to the donor and back, in every log line as `rid` and in error reports as a tag:
 
-- A v2 app's proxy makes the id, logs it, sends it as `rid` in `req`, and returns it to the CLI as `X-Relay-Request-Id`. The gateway takes it unless it is malformed or already in use; then it makes its own and logs `rid_replaced` with both.
-- For a signed v1 request the gateway makes it and returns it as `X-Relay-Request-Id`.
-- The gateway uses it as the job id: a v2 donor gets it as `rid` in `job`, and a v1 donor sees it as the request id in `/donor/poll` and `/donor/result/<id>`.
+- The app's proxy makes the id, logs it, sends it as `rid` in `req`, and returns it to the CLI as `X-Relay-Request-Id`. The gateway takes it unless it is malformed or already in use; then it makes its own and logs `rid_replaced` with both.
+- The donor gets it as `rid` in `job`.
 - Each request ends with one log line `event=request`: `rid`, `phase` (`done` or `failed`), `consumer`, `donor`, `provider`, `route`, `model`, `status`, `ms`, `first_byte_ms`, tokens and `reason`. No prompt or header is ever logged.
-
-### Device enrollment and signatures
-
-The setup key from the dashboard works once. `POST /v1/enroll` binds the consumer to the calling device and returns `{consumer, id, device_id, secret}`. A second enrollment with the same key is a 409 and raises a `reused_key` flag. A key not used within `RELAY_SETUP_KEY_DAYS` (7 by default) is a 401 saying it expired. Ten unknown keys from one address in 15 minutes make further tries from it a 429 for the rest of that time. The setup key authorizes nothing else.
-
-After that, every relay request carries four headers, which `consumer.py` adds in a proxy on 127.0.0.1 that the agent talks to:
-
-| Header | Value |
-| --- | --- |
-| `X-Relay-Device` | `device_id` |
-| `X-Relay-Time` | Unix seconds. Must be within 300 s of the gateway's clock. |
-| `X-Relay-Nonce` | Random, single use. A repeat within 10 minutes is refused. |
-| `X-Relay-Signature` | Hex HMAC-SHA256 with the device secret over `METHOD \n path-with-query \n time \n nonce \n sha256-hex(body)`. |
-
-A missing, wrong, stale or replayed signature is a 401. The secret never travels after enrollment, a captured request cannot be replayed or altered, and none of these headers reach the donor. The secret is kept in `~/.agent-relay/relay.json` (mode 600). Someone with that file can still use the consumer, within its budget, which is why the dashboard shows the network each device signs from.
-
-The agent proves itself to the proxy with a local key, sent as `Authorization: Bearer <key>` or `x-api-key`; the proxy refuses any other with a 401 and never passes the key on. `consumer.py codex` and `consumer.py claude` start a proxy on a random port with a new key for each run. `consumer.py serve` runs one on a fixed port (`--port`, 47800 by default) for apps that start the CLI themselves, keeps its key in `relay.json` next to the device secret, and prints the home folder and environment each app's account needs. It listens on 127.0.0.1 only. `--new-key` replaces the key.
 
 ### What a consumer can send
 
 The gateway checks every consumer request before it is queued, and the provider only ever receives what was checked. None of this trusts the client; a modified agent gets the same treatment:
 
-- **Model.** The Codex route accepts only OpenAI models (`gpt-…`, `o1…`, `codex-…`), the Claude Code route only Claude models (`claude-…`). Anything else, or no model, is a 400. The donor checks again.
+- **Model.** The Codex route accepts only OpenAI models (`gpt-…`, `o1…`, `codex-…`), the Claude Code route only Claude models (`claude-…`). Anything else, or no model, is a 400. The sharing app checks again.
 - **Body.** Exactly one JSON object, with no duplicate keys at any depth and no `NaN` or `Infinity`. The gateway forwards its own re-encoding of the parsed object, never the consumer's bytes, so the provider cannot read a different model than the gateway did. Compressed bodies are a 415.
-- **Endpoint.** Only the paths and query strings listed above. Anything else is a 404. The donor enforces the same list.
+- **Endpoint.** Only the paths and query strings `req` allows (`/responses` for Codex; `/v1/messages` and `/v1/messages/count_tokens`, optionally `?beta=true`, for Claude). Anything else is a 404. The sharing app enforces the same list.
 - **Headers.** Only an allowlist per agent reaches the donor (for example `anthropic-beta`, `session-id`), with printable ASCII values under 2 KB. Authorization, cookies and everything else are dropped.
-- **Fields.** Only the top-level fields the real CLI sends. Codex: `model instructions input tools tool_choice parallel_tool_calls reasoning store stream include service_tier prompt_cache_key text client_metadata`. Claude Code: `model messages system tools tool_choice metadata max_tokens thinking context_management output_config stream temperature top_p top_k stop_sequences`. Anything else is a 400, checked again by the donor. Claude `metadata` may only carry `user_id`.
+- **Fields.** Only the top-level fields the real CLI sends. Codex: `model instructions input tools tool_choice parallel_tool_calls reasoning store stream include service_tier prompt_cache_key text client_metadata`. Claude Code: `model messages system tools tool_choice metadata max_tokens thinking context_management output_config stream temperature top_p top_k stop_sequences`. Anything else is a 400, checked again by the sharing app. Claude `metadata` may only carry `user_id`.
 - **Tools.** Tools the agent runs on the consumer's machine pass. Of the tools the provider runs itself on the donor's account, only web search (and web fetch for Claude) pass; code execution, computer use, remote MCP and similar are a 400.
 - **Caps.** The gateway decides these and reports what it changed in `X-Relay-Adjusted`:
   - Reasoning effort is lowered to `RELAY_MAX_EFFORT`, if set. It is empty, no cap, by default.
@@ -308,25 +277,29 @@ The gateway checks every consumer request before it is queued, and the provider 
 
 Refusals are logged as `request_refused` with the consumer id and the reason, never the body, and raise a flag on the consumer.
 
-### Donor protocol
+### Owner settings and result meta
 
-`/donor/poll` returns 204 when no work arrived, or 200 with `{"id", "provider", "path", "headers", "body_b64"}`. The donor sends `X-Donor-Logins: codex,claude`, `X-Donor-Slots: 2` and `X-Donor-Owner` with each poll and each heartbeat. `X-Donor-Owner` is the owner's own settings as compact JSON, `{"paused": ["codex"], "shares": {"claude": {"5h": 10, "week": 5}}}`, at most 2048 bytes. The gateway keeps known agents and windows and values from 0 to 100, and ignores a malformed header. A donor that sends none has no owner settings. `X-Donor-Logins` lists the logins it can read and has not had rejected; the gateway routes only those agents to it. `X-Donor-Slots` is its number of worker threads; the gateway counts at most 64. Each worker polls only while idle, so a full donor does not poll; the heartbeat, a short request every 5 seconds, keeps it online then, and passes through proxies that buffer. A gateway that answers 404 to the heartbeat is older; the donor then stops sending it. The donor answers with a series of `POST /donor/result/<id>` requests, one per piece of the provider stream, in order on one connection. Every part sends `X-Result-Part` (0, 1, 2, …), `X-Upstream-Status`, and `X-Upstream-Meta` (JSON of the provider's rate-limit headers: `x-codex-*`, or `anthropic-ratelimit-unified-*` and `retry-after`, plus `content-type`). The gateway reads status and meta from part 0. When the donor itself, not the provider, explains the status, meta has `relay-reason`: `upstream_limit` (provider 429), `donor_limit` (`--stop-at`), `login_rejected` (provider 401; the donor then leaves that login out of `X-Donor-Logins` until the login on the device changes), `login_unavailable` (503, the donor could not read its login), `unreachable` (502, it could not reach the provider) or `donor_paused` (503, the owner paused the agent after the gateway sent the request; the gateway sends it to another donor and marks nothing). A 502 or 503 without `content-type` comes from an older donor and is read the same way. Every result part also counts as a sign of life. Every part except the last sends `X-Result-More: 1`. A part with `X-Result-Abort: 1` means the provider stream broke. The gateway answers 204 to keep going, 410 when it stops taking parts (the consumer has gone, or the part was an abort), and 409 for a part out of order. Short parts are needed because proxies such as Cloudflare hold a streamed request body until it ends.
+The owner's own settings travel in `status` as `owner`: `{"paused": ["codex"], "shares": {"claude": {"5h": 10, "week": 5}}}`, at most 2048 bytes as compact JSON. The gateway keeps known agents and windows and values from 0 to 100, and ignores a malformed value. `logins` lists the logins the app can read and has not had rejected; the gateway routes only those agents to it. `slots` is how many jobs it takes at once; the gateway counts at most 64.
+
+A donor's `res_head` carries `status` and `meta`: the provider's rate-limit headers (`x-codex-*`, or `anthropic-ratelimit-unified-*` and `retry-after`) plus `content-type`. When the app itself, not the provider, explains the status, meta has `relay-reason`: `upstream_limit` (provider 429), `donor_limit` (`--stop-at`), `login_rejected` (provider 401; the app then leaves that login out of `logins` until the login on the device changes), `login_unavailable` (503, the app could not read its login), `unreachable` (502, it could not reach the provider) or `donor_paused` (503, the owner paused the agent after the gateway sent the request; the gateway sends it to another donor and marks nothing).
+
+A provider 429 benches that agent on that donor: until the reset time of a window the provider reports full (or, for `donor_limit`, the weekly window's reset); failing that, for `retry-after` seconds when the provider sent one (at most a week); failing that, for 60 seconds, doubling with each 429 in a row up to an hour. The bench is saved in the state file at once, so a restart keeps it; the admin's Resume lifts it.
 
 ### Owner page
 
-The donor serves its owner's page on `127.0.0.1:47900` (`--panel-port`; `--no-panel` turns it off). It answers only requests whose `Host` is `127.0.0.1:<port>` or `localhost:<port>`, so another site cannot reach it through DNS rebinding, with 403 otherwise. The page key is created once and kept in `~/.agent-relay-donor/owner.json` (mode 600), with the owner's settings; the donor prints the page link with the key after `#`, which the browser never sends.
+`relay share` (and the desktop app) serves the owner's page on `127.0.0.1:47900` (`--panel-port`; `--no-panel` turns it off). It answers only requests whose `Host` is `127.0.0.1:<port>` or `localhost:<port>`, so another site cannot reach it through DNS rebinding, with 403 otherwise. The page key is created once and kept in `owner.json` (mode 600) in the app's home, with the owner's settings; `relay share` prints the page link with the key after `#`, which the browser never sends.
 
 | Method and path | Result |
 | --- | --- |
 | `GET /` | The page. |
-| `GET /api/state` | Header `X-Owner-Key`. 200 `{"gateway", "logins", "owner", "view", "view_age", "history"}`: `view` is the donor object the last heartbeat returned and `view_age` its age in seconds, `history` the last 30 requests. 401 without the key. |
-| `POST /api/owner` | Header `X-Owner-Key`, `Content-Type: application/json`, body at most 4 KB: `{"paused": [...], "shares": {...}}` as in `X-Donor-Owner`. 200 with the state. The donor sends the new settings with its next heartbeat, at once. |
+| `GET /api/state` | Header `X-Owner-Key`. 200 `{"gateway", "logins", "owner", "view", "view_age", "history"}`: `view` is the donor object the last `donor_view` carried and `view_age` its age in seconds, `history` the last 30 requests. 401 without the key. |
+| `POST /api/owner` | Header `X-Owner-Key`, `Content-Type: application/json`, body at most 4 KB: `{"paused": [...], "shares": {...}}` as in `status`'s `owner`. 200 with the state. The app sends the new settings in a `status` at once. |
 
 The custom header means a browser must ask before sending it from another site, and the page never allows that.
 
-## Relay app (v2)
+## Relay app
 
-`relay-gateway` also serves the `relay` app (`app/core`). An app process holds one WebSocket to the gateway and sends both its sharing and its use of the pool over it. The legacy routes above are unchanged, and v1 and v2 donors share one pool: a v2 request can go to a v1 donor and the other way round, through the same checks, budgets and routing.
+The Agent Relay app (the desktop app, and `relay` from `app/core`) holds one WebSocket to the gateway per process and sends both its sharing and its use of the pool over it.
 
 ### Joining
 
@@ -341,8 +314,8 @@ The admin makes an invite (`POST /api/invites`) and sends its link. The desktop 
 | 200 | `{"device_id": "app_…", "person", "roles", "own_donor": "dnr_…" or null}`. The device holds the roles the invite carried: `shares` makes a donor with the invite's shares, `uses` a consumer with its budget, which never routes to `own_donor`. |
 | 400 | Malformed, or a proof that does not verify. |
 | 401 | An unknown invite (after a one-second pause), or one older than `RELAY_SETUP_KEY_DAYS` (7 by default). |
-| 409 | The invite was already used (`invalid_api_key`), or `{"error": "pool_limit"}` when the pool is full. |
-| 429 | Ten unknown invites from one address in 15 minutes, as for setup keys. |
+| 409 | The invite was already used (`invalid_api_key`), or `{"error": "pool_limit", "message"}` when a sharing invite would take the pool past `RELAY_MAX_DONORS` donors (no limit unless set). |
+| 429 | Ten unknown invites (or wrong admin tokens) from one address in 15 minutes; the address waits out the rest of that time. |
 
 An invite works once. Each computer of a person joins with its own invite; the consumer of one never routes to the donors of the person's other computers, so nobody is served by their own login.
 
@@ -371,11 +344,11 @@ An invite works once. The device keeps its key in a file only it can read (mode 
 
 | Type | Direction | Fields and meaning |
 | --- | --- | --- |
-| `status` | app → gw | `logins` (`["codex", "claude"]`), `slots` (at most 64), `owner` (as `X-Donor-Owner`), `version`, `share`, `renew_failed`. Sent every 5 s and on change. `share` is true only on the socket that takes jobs (`relay share`); a second sharing socket of the same device replaces the first, which is closed with 4409. A donor is offline 15 s after its last `status`. `renew_failed` lists logins whose renewal did not move their expiry (see Login refresh). |
+| `status` | app → gw | `logins` (`["codex", "claude"]`), `slots` (at most 64), `owner` (see Owner settings and result meta), `version`, `share`, `renew_failed`. Sent every 5 s and on change. `share` is true only on the socket that takes jobs (`relay share`); a second sharing socket of the same device replaces the first, which is closed with 4409. A donor is offline 15 s after its last `status`. `renew_failed` lists logins whose renewal did not move their expiry (see Login refresh). |
 | `donor_view` | gw → app | `view`: the donor object above, after each `status` of a sharing socket, for the owner's page. |
-| `req` | app → gw | `id`, `provider`, `path` (`/responses` for Codex; `/v1/messages` or `/v1/messages/count_tokens` for Claude), `query`, `headers` (at most 32 pairs), `body_len`, and optionally `rid`, the request id the app's proxy made (see Request ids); then `body_len` bytes of frames. It goes through the same checks as a signed HTTP request: allowlists, re-encoding, models, budgets, routing. At most 256 open requests and 64 MiB of half-sent bodies per socket. |
+| `req` | app → gw | `id`, `provider`, `path` (`/responses` for Codex; `/v1/messages` or `/v1/messages/count_tokens` for Claude), `query`, `headers` (at most 32 pairs), `body_len`, and optionally `rid`, the request id the app's proxy made (see Request ids); then `body_len` bytes of frames. It goes through every check in What a consumer can send: allowlists, re-encoding, models, budgets, routing. At most 256 open requests and 64 MiB of half-sent bodies per socket. |
 | `job` | gw → app | `id`, `provider`, `path`, `headers`, `body_len`, `rid` (the request id, for the donor's log lines); then the gateway's re-encoded body as frames. The id is the gateway's, not the consumer's. |
-| `res_head` | donor → gw → consumer | `id`, `status`, `meta`: content type, rate-limit headers and `relay-reason`, as `X-Upstream-Meta`. |
+| `res_head` | donor → gw → consumer | `id`, `status`, `meta`: content type, rate-limit headers and `relay-reason` (see Owner settings and result meta). |
 | `res_end` | donor → gw → consumer | `id`, `usage` (`{"input", "cached", "output"}`), `first_byte_ms`. |
 | `res_abort` | donor → gw → consumer | `id`, `reason`: the provider stream broke, or the donor went away after the first byte. |
 | `cancel` | either way | `id`, `reason`. From a consumer: drop the request; the gateway tells the donor. From the gateway to a donor: stop the job. From a donor: as `res_abort`. |
@@ -425,9 +398,9 @@ The gateway keeps uploads in `$RELAY_DATA/logs/` (`<id>.zip` and `<id>.json`, mo
 
 ### Local side
 
-The CLIs talk to the app's proxy on 127.0.0.1, as with `consumer.py`: `POST /v1/responses` (Codex), `POST /anthropic/<path>` (Claude Code) and `GET /v1/whoami`, with a local key as `Authorization: Bearer` or `x-api-key`. `relay serve` uses port 47800 and keeps its key in `local.json` (mode 600) in the app's home (`$RELAY_APP_HOME`, else `$XDG_CONFIG_HOME/agent-relay`, else `~/.config/agent-relay`); `relay codex` and `relay claude` start one on a random port with a new key. Requests on the socket are not signed one by one: the device key proved the device at the handshake, and TLS protects the socket after it (C2 in `docs/SECURITY.md`). `GET /v1/whoami` is 401 once the gateway refused or removed the device.
+The CLIs talk to the app's proxy on 127.0.0.1: `POST /v1/responses` (Codex), `POST /anthropic/<path>` (Claude Code) and `GET /v1/whoami`, with a local key as `Authorization: Bearer` or `x-api-key`. `relay serve` uses port 47800 and keeps its key in `local.json` (mode 600) in the app's home (`$RELAY_APP_HOME`, else `$XDG_CONFIG_HOME/agent-relay`, else `~/.config/agent-relay`); `relay codex` and `relay claude` start one on a random port with a new key. Requests on the socket are not signed one by one: the device key proved the device at the handshake, and TLS protects the socket after it (C2 in `docs/SECURITY.md`). `GET /v1/whoami` is 401 once the gateway refused or removed the device.
 
-`relay share` serves the owner's page on 127.0.0.1:47900 with the same API as the donor's (see Owner page), its key in `owner.json`; `view` there comes from `donor_view`.
+The local key is the agent's proof to the proxy, which refuses any other with a 401 and never passes it on. The proxy listens on 127.0.0.1 only; `--new-key` replaces the key of `relay serve`. `relay serve` prints the home folder and environment each app's account needs.
 
 ### Login refresh
 

@@ -1,0 +1,19 @@
+# Copy to /etc/caddy/Caddyfile, put your subdomain in place of relay.example.com, then:
+#   sudo systemctl reload caddy
+# Caddy gets and renews the HTTPS certificate itself. The DNS record must point at this
+# server, ports 80 and 443 must be open, and if the DNS is on Cloudflare it must be
+# "DNS only": Cloudflare's proxy ends long requests after 100 seconds.
+relay.example.com {
+	# Optional: only let in known addresses. Leave out for teams on changing networks.
+	# @outside not remote_ip 203.0.113.10/32 198.51.100.0/24
+	# respond @outside 403
+
+	reverse_proxy 127.0.0.1:8787 {
+		# Stream answers as they come, and allow long ones.
+		flush_interval -1
+		transport http {
+			read_timeout 20m
+			write_timeout 20m
+		}
+	}
+}

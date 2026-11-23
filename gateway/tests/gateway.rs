@@ -1,9 +1,11 @@
-//! The gateway binary over real sockets: enrollment, signature refusal, the login lockout,
-//! the state file across a restart, the dashboard event stream, and a consumer that hangs up.
+//! The gateway binary over real sockets: the retired v1 paths, the login lockout, the state
+//! file across a restart, and the dashboard event stream.
 //!
 //! Each test starts its own `relay-gateway` on a free loopback port with a throwaway data
-//! directory, and talks plain HTTP/1.1 to it.
+//! directory (removed afterwards unless the test failed), and talks plain HTTP/1.1 to it.
 
+use protocol::handshake::DeviceKey;
+use protocol::messages::JoinRequest;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -26,6 +28,17 @@ impl Drop for Gateway {
     }
 }
 
+/// A scratch directory, removed when dropped unless a test failed (then kept to look at).
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
@@ -33,19 +46,20 @@ fn free_port() -> u16 {
         .expect("a free port")
 }
 
-fn scratch(name: &str) -> PathBuf {
+fn scratch(name: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!(
         "relay-gateway-test-{name}-{}-{}",
         std::process::id(),
         protocol::token_hex(4)
     ));
     std::fs::create_dir_all(&dir).expect("scratch dir");
-    dir
+    Scratch(dir)
 }
 
 impl Gateway {
-    fn start(name: &str) -> Gateway {
-        Gateway::start_in(scratch(name).join("data"))
+    /// A gateway on a data folder inside `dir`.
+    fn start(dir: &Scratch) -> Gateway {
+        Gateway::start_in(dir.0.join("data"))
     }
 
     fn start_in(data: PathBuf) -> Gateway {
@@ -169,111 +183,67 @@ fn dechunk(mut raw: &[u8]) -> Vec<u8> {
     }
 }
 
-/// A consumer with an enrolled device: (consumer id, device id, secret).
-fn enrolled(gw: &Gateway, cookie: &str) -> (String, String, String) {
-    let (status, made) = gw.json("POST", "/api/consumers", json!({"name": "Desk"}), cookie);
-    assert_eq!(status, 201);
-    let token = made["token"].as_str().unwrap().to_string();
-    let (status, got) = gw.json("POST", "/v1/enroll", json!({"token": token}), "");
+/// Joins with a new device key; returns the join response.
+fn join(gw: &Gateway, token: &str, name: &str) -> Value {
+    let key = DeviceKey::generate();
+    let req = JoinRequest {
+        invite: token.into(),
+        public_key: key.public_b64(),
+        proof: key.sign_join(token),
+        name: name.into(),
+    };
+    let (status, got) = gw.json("POST", "/v2/join", serde_json::to_value(&req).unwrap(), "");
     assert_eq!(status, 200, "{got}");
-    (
-        got["id"].as_str().unwrap().into(),
-        got["device_id"].as_str().unwrap().into(),
-        got["secret"].as_str().unwrap().into(),
-    )
+    got
 }
 
-fn signed(device: &str, secret: &str, path: &str, body: &[u8]) -> Vec<(&'static str, String)> {
-    let stamp = (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs())
-    .to_string();
-    let nonce = protocol::token_hex(8);
-    let signature = protocol::v1::sign(secret, "POST", path, &stamp, &nonce, body);
-    vec![
-        ("X-Relay-Device", device.to_string()),
-        ("X-Relay-Time", stamp),
-        ("X-Relay-Nonce", nonce),
-        ("X-Relay-Signature", signature),
-        ("Content-Type", "application/json".into()),
-        ("originator", "codex_exec".into()),
-        ("User-Agent", "codex_exec/0.164.0 (test)".into()),
-        ("session_id", "s-1".into()),
-    ]
-}
-
-const CODEX_BODY: &[u8] = br#"{"model":"gpt-5","instructions":"x","input":[],"stream":true}"#;
-
-#[test]
-fn a_setup_key_enrolls_one_device_once() {
-    let gw = Gateway::start("enroll");
-    let cookie = gw.login();
-    let (status, made) = gw.json("POST", "/api/consumers", json!({"name": "Desk"}), &cookie);
-    assert_eq!(status, 201);
-    let token = made["token"].as_str().unwrap();
-    assert!(token.starts_with("csm_"));
-    assert_eq!(made["commands"].as_array().unwrap().len(), 4);
-
-    let (status, got) = gw.json("POST", "/v1/enroll", json!({"token": token}), "");
-    assert_eq!(status, 200);
-    assert_eq!(got["consumer"], "Desk");
-    assert!(got["device_id"].as_str().unwrap().starts_with("dev_"));
-
-    let (status, again) = gw.json("POST", "/v1/enroll", json!({"token": token}), "");
-    assert_eq!(status, 409);
-    assert_eq!(again["error"]["type"], "invalid_api_key");
-    let (status, _) = gw.json("POST", "/v1/enroll", json!({"token": "csm_nope"}), "");
-    assert_eq!(status, 401);
-
-    let state = gw.state(&cookie);
-    let consumer = &state["consumers"][0];
-    assert_eq!(consumer["device"]["id"], got["device_id"]);
-    assert_eq!(consumer["flags"][0]["kind"], "reused_key");
-    assert!(!state.to_string().contains(got["secret"].as_str().unwrap()));
+fn invite(gw: &Gateway, cookie: &str, body: Value) -> String {
+    let (status, made) = gw.json("POST", "/api/invites", body, cookie);
+    assert_eq!(status, 201, "{made}");
+    made["token"].as_str().unwrap().to_string()
 }
 
 #[test]
-fn unsigned_and_forged_requests_are_refused() {
-    let gw = Gateway::start("signature");
+fn the_retired_v1_paths_answer_gone() {
+    let dir = scratch("gone");
+    let gw = Gateway::start(&dir);
     let cookie = gw.login();
-    let (_, device, secret) = enrolled(&gw, &cookie);
-
-    let (status, _, body) = gw.call(
-        "POST",
-        "/v1/responses",
-        Some(CODEX_BODY),
-        &[("Content-Type", "application/json".into())],
-    );
-    assert_eq!(status, 401);
-    let err: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(err["error"]["type"], "invalid_api_key");
-
-    let mut headers = signed(&device, &secret, "/v1/responses", CODEX_BODY);
-    headers[3].1 = "0".repeat(64); // a forged signature
-    let (status, _, _) = gw.call("POST", "/v1/responses", Some(CODEX_BODY), &headers);
-    assert_eq!(status, 401);
-
-    // A good signature over another body does not carry over.
-    let headers = signed(&device, &secret, "/v1/responses", b"{}");
-    let (status, _, _) = gw.call("POST", "/v1/responses", Some(CODEX_BODY), &headers);
-    assert_eq!(status, 401);
-
+    let json = [("Content-Type", "application/json".to_string())];
+    for (method, path) in [
+        ("GET", "/get/donor.py"),
+        ("GET", "/get/consumer.py"),
+        ("GET", "/donor/poll"),
+        ("GET", "/v1/whoami"),
+        ("POST", "/v1/enroll"),
+        ("POST", "/v1/responses"),
+        ("POST", "/anthropic/v1/messages?beta=true"),
+        ("POST", "/donor/heartbeat"),
+        ("POST", "/donor/result/req_0123456789abcdef"),
+    ] {
+        let (status, _, body) = gw.call(method, path, Some(b"{}"), &json);
+        assert_eq!(status, 410, "{method} {path}");
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("/get/app"), "{message}");
+    }
+    // The admin routes that made v1 keys are gone too.
+    for path in [
+        "/api/donors",
+        "/api/consumers",
+        "/api/consumers/csm_000000/reset",
+    ] {
+        let (status, _) = gw.json("POST", path, json!({"name": "Box"}), &cookie);
+        assert_eq!(status, 404, "{path}");
+    }
     let state = gw.state(&cookie);
-    assert_eq!(state["consumers"][0]["flags"][0]["kind"], "bad_signature");
-
-    // A correct one passes the checks and finds no donor.
-    let headers = signed(&device, &secret, "/v1/responses", CODEX_BODY);
-    let (status, _, body) = gw.call("POST", "/v1/responses", Some(CODEX_BODY), &headers);
-    assert_eq!(status, 429, "{}", String::from_utf8_lossy(&body));
-    // The same nonce again is a replay.
-    let (status, _, _) = gw.call("POST", "/v1/responses", Some(CODEX_BODY), &headers);
-    assert_eq!(status, 401);
+    assert_eq!(state["donors"], json!([]));
+    assert_eq!(state["consumers"], json!([]));
 }
 
 #[test]
 fn wrong_admin_tokens_lock_the_address_out() {
-    let gw = Gateway::start("lockout");
+    let dir = scratch("lockout");
+    let gw = Gateway::start(&dir);
     let wrong = json!({"token": "wrong-token-0123456789"});
     std::thread::scope(|s| {
         let tries: Vec<_> = (0..10)
@@ -296,22 +266,23 @@ fn wrong_admin_tokens_lock_the_address_out() {
 
 #[test]
 fn the_state_file_survives_a_restart() {
-    let gw = Gateway::start("state");
+    let dir = scratch("state");
+    let gw = Gateway::start(&dir);
     let cookie = gw.login();
-    let (status, _) = gw.json(
-        "POST",
-        "/api/donors",
-        json!({"name": "Box", "shares": {"codex": {"5h": 40, "week": 60}}}),
+    let box_invite = invite(
+        &gw,
         &cookie,
+        json!({"name": "Box", "person": "Sam", "shares": {"codex": {"5h": 40, "week": 60}}}),
     );
-    assert_eq!(status, 201);
-    let (_, made) = gw.json(
-        "POST",
-        "/api/consumers",
-        json!({"name": "Desk", "budget": {"parallel": 3}}),
+    join(&gw, &box_invite, "Box");
+    let desk_invite = invite(
+        &gw,
         &cookie,
+        json!({"name": "Desk", "person": "Sam", "uses": true, "budget": {"parallel": 3}}),
     );
-    let id = made["consumer"]["id"].as_str().unwrap().to_string();
+    let joined = join(&gw, &desk_invite, "Desk");
+    let state = gw.state(&cookie);
+    let id = state["consumers"][0]["id"].as_str().unwrap().to_string();
     let (status, _) = gw.json(
         "POST",
         &format!("/api/consumers/{id}/limits"),
@@ -327,8 +298,8 @@ fn the_state_file_survives_a_restart() {
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert!(!saved.to_string().contains(made["token"].as_str().unwrap()));
+    let saved = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
+    assert!(!saved.contains(&box_invite) && !saved.contains(&desk_invite));
 
     let data = gw.data.clone();
     drop(gw);
@@ -339,6 +310,16 @@ fn the_state_file_survives_a_restart() {
         assert_eq!(before[key], after[key], "{key} changed across the restart");
     }
     assert_eq!(
+        before["v2"]["devices"], after["v2"]["devices"],
+        "devices changed across the restart"
+    );
+    assert_eq!(after["v2"]["devices"].as_array().unwrap().len(), 2);
+    assert!(after["v2"]["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["id"] == joined["device_id"]));
+    assert_eq!(
         after["consumers"][0]["budget"],
         json!({"hour": 10, "day": 20, "parallel": 3})
     );
@@ -346,7 +327,8 @@ fn the_state_file_survives_a_restart() {
 
 #[test]
 fn the_event_stream_says_hello_and_pings_every_15_s() {
-    let gw = Gateway::start("events");
+    let dir = scratch("events");
+    let gw = Gateway::start(&dir);
     let cookie = gw.login();
     let mut s = gw.connect();
     write!(
@@ -382,197 +364,4 @@ fn the_event_stream_says_hello_and_pings_every_15_s() {
     // Without a login there is no stream.
     let (status, _, _) = gw.call("GET", "/api/events", None, &[]);
     assert_eq!(status, 401);
-}
-
-#[test]
-fn a_consumer_that_hangs_up_while_queued_is_counted_as_gone() {
-    let gw = Gateway::start("gone");
-    let cookie = gw.login();
-    let (_, donor) = gw.json(
-        "POST",
-        "/api/donors",
-        json!({"name": "Box", "shares": {"codex": {"5h": 50, "week": 50}}}),
-        &cookie,
-    );
-    let key = donor["token"].as_str().unwrap().to_string();
-    // The donor says it is alive but never polls, so the request waits on it.
-    let (status, _, _) = gw.call(
-        "POST",
-        "/donor/heartbeat",
-        Some(b""),
-        &[
-            ("Authorization", format!("Bearer {key}")),
-            ("X-Donor-Logins", "codex".into()),
-        ],
-    );
-    assert_eq!(status, 200);
-    let (_, device, secret) = enrolled(&gw, &cookie);
-    let headers = signed(&device, &secret, "/v1/responses", CODEX_BODY);
-    let mut s = gw.connect();
-    let mut head = format!(
-        "POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n",
-        CODEX_BODY.len()
-    );
-    for (k, v) in &headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    s.write_all(head.as_bytes()).unwrap();
-    s.write_all(b"\r\n").unwrap();
-    s.write_all(CODEX_BODY).unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    while gw.state(&cookie)["donors"][0]["queued"] != 1 {
-        assert!(
-            Instant::now() < until,
-            "request was not queued on the donor"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    drop(s);
-    let until = Instant::now() + Duration::from_secs(10);
-    loop {
-        let state = gw.state(&cookie);
-        if let Some(event) = state["recent"].as_array().and_then(|r| r.first()) {
-            assert_eq!(event["phase"], "failed");
-            assert_eq!(event["status"], 499);
-            assert_eq!(event["reason"], "Client went away");
-            assert_eq!(state["consumers"][0]["active"], 0);
-            assert_eq!(state["donors"][0]["queued"], 0);
-            break;
-        }
-        assert!(Instant::now() < until, "the hang-up was not noticed");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// A Codex donor that has said it is alive: its key.
-fn live_donor(gw: &Gateway, cookie: &str) -> String {
-    let (status, donor) = gw.json(
-        "POST",
-        "/api/donors",
-        json!({"name": "Box", "shares": {"codex": {"5h": 50, "week": 50}}}),
-        cookie,
-    );
-    assert_eq!(status, 201);
-    let key = donor["token"].as_str().unwrap().to_string();
-    beat(gw, &key);
-    key
-}
-
-fn beat(gw: &Gateway, key: &str) {
-    let (status, _, _) = gw.call(
-        "POST",
-        "/donor/heartbeat",
-        Some(b""),
-        &[
-            ("Authorization", format!("Bearer {key}")),
-            ("X-Donor-Logins", "codex".into()),
-        ],
-    );
-    assert_eq!(status, 200);
-}
-
-/// Posts one result part as the donor would; returns the status.
-fn result_part(
-    gw: &Gateway,
-    key: &str,
-    job: &str,
-    part: u32,
-    more: bool,
-    extra: &[(&str, String)],
-    body: &[u8],
-) -> u16 {
-    let mut headers = vec![
-        ("Authorization", format!("Bearer {key}")),
-        ("X-Result-Part", part.to_string()),
-        ("X-Result-More", if more { "1" } else { "0" }.to_string()),
-    ];
-    headers.extend(extra.iter().cloned());
-    gw.call(
-        "POST",
-        &format!("/donor/result/{job}"),
-        Some(body),
-        &headers,
-    )
-    .0
-}
-
-#[test]
-fn a_quiet_stream_gets_keep_alive_comments_between_events() {
-    let gw = Gateway::start("keepalive");
-    let cookie = gw.login();
-    let key = live_donor(&gw, &cookie);
-    let (_, device, secret) = enrolled(&gw, &cookie);
-    let headers = signed(&device, &secret, "/v1/responses", CODEX_BODY);
-    let mut s = gw.connect();
-    s.set_read_timeout(Some(Duration::from_secs(60))).ok();
-    let mut head = format!(
-        "POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n",
-        CODEX_BODY.len()
-    );
-    for (k, v) in &headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    head.push_str("\r\n");
-    s.write_all(head.as_bytes()).unwrap();
-    s.write_all(CODEX_BODY).unwrap();
-
-    let (status, _, job) = gw.call(
-        "GET",
-        "/donor/poll",
-        None,
-        &[("Authorization", format!("Bearer {key}"))],
-    );
-    assert_eq!(status, 200);
-    let job: Value = serde_json::from_slice(&job).unwrap();
-    let id = job["id"].as_str().unwrap().to_string();
-    assert_eq!(job["path"], "/responses");
-    let meta = json!({"Content-Type": "text/event-stream"}).to_string();
-    let first = b"event: response.created\ndata: {}\n\n";
-    let extra = [
-        ("X-Upstream-Status", "200".to_string()),
-        ("X-Upstream-Meta", meta),
-    ];
-    assert_eq!(result_part(&gw, &key, &id, 0, true, &extra, first), 204);
-
-    // The donor stays alive but sends nothing for a while.
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let mut seen = Vec::new();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                beat(&gw, &key);
-                std::thread::sleep(Duration::from_secs(3));
-            }
-        });
-        let begun = Instant::now();
-        let mut buf = [0u8; 4096];
-        while begun.elapsed() < Duration::from_secs(45) {
-            let n = s.read(&mut buf).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            seen.extend_from_slice(&buf[..n]);
-            if seen.windows(13).any(|w| w == b": keep-alive\n") {
-                break;
-            }
-        }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    });
-    let text = String::from_utf8_lossy(&seen).to_string();
-    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-    assert!(text.contains("event: response.created"), "{text}");
-    assert!(text.contains(": keep-alive\n\n"), "no keep-alive in {text}");
-
-    let last = b"event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n";
-    assert_eq!(result_part(&gw, &key, &id, 1, false, &[], last), 204);
-    let mut rest = Vec::new();
-    let _ = s.read_to_end(&mut rest);
-    let rest = String::from_utf8_lossy(&rest).to_string();
-    assert!(
-        rest.contains("response.completed") && rest.ends_with("0\r\n\r\n"),
-        "{rest}"
-    );
-    let state = gw.state(&cookie);
-    assert_eq!(state["recent"][0]["phase"], "done");
-    assert_eq!(state["totals"]["input_tokens"], 5);
 }

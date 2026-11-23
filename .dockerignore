@@ -6,7 +6,10 @@ target
 .agents
 memory
 docs
-tests
+deprecated
+# The test harness crate is a workspace member, so its sources come along; not its data.
+tests/golden
+tests/*.sh
 data
 deploy/data
 app/node_modules

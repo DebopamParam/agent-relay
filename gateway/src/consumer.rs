@@ -1,175 +1,23 @@
-//! The consumer side of the v1 API: `/v1/enroll`, `/v1/whoami`, and the relayed requests on
-//! `/v1/responses` (Codex) and `/anthropic/...` (Claude Code). `Handler.enroll`,
-//! `consumer_request`, `relay_job` and `stream_back` in server.py.
+//! Relayed requests: the checks every request from a device passes (`admit`), then its
+//! `Flow` from routing to the last byte (`consumer_request`, `relay_job` and `stream_back` in
+//! server.py, which this follows).
 //!
-//! A relayed request runs in a task of its own; the HTTP handler waits for the response head
-//! it sends. When the consumer hangs up before then, hyper drops the handler, and the task
-//! sees its reply channel closed (server.py's `client_gone`).
+//! A request runs in a task of its own. The device's socket carries the answer
+//! (`ws::WsReply`); when the device cancels or its socket drops, the task sees it
+//! (server.py's `client_gone`).
 
-use crate::http::{api_error, json_body, json_ok, read_body, Req};
-use crate::relay::{new_id, Live, Piece, Relay};
+use crate::relay::{Live, Piece, Relay};
 use crate::ws::WsReply;
-use axum::body::Body;
-use axum::http::{header, HeaderValue, StatusCode};
-use axum::response::Response;
 use bytes::Bytes;
-use policy::consts::{MAX_BODY, MAX_FAILOVERS, STREAM_IDLE_SECONDS, STREAM_LIMIT_SECONDS};
+use policy::consts::{MAX_FAILOVERS, STREAM_IDLE_SECONDS, STREAM_LIMIT_SECONDS};
 use policy::request::{prefix_chain, session_ids, session_key, vet_request, Vetted};
 use policy::spec::spec;
-use policy::{donor_fault, DonorFault, Enrolled, FaultState, How, Job, Limit};
-use protocol::v1::{self, Signed};
-use provider::{quota_from_meta, Provider, Secret, UsageScanner};
+use policy::{donor_fault, DonorFault, FaultState, How, Job, Limit};
+use provider::{quota_from_meta, Provider, UsageScanner};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
-
-/// After this long without a byte from the donor, a streamed answer gets an SSE comment, so
-/// a proxy in front (Cloudflare cuts at 100 s) does not take the wait for a dead origin.
-const KEEPALIVE: Duration = Duration::from_secs(30);
-const KEEPALIVE_TEXT: &[u8] = b": keep-alive\n\n";
-
-// --- Signatures -----------------------------------------------------------------------
-
-/// `Relay.verify`: (the consumer whose device this is, if any; why the request is refused).
-fn verify(
-    relay: &Relay,
-    method: &str,
-    target: &str,
-    req: &Req,
-    body: &[u8],
-) -> (Option<String>, Option<&'static str>) {
-    let (device, time, nonce, signature) = (
-        req.header("x-relay-device"),
-        req.header("x-relay-time"),
-        req.header("x-relay-nonce"),
-        req.header("x-relay-signature"),
-    );
-    let signed = Signed {
-        device: &device,
-        time: &time,
-        nonce: &nonce,
-        signature: &signature,
-    };
-    let mut inner = relay.lock();
-    let inner = &mut *inner;
-    let owner = inner.pool.consumer_by_device(&device).map(|c| c.id.clone());
-    let secret = inner
-        .pool
-        .consumer_by_device(&device)
-        .and_then(|c| c.device.as_ref())
-        .map(|d| d.secret.expose().to_string());
-    match v1::verify(
-        &signed,
-        |_| secret,
-        method,
-        target,
-        body,
-        crate::now(),
-        &mut inner.nonces,
-    ) {
-        Ok(()) => (owner, None),
-        Err(refusal) => {
-            let owner = match refusal {
-                v1::Refusal::Unsigned | v1::Refusal::UnknownDevice => None,
-                _ => owner,
-            };
-            (owner, Some(refusal.as_str()))
-        }
-    }
-}
-
-/// `GET /v1/whoami`: the consumer behind a signed request, for `consumer.py setup`.
-pub fn whoami(relay: &Relay, req: &Req) -> Response {
-    let (consumer, why) = verify(relay, "GET", &req.target, req, b"");
-    let view = consumer.filter(|_| why.is_none()).and_then(|id| {
-        let inner = relay.lock();
-        let c = inner.pool.consumer(&id)?;
-        let public = c.public(crate::now());
-        Some(json!({"consumer": c.name, "id": c.id, "budget": c.budget, "used": public["used"]}))
-    });
-    match view {
-        Some(v) => json_ok(200, v),
-        None => api_error(401, "This device is not enrolled", "invalid_api_key"),
-    }
-}
-
-/// `POST /v1/enroll`: a consumer device trades its one-time setup key for a device secret.
-pub async fn enroll(relay: Arc<Relay>, mut req: Req) -> Response {
-    let data = match json_body(&mut req).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
-    let ip = req.client_ip();
-    if relay.lock().attempts.blocked(&ip, crate::now()) {
-        return api_error(
-            429,
-            "Too many wrong setup keys from this address. Try again later.",
-            "rate_limit_error",
-        );
-    }
-    let token = match data.get("token") {
-        None => String::new(),
-        v => crate::http::py_str(v),
-    };
-    let device_id = new_id("dev");
-    let secret = protocol::token_urlsafe(32);
-    let outcome = if token.starts_with("csm_") {
-        let mut inner = relay.lock();
-        let sha = policy::request::digest(&token);
-        let got = inner.pool.enroll(
-            &sha,
-            &ip,
-            crate::now(),
-            &device_id,
-            Secret::new(secret.clone()),
-        );
-        if let Enrolled::Bound(..) = got {
-            relay.save(&inner);
-        }
-        got
-    } else {
-        Enrolled::Unknown
-    };
-    match outcome {
-        Enrolled::Unknown => {
-            relay.lock().attempts.fail(&ip, crate::now());
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            api_error(401, "Unknown setup key", "invalid_api_key")
-        }
-        Enrolled::Expired(_) => api_error(
-            401,
-            "This setup key has expired. Ask the admin for a new one.",
-            "invalid_api_key",
-        ),
-        Enrolled::Used(id) => {
-            relay.flag(&id, "reused_key", &ip);
-            api_error(
-                409,
-                "This setup key was already used on another device. Ask the admin for a new one.",
-                "invalid_api_key",
-            )
-        }
-        Enrolled::Bound(id, device) => {
-            relay.mark_dirty();
-            tracing::info!(
-                event = "consumer_enrolled",
-                consumer = id.as_str(),
-                device = device.as_str()
-            );
-            let name = relay
-                .lock()
-                .pool
-                .consumer(&id)
-                .map(|c| c.name.clone())
-                .unwrap_or_default();
-            json_ok(
-                200,
-                json!({"consumer": name, "id": id, "device_id": device, "secret": secret}),
-            )
-        }
-    }
-}
+use tokio::sync::mpsc;
 
 // --- Relayed requests -----------------------------------------------------------------
 
@@ -197,109 +45,9 @@ impl Drop for Slot {
     }
 }
 
-/// `consumer_request`: checks a signed request and relays it. v1 consumers send no request
-/// id: the gateway makes one, logs it on every line about the request, gives it to the
-/// donor as the job id, and returns it in `X-Relay-Request-Id`, refusals included.
-pub async fn request(
-    relay: Arc<Relay>,
-    req: Req,
-    provider: Provider,
-    upstream: String,
-) -> Response {
-    let rid = protocol::new_request_id();
-    let mut resp = request_with(relay, req, provider, upstream, &rid).await;
-    if let Ok(v) = HeaderValue::from_str(&rid) {
-        resp.headers_mut().insert(protocol::REQUEST_ID_HEADER, v);
-    }
-    resp
-}
-
-async fn request_with(
-    relay: Arc<Relay>,
-    mut req: Req,
-    provider: Provider,
-    upstream: String,
-    rid: &str,
-) -> Response {
-    let s = spec(provider);
-    let errors = &s.errors;
-    let Some(body) = read_body(&mut req, MAX_BODY).await else {
-        return api_error(413, "Request too large", "relay_error");
-    };
-    // Only the enrolled device can send: each request carries an HMAC of the method, path,
-    // time, a one-use nonce and the body, made with the device secret. The secret never travels.
-    let (consumer, why) = verify(&relay, "POST", &req.target, &req, &body);
-    let consumer_id = match (consumer, why) {
-        (Some(id), None) => id,
-        (consumer, why) => {
-            let why = why.unwrap_or("unknown_device");
-            if let Some(id) = consumer {
-                relay.flag(&id, why, &req.client_ip());
-            }
-            tracing::info!(
-                event = "request_refused",
-                rid = rid,
-                provider = provider.as_str(),
-                why = why
-            );
-            return api_error(
-                401,
-                "Request is not signed by an enrolled device. Start the agent with consumer/consumer.py.",
-                errors.auth,
-            );
-        }
-    };
-    let (reply, answer) = oneshot::channel();
-    let headers = req.header_list();
-    admit(
-        relay,
-        consumer_id,
-        req.client_ip(),
-        Some(rid.to_string()),
-        provider,
-        upstream,
-        headers,
-        body,
-        Reply::Http(Some(reply)),
-    )
-    .await;
-    answer.await.unwrap_or_else(|_| {
-        api_error(500, "Request failed", "relay_error") // the task ended without an answer
-    })
-}
-
-/// Where a request's answer goes.
-pub enum Reply {
-    /// A v1 HTTP request: the handler waits for the response head.
-    Http(Option<oneshot::Sender<Response>>),
-    /// A v2 socket request.
-    Ws(WsReply),
-}
-
-impl Reply {
-    fn gone(&self) -> bool {
-        match self {
-            Reply::Http(r) => r.as_ref().is_none_or(|r| r.is_closed()),
-            Reply::Ws(w) => w.ctl.is_gone() || w.out.is_closed(),
-        }
-    }
-
-    /// An error the gateway makes, if nothing was answered yet.
-    async fn error(&mut self, code: u16, message: &str, kind: &str) {
-        match self {
-            Reply::Http(r) => {
-                if let Some(r) = r.take() {
-                    let _ = r.send(api_error(code, message, kind));
-                }
-            }
-            Reply::Ws(w) => w.error(code, message, kind).await,
-        }
-    }
-}
-
-/// The checks every relayed request passes, v1 or v2, then its `Flow`: the consumer's
-/// address, the policy and re-encoding (`vet_request`), the budget, then routing. Errors are
-/// answered through `reply`.
+/// The checks every relayed request passes, then its `Flow`: the consumer's address, the
+/// policy and re-encoding (`vet_request`), the budget, then routing. Errors are answered
+/// through `reply`.
 #[allow(clippy::too_many_arguments)]
 pub async fn admit(
     relay: Arc<Relay>,
@@ -310,10 +58,10 @@ pub async fn admit(
     upstream: String,
     headers: Vec<(String, String)>,
     body: Bytes,
-    mut reply: Reply,
+    reply: WsReply,
 ) {
     let errors = &spec(provider).errors;
-    // The request id the app's proxy made (or the v1 handler), unless it is malformed or a
+    // The request id the app's proxy made, unless it is malformed or a
     // request with that id is still open: then a new one, logged so the two can be joined.
     let rid = {
         let inner = relay.lock();
@@ -444,10 +192,8 @@ pub async fn admit(
     let session = session_key(&consumer_id, provider, &headers, Some(&vetted.parsed));
     match Flow::new(relay, rid, slot, provider, upstream, session, sub, vetted) {
         Some(mut flow) => {
-            if let Reply::Ws(w) = &reply {
-                flow.watch = Some(w.ctl.clone());
-            }
-            flow.reply = reply;
+            flow.watch = Some(reply.ctl.clone());
+            flow.reply = Some(reply);
             tokio::spawn(flow.run());
         }
         // The consumer was removed meanwhile.
@@ -471,8 +217,6 @@ enum Next {
     End,
     /// The provider stream broke: end the answer cleanly, count the request as failed.
     Abort,
-    /// Nothing for `KEEPALIVE`: send a comment.
-    KeepAlive,
     /// The donor went silent or the stream ran too long: cut the answer short.
     Empty,
 }
@@ -481,17 +225,17 @@ enum Next {
 struct Flow {
     relay: Arc<Relay>,
     slot: Slot,
-    reply: Reply,
+    /// Where the answer goes; taken when the answer starts.
+    reply: Option<WsReply>,
     job_id: String,
     provider: Provider,
     model: String,
     route: Option<How>,
-    rx: mpsc::Receiver<Piece>,
-    /// v2 donors' pieces; acked to the donor as they are passed on.
+    /// The donor's pieces; acked to the donor as they are passed on.
     wrx: mpsc::UnboundedReceiver<Piece>,
     /// Window cost taken from `wrx` and not yet acked.
     unacked: u64,
-    /// A v2 consumer's cancel flag, watched while the answer streams.
+    /// The consumer's cancel flag, watched while the answer streams.
     watch: Option<Arc<crate::ws::ReqCtl>>,
     started: Arc<tokio::sync::Notify>,
     began: Instant,
@@ -509,7 +253,7 @@ impl Flow {
         sub: bool,
         vetted: Vetted,
     ) -> Option<Flow> {
-        let (live, (rx, wrx)) = Live::new(vetted.headers, Bytes::from(vetted.body));
+        let (live, wrx) = Live::new(vetted.headers, Bytes::from(vetted.body));
         let started = live.started.clone();
         {
             let mut inner = relay.lock();
@@ -533,12 +277,11 @@ impl Flow {
         Some(Flow {
             relay,
             slot,
-            reply: Reply::Http(None),
+            reply: None,
             job_id,
             provider,
             model: vetted.model,
             route: None,
-            rx,
             wrx,
             unacked: 0,
             watch: None,
@@ -561,7 +304,9 @@ impl Flow {
     }
 
     fn client_gone(&self) -> bool {
-        self.reply.gone()
+        self.reply
+            .as_ref()
+            .is_none_or(|w| w.ctl.is_gone() || w.out.is_closed())
     }
 
     /// `Relay.emit`: a request event for the dashboards.
@@ -646,10 +391,12 @@ impl Flow {
         self.release();
         self.failed();
         self.emit_with("failed", json!({"status": code, "reason": reason}));
-        self.reply.error(code, message, kind).await;
+        if let Some(w) = &mut self.reply {
+            w.error(code, message, kind).await;
+        }
     }
 
-    /// A v2 donor's socket dropped before the first byte (`Live::lost`); clears the mark.
+    /// The donor's socket dropped before the first byte (`Live::lost`); clears the mark.
     fn take_lost(&self) -> bool {
         let mut inner = self.relay.lock();
         inner
@@ -659,7 +406,7 @@ impl Flow {
     }
 
     /// Takes the request back from its donor for another attempt: fresh queues, and the
-    /// donor (if v2 and still sending) told to stop.
+    /// donor (if still sending) told to stop.
     fn retake(&mut self, donor_id: String) {
         if let Some(job) = self.relay.lock().pool.job_mut(&self.job_id) {
             job.avoid = Some(donor_id);
@@ -671,7 +418,7 @@ impl Flow {
             job.reset();
         }
         if let Some(live) = inner.live.get_mut(&self.job_id) {
-            (self.rx, self.wrx) = live.reset();
+            self.wrx = live.reset();
         }
         self.unacked = 0;
     }
@@ -768,7 +515,7 @@ impl Flow {
             let started = loop {
                 let _ = tokio::time::timeout(Duration::from_secs(1), self.started.notified()).await;
                 if self.take_lost() {
-                    // A v2 donor went away before the first byte: as a failover.
+                    // The donor went away before the first byte: as a failover.
                     let donor_id = self
                         .relay
                         .lock()
@@ -919,25 +666,14 @@ impl Flow {
 
     /// The next piece of the donor's answer (`next_chunk`). `Empty` when the donor went silent
     /// (no heartbeat), sent nothing until `idle_until`, or the stream ran past `deadline`.
-    async fn next_chunk(
-        &mut self,
-        idle_until: Instant,
-        deadline: Instant,
-        keepalive_at: Option<Instant>,
-    ) -> Next {
+    async fn next_chunk(&mut self, idle_until: Instant, deadline: Instant) -> Next {
         loop {
             let now = Instant::now();
             let end = idle_until.min(deadline);
             if now >= end {
                 return Next::Empty;
             }
-            let mut wait = (end - now).min(Duration::from_secs(5));
-            if let Some(k) = keepalive_at {
-                if now >= k {
-                    return Next::KeepAlive;
-                }
-                wait = wait.min(k - now);
-            }
+            let wait = (end - now).min(Duration::from_secs(5));
             if self.unacked > 0 && (self.unacked >= crate::ws::ACK_BATCH || self.wrx.is_empty()) {
                 self.ack_donor().await;
             }
@@ -949,7 +685,6 @@ impl Flow {
                 }
             };
             let piece = tokio::select! {
-                p = self.rx.recv() => Ok(p),
                 p = self.wrx.recv() => {
                     if let Some(Piece::Data(b)) = &p {
                         self.unacked += protocol::frame::cost(b.len());
@@ -965,9 +700,6 @@ impl Flow {
                 Ok(Some(Piece::Abort)) => return Next::Abort,
                 Ok(None) => return Next::Empty,
                 Err(()) => {
-                    if keepalive_at.is_some_and(|k| Instant::now() >= k) {
-                        continue; // the keep-alive is due; the donor check waits its turn
-                    }
                     if !self.donor_alive() {
                         return Next::Empty;
                     }
@@ -976,7 +708,7 @@ impl Flow {
         }
     }
 
-    /// Frees what the consumer side took from a v2 donor's window.
+    /// Frees what the consumer side took from the donor's window.
     async fn ack_donor(&mut self) {
         let bytes = std::mem::take(&mut self.unacked);
         let wid = self
@@ -1019,9 +751,10 @@ impl Flow {
             }
             .to_string()
         });
-        let sse = ok && content_type.starts_with("text/event-stream");
-        let reply = std::mem::replace(&mut self.reply, Reply::Http(None));
-        let (mut sink, mut sent) = Sink::open(reply, status, &content_type, &adjusted).await;
+        let (mut sink, mut sent) = match self.reply.take() {
+            Some(w) => Sink::open(w, status, &content_type, &adjusted).await,
+            None => (Sink::None, false),
+        };
 
         let mut scanner = UsageScanner::new(self.provider);
         let mut first_byte_ms: Option<i64> = None;
@@ -1029,13 +762,9 @@ impl Flow {
         let deadline = Instant::now() + Duration::from_secs_f64(STREAM_LIMIT_SECONDS);
         let idle = Duration::from_secs_f64(STREAM_IDLE_SECONDS);
         let mut idle_until = Instant::now() + idle;
-        // Keep-alive comments go only between SSE events, so they never split one. A socket
-        // has its own pings, so v2 answers need none.
-        let mut boundary = true;
-        let mut last_write = Instant::now();
+        // The socket has its own pings, so a quiet answer needs no keep-alive comments.
         while sent {
-            let keepalive_at = (sse && boundary && sink.is_http()).then(|| last_write + KEEPALIVE);
-            match self.next_chunk(idle_until, deadline, keepalive_at).await {
+            match self.next_chunk(idle_until, deadline).await {
                 Next::Data(chunk) => {
                     if first_byte_ms.is_none() {
                         let ms = (self.began.elapsed().as_secs_f64() * 1000.0).round() as i64;
@@ -1045,14 +774,8 @@ impl Flow {
                     if ok {
                         scanner.feed(&chunk);
                     }
-                    boundary = chunk.ends_with(b"\n\n") || chunk.ends_with(b"\r\n\r\n");
                     idle_until = Instant::now() + idle;
-                    last_write = Instant::now();
                     sent = sink.data(chunk).await;
-                }
-                Next::KeepAlive => {
-                    last_write = Instant::now();
-                    sent = sink.data(Bytes::from_static(KEEPALIVE_TEXT)).await;
                 }
                 Next::End => {
                     complete = true;
@@ -1158,10 +881,8 @@ fn total(totals: &Map<String, Value>, key: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// Where `stream_back` writes: a v1 chunked HTTP body, or `res_head`, frames and `res_end` on
-/// a v2 socket.
+/// Where `stream_back` writes: `res_head`, frames and `res_end` on the device's socket.
 enum Sink {
-    Http(mpsc::Sender<Result<Bytes, std::io::Error>>),
     Ws(WsReply),
     None,
 }
@@ -1169,65 +890,33 @@ enum Sink {
 impl Sink {
     /// Sends the head. The bool is whether the consumer is still there.
     async fn open(
-        reply: Reply,
+        w: WsReply,
         status: u16,
         content_type: &str,
         adjusted: &[String],
     ) -> (Sink, bool) {
-        match reply {
-            Reply::Http(r) => {
-                let (tx, mut body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
-                let body = futures_util::stream::poll_fn(move |cx| body_rx.poll_recv(cx));
-                let mut head = Response::builder()
-                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY))
-                    .header(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_str(content_type)
-                            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
-                    )
-                    .header(header::CACHE_CONTROL, "no-cache");
-                if !adjusted.is_empty() {
-                    if let Ok(v) = HeaderValue::from_str(&adjusted.join(", ")) {
-                        head = head.header("x-relay-adjusted", v);
-                    }
-                }
-                let response = head
-                    .header(header::CONNECTION, "close")
-                    .body(Body::from_stream(body))
-                    .expect("valid response");
-                let sent = r.is_some_and(|r| r.send(response).is_ok());
-                (Sink::Http(tx), sent)
-            }
-            Reply::Ws(w) => {
-                let mut meta = provider::Meta::new();
-                meta.insert(
-                    "content-type".into(),
-                    content_type.chars().take(200).collect(),
-                );
-                if !adjusted.is_empty() {
-                    meta.insert(
-                        "x-relay-adjusted".into(),
-                        adjusted.join(", ").chars().take(1000).collect(),
-                    );
-                }
-                let head = protocol::Control::ResHead {
-                    id: w.id,
-                    status: status.clamp(100, 599),
-                    meta,
-                };
-                let sent = w.send(head).await;
-                (Sink::Ws(w), sent)
-            }
+        let mut meta = provider::Meta::new();
+        meta.insert(
+            "content-type".into(),
+            content_type.chars().take(200).collect(),
+        );
+        if !adjusted.is_empty() {
+            meta.insert(
+                "x-relay-adjusted".into(),
+                adjusted.join(", ").chars().take(1000).collect(),
+            );
         }
-    }
-
-    fn is_http(&self) -> bool {
-        matches!(self, Sink::Http(_))
+        let head = protocol::Control::ResHead {
+            id: w.id,
+            status: status.clamp(100, 599),
+            meta,
+        };
+        let sent = w.send(head).await;
+        (Sink::Ws(w), sent)
     }
 
     async fn data(&mut self, chunk: Bytes) -> bool {
         match self {
-            Sink::Http(tx) => tx.send(Ok(chunk)).await.is_ok(),
             Sink::Ws(w) => w.data(&chunk).await,
             Sink::None => false,
         }
@@ -1235,25 +924,17 @@ impl Sink {
 
     /// The donor went silent: the consumer must see a broken stream, not an end.
     async fn broken(&mut self) {
-        match self {
-            Sink::Http(tx) => {
-                let _ = tx
-                    .send(Err(std::io::Error::other("donor went silent")))
-                    .await;
-            }
-            Sink::Ws(w) => {
-                w.send(protocol::Control::ResAbort {
-                    id: w.id,
-                    reason: "donor went silent".into(),
-                })
-                .await;
-                *self = Sink::None;
-            }
-            Sink::None => {}
+        if let Sink::Ws(w) = self {
+            w.send(protocol::Control::ResAbort {
+                id: w.id,
+                reason: "donor went silent".into(),
+            })
+            .await;
+            *self = Sink::None;
         }
     }
 
-    /// The last chunk (HTTP), or `res_end` / `res_abort` (socket).
+    /// `res_end`, or `res_abort` when the answer did not complete.
     async fn finish(
         self,
         sent: bool,
@@ -1261,28 +942,27 @@ impl Sink {
         usage: (i64, i64, i64),
         first_byte_ms: Option<i64>,
     ) {
-        match self {
-            Sink::Http(tx) => drop(tx),
-            Sink::Ws(w) if sent => {
-                let msg = if complete {
-                    protocol::Control::ResEnd {
-                        id: w.id,
-                        usage: protocol::messages::Usage {
-                            input: usage.0.max(0) as u64,
-                            cached: usage.1.max(0) as u64,
-                            output: usage.2.max(0) as u64,
-                        },
-                        first_byte_ms: first_byte_ms.map(|m| m.max(0) as u64),
-                    }
-                } else {
-                    protocol::Control::ResAbort {
-                        id: w.id,
-                        reason: "stream interrupted".into(),
-                    }
-                };
-                w.send(msg).await;
+        if let Sink::Ws(w) = self {
+            if !sent {
+                return;
             }
-            _ => {}
+            let msg = if complete {
+                protocol::Control::ResEnd {
+                    id: w.id,
+                    usage: protocol::messages::Usage {
+                        input: usage.0.max(0) as u64,
+                        cached: usage.1.max(0) as u64,
+                        output: usage.2.max(0) as u64,
+                    },
+                    first_byte_ms: first_byte_ms.map(|m| m.max(0) as u64),
+                }
+            } else {
+                protocol::Control::ResAbort {
+                    id: w.id,
+                    reason: "stream interrupted".into(),
+                }
+            };
+            w.send(msg).await;
         }
     }
 }

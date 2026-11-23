@@ -1,5 +1,5 @@
-//! `relay-gateway`: the Agent Relay gateway. Same environment as `python3 gateway/server.py`
-//! (see README.md), plus `RELAY_WEB` for the dashboard files.
+//! `relay-gateway`: the Agent Relay gateway. Its environment is in deploy/README.md
+//! (`RELAY_ADMIN_TOKEN`, `RELAY_PORT`, `RELAY_DATA`, `RELAY_PUBLIC_URL`, `RELAY_WEB`, ...).
 
 fn main() {
     // `relay-gateway health`: the container's healthcheck, with no HTTP client in the image.

@@ -113,8 +113,6 @@ const store = {
     for (const ev of snap.recent || []) { this.remember(ev); this.inflight.delete(ev.id); }
     this.trim();
     this.touch();
-    wizards.donor.watch();
-    wizards.consumer.watch();
   },
   trim() {
     this.recent.sort((a, b) => b.at - a.at);
@@ -340,8 +338,8 @@ function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onList, wa
         ${liveCount ? html`<span class="live-n num"><i class="dot"></i>${liveCount} live</span>` : null}
       </button>
       <div class="col-body ${grid ? 'is-grid' : ''}">
-        ${!list.length ? html`<button class="slot" type="button" data-anchor=${prefix + '_'} onClick=${() => (isC ? wizards.consumer : wizards.donor).open()}>
-            ${Icon.plus()}<span>${isC ? 'Add a consumer' : 'Add a donor'}</span></button>` : null}
+        ${!list.length ? html`<button class="slot" type="button" data-anchor=${prefix + '_'} onClick=${() => peopleUi.openAddPerson()}>
+            ${Icon.plus()}<span>Add a person</span></button>` : null}
         ${grid ? html`<div class="cells" data-anchor=${prefix + '*'}>
           ${list.map((x) => {
             const n = liveMap.get(x.id) || 0, lk = look(kind, x.id, n);
@@ -354,7 +352,7 @@ function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onList, wa
           const n = liveMap.get(x.id) || 0, lk = look(kind, x.id, n);
           const dim = !lk.on || (!isC && !offers(x));
           const st = isC ? (x.device ? (n ? 'live' : 'ok') : 'off') : (n && tone(x.state) === 'ok' ? 'live' : tone(x.state));
-          const sub = isC ? (x.device ? (x.flag_count ? `${x.flag_count} flag${x.flag_count === 1 ? '' : 's'}` : `${Fmt.compact(x.requests)} requests`) : 'Awaiting setup')
+          const sub = isC ? (x.device ? (x.flag_count ? `${x.flag_count} flag${x.flag_count === 1 ? '' : 's'}` : `${Fmt.compact(x.requests)} requests`) : 'No device')
             : (STATE_TEXT[x.state] || x.state);
           return html`<button key=${x.id} type="button" class="node t-${st} ${dim ? 'dim' : ''} ${lk.picked ? 'picked' : ''}" data-anchor=${prefix + x.id}
             aria-pressed=${String(!!lk.picked)} onClick=${() => onSelect(kind, x.id)}>
@@ -517,13 +515,6 @@ function DonorPanel({ d, snap, view, events, relProps, onClose }) {
 
 function ConsumerPanel({ c, snap, view, events, relProps, onClose }) {
   const b = c.budget || {}, u = c.used || {};
-  const reset = async () => {
-    const r = await api('POST', `/api/consumers/${encodeURIComponent(c.id)}/reset`, {});
-    if (r.ok && r.data) {
-      patchSnap((s) => { s.consumers = s.consumers.map((x) => (x.id === c.id ? r.data.consumer : x)); });
-      wizards.consumer.open({ issued: r.data });
-    }
-  };
   const remove = async () => {
     const r = await api('DELETE', `/api/consumers/${encodeURIComponent(c.id)}`);
     if (r.ok || r.status === 404) {
@@ -535,10 +526,9 @@ function ConsumerPanel({ c, snap, view, events, relProps, onClose }) {
   return html`<div class="pane">
     <header class="pane-head">
       <div class="title"><span class="kind">Consumer</span><h2>${c.name}</h2></div>
-      <${Pill} t=${c.device ? 'ok' : 'off'}><i class="dot"></i>${c.device ? 'Enrolled' : 'Awaiting setup'}<//>
+      <${Pill} t=${c.device ? 'ok' : 'off'}><i class="dot"></i>${c.device ? 'Joined' : 'No device'}<//>
       <span class="acts">
-        <button class="btn btn-sm btn-icon" type="button" aria-label="Limits" title="Change limits" onClick=${() => wizards.consumer.open({ edit: c })}>${Icon.limits()}</button>
-        <${Confirm} label="Revoke the device and issue a new setup key" ask="New key?" icon=${Icon.key()} onConfirm=${reset} />
+        <button class="btn btn-sm btn-icon" type="button" aria-label="Limits" title="Change limits" onClick=${() => wizards.limits.open(c)}>${Icon.limits()}</button>
         <${Confirm} label="Remove consumer" ask="Remove?" icon=${Icon.trash()} onConfirm=${remove} />
         <button class="btn btn-sm btn-icon" type="button" aria-label="Close" title="Close (Esc)" onClick=${onClose}>${Icon.close()}</button>
       </span>
@@ -582,7 +572,7 @@ function ListPanel({ kind, snap, view, onSelect, onClose }) {
           const st = isC ? (x.device ? 'ok' : 'off') : tone(x.state);
           return html`<li key=${x.id}><button type="button" class="rel t-${n && st === 'ok' ? 'live' : st}" onClick=${() => onSelect(kind, x.id)}>
             <i class="dot"></i>
-            <span class="who"><b>${x.name}</b><em>${isC ? (x.device ? `${Fmt.compact(x.requests)} requests` : 'Awaiting setup') : (STATE_TEXT[x.state] || x.state)}</em></span>
+            <span class="who"><b>${x.name}</b><em>${isC ? (x.device ? `${Fmt.compact(x.requests)} requests` : 'No device') : (STATE_TEXT[x.state] || x.state)}</em></span>
             ${isC ? null : html`<span class="agents">${Object.keys(x.providers || {}).map((p) => html`<i class="a ${p}"></i>`)}</span>`}
             <span class="when">${n ? html`<b class="num">${n} live</b>` : Fmt.ago(x.last_seen)}</span>
           </button></li>`;
@@ -667,7 +657,7 @@ function App() {
   if (!snap) return html`<div class="boot"><span class="matrix on" aria-hidden="true">${Array.from({ length: 25 }, (_, i) => html`<i style="--i:${(i * 7) % 25}"></i>`)}</span>Connecting</div>`;
 
   const warmFor = (snap.gateway.policy && snap.gateway.policy.cache_seconds) || 300;
-  const page = nav && nav.page && snap.v2 ? nav.page : null;
+  const page = nav && nav.page ? nav.page : null;
   let sel = nav && nav.kind ? nav : null;
   const picked = sel && (sel.kind === 'donor' ? view.donors.get(sel.id) : view.consumers.get(sel.id));
   if (sel && !picked) sel = null;
@@ -694,15 +684,9 @@ function App() {
       ${offered.size > 1 ? html`<${Seg} label="Agent" value=${pf} onChange=${setPf} options=${[['', 'All'], ...[...offered].map((p) => [p, SHORT[p] || p])]} />` : null}
       <span class="grow"></span>
       <a class="btn btn-quiet" href="/present">Present</a>
-      ${snap.v2 ? html`
-        <button class="btn btn-quiet" type="button" onClick=${() => wizards.consumer.open()} title="A consumer set up with consumer.py">Add consumer</button>
-        <button class="btn btn-quiet" type="button" onClick=${() => wizards.donor.open()} title="A donor set up with donor.py">Add donor</button>
-        <button class="btn ${page === 'settings' ? 'on' : ''}" type="button" onClick=${() => go(page === 'settings' ? null : { page: 'settings' })}>Settings</button>
-        <button class="btn ${page === 'people' || page === 'person' ? 'on' : ''}" type="button" onClick=${() => go(page === 'people' ? null : { page: 'people' })}>People</button>
-        <button class="btn btn-primary" type="button" onClick=${() => peopleUi.openAddPerson()}>Add person</button>`
-      : html`
-        <button class="btn" type="button" onClick=${() => wizards.consumer.open()}>Add consumer</button>
-        <button class="btn btn-primary" type="button" onClick=${() => wizards.donor.open()}>Add donor</button>`}
+      <button class="btn ${page === 'settings' ? 'on' : ''}" type="button" onClick=${() => go(page === 'settings' ? null : { page: 'settings' })}>Settings</button>
+      <button class="btn ${page === 'people' || page === 'person' ? 'on' : ''}" type="button" onClick=${() => go(page === 'people' ? null : { page: 'people' })}>People</button>
+      <button class="btn btn-primary" type="button" onClick=${() => peopleUi.openAddPerson()}>Add person</button>
     </header>
     <main class="work">
       <${MapView} snap=${snap} view=${view} sel=${sel} related=${related} relFilter=${relFilter} pf=${pf} warmFor=${warmFor}
@@ -717,11 +701,11 @@ function App() {
           : html`<${Overview} snap=${snap} view=${view} events=${events} onSelect=${select} />`}
       </aside>
     </main>
-    ${snap.v2 ? html`<${peopleUi.AddPerson} snap=${snap} />` : null}
+    <${peopleUi.AddPerson} snap=${snap} />
   </div>`;
 }
 
-const wizards = initWizards({ api, store, Fmt, errText, AGENTS });
+const wizards = initWizards({ api, store, Fmt });
 const peopleUi = initPeople({ api, errText, Fmt, AGENTS, SHORT, patchSnap, Pill, Chip, Confirm, Seg, Icon });
 render(html`<${App} />`, document.getElementById('root'));
 refetch().then(connect);

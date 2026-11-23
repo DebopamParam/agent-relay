@@ -6,12 +6,12 @@ Work that is agreed but not built. Remove an item when it ships.
 
 Decided: use Tailscale for the network. Donors and consumers on one tailnet talk to each other without a gateway in the middle.
 
-- `donor.py --listen`: the donor accepts requests itself, on its tailnet address only.
-- `consumer.py --donors <host,host,...>`: the consumer picks a donor and moves to another when one is full, limited or gone. The placement rules the gateway uses today (pinned sessions, fair load, the account ceiling, the usage estimate) move into the consumer for this mode.
-- The donor must do what the gateway does today before it trusts a request: check the device signature, rebuild the body from the allowlist, apply the caps, and hold each consumer to its budget. A consumer is still never trusted.
+- `relay share --listen`: the sharing app accepts requests itself, on its tailnet address only.
+- `relay codex|claude --donors <host,host,...>`: the using app picks a donor and moves to another when one is full, limited or gone. The placement rules the gateway uses today (pinned sessions, fair load, the account ceiling, the usage estimate) move into the consumer for this mode.
+- The donor must do what the gateway does today before it trusts a request: check the device key, rebuild the body from the allowlist, apply the caps, and hold each consumer to its budget. A consumer is still never trusted.
 - Each route still serves only its own provider, for sub-agents too.
 - Who may connect is a Tailscale ACL plus the device keys. There is no dashboard and no global view in this mode; each donor keeps its own counts.
-- Standard library only. Tailscale stays outside the code: the roles only bind to and dial tailnet addresses.
+- No new crates for it. Tailscale stays outside the code: the app only binds to and dials tailnet addresses.
 - Gateway mode stays as it is. Direct mode is a second way to run, not a replacement.
 
 Open questions: how a consumer learns the donor list (a flag, a file, or tailnet tags), and how budgets are shared when several donors each count on their own.

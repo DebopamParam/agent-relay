@@ -1,5 +1,7 @@
 # Rust gateway: parity with server.py
 
+> **Historical.** This compared `relay-gateway` with the v1 Python gateway (now `deprecated/gateway/server.py`) through M7. Since M8 the gateway serves the app only: the v1 HTTP routes answer `410 Gone`, v1 state entries are dropped on load, and the Python suites named below live in `deprecated/tests/` and are no longer run. `docs/API.md` is the contract now; this file stays as the record of why the Rust rules differ where they do.
+
 `relay-gateway` (milestone M2 of `docs/design/v2-build-plan.md`) replaces `python3 gateway/server.py` on today's HTTP protocol. The Python donor and consumer work against it unchanged, it reads the same environment, it reads and writes the same `state.json`, and it serves `gateway/web/` unchanged. The rules (routing, policy, budgets, signatures) come from the `policy`, `protocol` and `provider` crates; `crates/policy/PORTING.md` lists what differs there. This file lists what differs in the gateway itself, on purpose.
 
 ## Run it

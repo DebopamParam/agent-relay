@@ -5,15 +5,15 @@
 //! - Handshake: `challenge` → `hello` (Ed25519 over the nonce) → `welcome`, or `refused` and
 //!   close 4403, or `upgrade_required` and close 4426.
 //! - Liveness: the gateway pings every 10 s and closes a socket silent for 35 s; a donor is
-//!   offline 15 s after its last `status` (sent every 5 s), as a v1 donor after its last
-//!   heartbeat. Behind Cloudflare a socket is never quiet for long.
+//!   offline 15 s after its last `status` (sent every 5 s). Behind Cloudflare a socket is
+//!   never quiet for long.
 //! - Flow control: each response stream has a window of `protocol::WINDOW` bytes; the
 //!   receiver acks what it passed on. A full window pauses that request only. Nothing the
 //!   reader does waits on one request.
-//! - Requests go through the same path as v1 (`consumer::admit`): policy, re-encoding,
-//!   budgets, routing, benching and own-donor exclusion. v1 and v2 donors share one pool.
+//! - Requests go through `consumer::admit`: policy, re-encoding, budgets, routing, benching
+//!   and own-donor exclusion.
 
-use crate::consumer::{self, Reply};
+use crate::consumer;
 use crate::relay::{Inner, Piece, Relay};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
@@ -194,7 +194,7 @@ impl WsReply {
         true
     }
 
-    /// An error the gateway makes: head, the JSON body as the v1 API sends it, end.
+    /// An error the gateway makes: head, the JSON body in the providers' error shape, end.
     pub async fn error(&self, code: u16, message: &str, kind: &str) {
         let body =
             json!({"type": "error", "error": {"message": message, "type": kind}}).to_string();
@@ -982,7 +982,7 @@ impl Session {
                 upstream,
                 headers,
                 body,
-                Reply::Ws(reply),
+                reply,
             )
             .await;
         });

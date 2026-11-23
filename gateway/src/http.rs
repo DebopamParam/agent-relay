@@ -1,14 +1,14 @@
 //! Routing and response helpers: `Handler.do_GET`, `do_POST` and `do_DELETE` of server.py,
-//! with the same order of checks, status codes, headers and error texts.
+//! with the same order of checks, status codes, headers and error texts, less the v1
+//! protocol, whose paths answer 410 Gone.
 
 use crate::relay::Relay;
-use crate::{admin, consumer, donor, events};
+use crate::{admin, events};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
-use provider::Provider;
 use serde_json::{json, Map, Value};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -184,7 +184,6 @@ fn content_type(name: &str) -> &'static str {
         "otf" => "font/otf",
         "txt" => "text/plain",
         "md" => "text/markdown",
-        "py" => "text/x-python",
         "mp4" => "video/mp4",
         "webm" => "video/webm",
         "pdf" => "application/pdf",
@@ -285,7 +284,7 @@ pub fn is_admin(relay: &Relay, req: &Req) -> bool {
 
 // --- Routing ------------------------------------------------------------------------
 
-/// The one handler: every route of server.py, in its order.
+/// The one handler: every route, in server.py's order.
 pub async fn dispatch(
     State(relay): State<Arc<Relay>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -334,11 +333,8 @@ async fn get(relay: Arc<Relay>, req: Req) -> Response {
     if path == "/health" {
         return json_ok(200, json!({"ok": true}));
     }
-    if path == "/donor/poll" {
-        return donor::poll(relay, req).await;
-    }
-    if path == "/v1/whoami" {
-        return consumer::whoami(&relay, &req);
+    if retired(path) {
+        return gone();
     }
     if path == "/login" {
         return send_file(&relay.web.join("login.html"));
@@ -350,9 +346,6 @@ async fn get(relay: Arc<Relay>, req: Req) -> Response {
         } else {
             redirect("/login")
         };
-    }
-    if let Some(script) = client_script(&relay, path) {
-        return send_file(&script);
     }
     // The invite page and the download page: public, one page. The invite token rides in
     // the address's fragment, which browsers never send, so it is in no request line.
@@ -388,42 +381,35 @@ async fn get(relay: Arc<Relay>, req: Req) -> Response {
     }
 }
 
-/// The donor and consumer scripts, standalone, so devices can fetch them without a clone.
-fn client_script(relay: &Relay, path: &str) -> Option<std::path::PathBuf> {
-    let root = relay.web.parent()?.parent()?;
-    match path {
-        "/get/donor.py" => Some(root.join("donor").join("donor.py")),
-        "/get/consumer.py" => Some(root.join("consumer").join("consumer.py")),
-        _ => None,
-    }
+/// The paths of the v1 HTTP protocol (setup keys, signed requests, the donor's long poll and
+/// the Python scripts), retired in v2: devices join with the app and use `/v2/ws`.
+fn retired(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/enroll"
+            | "/v1/whoami"
+            | "/v1/responses"
+            | "/donor/poll"
+            | "/donor/heartbeat"
+            | "/get/donor.py"
+            | "/get/consumer.py"
+    ) || path.starts_with("/anthropic/")
+        || path.starts_with("/donor/result/")
+}
+
+/// `410 Gone` for a retired v1 path, pointing at the app.
+fn gone() -> Response {
+    api_error(
+        410,
+        "This address belonged to Agent Relay v1, which is retired. Install the Agent Relay app: /get/app",
+        "relay_error",
+    )
 }
 
 async fn post(relay: Arc<Relay>, req: Req) -> Response {
     let path = req.path.clone();
-    if path == "/v1/enroll" {
-        return consumer::enroll(relay, req).await;
-    }
-    if path == "/v1/responses" {
-        return consumer::request(relay, req, Provider::Codex, "/responses".into()).await;
-    }
-    if let Some(rest) = path.strip_prefix("/anthropic") {
-        if rest.starts_with('/') {
-            // consumer::request refuses paths outside the allowlist.
-            let query = req.target.split_once('?').map(|(_, q)| q).unwrap_or("");
-            let upstream = if query.is_empty() {
-                rest.to_string()
-            } else {
-                format!("{rest}?{query}")
-            };
-            return consumer::request(relay, req, Provider::Claude, upstream).await;
-        }
-    }
-    if path == "/donor/heartbeat" {
-        return donor::heartbeat(relay, req);
-    }
-    if let Some(id) = path.strip_prefix("/donor/result/") {
-        let id = id.to_string();
-        return donor::result(relay, req, id).await;
+    if retired(&path) {
+        return gone();
     }
     if path == "/v2/join" {
         return crate::devices::join(relay, req).await;
@@ -443,17 +429,8 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     if path == "/api/logout" {
         return admin::logout(&relay, &req);
     }
-    if path == "/api/donors" {
-        return admin::create_donor(relay, req).await;
-    }
-    if path == "/api/consumers" {
-        return admin::create_consumer(relay, req).await;
-    }
     if path.starts_with("/api/donors/") && (path.ends_with("/pause") || path.ends_with("/resume")) {
         return admin::toggle_donor(relay, req).await;
-    }
-    if path.starts_with("/api/consumers/") && path.ends_with("/reset") {
-        return admin::reset_consumer(relay, req).await;
     }
     if path.starts_with("/api/consumers/") && path.ends_with("/limits") {
         return admin::consumer_limits(relay, req).await;

@@ -1,5 +1,5 @@
-//! Replays the golden cases that `tests/golden/record.py` recorded from the frozen
-//! gateway/server.py, and expects the same answers.
+//! Replays the golden cases that `deprecated/tests/golden/record.py` recorded from the frozen
+//! v1 gateway (now `deprecated/gateway/server.py`), and expects the same answers.
 //!
 //! Where the port differs on purpose (see PORTING.md), the rule is spelled out next to the
 //! comparison that allows it, and [`KNOWN`] names the individual cases it covers, so a new

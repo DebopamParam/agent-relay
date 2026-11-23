@@ -1,6 +1,6 @@
 # Agent Relay v2 on one small VM: Caddy, the gateway, Bugsink (error reports) and VictoriaLogs
-# (logs). Start and look after it with deploy/relay (see deploy/README-v2.md); the settings
-# are in deploy/.env (from .env.v2.example) and, for Bugsink, deploy/bugsink.env, which
+# (logs). Start and look after it with deploy/relay (see deploy/README.md); the settings
+# are in deploy/.env (from .env.example) and, for Bugsink, deploy/bugsink.env, which
 # `deploy/relay init` writes.
 #
 # All state lives under RELAY_DATA_DIR (default /srv/agent-relay), one folder per service:
@@ -9,7 +9,7 @@
 #   victorialogs/   the log store
 #   caddy/data      certificates (and certs/origin.* in Cloudflare mode); caddy/config
 # Only Caddy publishes ports. Bugsink and VictoriaLogs are reached through Caddy, by the
-# admin only (deploy/Caddyfile.v2).
+# admin only (deploy/Caddyfile).
 #
 # Memory (limits): caddy 128M, gateway 256M, bugsink 512M, victorialogs 384M: 1.25 GiB in all.
 
@@ -39,7 +39,7 @@ services:
       RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN in deploy/.env}
       RELAY_EDGE: ${RELAY_EDGE:-auto}
     volumes:
-      - ./Caddyfile.v2:/etc/caddy/Caddyfile:ro
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ${RELAY_DATA_DIR:-/srv/agent-relay}/caddy/data:/data
       - ${RELAY_DATA_DIR:-/srv/agent-relay}/caddy/config:/config
     networks:

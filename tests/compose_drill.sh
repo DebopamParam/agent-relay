@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The deploy/compose.yaml stack on this machine, end to end, the way deploy/README-v2.md runs it:
+# The deploy/compose.yaml stack on this machine, end to end, the way deploy/README.md runs it:
 #
 #   deploy/relay init + up (Caddy's own CA, high ports, a throwaway data folder)
 #   -> two devices join with `relay join` (a donor sharing the stand-in Codex provider and a
@@ -12,16 +12,18 @@
 #      the devices work again
 #   -> docker stats memory per service
 #
-# Needs Docker with compose, curl, jq, and target/release/relay (cargo build --release -p relay-core).
+# Needs Docker with compose, curl, jq, and target/release/relay and target/release/stand-in
+# (cargo build --release -p relay-core -p relay-tests). No Python.
 # Uses its own compose project (agent-relay-drill), subnet and ports, so it runs beside a real
 # stack; it removes its containers, network and files when it ends.
 #
-#   tests/compose_drill.sh            # about 5 minutes
+#   tests/compose_drill.sh            # about 6 minutes
 #   KEEP=1 tests/compose_drill.sh     # leave the stack and files up to look at
 set -uo pipefail
 
 ROOT="${RELAY_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 RELAY="${RELAY_BIN:-$ROOT/target/release/relay}"
+STAND_IN="${RELAY_STAND_IN_BIN:-$ROOT/target/release/stand-in}"
 WORK="$(mktemp -d /tmp/relay-drill.XXXXXX)"
 DATA="$WORK/data"
 HTTP_PORT="${DRILL_HTTP_PORT:-18080}"
@@ -60,7 +62,10 @@ wait_for() { # seconds, command...
 	return 1
 }
 
-[[ -x "$RELAY" ]] || { echo "build the relay binary first: cargo build --release -p relay-core"; exit 1; }
+[[ -x "$RELAY" && -x "$STAND_IN" ]] || {
+	echo "build first: cargo build --release -p relay-core -p relay-tests"
+	exit 1
+}
 
 echo "== deploy/relay init and up ($WORK)"
 sed -e "s|^RELAY_DOMAIN=.*|RELAY_DOMAIN=localhost|" \
@@ -72,7 +77,7 @@ sed -e "s|^RELAY_DOMAIN=.*|RELAY_DOMAIN=localhost|" \
 	-e "s|^RELAY_SUBNET=.*|RELAY_SUBNET=172.30.99.0/24|" \
 	-e "s|^RELAY_CADDY_IP=.*|RELAY_CADDY_IP=172.30.99.10|" \
 	-e "s|^RELAY_SENTRY_ENVIRONMENT=.*|RELAY_SENTRY_ENVIRONMENT=drill|" \
-	"$ROOT/deploy/.env.v2.example" >"$RELAY_ENV_FILE"
+	"$ROOT/deploy/.env.example" >"$RELAY_ENV_FILE"
 chmod 600 "$RELAY_ENV_FILE"
 "$ROOT/deploy/relay" init >"$WORK/init.log" 2>&1
 check "deploy/relay init" $? "$(tail -3 "$WORK/init.log")"
@@ -100,6 +105,9 @@ echo "== dashboard and admin-only tools"
 page="$("${A[@]}" "$BASE/")"
 js="$("${A[@]}" -o /dev/null -w '%{http_code}' "$BASE/assets/app.js")"
 check "the dashboard loads (page and app.js)" "$([[ "$page" == *"<html"* && "$js" == 200 ]]; echo $?)" "app.js $js"
+gone="$("${C[@]}" -o /dev/null -w '%{http_code}' "$BASE/get/donor.py") $("${C[@]}" -o /dev/null -w '%{http_code}' \
+	-H 'Content-Type: application/json' -d '{}' "$BASE/v1/responses")"
+check "the retired v1 routes answer 410 Gone" "$([[ "$gone" == "410 410" ]]; echo $?)" "$gone"
 anon_b="$("${C[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' "$BASE/bugsink/")"
 anon_l="$("${C[@]}" -o /dev/null -w '%{http_code}' "$BASE/logs/select/logsql/query?query=*")"
 check "Bugsink and VictoriaLogs refuse a visitor" \
@@ -112,24 +120,16 @@ check "the admin reaches Bugsink and VictoriaLogs" \
 echo "== event stream (in the background for 130 s)"
 # curl keeps the HttpOnly session cookie on a "#HttpOnly_" line, which cookie-jar readers skip.
 SESSION="$(awk '$6 == "relay_admin" {print $7}' "$JAR")"
-python3 - "$BASE/api/events" "relay_admin=$SESSION" "$CA" >"$WORK/sse.out" 2>&1 <<'EOF' &
-import ssl, sys, time, urllib.request
-url, cookie, ca = sys.argv[1:]
-opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=ca)))
-start, pings, events = time.time(), 0, 0
-with opener.open(urllib.request.Request(url, headers={"Cookie": cookie}), timeout=60) as r:
-    while time.time() - start < 130:
-        line = r.readline()
-        if not line:
-            break
-        pings += line.startswith(b": ping")
-        events += line.startswith(b"event:") or line.startswith(b"data:")
-print(f"open {time.time() - start:.0f} s, pings {pings}, events {events}")
-EOF
+(
+	start=$SECONDS
+	curl -sSN --max-time 130 --cacert "$CA" -H "Cookie: relay_admin=$SESSION" "$BASE/api/events" \
+		>"$WORK/sse.raw" 2>"$WORK/sse.err"
+	echo "open $((SECONDS - start)) s, pings $(grep -c '^: ping' "$WORK/sse.raw"), events $(grep -cE '^(event|data):' "$WORK/sse.raw")"
+) >"$WORK/sse.out" 2>&1 &
 SSE_PID=$!
 
 echo "== devices join and a request goes through"
-python3 "$ROOT/tests/fake_upstream.py" "$UP_PORT" &
+"$STAND_IN" "$UP_PORT" >"$WORK/stand-in.log" 2>&1 &
 PIDS+=($!)
 invite() { "${A[@]}" -H 'Content-Type: application/json' -d "$1" "$BASE/api/invites" | jq -r .link; }
 DONOR="$WORK/donor"

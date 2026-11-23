@@ -1,11 +1,11 @@
 # Porting notes: server.py and donor.py to `policy`
 
-`policy` ports the request policy, routing, budgets and access rules of `gateway/server.py`, and the donor-side checks of `donor/donor.py`. Each Python function maps to one Rust function. Python is still the reference, and the files under `gateway/`, `donor/`, `consumer/` and `tests/*.py` are frozen.
+`policy` ports the request policy, routing, budgets and access rules of the v1 `server.py`, and the donor-side checks of `donor.py`. Each Python function maps to one Rust function. The Python was the reference while v2 was built; since M8 it sits frozen in `deprecated/` (`deprecated/gateway/server.py`, `deprecated/donor/donor.py`, `deprecated/tests/`), kept for reference and never run.
 
 ## How it is checked
 
-- **`tests/routing.rs`** ports all 94 cases of `tests/test_routing.py`. Names are converted to snake_case. 93 cases are unchanged. One case, `missing_or_odd_models_are_refused`, changes for the new model rule and is marked `PORTING:` in the code.
-- **`tests/golden.rs`** replays about 2,200 cases, which make about 4,400 checks. `tests/golden/record.py` records them by calling the functions in server.py directly, with a fixed time and fixed random seeds. The cases cover:
+- **`tests/routing.rs`** ports all 94 cases of the v1 `test_routing.py` (now `deprecated/tests/test_routing.py`). Names are converted to snake_case. 93 cases are unchanged. One case, `missing_or_odd_models_are_refused`, changes for the new model rule and is marked `PORTING:` in the code.
+- **`tests/golden.rs`** replays about 2,200 cases, which make about 4,400 checks. `deprecated/tests/golden/record.py` recorded them by calling the functions in the v1 `server.py` (now `deprecated/gateway/server.py`) directly, with a fixed time and fixed random seeds. The cases cover:
   - `canonical_body`
   - `apply_policy`
   - `route`, plus every donor estimate the route uses
@@ -19,7 +19,7 @@
   - `parse_budget`
   - `UsageScanner`
 
-  Run `python3 tests/golden/record.py` again after a change to server.py. The output is deterministic. Cases that differ on purpose are listed by name in `KNOWN` in `golden.rs`. Rules that cover a whole category are written next to the comparison they relax.
+  The v1 code is frozen in `deprecated/` and never run, so the cases are fixed: the recorder is kept for reference only. Its output was deterministic. Cases that differ on purpose are listed by name in `KNOWN` in `golden.rs`. Rules that cover a whole category are written next to the comparison they relax.
 - **`tests/canonical.rs`** holds property-style tests: thousands of bodies generated from a fixed seed. They check the round trip, whitespace handling, duplicate keys at any depth, non-finite numbers, the depth cap, the integer digit cap, the size cap, and that error messages never quote the body.
 
 ## Behaviour that differs on purpose

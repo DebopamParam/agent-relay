@@ -1,17 +1,15 @@
-//! Agent Relay v2 wire protocol (build plan section 3), and the legacy v1 request signature.
+//! Agent Relay v2 wire protocol (build plan section 3).
 //!
 //! - [`messages`]: the JSON control messages of the WebSocket, with size checks.
 //! - [`frame`]: binary frames (16-byte request id + chunk, at most 256 KiB) and body assembly.
 //! - [`handshake`]: Ed25519 device keys, the join proof, and the challenge/hello signature.
 //! - [`version`]: app versions and the minimum-version rule (close code 4426).
-//! - [`v1`]: the HMAC signature of legacy HTTP requests (`signature_base`), until M8.
 //!
 //! Nothing here reads the clock: times are parameters (Unix seconds).
 
 pub mod frame;
 pub mod handshake;
 pub mod messages;
-pub mod v1;
 pub mod version;
 
 pub use frame::{BodyAssembler, FrameError, RequestId, MAX_CHUNK, MAX_FRAME, WINDOW};
@@ -80,7 +78,7 @@ pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
 pub const REQUEST_ID_HEADER: &str = "x-relay-request-id";
 
 /// A new trace id for one request: `req_` and 16 hex digits. Made by the app's local proxy
-/// (or the gateway, for a v1 client), it names the request in every log line on every side.
+/// (or the gateway, when it must replace one), it names the request in every log line.
 pub fn new_request_id() -> String {
     format!("req_{}", token_hex(8))
 }
