@@ -204,7 +204,6 @@ pub async fn admit(
     }
 }
 
-/// Counts a request the gateway refused before routing, for the People view.
 /// `x-relay-check: client` (`relay account check`): does the gateway accept this client for
 /// `provider`? Answered before the body, budget and routing, so it spends nothing, counts
 /// nothing and flags nothing. It tells a device only what a refused request would.
@@ -250,6 +249,7 @@ async fn check_client<'a>(
     }
 }
 
+/// Counts a request the gateway refused before routing, for the People view.
 fn refused(relay: &Relay, consumer_id: &str) {
     let c = crate::usage::Counts {
         refused: 1,
