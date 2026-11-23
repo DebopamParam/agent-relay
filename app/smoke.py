@@ -166,19 +166,26 @@ def copied(js, field):
     return js("return window.__copied[0] || null;")
 
 
-def other_apps(js, click, text, shot, key, check=check):
-    """The Other apps tab: the prompt for the person's agent with their gateway, the skill
-    install command, the account to set up by hand with its key masked until shown (Copy
+def other_apps(js, click, text, shot, key, app_home, check=check):
+    """The Other apps tab: the prompt for the person's agent naming the skill the app keeps in
+    its folder (written there for this version), Copy skill, the account to set up by hand with its key masked until shown (Copy
     always gives the real key), and the check, which names the line for the admin when the
     gateway does not know the app's Codex client name. smoke-mac.py runs it too, with its own
     `check`."""
-    gw = f"http://127.0.0.1:{GW}"
     click("#tab-apps")
     check("the Other apps tab opens", wait_for(lambda: text("#agent-prompt") is not None), text("main")[:200] if text("main") else None)
     js(SPY)
-    prompt = f"Read {gw}/get/skill and set up Agent Relay as a separate account in T3 Code."
-    check("the prompt names this gateway's skill and the app", text("#agent-prompt code") == prompt, text("#agent-prompt code"))
+    skill = Path(app_home) / "skills" / "agent-relay-account" / "SKILL.md"
+    named = f'"{skill}"' if " " in str(skill) else str(skill)
+    prompt = f"Read the skill at {named} and follow it to set up Agent Relay as a separate account in T3 Code."
+    check("the prompt names the skill in the app's folder and the app", text("#agent-prompt code") == prompt, text("#agent-prompt code"))
     check("Copy gives the prompt", copied(js, "#agent-prompt") == prompt)
+    check("the app wrote the skill there, as this version has it",
+          skill.is_file() and skill.read_text() == (ROOT / "skills/agent-relay-account/SKILL.md").read_text()
+          and (skill.parent / "references" / "t3code.md").is_file())
+    whole = copied(js, "#copy-skill") or ""
+    check("Copy skill gives the skill with its references", whole.startswith("---\nname: agent-relay-account\n")
+          and "===== references/t3code.md =====" in whole, whole[:200])
     # T3 Code runs codex app-server as "T3 Code", which this gateway does not list.
     check("the check names the line for the admin", wait_for(lambda: text("#admin-line code") == "RELAY_CODEX_CLIENTS=T3 Code", 30),
           text("#check-result"))
@@ -196,10 +203,6 @@ def other_apps(js, click, text, shot, key, check=check):
     click('#app-chips [data-k="Other"]')
     check("with the Codex CLI's own name every check passes",
           wait_for(lambda: js("return document.querySelector('#check-result').dataset.ok") == "true", 30), text("#check-result"))
-    click('#skill-chips [data-k="opencode"]')
-    check("the skill command follows the agent", wait_for(lambda: text("#skill-command code") == "relay skill install --opencode"),
-          text("#skill-command code"))
-    check("Copy gives the skill command", copied(js, "#skill-command") == "relay skill install --opencode")
     block = text("#account-block code") or ""
     check("the account's key is masked", "ANTHROPIC_AUTH_TOKEN=relay-local-••••" in block and key not in block, block)
     real = copied(js, "#account-block") or ""
@@ -382,7 +385,7 @@ def main():
               and all("sam-login" in (h.get("authorization") or "") for h in seen),
               (status, raw[:200], [h.get("authorization") for h in seen]))
 
-        other_apps(wd.js, wd.click, wd.text, wd.shot, key)
+        other_apps(wd.js, wd.click, wd.text, wd.shot, key, app_home)
 
         wd.click("#tab-computer")
         wd.click("#pause")

@@ -359,7 +359,7 @@ def main():
               and all("sam-login" in (h.get("authorization") or "") for h in seen),
               (status, raw[:200], [h.get("authorization") for h in seen]))
 
-        smoke.other_apps(js, click, text, shot, local_key, check=check)
+        smoke.other_apps(js, click, text, shot, local_key, APP_HOME, check=check)
 
         click("#tab-computer")
         click("#pause")
