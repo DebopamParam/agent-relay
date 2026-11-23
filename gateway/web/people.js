@@ -361,6 +361,67 @@ export function initPeople(ctx) {
     </div>`;
   }
 
+  /* ---------------- Slack alerts (M9) ---------------- */
+  const at = (t) => new Date(t * 1000).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const slackOf = (snap, name) => (snap.v2.slack && snap.v2.slack.people[name]) || { user_id: null, user_name: null, next_at: null, muted: false, muted_until: null };
+  const putSlack = (name, slack) => patchSnap((sn) => {
+    if (sn.v2.slack) sn.v2.slack = { ...sn.v2.slack, people: { ...sn.v2.slack.people, [name]: slack } };
+  });
+
+  // A person's Slack: who to mention, whether they may ask donors, and when they next can.
+  function SlackPerson({ name, snap }) {
+    const s = slackOf(snap, name);
+    const on = !!(snap.v2.slack && snap.v2.slack.enabled);
+    const [user, setUser] = useState('');
+    const [msg, setMsg] = useState('');
+    const setTo = async (value) => {
+      const r = await api('POST', '/api/slack/user', { person: name, user: value });
+      if (!r.ok) return setMsg(errText(r.data, `The gateway answered ${r.status}.`));
+      setMsg(''); setUser(''); putSlack(name, r.data.slack);
+    };
+    const mute = async (value) => {
+      const r = await api('POST', '/api/slack/mute', { person: name, mute: value });
+      if (!r.ok) return setMsg(errText(r.data, `The gateway answered ${r.status}.`));
+      setMsg(''); putSlack(name, r.data.slack);
+    };
+    const now = Date.now() / 1000;
+    const state = s.muted ? (s.muted_until ? `Muted until ${at(s.muted_until)}` : 'Muted until turned back on')
+      : s.next_at && s.next_at > now ? `Asked recently · next alert possible at ${at(s.next_at)}` : 'Can ask donors to come online';
+    return html`<section class="block share">
+      <header><h3>Slack</h3><span class="sub">${on ? state : 'Slack is not set up'}</span></header>
+      <div class="field"><label>Slack user</label>
+        ${s.user_id ? html`<div class="row-acts left"><span><b>${s.user_name || s.user_id}</b> <span class="mono sub">${s.user_id}</span></span>
+            <button class="btn btn-sm btn-quiet" type="button" onClick=${() => setTo('')}>Clear</button></div>`
+          : html`<div class="row-acts left"><input class="input" value=${user} placeholder="@name or U0123ABCD" aria-label="Slack user" onInput=${(e) => setUser(e.target.value)} />
+            <button class="btn btn-sm" type="button" disabled=${!user.trim()} onClick=${() => setTo(user.trim())}>Set</button></div>`}
+        <p class="hint">Mentioned when donors are asked to come online, and when this person's login could not be renewed.</p></div>
+      <div class="field"><label>Slack alerts</label>
+        <${Seg} label="Slack alerts" value=${!s.muted ? 'off' : s.muted_until ? (s.muted_until - now > 2 * 86400 ? '7d' : '24h') : 'on'} onChange=${mute}
+          options=${[['off', 'Allowed'], ['24h', 'Muted 24 hours'], ['7d', 'Muted 7 days'], ['on', 'Muted until on']]} /></div>
+      ${msg ? html`<p class="hint"><span class="err">${msg}</span></p>` : null}
+    </section>`;
+  }
+
+  // Whether Slack is set up, and the admin's own "Ask donors to come online".
+  function SlackSettings({ snap }) {
+    const sl = snap.v2.slack || { enabled: false };
+    const [msg, setMsg] = useState('');
+    const ask = async () => {
+      const r = await api('POST', '/api/slack/ask', {});
+      const o = r.data && r.data.outcome;
+      setMsg(o === 'sent' ? 'Asked on Slack. Donors who are not sharing were told in their app too.'
+        : o === 'cooldown' ? 'Asked a moment ago. Wait a minute before asking again.'
+        : errText(r.data, o === 'failed' ? 'Slack did not take the message. See the gateway log for its error code.' : `The gateway answered ${r.status}.`));
+    };
+    const wait = sl.admin_next_at && sl.admin_next_at > Date.now() / 1000;
+    return html`<section class="block"><header><h3>Slack alerts</h3><span class="sub">${sl.enabled ? 'Set up' : 'Not set up'}</span></header>
+      <p class="hint">${sl.enabled ? 'People can ask donors to come online, once every 12 hours each. Logins that could not be renewed are posted too. Mute a person or set their Slack user in their panel.'
+        : 'Set RELAY_SLACK_BOT_TOKEN and RELAY_SLACK_CHANNEL on the gateway to post alerts to a Slack channel.'}</p>
+      <div class="row-acts"><button class="btn btn-sm" type="button" disabled=${!sl.enabled || wait} onClick=${ask}>Ask donors to come online</button></div>
+      ${msg ? html`<p class="hint">${msg}</p>` : null}
+    </section>`;
+  }
+
   function PersonPanel({ name, snap, onClose, onSelect }) {
     const p = people(snap).find((x) => x.name === name);
     if (!p) return html`<div class="pane"><header class="pane-head"><div class="title"><span class="kind">Person</span><h2>${name}</h2></div>
@@ -423,6 +484,7 @@ export function initPeople(ctx) {
             </div>
           </section>`;
         })}
+        <${SlackPerson} name=${p.name} snap=${snap} />
         ${p.invites.length ? html`<section class="block"><header><h3>Invites not used yet</h3></header><ul class="rels">
           ${p.invites.map((i) => html`<li key=${i.id}><div class="rel t-${i.opened_at ? 'live' : 'note'}">
             <i class="dot"></i><span class="who"><b>${i.name}</b><em>${roleText(i.roles)} · ${i.opened_at ? `opened ${Fmt.ago(i.opened_at)}` : 'not opened'} · expires in ${Fmt.span(i.expires_at - Date.now() / 1000)}</em></span>
@@ -537,6 +599,7 @@ export function initPeople(ctx) {
       <div class="pane-body">
         <${Updates} snap=${snap} />
         <${Observability} snap=${snap} />
+        <${SlackSettings} snap=${snap} />
         <h3 class="pane-sub">Models seen in the last 7 days</h3>
         <${Models} snap=${snap} provider="claude" />
         <${Models} snap=${snap} provider="codex" />
