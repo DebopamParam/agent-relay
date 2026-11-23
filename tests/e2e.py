@@ -143,7 +143,8 @@ def pool_checks(tmp, env, procs):
     port = GW + 1
     procs.append(subprocess.Popen(GATEWAY, env={
         **env, "RELAY_ADMIN_TOKEN": ADMIN, "RELAY_PORT": str(port), "RELAY_DATA": str(tmp / "data2"),
-        "RELAY_MAX_DONORS": "3" if RUST else "2"}, stdout=open(tmp / "gateway2.log", "w")))
+        # rust: Good, Bad, the v1 donor Old, and a person's sharing computer
+        "RELAY_MAX_DONORS": "4" if RUST else "2"}, stdout=open(tmp / "gateway2.log", "w")))
     if not wait_for(lambda: call("GET", "/health", port=port)[0] == 200):
         check("second gateway starts", False)
         return
@@ -254,6 +255,66 @@ def mixed_checks(tmp, env, procs, port, admin, ask, donors):
     check("a v1 and a v2 consumer are both served by the v1 donor", v1[0] == 200 and v2[0] == 200
           and len(hits) >= 2 and all("old-v1-donor" in (h["authorization"] or "") for h in hits),
           (v1[0], v2[0], [h["authorization"] for h in hits]))
+    person_checks(tmp, env, procs, port, admin, donors)
+
+
+def person_checks(tmp, env, procs, port, admin, donors):
+    """The admin adds a person with two computers, one that shares and one that uses, each
+    with its own invite. The invite page shows the invite until it is used. The person's
+    requests are served by someone else's donor, never by their own computer."""
+    homes = {}
+    links = {}
+    for name, body in (("Riya desk", {"shares": {"codex": {"5h": 50, "week": 50}}}),
+                       ("Riya laptop", {"uses": True})):
+        status, made = invite({"person": "Riya", "name": name, **body}, admin, port)
+        links[name] = made.get("link", "")
+        homes[name] = tmp / ("person-" + name.split()[1])
+    token = links["Riya laptop"].split("#", 1)[-1]
+    status, page, _ = call("GET", "/join", port=port)
+    check("the invite page is served without a login", status == 200 and b"Open in Agent Relay" in page, status)
+    status, raw, _ = call("POST", "/v2/invite", {"invite": token}, port=port)
+    info = json.loads(raw or b"{}")
+    check("the invite page learns who the invite is for", status == 200 and info.get("state") == "ok"
+          and info.get("person") == "Riya" and info.get("uses") is True and "token" not in info, info)
+    home = homes["Riya desk"]
+    (home / ".codex").mkdir(parents=True)
+    (home / ".codex" / "auth.json").write_text(json.dumps({"tokens": {"access_token": "riya-own-login-0123456789"}}))
+    denv = {**env, "HOME": str(home), "CODEX_HOME": str(home / ".codex"), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+            "AGENT_RELAY_CODEX_UPSTREAM": f"http://127.0.0.1:{UP}", "RELAY_APP_HOME": str(home / ".relay")}
+    out = relay_join(links["Riya desk"], denv, home / ".relay")
+    check("the person's sharing computer joins", out.returncode == 0, out.stderr)
+    procs.append(subprocess.Popen([RELAY, "share", "--no-panel"], env=denv,
+                                  stdout=open(home / "donor.log", "w"), stderr=subprocess.STDOUT))
+    check("it comes online as a donor", wait_for(lambda: donors().get("Riya desk", {}).get("state") == "ready"),
+          donors().get("Riya desk"))
+    lenv = {**env, "HOME": str(tmp)}
+    out = relay_join(links["Riya laptop"], lenv, homes["Riya laptop"])
+    check("the person's other computer joins", out.returncode == 0, out.stderr)
+    status, raw, _ = call("POST", "/v2/invite", {"invite": token}, port=port)
+    check("a used invite shows as used on the invite page", json.loads(raw or b"{}").get("state") == "used", raw)
+    device = relay_device(homes["Riya laptop"], GW + 43, lenv, procs, tmp / "riya.log") if out.returncode == 0 else None
+    tried = len(json.loads(call("GET", "/", port=UP)[1]))
+    answers = [responses(device, f"riya-{n}")[0] if device else 0 for n in range(4)]
+    hits = json.loads(call("GET", "/", port=UP)[1])[tried:]
+    # The person's own donor is online and shares Codex, so only the routing rule keeps it out.
+    check("the person's requests are served by another donor, never their own",
+          donors().get("Riya desk", {}).get("state") == "ready"
+          and answers == [200] * 4 and hits and not any("riya-own" in (h["authorization"] or "") for h in hits),
+          (answers, [h["authorization"] for h in hits]))
+    laptop_id = json.loads((homes["Riya laptop"] / "device.json").read_text())["device_id"] if device else ""
+
+    def usage():
+        state = json.loads(call("GET", "/api/state", headers=admin, port=port)[1])
+        riya = [d for d in state["v2"]["devices"] if d["person"] == "Riya"]
+        laptop = next((d for d in riya if d["id"] == laptop_id), {})
+        return state, riya, state["v2"]["usage"].get(laptop.get("consumer_id") or "", {}).get("hour", {})
+    # Counted when each request ends, just after its last byte reached the consumer.
+    wait_for(lambda: usage()[2].get("requests", 0) >= 4, 5)
+    state, riya, used = usage()
+    check("the People view has both computers and the person's usage", len(riya) == 2
+          and used.get("requests", 0) >= 4 and used.get("output_tokens", 0) > 0, (riya, used))
+    seen = [m["model"] for m in state["v2"]["models"].get("codex", [])]
+    check("the models seen are listed per agent", "gpt-6.1-sol" in seen, seen)
 
 
 def owner_checks(home, donors, ask):

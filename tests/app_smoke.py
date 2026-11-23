@@ -1,17 +1,22 @@
-"""UI smoke run of the Agent Relay desktop app (build plan M4), on Linux under Xvfb.
+"""UI smoke run of the Agent Relay desktop app (build plan M4, M5), on Linux under Xvfb.
 
     cargo build --release -p relay-gateway && (cd app && ./build-linux.sh --no-bundle)
     python3 tests/app_smoke.py [--shots docs/design/app-shots]
 
 It starts the Rust gateway and a stand-in provider, makes a real invite through the admin
-API, and drives the built app (target/release/agent-relay) over WebDriver (tauri-driver and
-WebKitWebDriver): the join screen, then a launch with the invite as a relay:// deep link,
-first run with a lowered share, Start, the three tabs, pause and resume, Send logs, and the
-offline state once the gateway stops. Throwaway homes only: HOME, XDG_*, CODEX_HOME and
-CLAUDE_CONFIG_DIR point into a temporary folder holding stand-in logins.
+API, opens the invite page in a headless browser for the Open in Agent Relay link, and drives
+the built app (target/release/agent-relay) over WebDriver (tauri-driver and WebKitWebDriver):
+the join screen, then a launch with the page's relay:// deep link, first run with a lowered
+share, Start, the three tabs, a request through the local proxy that another person's
+computer serves, pause and resume, Send logs, the offline state once the gateway stops, and,
+with the gateway back, the Update required screen once the admin requires a newer version.
+Throwaway homes only: HOME, XDG_*, CODEX_HOME and CLAUDE_CONFIG_DIR point into a temporary
+folder holding stand-in logins.
 
-Needs: Xvfb, dbus-run-session, WebKitWebDriver (apt: webkitgtk-webdriver) and tauri-driver
-(cargo install tauri-driver). Exit code 0 means every check passed.
+Needs: Xvfb, dbus-run-session, WebKitWebDriver (apt: webkitgtk-webdriver), tauri-driver
+(cargo install tauri-driver), target/release/relay (built with the app), and a headless
+Chrome or Chromium for the invite page (RELAY_CHROME, else chrome-headless-shell, chromium or
+google-chrome on PATH). Exit code 0 means every check passed.
 """
 from __future__ import annotations
 
@@ -31,6 +36,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 GATEWAY = os.environ.get("RELAY_GATEWAY_BIN") or str(ROOT / "target/release/relay-gateway")
 APP = os.environ.get("RELAY_APP_BIN") or str(ROOT / "target/release/agent-relay")
+RELAY = os.environ.get("RELAY_BIN") or str(ROOT / "target/release/relay")
+CHROME = os.environ.get("RELAY_CHROME") or next(
+    (p for p in map(shutil.which, ("chrome-headless-shell", "chromium", "chromium-browser", "google-chrome")) if p), None)
 DRIVER = shutil.which("tauri-driver") or str(Path.home() / ".cargo/bin/tauri-driver")
 SHOTS = Path(sys.argv[sys.argv.index("--shots") + 1]) if "--shots" in sys.argv else None
 GW, UP, WD = 15787, 15900, 15444
@@ -118,6 +126,22 @@ def phase(wd):
     return wd.js("return document.body.dataset.phase || null;")
 
 
+def invite_page(url, tmp):
+    """The invite page as a browser shows it: (the Open in Agent Relay link, the page text)."""
+    import re
+    out = subprocess.run([CHROME, "--headless", "--no-sandbox", "--disable-gpu", f"--user-data-dir={tmp / 'chrome'}",
+                          "--virtual-time-budget=5000", "--dump-dom", url], capture_output=True, text=True, timeout=60)
+    dom = out.stdout
+    m = re.search(r'id="openlink"[^>]*href="([^"]+)"|href="([^"]+)"[^>]*id="openlink"', dom)
+    href = (m.group(1) or m.group(2)).replace("&amp;", "&") if m else None
+    text = re.sub(r"<[^>]+>", " ", dom)
+    return href, " ".join(text.split())
+
+
+def tray(wd):
+    return wd.js("const e = document.querySelector('#tray-state'); return e ? e.dataset.state : null;")
+
+
 def main():
     if not all(Path(p).exists() for p in (GATEWAY, APP)) or not Path(DRIVER).exists():
         print(f"build first: {GATEWAY}, {APP}, and tauri-driver ({DRIVER})")
@@ -157,6 +181,29 @@ def main():
         invite = json.loads(raw)
         check("invite made through the admin API", status == 201, raw[:200])
         deep = "relay://join/{}?gateway={}".format(invite["token"], urllib.parse.quote(f"http://127.0.0.1:{GW}", safe=""))
+        if CHROME:
+            href, text = invite_page(invite["link"], tmp)
+            check("the invite page shows who it is for", "Invite for Riya" in text and "Desk PC" in text, text[:300])
+            check("the invite page links to the app with the invite", href == deep, href)
+            check("the invite page offers the Linux download", "Download for" in text or "No downloads" in text, text[:300])
+        else:
+            print("SKIP invite page: no headless Chrome (set RELAY_CHROME)")
+        status, raw, _ = call("POST", "/v2/invite", {"invite": "inv_" + "x" * 43})
+        check("a wrong invite is unknown to the page", status == 404, status)
+
+        # Another person, Sam, shares Claude Code from their own computer (the relay CLI).
+        sam = tmp / "sam"
+        (sam / ".claude").mkdir(parents=True)
+        (sam / ".claude" / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-ant-oat-sam-login-0123456789", "expiresAt": int((time.time() + 7200) * 1000)}}))
+        senv = {**env, "HOME": str(sam), "CLAUDE_CONFIG_DIR": str(sam / ".claude"), "CODEX_HOME": str(sam / ".codex"),
+                "RELAY_APP_HOME": str(sam / "relay")}
+        sam_link = json.loads(call("POST", "/api/invites", {"name": "Sam laptop", "person": "Sam",
+                                                            "shares": {"claude": {"5h": 50, "week": 50}}}, admin)[1])["link"]
+        joined = subprocess.run([RELAY, "join", sam_link], env=senv, capture_output=True, text=True, timeout=30)
+        check("another person's computer joins with the relay CLI", joined.returncode == 0, joined.stderr)
+        procs.append(subprocess.Popen([RELAY, "share", "--no-panel"], env=senv, stdout=open(tmp / "sam.log", "w"),
+                                      stderr=subprocess.STDOUT))
 
         display = ":%d" % (90 + os.getpid() % 9)
         procs.append(subprocess.Popen(["Xvfb", display, "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
@@ -225,6 +272,22 @@ def main():
         check("the local proxy answers whoami", wait_for(lambda: call(
             "GET", "/v1/whoami", headers={"Authorization": "Bearer " + key}, port=47800)[0] == 200))
         wd.shot("4-relay-account")
+        # A request from this computer: served by Sam's computer, never by Riya's own.
+        def sam_ready():
+            state = json.loads(call("GET", "/api/state", headers=admin)[1])
+            return any(d["name"] == "Sam laptop" and d["state"] == "ready" for d in state["donors"])
+        check("the other person's computer is ready", wait_for(sam_ready, 20))
+        before = len(json.loads(call("GET", "/", port=UP)[1]))
+        body = {"model": "claude-opus-5-5", "stream": True, "max_tokens": 64, "system": "be brief",
+                "messages": [{"role": "user", "content": "hi"}]}
+        status, raw, _ = call("POST", "/anthropic/v1/messages?beta=true", body, {
+            "Authorization": "Bearer " + key, "X-Claude-Code-Session-Id": "smoke-1", "anthropic-version": "2023-06-01",
+            "anthropic-beta": "claude-code-20250219", "User-Agent": "claude-cli/2.1.310 (external, cli)", "x-app": "cli"},
+            port=47800, timeout=60)
+        seen = json.loads(call("GET", "/", port=UP)[1])[before:]
+        check("a request through the app is served by another person's computer", status == 200 and seen
+              and all("sam-login" in (h.get("authorization") or "") for h in seen),
+              (status, raw[:200], [h.get("authorization") for h in seen]))
 
         wd.click("#tab-computer")
         wd.click("#pause")
@@ -256,6 +319,23 @@ def main():
             lambda: wd.js("return document.querySelector('#tray-state').dataset.state") == "offline", 90, 1))
         check("the shares stay on screen while offline", "used of 15%" in (wd.text("main") or ""))
         wd.shot("7-offline")
+
+        # The gateway is back, and the admin requires a version newer than this app.
+        gw = subprocess.Popen([GATEWAY], env={**env, "RELAY_ADMIN_TOKEN": ADMIN, "RELAY_PORT": str(GW),
+                                               "RELAY_DATA": str(tmp / "data"), "RELAY_PUBLIC_URL": f"http://127.0.0.1:{GW}"},
+                              stdout=open(tmp / "gateway-2.log", "w"), stderr=subprocess.STDOUT)
+        procs.append(gw)
+        check("the gateway comes back", wait_for(lambda: call("GET", "/health")[0] == 200))
+        admin = {"Cookie": call("POST", "/api/login", {"token": ADMIN})[2].getheader("Set-Cookie").split(";")[0]}
+        check("the app reconnects", wait_for(lambda: tray(wd) == "sharing", 60, 1), tray(wd))
+        status, raw, _ = call("POST", "/api/min-version", {"version": "99.0.0", "enforce": "now"}, admin)
+        check("the admin requires a newer version", status == 200, raw[:200])
+        check("the app shows Update required", wait_for(lambda: wd.text("#update-required") == "Update required", 30),
+              wd.text("main"))
+        page = wd.text("main") or ""
+        check("the screen names the version and how to update", "99.0.0" in page and (
+            "Update to" in page or "Check for updates" in page or f"127.0.0.1:{GW}/get/app" in page), page[:300])
+        wd.shot("9-update-required")
     except Exception as e:  # noqa: BLE001
         check("smoke run finished", False, repr(e))
     finally:

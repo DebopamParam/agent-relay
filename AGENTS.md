@@ -13,9 +13,9 @@ Reproduce a bug before you fix it, fix the root cause, keep changes small, and v
 | `gateway/server.py` | The whole gateway: device signatures, request policy, budgets, sticky routing, donor queue, dashboard API and event stream. |
 | `gateway/src/`, `crates/` | v2 in Rust: `relay-gateway`, a drop-in for `server.py` (differences in `gateway/PARITY.md`), on the `policy`, `protocol` and `provider` crates. It also serves the v2 app socket (`/v2/ws`, `POST /v2/join`; `gateway/src/ws.rs`, `devices.rs`). Its crates are an exception to standard library only (S4 in `docs/SECURITY.md`). |
 | `app/core/` | v2 `relay` binary and library: join by invite, sharing (as `donor.py`), the local proxy and CLI launcher (as `consumer.py`), login refresh, owner page, local usage. The other S4 exception. |
-| `app/src-tauri/` | v2 desktop app `agent-relay` (Tauri 2): window, tray, deep links, autostart, and `app/core`'s session in-process. `engine.rs` does the work, `logic.rs` holds share lowering and tray state. Build and test steps in `app/README.md`. Also under S4. |
+| `app/src-tauri/` | v2 desktop app `agent-relay` (Tauri 2): window, tray, deep links, autostart, updates from the gateway, and `app/core`'s session in-process. `engine.rs` does the work, `logic.rs` holds share lowering and tray state, `update.rs` the updater. Build and test steps in `app/README.md`. Also under S4. |
 | `app/ui/` | The app's window: plain HTML, CSS and ES modules on a copy of `gateway/web/preact.js`, kept byte-identical. No build step, no npm packages; `app/package.json` is the Tauri CLI only. |
-| `gateway/web/` | Dashboard (`index.html`, `app.js`, `wizards.js`, `ui.css`), login page, and the presentation deck (`present.*`, `flow.js`, `app.css`). No build step: `app.js` is an ES module that imports the vendored `preact.js`. |
+| `gateway/web/` | Dashboard (`index.html`, `app.js`, `wizards.js`, `people.js`, `ui.css`), login page, invite and download page (`join.html`, `join.js`), and the presentation deck (`present.*`, `flow.js`, `app.css`). No build step: `app.js` is an ES module that imports the vendored `preact.js`. |
 | `donor/donor.py` | Donor agent. One file, served by the gateway at `/get/donor.py`. |
 | `consumer/consumer.py` | Consumer setup, signing proxy and CLI launcher. One file, served at `/get/consumer.py`. |
 | `deploy/` | Installer, systemd units, tunnel script, environment template, Caddyfile. |
@@ -35,7 +35,9 @@ RELAY_GATEWAY_BIN=$PWD/target/release/relay-gateway python3 tests/e2e.py   # e2e
 RELAY_GATEWAY_BIN=$PWD/target/release/relay-gateway python3 tests/e2e.py --client rust   # same, with the relay binary (target/release/relay) as donor and consumer
 python3 tests/state_diff.py                 # /api/state of both gateways after the same traffic
 python3 tests/ui_fixture.py                 # dashboard with simulated traffic at http://127.0.0.1:8765 (token relay-dev)
-python3 tests/app_smoke.py                  # desktop app over WebDriver under Xvfb, after (cd app && ./build-linux.sh --no-bundle); see app/README.md
+python3 tests/app_smoke.py                  # desktop app over WebDriver under Xvfb, after (cd app && ./build-linux.sh --no-bundle); invite page needs headless Chrome (RELAY_CHROME); see app/README.md
+cargo test -p agent-relay --test update      # app updates: signed N -> N+1 installs, unsigned or wrongly signed refused
+app/release.sh <dir>                         # build, sign (TAURI_SIGNING_PRIVATE_KEY* from env, build machine only) and stage a release for the gateway
 ```
 
 `e2e.py` drives the real `codex` and `claude` CLIs (`npm install -g @openai/codex @anthropic-ai/claude-code`) against local stand-in providers, with throwaway homes. It never touches your own logins. Without the CLIs, the checks that need them fail. `fanout.py` works the same way and makes the CLIs spawn sub-agents. All three must pass before you commit.
@@ -57,3 +59,4 @@ These hold the security model together. A change that breaks one needs an explic
 - The dashboard draws traffic per device, never per request, and redraws at most every 250 ms (`REDRAW_MS` in `app.js`). Keep it that way: a request event must not create its own DOM node or animation.
 - Codex's own sandbox needs user namespaces. Inside Docker or gVisor, run the consumer with `--sandbox danger-full-access`. See the README.
 - Admin `POST` and `DELETE` requests must send `Content-Type: application/json`.
+- Never put an updater private key in the repository or on the gateway's server; the gateway serves signed files and holds no key (S5 in `docs/SECURITY.md`).

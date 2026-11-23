@@ -82,6 +82,8 @@ pub struct PendingInvite {
     pub created_at: f64,
     /// The device it enrolled.
     pub device_id: Option<String>,
+    /// When the invite page first showed it (`POST /v2/invite`).
+    pub opened_at: Option<f64>,
 }
 
 impl PendingInvite {
@@ -97,7 +99,7 @@ impl PendingInvite {
             "id": self.id, "name": self.name, "person": self.person, "roles": roles,
             "shares": shares_json(&self.shares), "budget": self.budget,
             "created_at": self.created_at, "expires_at": self.invite.expires_at,
-            "used": self.invite.used, "device_id": self.device_id,
+            "used": self.invite.used, "device_id": self.device_id, "opened_at": self.opened_at,
         })
     }
 }
@@ -108,6 +110,9 @@ pub struct V2 {
     pub devices: Vec<AppDevice>,
     pub invites: Vec<PendingInvite>,
     pub min_version: Option<MinVersion>,
+    /// Model allowlists the admin set in the dashboard, over `RELAY_*_MODELS`. An empty list
+    /// allows the whole family.
+    pub models: BTreeMap<Provider, Vec<String>>,
 }
 
 impl V2 {
@@ -204,9 +209,25 @@ pub fn load(data: &Value) -> V2 {
             budget,
             created_at: f(i.get("created_at")).unwrap_or(0.0),
             device_id: s(i.get("device_id")),
+            opened_at: f(i.get("opened_at")),
         });
     }
     v2.min_version = data.get("min_version").and_then(min_version_from);
+    if let Some(models) = data.get("model_allowlist").and_then(Value::as_object) {
+        for (p, list) in models {
+            let (Some(p), Some(list)) = (Provider::parse(p), list.as_array()) else {
+                continue;
+            };
+            let names: Vec<String> = list
+                .iter()
+                .filter_map(|m| m.as_str().map(String::from))
+                .collect();
+            // Only lists that still read as an allowlist; a bad one is dropped, not guessed.
+            if policy::ModelAllowlist::parse(&names.join(",")).is_ok() {
+                v2.models.insert(p, names);
+            }
+        }
+    }
     v2
 }
 
@@ -253,7 +274,7 @@ pub fn saved(v2: &V2) -> Map<String, Value> {
                 "id": i.id, "sha": i.invite.sha, "expires_at": i.invite.expires_at,
                 "used": i.invite.used, "name": i.name, "person": i.person, "uses": i.uses,
                 "shares": shares_json(&i.shares), "budget": i.budget,
-                "created_at": i.created_at, "device_id": i.device_id,
+                "created_at": i.created_at, "device_id": i.device_id, "opened_at": i.opened_at,
             })
         })
         .collect();
@@ -265,6 +286,14 @@ pub fn saved(v2: &V2) -> Map<String, Value> {
             .as_ref()
             .map_or(Value::Null, min_version_json),
     );
+    if !v2.models.is_empty() {
+        let models: Map<String, Value> = v2
+            .models
+            .iter()
+            .map(|(p, l)| (p.as_str().to_string(), json!(l)))
+            .collect();
+        out.insert("model_allowlist".into(), Value::Object(models));
+    }
     out
 }
 
@@ -284,10 +313,26 @@ pub fn snapshot(inner: &Inner, t: f64) -> Value {
         .filter(|i| !i.invite.used && t <= i.invite.expires_at)
         .map(PendingInvite::public)
         .collect();
+    // Used and expired invites too, for the People view and the Add person dialog, which
+    // follow an invite from sent to opened, joined and connected.
+    let history: Vec<Value> = inner
+        .v2
+        .invites
+        .iter()
+        .filter(|i| i.invite.used || t > i.invite.expires_at)
+        .map(|i| {
+            let mut v = i.public();
+            v["expired"] = json!(!i.invite.used && t > i.invite.expires_at);
+            v
+        })
+        .collect();
     json!({
         "devices": devices,
         "invites": invites,
+        "invite_history": history,
         "min_version": inner.v2.min_version.as_ref().map(min_version_json),
+        "usage": inner.usage.usage_view(t),
+        "models": inner.usage.models_view(t),
     })
 }
 
@@ -385,6 +430,7 @@ pub async fn create_invite(relay: Arc<Relay>, mut req: Req) -> Response {
             budget,
             created_at: provider::py_round(t, 3),
             device_id: None,
+            opened_at: None,
         };
         let public = pending.public();
         inner.v2.invites.retain(|i| {

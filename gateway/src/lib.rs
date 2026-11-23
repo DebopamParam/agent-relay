@@ -13,8 +13,11 @@ pub mod donor;
 pub mod events;
 pub mod http;
 pub mod logging;
+pub mod people;
 pub mod relay;
+pub mod releases;
 pub mod store;
+pub mod usage;
 pub mod ws;
 
 use relay::Relay;
@@ -119,6 +122,7 @@ pub async fn serve(settings: Settings, relay: Arc<Relay>) -> Result<(), String> 
         .await
         .map_err(|e| format!("Cannot listen on {}:{}: {e}", settings.bind, settings.port))?;
     tokio::spawn(events::state_pusher(relay.clone()));
+    tokio::spawn(usage::saver(relay.clone()));
     tracing::info!(
         event = "ready",
         bind = settings.bind.as_str(),

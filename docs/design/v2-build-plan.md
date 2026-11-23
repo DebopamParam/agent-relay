@@ -1,6 +1,6 @@
 # Agent Relay v2: build plan
 
-Status: M0–M4 done (notes in `docs/design/spikes/`, crates in `crates/`, Rust gateway in `gateway/`, headless app in `app/core/`, desktop app in `app/src-tauri/` and `app/ui/`, screens in `docs/design/app-shots/`); M5 next. Decisions come from the v2 architecture notes; this file orders the work.
+Status: M0–M5 done (notes in `docs/design/spikes/`, crates in `crates/`, Rust gateway in `gateway/`, headless app in `app/core/`, desktop app in `app/src-tauri/` and `app/ui/`, screens in `docs/design/app-shots/`, releases by `app/release.sh`); M5 built Linux only, macOS and Windows builds still to come; M6 next. Decisions come from the v2 architecture notes; this file orders the work.
 
 ## 1. Goal
 

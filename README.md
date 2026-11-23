@@ -165,7 +165,7 @@ RELAY_GATEWAY_BIN=$PWD/target/release/relay-gateway python3 tests/e2e.py      # 
 python3 tests/state_diff.py                               # same traffic against both gateways, /api/state compared
 ```
 
-It reads one extra variable, `RELAY_WEB`, the dashboard directory, which defaults to `gateway/web` of the checkout it was built from. Behind Cloudflare it also keeps quiet streamed answers alive with `: keep-alive` SSE comments after 30 seconds without a byte.
+It reads two extra variables: `RELAY_WEB`, the dashboard directory, which defaults to `gateway/web` of the checkout it was built from, and `RELAY_RELEASES`, the folder of app releases it serves at `/get/app` (default `releases` in `RELAY_DATA`). Behind Cloudflare it also keeps quiet streamed answers alive with `: keep-alive` SSE comments after 30 seconds without a byte.
 
 ### The `relay` app (v2, headless)
 
@@ -192,7 +192,11 @@ It reads logins from `~/.codex/auth.json` and `~/.claude/.credentials.json` (`CO
 sudo apt install ./Agent\ Relay_0.1.0_arm64.deb   # the app, plus relay in /usr/bin
 ```
 
-**How a person joins.** The admin makes an invite for them (`POST /api/invites`) and sends the link. They click it, which opens the app through a `relay://join/…` link, or paste it into the app. The app shows the gateway, their name and what they are invited to do, and lets them lower (never raise) each share before they press **Start**. Nothing is shared before that. From then on the app starts with the computer, sits in the tray (sharing, paused, needs attention, offline) and keeps logins fresh. Closing the window keeps it running; Quit in the tray menu stops it.
+**The admin adds a person.** On the dashboard of `relay-gateway`, **Add person** asks for their name and the computer's, then what that computer does: **Shares** (which agents, and what percent of each 5-hour and weekly limit) and/or **Uses** (tokens per hour and per day, requests at once). It makes one invite link, `https://relay.example/join#inv_…`, to send them; the dialog then follows it from made to opened, joined and connected. Add each of a person's computers the same way, under the same person: their own computers never serve their requests. **People** lists everyone with their computers, roles, online state, app version, logins that could not be renewed, and what they used from and gave to the pool in the last hour and day; there the admin changes a computer's shares, revokes an invite or removes a computer. **Settings** sets the minimum app version (now, in 24 hours, or a warning only), shows the models seen per agent, and can limit each agent to a list of models.
+
+**The person joins.** The link opens the invite page, which says who the invite is for and what it lets the computer do, offers the app for their system (Linux `.deb` and `.AppImage`; macOS and Windows later) and, once it is installed, an **Open in Agent Relay** button (a `relay://join/…` link), or the link to paste into the app. The app shows the gateway, their name and what they are invited to do, and lets them lower (never raise) each share before they press **Start**. Nothing is shared before that. From then on the app starts with the computer, sits in the tray (sharing, paused, needs attention, offline) and keeps logins fresh (on by default; **Settings → Keep logins fresh**). Closing the window keeps it running; Quit in the tray menu stops it. Without the app, `relay join '<link>'` does the same in a terminal.
+
+**Updates.** `app/release.sh <dir>` builds the app on the build machine, signs it with the key in `TAURI_SIGNING_PRIVATE_KEY`, and writes the installers and `latest.json` into `<dir>`; copy that to the gateway's releases folder (`$RELAY_DATA/releases`). The invite page and `/get/app` offer the newest installer, and the app updates itself from the gateway after checking the signature against the public key built into it. The private key stays on the build machine, never on the gateway. See [app/README.md](app/README.md#releases-and-updates).
 
 Build steps, the smoke test and screens: [app/README.md](app/README.md), [docs/design/app-shots](docs/design/app-shots).
 

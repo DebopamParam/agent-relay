@@ -321,6 +321,15 @@ async fn get(relay: Arc<Relay>, req: Req) -> Response {
     if let Some(script) = client_script(&relay, path) {
         return send_file(&script);
     }
+    // The invite page and the download page: public, one page. The invite token rides in
+    // the address's fragment, which browsers never send, so it is in no request line.
+    if path == "/join" || path.starts_with("/join/") || path == "/get/app" || path == "/get/app/" {
+        return send_file(&relay.web.join("join.html"));
+    }
+    let query = req.target.split_once('?').map(|(_, q)| q).unwrap_or("");
+    if let Some(r) = crate::releases::get(&relay, path, query).await {
+        return r;
+    }
     if let Some(name) = path.strip_prefix("/assets/") {
         if !name.contains('/') && !name.starts_with('.') {
             return send_file(&relay.web.join(name));
@@ -383,6 +392,9 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     if path == "/v2/join" {
         return crate::devices::join(relay, req).await;
     }
+    if path == "/v2/invite" {
+        return crate::people::invite_info(relay, req).await;
+    }
     if path == "/api/login" {
         return admin::login(relay, req).await;
     }
@@ -412,6 +424,16 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     }
     if path == "/api/min-version" {
         return crate::devices::set_min_version(relay, req).await;
+    }
+    if path == "/api/models" {
+        return crate::people::set_models(relay, req).await;
+    }
+    if let Some(id) = path
+        .strip_prefix("/api/devices/")
+        .and_then(|r| r.strip_suffix("/shares"))
+    {
+        let id = id.to_string();
+        return crate::people::set_shares(relay, req, &id).await;
     }
     not_found()
 }

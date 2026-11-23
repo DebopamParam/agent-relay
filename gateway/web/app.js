@@ -4,6 +4,7 @@
    at most a few times a second, so heavy traffic costs the same to draw as light traffic. */
 import { html, render, useState, useEffect, useLayoutEffect, useRef, useMemo, useReducer } from './preact.js';
 import { initWizards } from './wizards.js';
+import { initPeople } from './people.js';
 
 const DASH = '—';
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -603,6 +604,7 @@ function Overview({ snap, view, events, onSelect }) {
     const why = ['ready', 'busy'].includes(d.state) ? bad.map(([p, a]) => `${SHORT[p] || p}: ${STATE_TEXT[a.state] || a.state}`).join(' · ') : STATE_TEXT[d.state] || d.state;
     issues.push({ kind: 'donor', id: d.id, name: d.name, why, t: ['ready', 'busy'].includes(d.state) ? 'warn' : tone(d.state) });
   }
+  if (snap.v2) issues.push(...peopleUi.attention(snap));
   for (const c of snap.consumers) if (c.flag_count) issues.push({ kind: 'consumer', id: c.id, name: c.name, why: `${c.flag_count} flag${c.flag_count === 1 ? '' : 's'} · ${c.flags && c.flags[0] ? flagText(c.flags[0]) : ''}`, t: 'warn' });
   issues.sort((a, b) => (a.t === 'bad' ? 0 : a.t === 'warn' ? 1 : 2) - (b.t === 'bad' ? 0 : b.t === 'warn' ? 1 : 2));
   return html`<div class="pane">
@@ -616,7 +618,7 @@ function Overview({ snap, view, events, onSelect }) {
       </div>
       ${issues.length ? html`<section class="block"><header><h3>Needs attention</h3><span class="sub num">${issues.length}</span></header><ul class="rels">
         ${issues.slice(0, 6).map((x) => html`<li key=${x.kind + x.id}><button type="button" class="rel t-${x.t}" onClick=${() => onSelect(x.kind, x.id)}>
-          <i class="dot"></i><span class="who"><b>${x.name}</b><em>${x.why}</em></span><span class="when">${x.kind === 'donor' ? 'Donor' : 'Consumer'}</span></button></li>`)}
+          <i class="dot"></i><span class="who"><b>${x.name}</b><em>${x.why}</em></span><span class="when">${x.kind === 'donor' ? 'Donor' : x.kind === 'person' ? 'Person' : 'Consumer'}</span></button></li>`)}
         ${issues.length > 6 ? html`<li class="more">and ${issues.length - 6} more</li>` : null}
       </ul></section>` : null}
       <section class="block grow"><header><h3>Activity</h3><span class="sub">Bursts are merged</span></header><${Activity} events=${events} snap=${snap} /></section>
@@ -626,6 +628,9 @@ function Overview({ snap, view, events, onSelect }) {
 
 /* ---------------- app ---------------- */
 function readHash() {
+  if (location.hash === '#people' || location.hash === '#settings') return { page: location.hash.slice(1) };
+  const p = /^#person=(.+)$/.exec(location.hash);
+  if (p) return { page: 'person', id: decodeURIComponent(p[1]) };
   const m = /^#(donor|consumer)=(.+)$/.exec(location.hash);
   if (m) return { kind: m[1], id: decodeURIComponent(m[2]) };
   const l = /^#(donor|consumer)s$/.exec(location.hash);
@@ -651,15 +656,18 @@ function App() {
   const go = (n) => {
     setNav(n);
     setRelFilter('all');
-    history.replaceState(null, '', n ? (n.list ? `#${n.list}s` : `#${n.kind}=${encodeURIComponent(n.id)}`) : location.pathname);
+    const hash = !n ? '' : n.page ? (n.page === 'person' ? `#person=${encodeURIComponent(n.id)}` : `#${n.page}`)
+      : n.list ? `#${n.list}s` : `#${n.kind}=${encodeURIComponent(n.id)}`;
+    history.replaceState(null, '', hash || location.pathname);
   };
-  const select = (kind, id) => go(kind ? { kind, id } : null);
+  const select = (kind, id) => go(kind === 'person' ? { page: 'person', id } : kind ? { kind, id } : null);
 
   const snap = store.snap;
   const view = useMemo(() => (snap ? derive(snap, store.inflight, store.recent, pf) : null), [store.version, snap, pf]);
   if (!snap) return html`<div class="boot"><span class="matrix on" aria-hidden="true">${Array.from({ length: 25 }, (_, i) => html`<i style="--i:${(i * 7) % 25}"></i>`)}</span>Connecting</div>`;
 
   const warmFor = (snap.gateway.policy && snap.gateway.policy.cache_seconds) || 300;
+  const page = nav && nav.page && snap.v2 ? nav.page : null;
   let sel = nav && nav.kind ? nav : null;
   const picked = sel && (sel.kind === 'donor' ? view.donors.get(sel.id) : view.consumers.get(sel.id));
   if (sel && !picked) sel = null;
@@ -686,22 +694,34 @@ function App() {
       ${offered.size > 1 ? html`<${Seg} label="Agent" value=${pf} onChange=${setPf} options=${[['', 'All'], ...[...offered].map((p) => [p, SHORT[p] || p])]} />` : null}
       <span class="grow"></span>
       <a class="btn btn-quiet" href="/present">Present</a>
-      <button class="btn" type="button" onClick=${() => wizards.consumer.open()}>Add consumer</button>
-      <button class="btn btn-primary" type="button" onClick=${() => wizards.donor.open()}>Add donor</button>
+      ${snap.v2 ? html`
+        <button class="btn btn-quiet" type="button" onClick=${() => wizards.consumer.open()} title="A consumer set up with consumer.py">Add consumer</button>
+        <button class="btn btn-quiet" type="button" onClick=${() => wizards.donor.open()} title="A donor set up with donor.py">Add donor</button>
+        <button class="btn ${page === 'settings' ? 'on' : ''}" type="button" onClick=${() => go(page === 'settings' ? null : { page: 'settings' })}>Settings</button>
+        <button class="btn ${page === 'people' || page === 'person' ? 'on' : ''}" type="button" onClick=${() => go(page === 'people' ? null : { page: 'people' })}>People</button>
+        <button class="btn btn-primary" type="button" onClick=${() => peopleUi.openAddPerson()}>Add person</button>`
+      : html`
+        <button class="btn" type="button" onClick=${() => wizards.consumer.open()}>Add consumer</button>
+        <button class="btn btn-primary" type="button" onClick=${() => wizards.donor.open()}>Add donor</button>`}
     </header>
     <main class="work">
       <${MapView} snap=${snap} view=${view} sel=${sel} related=${related} relFilter=${relFilter} pf=${pf} warmFor=${warmFor}
         onSelect=${select} onList=${(kind) => go({ list: kind })} />
-      <aside class="side" key=${sel ? sel.kind + sel.id : nav && nav.list ? 'list' + nav.list : 'overview'}>
-        ${sel && sel.kind === 'donor' ? html`<${DonorPanel} d=${picked} snap=${snap} view=${view} events=${events} relProps=${relProps} onClose=${() => go(null)} />`
+      <aside class="side" key=${sel ? sel.kind + sel.id : page ? page + (nav.id || '') : nav && nav.list ? 'list' + nav.list : 'overview'}>
+        ${page === 'people' ? html`<${peopleUi.PeoplePanel} snap=${snap} onClose=${() => go(null)} onOpen=${(id) => select('person', id)} />`
+          : page === 'person' ? html`<${peopleUi.PersonPanel} name=${nav.id} snap=${snap} onClose=${() => go({ page: 'people' })} onSelect=${select} />`
+          : page === 'settings' ? html`<${peopleUi.SettingsPanel} snap=${snap} onClose=${() => go(null)} />`
+          : sel && sel.kind === 'donor' ? html`<${DonorPanel} d=${picked} snap=${snap} view=${view} events=${events} relProps=${relProps} onClose=${() => go(null)} />`
           : sel ? html`<${ConsumerPanel} c=${picked} snap=${snap} view=${view} events=${events} relProps=${relProps} onClose=${() => go(null)} />`
           : nav && nav.list ? html`<${ListPanel} kind=${nav.list} snap=${snap} view=${view} onSelect=${select} onClose=${() => go(null)} />`
           : html`<${Overview} snap=${snap} view=${view} events=${events} onSelect=${select} />`}
       </aside>
     </main>
+    ${snap.v2 ? html`<${peopleUi.AddPerson} snap=${snap} />` : null}
   </div>`;
 }
 
 const wizards = initWizards({ api, store, Fmt, errText, AGENTS });
+const peopleUi = initPeople({ api, errText, Fmt, AGENTS, SHORT, patchSnap, Pill, Chip, Confirm, Seg, Icon });
 render(html`<${App} />`, document.getElementById('root'));
 refetch().then(connect);

@@ -349,26 +349,9 @@ async fn run(relay: Arc<Relay>, socket: WebSocket, ip: String) {
             return;
         }
     };
-    let (shares, policy) = {
+    let welcome = {
         let inner = relay.lock();
-        let shares = device
-            .donor_id
-            .as_deref()
-            .and_then(|d| inner.pool.donor(d))
-            .map(|d| crate::devices::shares_json(&d.shares))
-            .unwrap_or(serde_json::Value::Null);
-        (shares, inner.pool.cfg.policy_view())
-    };
-    let welcome = Control::Welcome {
-        person: device
-            .person
-            .chars()
-            .take(protocol::messages::MAX_SHORT)
-            .collect(),
-        roles: device.roles(),
-        shares,
-        policy,
-        warning,
+        welcome_for(&inner, &device, warning)
     };
     if !send_now(&mut sink, &welcome).await {
         return;
@@ -1101,6 +1084,54 @@ pub fn close_device(inner: &mut Inner, device_id: &str, code: u16, reason: &str)
     {
         c.share = false;
         let _ = c.out.try_send(Out::Close(code, reason.into()));
+    }
+}
+
+/// The `welcome` for a device: its person, roles, the admin's shares and the policy.
+fn welcome_for(
+    inner: &Inner,
+    device: &crate::devices::AppDevice,
+    warning: Option<String>,
+) -> Control {
+    let shares = device
+        .donor_id
+        .as_deref()
+        .and_then(|d| inner.pool.donor(d))
+        .map(|d| crate::devices::shares_json(&d.shares))
+        .unwrap_or(serde_json::Value::Null);
+    Control::Welcome {
+        person: device
+            .person
+            .chars()
+            .take(protocol::messages::MAX_SHORT)
+            .collect(),
+        roles: device.roles(),
+        shares,
+        policy: inner.pool.cfg.policy_view(),
+        warning,
+    }
+}
+
+/// The admin changed a device's shares (with the lock held): its open sockets get a fresh
+/// `welcome`, so the app's sliders stop at the new mark at once. The app takes a `welcome`
+/// after the first one as an update.
+pub fn rewelcome(inner: &mut Inner, device_id: &str) {
+    let Some(device) = inner.v2.device(device_id).cloned() else {
+        return;
+    };
+    let t = now_i64();
+    for c in inner.conns.values().filter(|c| c.device_id == device_id) {
+        let warning = match inner
+            .v2
+            .min_version
+            .as_ref()
+            .map_or(Verdict::Ok, |m| m.check(&c.version, t))
+        {
+            Verdict::Warn { min, deadline } => Some(upgrade_text(&min, deadline)),
+            _ => None,
+        };
+        let msg = welcome_for(inner, &device, warning);
+        let _ = c.out.try_send(Out::Text(msg.encode()));
     }
 }
 

@@ -1138,3 +1138,260 @@ async fn a_slow_request_pauses_alone_while_others_on_the_socket_flow() {
     // At most the consumer's window plus the donor's own were in flight before the ack.
     assert!(stalled as u64 <= 2 * WINDOW, "{stalled}");
 }
+
+// --- People, the invite page and updates (M5) --------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_invite_page_and_the_admins_people_calls() {
+    let gw = Gateway::start("people", &[]);
+    for path in ["/join", "/join/x", "/get/app"] {
+        let (status, head, body) = gw.call("GET", path, None, &[]);
+        assert_eq!(status, 200, "{path} is public");
+        assert!(head.to_ascii_lowercase().contains("text/html"));
+        assert!(String::from_utf8_lossy(&body).contains("Open in Agent Relay"));
+    }
+    let anon = |path: &str, body: Value| {
+        let (status, _, raw) = gw.call(
+            "POST",
+            path,
+            Some(body.to_string().as_bytes()),
+            &[("Content-Type", "application/json".into())],
+        );
+        (
+            status,
+            serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null),
+        )
+    };
+
+    // The page learns who an invite is for, and nothing secret.
+    let token = gw.invite(json!({"person": "Riya", "name": "Desk PC",
+                                 "shares": {"claude": {"5h": 30, "week": 15}}}));
+    let (status, info) = anon("/v2/invite", json!({"invite": token}));
+    assert_eq!(status, 200, "{info}");
+    assert_eq!(info["state"], "ok");
+    assert_eq!(info["person"], "Riya");
+    assert_eq!(info["name"], "Desk PC");
+    assert_eq!(info["shares"]["claude"]["5h"], json!(30.0));
+    assert_eq!(info["uses"], false);
+    assert!(!info.to_string().contains(&token));
+    let invites = gw.state()["v2"]["invites"].clone();
+    assert!(
+        invites[0]["opened_at"].as_f64().is_some(),
+        "the dashboard sees it was opened"
+    );
+    let (status, _) = anon("/v2/invite", json!({"invite": "inv_unknown"}));
+    assert_eq!(status, 404);
+    let (status, _) = anon("/v2/invite", json!({"invite": "dnr_x"}));
+    assert_eq!(status, 400);
+
+    // Revoking an unused invite stops it at once; a used one is refused.
+    let id = invites[0]["id"].as_str().unwrap().to_string();
+    let (status, _) = gw.json("DELETE", &format!("/api/invites/{id}"), json!({}));
+    assert_eq!(status, 204);
+    let (status, _) = anon("/v2/invite", json!({"invite": token}));
+    assert_eq!(status, 404);
+    assert!(gw.join(&token, "late").is_err());
+    let desk = gw.donor("Desk");
+    let used = gw.state()["v2"]["invite_history"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _) = gw.json("DELETE", &format!("/api/invites/{used}"), json!({}));
+    assert_eq!(status, 409);
+
+    // Changing a computer's shares takes effect in the pool and reaches the app in a welcome.
+    let mut ws = sharing(&gw, &desk, 2).await;
+    let (status, out) = gw.json(
+        "POST",
+        &format!("/api/devices/{}/shares", desk.id),
+        json!({"shares": {"codex": {"5h": 25, "week": 12}}}),
+    );
+    assert_eq!(status, 200, "{out}");
+    let codex = &gw.donor_state(&desk.donor_id())["providers"]["codex"]["donation"];
+    assert_eq!(codex["5h"]["admin_share"], json!(25.0));
+    assert_eq!(codex["week"]["admin_share"], json!(12.0));
+    let msg = ws
+        .expect("a new welcome", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::Welcome { .. }))
+        })
+        .await;
+    let Msg::Text(Control::Welcome { shares, .. }) = msg else {
+        unreachable!()
+    };
+    assert_eq!(shares["codex"]["5h"], json!(25.0));
+    for bad in [
+        json!({}),
+        json!({"shares": {"codex": {"5h": 0}}}),
+        json!({"shares": {"codex": {"5h": 101}}}),
+    ] {
+        let (status, _) = gw.json("POST", &format!("/api/devices/{}/shares", desk.id), bad);
+        assert_eq!(status, 400);
+    }
+    let user = gw.consumer("Laptop");
+    let (status, _) = gw.json(
+        "POST",
+        &format!("/api/devices/{}/shares", user.id),
+        json!({"shares": {"codex": {"5h": 25}}}),
+    );
+    assert_eq!(status, 400, "a computer that only uses has no shares");
+
+    // The model allowlist: checked per agent, kept in the state file, shown in the policy.
+    let (status, _) = gw.json(
+        "POST",
+        "/api/models",
+        json!({"provider": "claude", "models": ["gpt-5"]}),
+    );
+    assert_eq!(status, 400, "not a Claude model");
+    let (status, _) = gw.json(
+        "POST",
+        "/api/models",
+        json!({"provider": "codex", "models": ["claude-x"]}),
+    );
+    assert_eq!(status, 400, "not a Codex model");
+    let (status, _) = gw.json(
+        "POST",
+        "/api/models",
+        json!({"provider": "codex", "models": ["gpt-?"]}),
+    );
+    assert_eq!(status, 400, "only a trailing *");
+    let (status, out) = gw.json(
+        "POST",
+        "/api/models",
+        json!({"provider": "codex", "models": ["gpt-6*", "gpt-5"]}),
+    );
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["policy"]["models"]["codex"], json!(["gpt-6*", "gpt-5"]));
+    assert_eq!(
+        gw.state()["gateway"]["policy"]["models"]["codex"],
+        json!(["gpt-6*", "gpt-5"])
+    );
+    let (status, out) = gw.json(
+        "POST",
+        "/api/models",
+        json!({"provider": "codex", "models": []}),
+    );
+    assert_eq!(status, 200);
+    assert!(
+        out["policy"]["models"].get("codex").is_none(),
+        "empty allows the family again"
+    );
+
+    // Without the admin cookie, none of it.
+    let (status, _, _) = gw.call(
+        "POST",
+        "/api/models",
+        Some(br#"{"provider":"codex","models":[]}"#),
+        &[("Content-Type", "application/json".into())],
+    );
+    assert_eq!(status, 401);
+    ws.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn updates_and_downloads_come_from_the_releases_folder() {
+    let releases = scratch("releases-dir");
+    let gw = Gateway::start(
+        "releases",
+        &[
+            ("RELAY_RELEASES", releases.to_str().unwrap()),
+            ("RELAY_PUBLIC_URL", "https://relay.example"),
+        ],
+    );
+    let (status, _, _) = gw.call("GET", "/get/app/latest.json", None, &[]);
+    assert_eq!(status, 404, "no release yet");
+    let (status, _, _) = gw.call("GET", "/v2/update/linux/aarch64/0.1.0", None, &[]);
+    assert_eq!(status, 204, "no release: no update");
+
+    std::fs::write(
+        releases.join("agent-relay_0.2.0_aarch64.AppImage"),
+        b"appimage bytes",
+    )
+    .unwrap();
+    std::fs::write(releases.join("agent-relay_0.2.0_arm64.deb"), b"deb bytes").unwrap();
+    std::fs::write(releases.join("secret.key"), b"never served").unwrap();
+    std::fs::write(
+        releases.join("latest.json"),
+        json!({
+            "version": "0.2.0", "notes": "Better", "pub_date": "2026-11-23T10:00:00Z",
+            "platforms": {
+                "linux-aarch64-appimage": {"url": "agent-relay_0.2.0_aarch64.AppImage", "signature": "c2ln"},
+                "linux-aarch64-deb": {"url": "agent-relay_0.2.0_arm64.deb", "signature": "ZGVi"},
+                "linux-aarch64": {"url": "agent-relay_0.2.0_aarch64.AppImage", "signature": "c2ln"},
+                "linux-x86_64": {"url": "missing.AppImage", "signature": "eA=="},
+                "linux-aarch64-rpm": {"url": "agent-relay_0.2.0_arm64.deb", "signature": ""}
+            },
+            "downloads": [
+                {"os": "linux", "arch": "aarch64", "kind": "deb", "file": "agent-relay_0.2.0_arm64.deb", "size": 9, "sha256": "x"},
+                {"os": "linux", "arch": "aarch64", "kind": "appimage", "file": "../secret.key", "size": 1, "sha256": "x"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let get = |path: &str| {
+        let (status, _, body) = gw.call("GET", path, None, &[]);
+        (
+            status,
+            serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+        )
+    };
+    let (status, up) = get("/v2/update/linux/aarch64/0.1.0?bundle=deb");
+    assert_eq!(status, 200);
+    assert_eq!(up["version"], "0.2.0");
+    assert_eq!(up["signature"], "ZGVi");
+    assert_eq!(
+        up["url"],
+        "https://relay.example/get/app/agent-relay_0.2.0_arm64.deb"
+    );
+    let (_, up) = get("/v2/update/linux/aarch64/0.1.0?bundle=appimage");
+    assert_eq!(
+        up["url"],
+        "https://relay.example/get/app/agent-relay_0.2.0_aarch64.AppImage"
+    );
+    let (_, up) = get("/v2/update/linux/aarch64/0.1.0");
+    assert_eq!(
+        up["signature"], "c2ln",
+        "no bundle: the {{target}}-{{arch}} entry"
+    );
+    let (status, _) = get("/v2/update/linux/aarch64/0.2.0?bundle=deb");
+    assert_eq!(status, 204, "up to date");
+    let (status, _) = get("/v2/update/linux/aarch64/0.3.0");
+    assert_eq!(status, 204, "newer than the release");
+    let (status, _) = get("/v2/update/linux/x86_64/0.1.0");
+    assert_eq!(
+        status, 204,
+        "a platform whose file is missing is not offered"
+    );
+    let (status, _) = get("/v2/update/linux/aarch64/0.1.0?bundle=rpm");
+    assert_eq!(
+        status, 200,
+        "an unsigned entry is dropped; the plain entry answers"
+    );
+    let (status, _) = get("/v2/update/linux/aarch64/garbage");
+    assert_eq!(status, 404);
+
+    let (status, manifest) = get("/get/app/latest.json");
+    assert_eq!(status, 200);
+    assert_eq!(manifest["platforms"].as_object().unwrap().len(), 3);
+    assert_eq!(
+        manifest["downloads"].as_array().unwrap().len(),
+        1,
+        "paths are refused"
+    );
+    let (status, head, body) = gw.call("GET", "/get/app/agent-relay_0.2.0_arm64.deb", None, &[]);
+    assert_eq!(status, 200);
+    assert_eq!(body, b"deb bytes");
+    assert!(head.to_ascii_lowercase().contains("attachment"));
+    for path in [
+        "/get/app/secret.key",
+        "/get/app/..%2Fsecret.key",
+        "/get/app/../secret.key",
+    ] {
+        let (status, _, body) = gw.call("GET", path, None, &[]);
+        assert_ne!(body, b"never served", "{path}");
+        assert_ne!(status, 200, "{path}");
+    }
+    let release = &gw.state()["v2"]["release"];
+    assert_eq!(release["version"], "0.2.0");
+}

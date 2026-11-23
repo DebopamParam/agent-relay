@@ -220,6 +220,38 @@ function RelayAccount({ v, act }) {
       <p class="note">All time: ${tokens(total)} tokens. Counts only; prompts are never kept.</p></section>`;
 }
 
+// --- Updates ------------------------------------------------------------------------------
+
+function UpdateButton({ v, act, big }) {
+  const u = v.update || {};
+  if (!u.enabled) return null;
+  if (u.installing) return html`<button class=${`main${big ? ' big' : ''}`} id="update" disabled>Updating…</button>`;
+  if (u.available) return html`<button class=${`main${big ? ' big' : ''}`} id="update" onClick=${() => act('install_update')}>Update to ${u.available}</button>`;
+  return html`<button class=${big ? 'big' : ''} id="check-update" disabled=${u.checking} onClick=${() => act('check_update')}>${u.checking ? 'Checking…' : 'Check for updates'}</button>`;
+}
+
+// The gateway closed the link: this version is older than the admin's minimum.
+function UpdateRequired({ v }) {
+  const [err, setErr] = useState('');
+  const act = async (cmd, args) => {
+    setErr('');
+    try { await call(cmd, args); window.dispatchEvent(new Event('relay-refresh')); } catch (x) { setErr(String(x)); }
+  };
+  const u = v.update || {};
+  const page = `${v.device.gateway.replace(/\/$/, '')}/get/app`;
+  return html`<main>
+    <div class="top"><${Logo} /><div><h1 id="update-required">Update required</h1><div class="sub">${v.device.gateway_host} needs Agent Relay ${v.upgrade === 'a newer version' ? 'to be updated' : `${v.upgrade} or later`}</div></div></div>
+    <section class="card"><p class="note">This computer is on version ${v.version}. Sharing and the relay account stop until it is updated; your settings stay as they are.</p>
+      <${UpdateButton} v=${v} act=${act} big=${true} />
+      ${u.enabled && !u.available && u.checked_at && !u.checking && !u.error && html`<p class="note">The gateway has no newer version yet. Ask the admin to upload it.</p>`}
+      ${u.error && html`<p class="err" id="update-error">${u.error}</p>`}
+      ${!u.enabled && html`<p class="note">Download the new version from the gateway's page and install it over this one:</p><${Cmd} text=${page} />`}
+    </section>
+    ${err && html`<p class="err">${err}</p>`}
+    <div class="foot">Agent Relay ${v.version}</div>
+  </main>`;
+}
+
 function Settings({ v, act }) {
   const [logs, setLogs] = useState('');
   const d = v.device;
@@ -233,6 +265,12 @@ function Settings({ v, act }) {
       <dl class="kv"><dt>Gateway</dt><dd id="gateway">${d.gateway}</dd><dt>Person</dt><dd>${d.person}</dd>
         <dt>Computer</dt><dd>${d.name}</dd><dt>Device</dt><dd class="code">${d.device_id}</dd>
         <dt>Version</dt><dd>Agent Relay ${v.version}</dd></dl></section>
+    <section class="card"><div class="row"><h2>Updates</h2><span class="grow"></span>
+      <span class="sub" id="update-state">${!v.update?.enabled ? 'from the gateway\'s page' : v.update.available ? `${v.update.available} available` : v.update.checked_at ? 'up to date' : ''}</span></div>
+      ${v.update?.enabled ? html`<p class="note">Updates come from ${d.gateway_host}. The app checks each one is signed with the Agent Relay key before installing it.</p>
+        <${UpdateButton} v=${v} act=${act} />`
+        : html`<p class="note">This build updates by hand: download the new version from the gateway's page.</p><${Cmd} text=${`${d.gateway.replace(/\/$/, '')}/get/app`} />`}
+      ${v.update?.error && html`<p class="err">${v.update.error}</p>`}</section>
     <section class="card"><h2>Problems?</h2>
       <p class="note">Send logs collects this app's log into one file. It holds ids and timings, never prompts or logins.</p>
       <button id="send-logs" onClick=${async () => { try { setLogs(`Saved to ${await call('send_logs')}. Uploading logs arrives in a later version; for now send this file to your admin.`); } catch (x) { setLogs(String(x)); } }}>Send logs</button>
@@ -282,6 +320,7 @@ function App() {
   if (!v) return html`<p class="loading">${err || 'Starting…'}</p>`;
   document.body.dataset.phase = v.phase;
   if (v.phase === 'join') return html`<${Join} v=${v} />`;
+  if (v.upgrade && v.device) return html`<${UpdateRequired} v=${v} />`;
   if (v.phase === 'welcome') return html`<${Welcome} v=${v} />`;
   return html`<${Main} v=${v} />`;
 }

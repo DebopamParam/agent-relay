@@ -99,6 +99,8 @@ pub struct Inner {
     /// Requests sent to v2 donors, by their id on the donor's socket.
     pub wire: HashMap<protocol::RequestId, crate::ws::WireJob>,
     pub next_conn: u64,
+    /// Requests and tokens over time, and models seen (`usage.json`).
+    pub usage: crate::usage::Book,
 }
 
 /// A message on the event bus: the SSE event name and its JSON text.
@@ -131,6 +133,14 @@ impl Relay {
         admin_token: String,
         web: PathBuf,
     ) -> Relay {
+        let mut cfg = cfg;
+        // Allowlists the admin set in the dashboard win over RELAY_*_MODELS.
+        for (p, names) in &saved.v2.models {
+            if let Ok(list) = policy::ModelAllowlist::parse(&names.join(",")) {
+                cfg.models.insert(*p, list);
+            }
+        }
+        let usage = crate::usage::Book::load(&crate::usage::path_beside(&state_path), crate::now());
         let mut pool = Pool::new(cfg);
         pool.donors = saved.donors;
         pool.consumers = saved.consumers;
@@ -160,6 +170,7 @@ impl Relay {
                 conns: HashMap::new(),
                 wire: HashMap::new(),
                 next_conn: 0,
+                usage,
             }),
             changed: Notify::new(),
             dirty: Notify::new(),
@@ -206,6 +217,7 @@ impl Relay {
     /// `/api/state` (see docs/API.md, Snapshot).
     pub fn snapshot(&self) -> Value {
         let t = crate::now();
+        let release = crate::releases::Release::load(&crate::releases::dir(self));
         let inner = self.lock();
         let pool = &inner.pool;
         let mut fb: Vec<i64> = inner.first_bytes.iter().copied().collect();
@@ -217,6 +229,8 @@ impl Relay {
             "first_byte_ms_p50".into(),
             fb.get(fb.len() / 2).map_or(Value::Null, |v| json!(v)),
         );
+        let mut v2 = crate::devices::snapshot(&inner, t);
+        v2["release"] = release.map_or(Value::Null, |r| r.summary());
         let providers: Map<String, Value> = provider::Provider::ALL
             .iter()
             .map(|p| (p.as_str().into(), json!(p.name())))
@@ -231,7 +245,7 @@ impl Relay {
             "sessions": sessions.iter().take(200).map(|s| s.public()).collect::<Vec<_>>(),
             "recent": inner.recent.iter().collect::<Vec<_>>(),
             "totals": totals,
-            "v2": crate::devices::snapshot(&inner, t),
+            "v2": v2,
         })
     }
 

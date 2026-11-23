@@ -191,6 +191,9 @@ All need an admin login, except `/login`, `POST /api/login` and `/health`. A log
 | `POST /api/invites` | v2. Body `{"name": "...", "person": "...", "uses": true, "shares": {...}, "budget": {...}}`: `person` defaults to `name`; at least one role, `uses` and/or `shares` (as in `POST /api/donors`); `budget` as in `POST /api/consumers`. 201 `{invite, token, link, commands}`; `link` is `<public URL>/join#inv_…`. See Relay app (v2) below. |
 | `POST /api/min-version` | v2. Body `{"version": "2.1.0", "enforce": "now" \| "24h" \| "never"}`, or `{"version": null}` to clear it. 200 `{min_version}`. |
 | `DELETE /api/devices/<id>` | v2. 204. Removes the device with its donor and consumer, and closes its sockets with 4401. |
+| `DELETE /api/invites/<id>` | v2. 204: the unused invite stops working at once. 404 for an unknown id, 409 for an invite already used (remove the device instead). |
+| `POST /api/devices/<id>/shares` | v2. Body `{"shares": {"claude": {"5h": 20, "week": 10}}}`, as in `POST /api/donors`. The admin's share for a computer that shares; the next request uses it, and the app gets a new `welcome` so the owner's sliders stop at it. 200 `{donor, shares}`; 400 for bad shares or a computer that does not share, 404 for an unknown device. |
+| `POST /api/models` | v2. Body `{"provider": "codex" \| "claude", "models": ["claude-opus-*", "claude-sonnet-4-6"]}`: exact names, or a prefix ending in `*`; at most 50. An empty list allows the provider's whole family again. Saved in the state file and used over `RELAY_CODEX_MODELS` and `RELAY_CLAUDE_MODELS` from then on; enforced by the same model check as those. 200 `{policy}`; 400 for a name of the other provider's family (Claude Code takes `claude-*` only, Codex any other). |
 
 `token` is shown once and never returned again. `commands` is a list of shell lines to paste on the device, for example:
 
@@ -217,11 +220,16 @@ Every `POST` and `DELETE` must send `Content-Type: application/json`. The gatewa
   "sessions": [ "Session, newest first, at most 200" ],
   "recent": [ "Request event with phase done or failed, newest first, at most 30" ],
   "totals": { "requests": 42, "failed": 1, "input_tokens": 512000, "cached_tokens": 431000, "output_tokens": 18000, "first_byte_ms_p50": 790 },
-  "v2": { "devices": [ "Device" ], "invites": [ "Invite, without its token" ], "min_version": null }
+  "v2": { "devices": [ "Device" ], "invites": [ "Invite, without its token" ], "invite_history": [ "Used or expired invite" ],
+          "min_version": null, "usage": { "<consumer or donor id>": "Usage" },
+          "models": { "codex": [ { "model": "gpt-5.5", "requests": 12, "last_at": 1793500000 } ], "claude": [] },
+          "release": null }
 }
 ```
 
 `relay-gateway` alone sends `v2`. A device is `{"id": "app_…", "name", "person", "roles": ["shares", "uses"], "consumer_id", "donor_id", "created_at", "last_seen", "version", "os", "online", "renew_failed": ["claude"]}`: its donor and consumer also appear in `donors` and `consumers`, with the token `v2:<device id>`. `min_version` is `{"version": "2.1.0", "enforce": "now" | "never" | <Unix time>}`.
+
+An invite is `{"id", "name", "person", "roles", "shares", "budget", "created_at", "expires_at", "used", "device_id", "opened_at"}`; `opened_at` is when the invite page first showed it, and `invite_history` adds `expired`. Usage is `{"hour", "day", "week", "month"}`: the last 60 minutes, the last 24 hours, and the last 7 and 30 calendar days (UTC), each `{"requests", "failed", "refused", "input_tokens", "cached_tokens", "output_tokens"}`, for a consumer id (what the device used) and a donor id (what it gave). Counts live in `usage.json` beside the state file. `models` lists per route the models requested in the last 7 days, most used first. `release` is what the releases folder offers (`{"version", "pub_date", "platforms", "downloads"}`, see Downloads and updates), or null.
 
 ### Event stream
 
@@ -322,6 +330,14 @@ The admin makes an invite (`POST /api/invites`) and sends its link. The desktop 
 | 409 | The invite was already used (`invalid_api_key`), or `{"error": "pool_limit"}` when the pool is full. |
 | 429 | Ten unknown invites from one address in 15 minutes, as for setup keys. |
 
+An invite works once. Each computer of a person joins with its own invite; the consumer of one never routes to the donors of the person's other computers, so nobody is served by their own login.
+
+**The invite page.** The link is `<public URL>/join#inv_…`. `GET /join` (and `/join/…`) is one public page; the token stays in the fragment, which the browser never sends. The page sends it in a body:
+
+`POST /v2/invite` with `{"invite": "inv_…"}`, `Content-Type: application/json`. 200 `{"state": "ok", "person", "name", "shares", "uses", "budget", "expires_at"}`, or `{"state": "used"}` or `{"state": "expired"}` alone. The first `ok` sets the invite's `opened_at`. 404 for an unknown invite, after a one-second pause, counted toward the same lockout as at join (429).
+
+The page offers the app's download for the visitor's system (from `/get/app/latest.json`), the `relay://join/…` link as an **Open in Agent Relay** button, and the same link to paste into **Join** in the app.
+
 An invite works once. The device keeps its key in a file only it can read (mode 600, in a folder of mode 700; the system keychain comes later); the key never leaves the device.
 
 ### Socket
@@ -350,7 +366,7 @@ An invite works once. The device keeps its key in a file only it can read (mode 
 | `res_abort` | donor → gw → consumer | `id`, `reason`: the provider stream broke, or the donor went away after the first byte. |
 | `cancel` | either way | `id`, `reason`. From a consumer: drop the request; the gateway tells the donor. From the gateway to a donor: stop the job. From a donor: as `res_abort`. |
 | `ack` | receiver → sender of a response | `id`, `bytes`: see Flow control. |
-| `notice` | gw → app | `kind` (`update_available`, `share_changed`, `login_not_renewed`, `come_online`), `text`. The app shows `text`. `relay-gateway` sends none yet (M5, M9); an update warning comes in `welcome`. |
+| `notice` | gw → app | `kind` (`update_available`, `share_changed`, `login_not_renewed`, `come_online`), `text`. The app shows `text`. `relay-gateway` sends none yet (M9); an update warning comes in `welcome`, a share change as a new `welcome`. |
 | `logs_request` | gw → app | `upload_id`. Not sent yet (M6). |
 
 The gateway checks every field's bounds and closes the socket with 4400 on a message it cannot read or does not expect.
@@ -386,3 +402,21 @@ The CLIs talk to the app's proxy on 127.0.0.1, as with `consumer.py`: `POST /v1/
 ### Login refresh
 
 When a shared login expires within 5 minutes, `relay share` runs the agent's own CLI on the login where it lies: `codex mcp list` for Codex, `claude -p /status` for Claude Code, with `CODEX_HOME` or `CLAUDE_CONFIG_DIR` pointing at the login, for at most 60 s. It then reads the login again. If the expiry did not move, it says "login could not be renewed" on the device and lists the agent in `renew_failed`, which the dashboard shows on the device; it does not try that expiry again until the login changes. `relay` never refreshes a copy of a login and never writes the login files itself.
+
+### Minimum version
+
+The admin sets one with `POST /api/min-version` and picks when it applies: `now`, in 24 hours (`24h`, the dashboard's default; the deadline is stored as a Unix time) or `never` (a warning only). Before it applies, an older app is welcomed with `warning`, and the challenge carries `min_version` and `deadline`. Once it applies, the handshake answers `upgrade_required` and closes with 4426, and so does every open socket of an older app. The app then shows an **Update required** screen with an **Update** button (below), or the gateway's download page when the build has no update key.
+
+### Downloads and updates
+
+The gateway serves the builds that `app/release.sh` writes into its releases folder (`$RELAY_DATA/releases`, or `RELAY_RELEASES`). It signs nothing and holds no key (S5 in `docs/SECURITY.md`). All of these are public.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /get/app` | The download page (the invite page without an invite). |
+| `GET /get/app/latest.json` | 200 Tauri's static updater manifest with absolute addresses, `{"version", "notes", "pub_date", "platforms": {"linux-aarch64-appimage": {"url", "signature"}, …}, "downloads": [{"os", "arch", "kind", "file", "size", "sha256", "url"}]}`. 404 when there is no release. Platforms without a signature are left out. |
+| `GET /get/app/<file>` | An installer the manifest lists, as an attachment. 404 for anything else. |
+| `GET /v2/update/{target}/{arch}/{current_version}?bundle={bundle_type}` | The updater's endpoint. 200 `{"version", "notes", "pub_date", "url", "signature"}` for the entry `{target}-{arch}-{bundle}`, else `{target}-{arch}`, when the release is newer than `current_version`; 204 when it is not, or nothing fits; 404 for a malformed path. |
+
+`latest.json` in the folder has the same form with bare file names as `url`. `signature` is the base64 of the minisign `.sig` the Tauri CLI writes, whose trusted comment names the file and the version. The app's updater (Tauri's updater plugin, `requireSignedVersion`) checks the signature against the public key built into the app and that it was made for the version announced, before it replaces anything. The app asks at launch, every 6 hours, from **Settings → Updates**, and at once when a minimum version applies.
+

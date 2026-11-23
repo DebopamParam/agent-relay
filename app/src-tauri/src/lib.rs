@@ -5,12 +5,15 @@
 //! - [`logic`]: share lowering and the tray state, with no UI in them.
 //! - [`zip`]: the archive "Send logs" saves.
 //!
+//! - [`update`]: updates from the gateway the app joined, checked against the built-in key.
+//!
 //! Plugins: single instance first (a second launch forwards its `relay://` link and shows
-//! the window), deep link, autostart (`--hidden` at login), and the updater when a public
-//! key is configured (M5 wires the checks and the manifest).
+//! the window), deep link, autostart (`--hidden` at login), and the updater when the build
+//! has a public key (`app/build-linux.sh` sets it).
 
 pub mod engine;
 pub mod logic;
+pub mod update;
 pub mod zip;
 
 use engine::Engine;
@@ -104,12 +107,40 @@ fn refresh_tray(app: &AppHandle) {
 #[tauri::command]
 async fn view(
     engine: State<'_, Arc<Engine>>,
+    updates: State<'_, Arc<update::Updates>>,
     app: AppHandle,
     midnight: f64,
 ) -> Result<Value, String> {
     let mut v = engine.view(midnight);
     v["settings"]["autostart"] = Value::Bool(app.autolaunch().is_enabled().unwrap_or(false));
+    v["update"] = updates.view();
     Ok(v)
+}
+
+#[tauri::command]
+async fn check_update(
+    engine: State<'_, Arc<Engine>>,
+    updates: State<'_, Arc<update::Updates>>,
+    app: AppHandle,
+) -> Result<Value, String> {
+    let gateway = engine.gateway().ok_or("Join a relay first")?;
+    Ok(updates.refresh(&app, &gateway).await)
+}
+
+/// Installs the gateway's newer release and restarts into it.
+#[tauri::command]
+async fn install_update(
+    engine: State<'_, Arc<Engine>>,
+    updates: State<'_, Arc<update::Updates>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let gateway = engine.gateway().ok_or("Join a relay first")?;
+    if updates.install(&app, &gateway).await? {
+        relay_core::say("■ updated, restarting");
+        engine.stop().await;
+        app.restart();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -212,11 +243,12 @@ pub fn run() {
             Some(vec!["--hidden"]),
         ));
     if updater {
-        // TODO(M5): check the gateway's manifest and offer the update in Settings.
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
+    let updates = Arc::new(update::Updates::new(updater));
     builder
         .manage(engine.clone())
+        .manage(updates.clone())
         .invoke_handler(tauri::generate_handler![
             view,
             join,
@@ -225,6 +257,8 @@ pub fn run() {
             set_share,
             set_keep_fresh,
             set_autostart,
+            check_update,
+            install_update,
             send_logs,
             install_cli,
             hide_window
@@ -308,6 +342,25 @@ pub fn run() {
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
                     offer(&h, url.to_string());
+                }
+            });
+
+            // Updates: a look at launch, every 6 hours, and at once when the gateway says
+            // this version is too old.
+            let (e, h) = (engine.clone(), handle.clone());
+            tauri::async_runtime::spawn(async move {
+                let mut last: Option<std::time::Instant> = None;
+                let mut upgrade = false;
+                loop {
+                    let now_upgrade = e.needs_upgrade();
+                    let due = last
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(6 * 3600));
+                    if let (Some(gateway), true) = (e.gateway(), due || (now_upgrade && !upgrade)) {
+                        updates.refresh(&h, &gateway).await;
+                        last = Some(std::time::Instant::now());
+                    }
+                    upgrade = now_upgrade;
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 }
             });
 

@@ -346,6 +346,7 @@ pub async fn admit(
                 why = r.why
             );
             relay.flag(&consumer_id, &format!("refused_{}", r.why), &r.message);
+            refused(&relay, &consumer_id);
             reply
                 .error(r.code, &r.message, "invalid_request_error")
                 .await;
@@ -355,6 +356,10 @@ pub async fn admit(
     for kind in &vetted.anomalies {
         relay.flag(&consumer_id, kind, &vetted.model);
     }
+    relay
+        .lock()
+        .usage
+        .saw_model(provider, &vetted.model, crate::now());
     let taken = relay.lock().pool.take_slot(&consumer_id, crate::now());
     if let Err(limit) = taken {
         let message =
@@ -382,6 +387,7 @@ pub async fn admit(
             why = why.as_str()
         );
         relay.flag(&consumer_id, &why, "");
+        refused(&relay, &consumer_id);
         reply.error(429, &message, errors.limit).await;
         return;
     }
@@ -405,6 +411,15 @@ pub async fn admit(
         // The consumer was removed meanwhile.
         None => reply.error(404, "Not found", "relay_error").await,
     }
+}
+
+/// Counts a request the gateway refused before routing, for the People view.
+fn refused(relay: &Relay, consumer_id: &str) {
+    let c = crate::usage::Counts {
+        refused: 1,
+        ..Default::default()
+    };
+    relay.lock().usage.note(consumer_id, crate::now(), &c);
 }
 
 /// What `next_chunk` gives the stream.
@@ -469,6 +484,7 @@ impl Flow {
             );
             job.chain = prefix_chain(provider, Some(&vetted.parsed));
             job.adjusted = vetted.adjusted;
+            job.own_donors = crate::people::own_donors(&inner, &slot.consumer_id);
             inner.pool.add_job(job);
             inner.live.insert(job_id.clone(), live);
         }
@@ -569,7 +585,17 @@ impl Flow {
         let mut inner = self.relay.lock();
         let failed = total(&inner.totals, "failed") + 1;
         inner.totals.insert("failed".into(), json!(failed));
-        inner.pool.failed(&self.job_id, crate::now());
+        let t = crate::now();
+        let c = crate::usage::Counts {
+            failed: 1,
+            ..Default::default()
+        };
+        let donor = inner.pool.job(&self.job_id).and_then(|j| j.donor.clone());
+        inner.usage.note(&self.slot.consumer_id, t, &c);
+        if let Some(d) = donor {
+            inner.usage.note(&d, t, &c);
+        }
+        inner.pool.failed(&self.job_id, t);
     }
 
     /// `fail()` in `relay_job`: the request ends with an error the gateway makes.
@@ -1032,7 +1058,14 @@ impl Flow {
     /// `Relay.finish`: counts a completed request.
     fn finish(&self, usage: (i64, i64, i64), first_byte_ms: Option<i64>) {
         let inner = &mut *self.relay.lock();
-        inner.pool.finish(&self.job_id, usage, crate::now());
+        let t = crate::now();
+        let c = crate::usage::counts(usage);
+        let donor = inner.pool.job(&self.job_id).and_then(|j| j.donor.clone());
+        inner.usage.note(&self.slot.consumer_id, t, &c);
+        if let Some(d) = donor {
+            inner.usage.note(&d, t, &c);
+        }
+        inner.pool.finish(&self.job_id, usage, t);
         for (key, n) in [
             ("requests", 1),
             ("input_tokens", usage.0),

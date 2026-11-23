@@ -74,6 +74,14 @@ These are not in server.py at all; v1 clients never see them.
 - A v2 donor is offline 15 s after its last `status` message, as a v1 donor after its last heartbeat; v1 and v2 donors are routed from one pool.
 - v2 requests raise no `bad_signature`, `stale` or `replay` flags: they carry no per-request signature (C2 in docs/SECURITY.md).
 
+### Additions for v2 (M5)
+
+- Routes: `GET /join` and `/get/app` (the invite and download page), `POST /v2/invite` (the page's one call), `GET /get/app/latest.json`, `GET /get/app/<file>` and `GET /v2/update/{target}/{arch}/{version}` (the releases folder, `RELAY_RELEASES`, else `releases` beside the state file), `DELETE /api/invites/<id>`, `POST /api/devices/<id>/shares`, `POST /api/models` (docs/API.md).
+- `/api/state` `v2` gains `invite_history`, `usage`, `models` and `release`; still dropped by `tests/state_diff.py`.
+- `state.json` gains `model_allowlist` once the admin sets one; it is used over `RELAY_*_MODELS` from then on. Invites keep `opened_at`.
+- `usage.json` beside the state file holds request and token counts per consumer and donor id (per minute for a day, per day for 30 days) and the models seen; ids and numbers only. v1 consumers and donors are counted too, but only the v2 dashboard views show it.
+- A v2 consumer is never routed to a donor of another computer of the same person.
+
 ### Inherited from the M1 crates
 
 See `crates/policy/PORTING.md`. The ones visible on the wire: the model rule (`claude-*` on the Claude Code route, any other well-formed model on the Codex route), and model allowlists (`RELAY_*_MODELS`) take exact names and `prefix*` only; any other glob stops the gateway at start with a message.

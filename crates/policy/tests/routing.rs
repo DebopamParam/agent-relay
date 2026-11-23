@@ -1176,6 +1176,26 @@ fn a_queued_request_is_not_taken_by_their_own_donor() {
     assert_eq!(relay.next_for("mine", T), None);
 }
 
+#[test]
+fn requests_skip_the_persons_other_donors() {
+    // v2: a person with two computers, one sharing, is never routed to either.
+    let me = consumer("csm_me");
+    let mut relay = pool(vec![donated("laptop", 0.0), donated("other", 15.0)]);
+    for n in 0..5 {
+        let mut j = job(&me, CODEX, "/responses", &format!("s-{n}"), 4000, false);
+        j.own_donors = vec!["laptop".into()];
+        let id = relay.add_job(j);
+        relay.assign(&id, T);
+        assert_eq!(donor_of(&relay, &id).as_deref(), Some("other"));
+    }
+    let mut j = job(&me, CODEX, "/responses", "q", 1, false);
+    j.own_donors = vec!["laptop".into(), "other".into()];
+    let id = relay.add_job(j);
+    assert_eq!(relay.assign(&id, T), None);
+    relay.waiting.push_back(id);
+    assert_eq!(relay.next_for("laptop", T), None);
+}
+
 // --- Access ----------------------------------------------------------------------------
 // Admin logins, failed attempts and setup keys.
 

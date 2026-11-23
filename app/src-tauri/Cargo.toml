@@ -36,6 +36,12 @@ tauri-plugin-updater = "2"
 
 [dev-dependencies]
 tempfile = "3"
+# tests/update.rs: the updater plugin against an in-process gateway, with signatures made
+# in the test (no signing key is kept anywhere).
+tauri = { version = "2", features = ["tray-icon", "image-png", "test"] }
+relay-gateway = { path = "../../gateway" }
+ed25519-dalek = { workspace = true }
+base64 = { workspace = true }
 
 [lints]
 workspace = true

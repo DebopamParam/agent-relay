@@ -101,6 +101,30 @@ impl Engine {
         config::load(&self.paths).ok()
     }
 
+    /// The gateway this computer joined.
+    pub fn gateway(&self) -> Option<String> {
+        self.joined().map(|(d, _)| d.gateway)
+    }
+
+    /// The minimum version the gateway asked for, when it closed the link for being older.
+    pub fn upgrade_required(&self) -> Option<String> {
+        let st = self.lock();
+        let link = st
+            .session
+            .as_ref()
+            .map(|s| s.link.clone())
+            .or(st.preview.clone());
+        drop(st);
+        match link.and_then(|l| l.fatal()) {
+            Some(Fatal::Upgrade(min)) => Some(min),
+            _ => None,
+        }
+    }
+
+    pub fn needs_upgrade(&self) -> bool {
+        self.upgrade_required().is_some()
+    }
+
     /// At launch: carry on where the person left off.
     pub async fn boot(self: &Arc<Self>) {
         if self.joined().is_none() {
@@ -558,6 +582,10 @@ impl Engine {
         v["offline_for"] = json!(status.offline_for.as_secs());
         v["fatal"] = json!(link.as_ref().and_then(|l| l.fatal()).map(|f| f.message()));
         v["warning"] = json!(welcome.as_ref().and_then(|w| w.warning.clone()));
+        v["upgrade"] = json!(match link.as_ref().and_then(|l| l.fatal()) {
+            Some(Fatal::Upgrade(min)) => Some(min),
+            _ => None,
+        });
         v["admin"] = shares_json(&admin);
         v["effective"] = Value::Object(effective);
         v["owner"] = owner.to_json();

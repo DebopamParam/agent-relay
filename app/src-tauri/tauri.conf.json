@@ -2,7 +2,6 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Agent Relay",
   "mainBinaryName": "agent-relay",
-  "version": "0.1.0",
   "identifier": "dev.agentrelay.app",
   "build": {
     "frontendDist": "../ui",

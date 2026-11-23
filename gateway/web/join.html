@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Join · Agent Relay</title>
+<meta name="theme-color" content="#0b0b0c">
+<link rel="stylesheet" href="/assets/ui.css">
+<script src="/assets/join.js" defer></script>
+</head>
+<body data-page="join">
+<main class="login join">
+  <div class="login-card join-card">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6" stroke-width="2.6" stroke-linecap="round"/>
+        <path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4" stroke-width="2.6" stroke-linecap="round"/>
+      </svg>
+      <span class="name">Agent Relay</span>
+    </div>
+    <h1 id="title">Join Agent Relay</h1>
+    <p class="lede">Agent Relay lets a group share their Codex and Claude Code plans. Your computer runs a small app that lends some of your plan to the group, or lets you use theirs, and the gateway keeps everyone within the limits the admin set.</p>
+
+    <section id="invite" class="j-invite" hidden>
+      <p class="j-for" id="for"></p>
+      <ul class="j-roles" id="roles"></ul>
+    </section>
+    <p class="j-gone" id="gone" role="alert" hidden></p>
+
+    <section class="j-step" id="get">
+      <h2><span class="j-n">1</span>Install the app</h2>
+      <div class="j-downloads" id="downloads"><p class="hint">Looking for downloads…</p></div>
+      <p class="hint" id="others">macOS and Windows: coming soon.</p>
+    </section>
+
+    <section class="j-step" id="open" hidden>
+      <h2><span class="j-n">2</span>Open the invite in the app</h2>
+      <a class="btn btn-primary j-open" id="openlink" href="#">Open in Agent Relay</a>
+      <p class="hint">Nothing happens? Open Agent Relay and paste this link:</p>
+      <div class="cmd"><code id="paste"></code><button class="btn btn-sm copy" id="copy" type="button">Copy</button></div>
+      <p class="hint">The invite works once, for one computer.</p>
+    </section>
+  </div>
+</main>
+</body>
+</html>

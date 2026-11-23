@@ -205,6 +205,9 @@ pub struct Job {
     pub consumer_id: String,
     /// The consumer's own donor, never used for this request. Taken when the job is made.
     pub own_donor: Option<String>,
+    /// The person's other donors (v2: the same person's other computers), never used either.
+    /// The gateway fills it in; empty for v1 consumers.
+    pub own_donors: Vec<String>,
     pub provider: Provider,
     /// Provider API path, for example `/v1/messages?beta=true`.
     pub path: String,
@@ -252,6 +255,7 @@ impl Job {
             id: id.into(),
             consumer_id: consumer.id.clone(),
             own_donor: consumer.donor_id.clone(),
+            own_donors: Vec::new(),
             provider,
             path: path.into(),
             session: session.into(),
@@ -274,10 +278,11 @@ impl Job {
         }
     }
 
-    /// False for the donor it must not go back to, and for the consumer's own donor.
+    /// False for the donor it must not go back to, and for the consumer's own donors.
     pub fn may_use(&self, donor: &Donor) -> bool {
         self.avoid.as_deref() != Some(donor.id.as_str())
             && self.own_donor.as_deref() != Some(donor.id.as_str())
+            && !self.own_donors.iter().any(|d| d == &donor.id)
     }
 
     /// Clears what the last donor answered, so the request can go to another one.
