@@ -150,16 +150,6 @@ def menu_bar_shot(name):
     print(f"     screenshot {path}", flush=True)
 
 
-def dark_mode(on=None):
-    """The system appearance: sets it when `on` is given; returns what it was."""
-    get = 'tell application "System Events" to tell appearance preferences to get dark mode'
-    was = subprocess.run(["osascript", "-e", get], capture_output=True, text=True).stdout.strip() == "true"
-    if on is not None:
-        subprocess.run(["osascript", "-e", 'tell application "System Events" to tell appearance preferences to '
-                        f'set dark mode to {"true" if on else "false"}'], capture_output=True)
-    return was
-
-
 def security(*args, stdin=None):
     return subprocess.run(["/usr/bin/security", *args], capture_output=True, text=True, input=stdin)
 
@@ -329,14 +319,6 @@ def main():
         wait_for(lambda: "used of" in (text("main") or ""), 5)
         shot("3-this-computer")
         menu_bar_shot("tray-sharing")
-        if SHOTS is not None:  # the template icon in a light and a dark menu bar
-            was = dark_mode(False)
-            time.sleep(2)
-            menu_bar_shot("tray-sharing-light")
-            dark_mode(True)
-            time.sleep(2)
-            menu_bar_shot("tray-sharing-dark")
-            dark_mode(was)
 
         click("#tab-account")
         check("the relay account is ready", wait_for(lambda: text("#account-state") == "Ready"), text("#account-state"))

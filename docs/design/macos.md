@@ -79,7 +79,7 @@ Reading an item whose list does not include `/usr/bin/security`:
 ## The app on macOS
 
 - **Paths.** Home `~/Library/Application Support/Agent Relay` (a home at `~/.config/agent-relay` with a `device.json` is kept and used); log `~/Library/Logs/Agent Relay/app.log` (the `relay` command: `relay.log` there). `RELAY_APP_HOME` overrides both, for tests.
-- **Menu bar.** The tray icon is a template image in the menu bar (black and alpha, so macOS draws it light or dark), one per state: sharing, paused, needs attention (a badge cut out of the mark), offline (faded). The menu is the same as on Linux.
+- **Menu bar.** The tray icon is a template image in the menu bar (black and alpha, so macOS draws it in the menu bar's colour, which on macOS 26 follows the wallpaper), one per state: sharing, paused, needs attention (a badge cut out of the mark), offline (faded). The menu is the same as on Linux.
 - **Window and Dock.** Closing the window hides it and the Dock icon; the app stays in the menu bar. *Open* in the tray menu, clicking the Dock icon, opening the app again or a `relay://` link brings the window and the Dock icon back. Quit is in the tray menu and ⌘Q.
 - **One copy.** A second launch hands its link to the running app and exits.
 - **Links.** `relay://join/…` is registered in `Info.plist`; a link opened while the app runs joins in that app (warm), and a link opened while it is not running starts it and joins (cold).
@@ -98,6 +98,8 @@ Reading an item whose list does not include `/usr/bin/security`:
 | Keychain prompts | first read of a restricted item: the prompt above; Always Allow: no prompt after, also after the update; Deny: reported as denied |
 
 ![The menu-bar icon in each state](app-shots/mac-8-tray-states.png)
+
+The smoke run's screens: [join](app-shots/mac-1-join.png), [first run](app-shots/mac-2-first-run.png), [this computer](app-shots/mac-3-this-computer.png), [relay account](app-shots/mac-4-relay-account.png), [paused](app-shots/mac-5-paused.png), [settings](app-shots/mac-6-settings.png), [offline](app-shots/mac-7-offline.png); and the [`relay` command's password prompt](app-shots/mac-cli-prompt.png).
 
 ## Still for the owner
 
