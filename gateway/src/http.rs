@@ -352,6 +352,11 @@ async fn get(relay: Arc<Relay>, req: Req) -> Response {
     if path == "/join" || path.starts_with("/join/") || path == "/get/app" || path == "/get/app/" {
         return send_file(&relay.web.join("join.html"));
     }
+    // The `agent-relay-account` skill for people's coding agents: public, as the app it
+    // sets up. It holds no address, key or invite.
+    if let Some(r) = skill(path) {
+        return r;
+    }
     let query = req.target.split_once('?').map(|(_, q)| q).unwrap_or("");
     if let Some(r) = crate::releases::get(&relay, path, query).await {
         return r;
@@ -379,6 +384,30 @@ async fn get(relay: Arc<Relay>, req: Req) -> Response {
         "/api/events" => events::stream(relay, &req),
         _ => not_found(),
     }
+}
+
+/// `GET /get/skill` (its `SKILL.md`) and `GET /get/skill/<file>` (its references), as plain
+/// text, from the same files `relay skill install` writes.
+fn skill(path: &str) -> Option<Response> {
+    let rest = path.strip_prefix("/get/skill")?;
+    let file = match rest {
+        "" | "/" => "SKILL.md",
+        r => r.strip_prefix('/')?,
+    };
+    let Some(text) = protocol::skill::file(file) else {
+        return Some(not_found());
+    };
+    Some(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(header::CONTENT_LENGTH, text.len())
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header("x-content-type-options", "nosniff")
+            .header("referrer-policy", "no-referrer")
+            .body(Body::from(text))
+            .expect("valid response"),
+    )
 }
 
 /// The paths of the v1 HTTP protocol (setup keys, signed requests, the donor's long poll and

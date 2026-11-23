@@ -87,6 +87,9 @@ pub async fn admit(
             .map(|(_, v)| v.as_str())
             .unwrap_or("")
     };
+    if header(CHECK_HEADER) == "client" {
+        return check_client(&relay, &rid, provider, &headers, header, reply).await;
+    }
     let moved = {
         let mut inner = relay.lock();
         inner.pool.consumer_mut(&consumer_id).is_some_and(|c| {
@@ -202,6 +205,51 @@ pub async fn admit(
 }
 
 /// Counts a request the gateway refused before routing, for the People view.
+/// `x-relay-check: client` (`relay account check`): does the gateway accept this client for
+/// `provider`? Answered before the body, budget and routing, so it spends nothing, counts
+/// nothing and flags nothing. It tells a device only what a refused request would.
+pub const CHECK_HEADER: &str = "x-relay-check";
+
+async fn check_client<'a>(
+    relay: &Relay,
+    rid: &str,
+    provider: Provider,
+    headers: &'a [(String, String)],
+    header: impl Fn(&str) -> &'a str,
+    reply: WsReply,
+) {
+    let cfg = relay.lock().pool.cfg.clone();
+    let ok = policy::client_allowed(&cfg, provider, headers);
+    let client: String = match provider {
+        Provider::Codex => header("originator").chars().take(40).collect(),
+        Provider::Claude => header("user-agent")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(40)
+            .collect(),
+    };
+    tracing::info!(
+        event = "client_check",
+        rid = rid,
+        provider = provider.as_str(),
+        client = client.as_str(),
+        ok = ok
+    );
+    if ok {
+        reply
+            .json(
+                200,
+                &json!({"ok": true, "provider": provider.as_str(), "client": client}),
+            )
+            .await;
+    } else {
+        let message = format!("This route only serves the {} client.", spec(provider).name);
+        reply.error(403, &message, "invalid_request_error").await;
+    }
+}
+
 fn refused(relay: &Relay, consumer_id: &str) {
     let c = crate::usage::Counts {
         refused: 1,

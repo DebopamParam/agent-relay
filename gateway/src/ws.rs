@@ -196,8 +196,16 @@ impl WsReply {
 
     /// An error the gateway makes: head, the JSON body in the providers' error shape, end.
     pub async fn error(&self, code: u16, message: &str, kind: &str) {
-        let body =
-            json!({"type": "error", "error": {"message": message, "type": kind}}).to_string();
+        self.json(
+            code,
+            &json!({"type": "error", "error": {"message": message, "type": kind}}),
+        )
+        .await;
+    }
+
+    /// An answer the gateway makes itself: head, the JSON body, end.
+    pub async fn json(&self, code: u16, body: &serde_json::Value) {
+        let body = body.to_string();
         let mut meta = provider::Meta::new();
         meta.insert("content-type".into(), "application/json".into());
         let head = Control::ResHead {

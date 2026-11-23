@@ -584,6 +584,34 @@ impl Ws {
         id
     }
 
+    /// A request of `provider` to `path` with exactly these headers; returns its id.
+    async fn req_raw(
+        &mut self,
+        provider: Provider,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> RequestId {
+        let id = RequestId::random();
+        let msg = Control::Req {
+            id,
+            provider,
+            path: path.into(),
+            query: String::new(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body_len: body.len() as u64,
+            rid: Some(protocol::new_request_id()),
+        };
+        self.send(&msg).await;
+        for f in frame::split(id, body) {
+            self.sock.send(Message::Binary(f.into())).await.unwrap();
+        }
+        id
+    }
+
     /// A response, acking as it reads: (status, body, how it ended).
     async fn response(&mut self, id: RequestId, wait: Duration) -> (u16, Vec<u8>, End) {
         let until = Instant::now() + wait;
@@ -1819,4 +1847,112 @@ fn scratch_files(gw: &Gateway, sub: &str) -> Vec<(String, u32)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// `relay account check`: a request with `x-relay-check: client` learns whether the gateway
+/// accepts its client (RELAY_CODEX_CLIENTS for apps that run `codex app-server`), and is never
+/// routed, counted or flagged. The skill it sets up with is served to anyone, as plain text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_checks_spend_nothing_and_the_skill_is_public() {
+    let gw = Gateway::start("check", &[("RELAY_CODEX_CLIENTS", "T3 Code")]);
+    for (path, file) in [
+        ("/get/skill", "SKILL.md"),
+        ("/get/skill/", "SKILL.md"),
+        ("/get/skill/SKILL.md", "SKILL.md"),
+        ("/get/skill/references/t3code.md", "references/t3code.md"),
+    ] {
+        let (status, head, body) = gw.call("GET", path, None, &[]);
+        assert_eq!(status, 200, "{path}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("text/plain; charset=utf-8"),
+            "{head}"
+        );
+        assert_eq!(
+            body,
+            protocol::skill::file(file).unwrap().as_bytes(),
+            "{path}"
+        );
+    }
+    for path in [
+        "/get/skill/nope.md",
+        "/get/skill/../Cargo.toml",
+        "/get/skills",
+    ] {
+        assert_ne!(gw.call("GET", path, None, &[]).0, 200, "{path}");
+    }
+
+    let c = gw.consumer("Ada");
+    let d = gw.donor("Desk");
+    let mut da = sharing(&gw, &d, 1).await;
+    let mut cc = connect(&gw, &c).await;
+    let check = |name: &'static str| {
+        [
+            ("content-type", "application/json"),
+            ("x-relay-check", "client"),
+            ("originator", name),
+        ]
+    };
+    let ua = |name: &str| format!("{name}/0.1.0 (relay account check)");
+    let mut answers = Vec::new();
+    for (name, want) in [("T3 Code", 200), ("codex_exec", 200), ("Other App", 403)] {
+        let agent = ua(name);
+        let mut h = check(name).to_vec();
+        h.push(("user-agent", &agent));
+        let id = cc.req_raw(Provider::Codex, "/responses", &h, b"{}").await;
+        let (status, body, end) = cc.response(id, 10 * SECOND).await;
+        assert_eq!((status, end), (want, End::Done), "{name}");
+        answers.push(serde_json::from_slice::<Value>(&body).unwrap());
+    }
+    assert_eq!(
+        answers[0],
+        json!({"ok": true, "provider": "codex", "client": "T3 Code"})
+    );
+    assert_eq!(
+        answers[2]["error"]["message"],
+        "This route only serves the Codex client."
+    );
+    let claude = [
+        ("content-type", "application/json"),
+        ("x-relay-check", "client"),
+        (
+            "user-agent",
+            "claude-cli/0.1.0 (external, relay account check)",
+        ),
+        ("x-app", "cli"),
+    ];
+    let id = cc
+        .req_raw(Provider::Claude, "/v1/messages", &claude, b"{}")
+        .await;
+    assert_eq!(cc.response(id, 10 * SECOND).await.0, 200);
+
+    // Nothing reached the donor, and the consumer has no refusal, flag or use from it.
+    assert!(da
+        .next(2 * SECOND)
+        .await
+        .is_none_or(|m| !matches!(m, Msg::Text(Control::Job { .. }))));
+    let state = gw.state();
+    let ada = state["consumers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "Ada")
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(ada["flag_count"], 0, "{ada}");
+    assert!(!ada.to_string().contains("refused_client"), "{ada}");
+
+    // Without the header the same empty body is refused as a request: the client first.
+    let agent = ua("Other App");
+    let id = cc
+        .req_raw(
+            Provider::Codex,
+            "/responses",
+            &[("originator", "Other App"), ("user-agent", &agent)],
+            b"{}",
+        )
+        .await;
+    assert_eq!(cc.response(id, 10 * SECOND).await.0, 403);
+    cc.close().await;
+    da.close().await;
 }
