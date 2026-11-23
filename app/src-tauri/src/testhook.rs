@@ -8,7 +8,9 @@
 //!   the answer is its return value as JSON (or `{"error": …}`), within 15 seconds;
 //! - `GET /window`: the window's frame on screen in points, and whether it is visible;
 //! - `GET /tray`: the tray state, its first line and whether sharing is paused;
-//! - `POST /menu/<id>`: as if that tray menu item was clicked (`open`, `pause`, `quit`).
+//! - `POST /menu/<id>`: as if that tray menu item was clicked (`open`, `pause`, `quit`);
+//! - `POST /close`: as if the window's close button was clicked;
+//! - `POST /place`: moves the window to the screen's top left (clear of notifications).
 
 use crate::engine::Engine;
 use crate::{logic, MAIN};
@@ -85,6 +87,16 @@ fn serve(app: &AppHandle, mut stream: TcpStream) -> std::io::Result<()> {
         ("POST", "/eval") => eval(app, &String::from_utf8_lossy(&body)),
         ("GET", "/window") => window(app),
         ("GET", "/tray") => tray(app),
+        ("POST", "/close") => match app.get_webview_window(MAIN) {
+            Some(w) => json!({"ok": w.close().is_ok()}),
+            None => json!({"error": "no window"}),
+        },
+        ("POST", "/place") => match app.get_webview_window(MAIN) {
+            Some(w) => {
+                json!({"ok": w.set_position(tauri::LogicalPosition::new(24.0, 32.0)).is_ok()})
+            }
+            None => json!({"error": "no window"}),
+        },
         ("POST", p) if p.starts_with("/menu/") => {
             crate::menu_event(app, &p["/menu/".len()..]);
             json!({"ok": true})

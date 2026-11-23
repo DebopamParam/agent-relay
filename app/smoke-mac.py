@@ -120,10 +120,13 @@ def shot(name):
         return
     SHOTS.mkdir(parents=True, exist_ok=True)
     hook("/menu/open", "POST")
-    time.sleep(0.6)
+    hook("/place", "POST")
+    time.sleep(0.8)
     w = hook("/window")
     path = SHOTS / f"mac-{name}.png"
-    subprocess.run(["screencapture", "-x", "-o", "-R", f"{int(w['x'])},{int(w['y'])},{int(w['w'])},{int(w['h'])}",
+    # Down to the Dock's top at most (a 768-point-high screen with the Dock at the bottom).
+    h = min(int(w["h"]), 690 - int(w["y"]))
+    subprocess.run(["screencapture", "-x", "-o", "-R", f"{int(w['x'])},{int(w['y'])},{int(w['w'])},{h}",
                     str(path)], check=False)
     small(path, 760)
     print(f"     screenshot {path}", flush=True)
@@ -141,6 +144,16 @@ def menu_bar_shot(name):
     x = max(0, int(r["x"] - 60))
     subprocess.run(["screencapture", "-x", "-R", f"{x},0,{int(r['w']) + 120},{int(r['h']) + 2}", str(path)], check=False)
     print(f"     screenshot {path}", flush=True)
+
+
+def dark_mode(on=None):
+    """The system appearance: sets it when `on` is given; returns what it was."""
+    get = 'tell application "System Events" to tell appearance preferences to get dark mode'
+    was = subprocess.run(["osascript", "-e", get], capture_output=True, text=True).stdout.strip() == "true"
+    if on is not None:
+        subprocess.run(["osascript", "-e", 'tell application "System Events" to tell appearance preferences to '
+                        f'set dark mode to {"true" if on else "false"}'], capture_output=True)
+    return was
 
 
 def security(*args, stdin=None):
@@ -261,11 +274,16 @@ def main():
         check("and not in a file", not (APP_HOME / "device.key").exists())
         check("the admin's shares arrive for first run", wait_for(lambda: js(
             "return document.querySelectorAll('input[type=range]').length") == 4, 15))
-        js("""for (const [p, w, v] of [['claude', '5h', 15], ['codex', 'week', 60]]) {
-                const r = document.querySelector(`input[data-p="${p}"][data-w="${w}"]`);
-                r.value = v; r.dispatchEvent(new Event('input', {bubbles: true})); r.dispatchEvent(new Event('change', {bubbles: true}));
-              } return true;""")
-        check("the slider shows the lowered share", wait_for(lambda: text("#share-claude-5h") == "15%"), text("#share-claude-5h"))
+        def lower():
+            js("""for (const [p, w, v] of [['claude', '5h', 15], ['codex', 'week', 60]]) {
+                    const r = document.querySelector(`input[data-p="${p}"][data-w="${w}"]`);
+                    r.value = v; r.dispatchEvent(new Event('input', {bubbles: true})); r.dispatchEvent(new Event('change', {bubbles: true}));
+                  } return true;""")
+            return text("#share-claude-5h") == "15%"
+        check("the slider shows the lowered share", wait_for(lower, 15, 1), (text("#share-claude-5h"), js(
+            """const r = document.querySelector('input[data-p="claude"][data-w="5h"]');
+               return [r.value, r.max, r.disabled, r.outerHTML.slice(0, 300)];""")))
+        check("a slider cannot go past the admin's share", text("#share-codex-week") == "20%", text("#share-codex-week"))
         page = text("main") or ""
         check("the Claude Code login is read from its keychain item", "Codex · not signed in" in page
               and "Claude Code · not signed in" not in page, page[:400])
@@ -289,6 +307,14 @@ def main():
         wait_for(lambda: "used of" in (text("main") or ""), 5)
         shot("3-this-computer")
         menu_bar_shot("tray-sharing")
+        if SHOTS is not None:  # the template icon in a light and a dark menu bar
+            was = dark_mode(False)
+            time.sleep(2)
+            menu_bar_shot("tray-sharing-light")
+            dark_mode(True)
+            time.sleep(2)
+            menu_bar_shot("tray-sharing-dark")
+            dark_mode(was)
 
         click("#tab-account")
         check("the relay account is ready", wait_for(lambda: text("#account-state") == "Ready"), text("#account-state"))
@@ -337,7 +363,7 @@ def main():
         shot("6-settings")
 
         # Closing the window keeps the app in the menu bar, out of the Dock.
-        js("window.__TAURI__.window.getCurrentWindow().close(); return true;")
+        hook("/close", "POST")
         check("closing the window keeps the app running", wait_for(lambda: hook("/window")["visible"] is False, 10)
               and app_pids(), hook("/window"))
         # A second launch (as from Finder) hands over to the first and shows its window.
@@ -348,8 +374,10 @@ def main():
         # A second invite while joined: the running app gets it and keeps its relay.
         _, _, deep2 = invite("Other", "Other")
         subprocess.run(["open", deep2], capture_output=True, timeout=30)
-        check("a later relay:// link reaches the running app", wait_for(
-            lambda: "already joined" in (text("main") or ""), 15), (text("main") or "")[:200])
+        def notice():
+            return js("return (await window.__TAURI__.core.invoke('view', {midnight: 0})).notice;") or ""
+        check("a later relay:// link reaches the running app, which keeps its relay",
+              wait_for(lambda: "already joined" in notice(), 15), notice())
 
         # The gateway goes away: after a minute the menu bar says offline.
         gw.terminate()
@@ -361,6 +389,7 @@ def main():
         gw = subprocess.Popen([GATEWAY], env=gw_env, stdout=open(tmp / "gateway-2.log", "w"), stderr=subprocess.STDOUT)
         procs.append(gw)
         check("the gateway comes back", wait_for(lambda: call("GET", "/health")[0] == 200))
+        admin["Cookie"] = call("POST", "/api/login", {"token": ADMIN})[2].getheader("Set-Cookie").split(";")[0]
         check("the app reconnects", wait_for(lambda: tray_state() == "sharing", 60, 1), tray_state())
 
         # Quit from the tray menu, then a cold start from a relay:// link.
