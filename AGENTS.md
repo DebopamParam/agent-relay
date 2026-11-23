@@ -34,6 +34,8 @@ cargo test -p relay-tests --test fanout      # sub-agents of real CLIs over four
 cargo run -p relay-tests --bin ui-fixture    # dashboard with simulated traffic at http://127.0.0.1:8765 (token relay-dev); --help for options
 cargo run -p relay-tests --bin stand-in -- 9900   # a stand-in provider on its own (--fanout for the scripted sub-agent one)
 cargo test -p agent-relay --test update      # app updates: signed N -> N+1 installs, unsigned or wrongly signed refused
+python3 app/smoke-mac.py                     # on a Mac: the app through its debug test hook (build steps in its docstring; docs/design/macos.md)
+app/build-macos.sh                           # on a Mac: the universal .app, .dmg and updater archive, signed afterwards on the build machine (app/README.md)
 python3 app/smoke.py                         # desktop app over WebDriver under Xvfb, after (cd app && ./build-linux.sh --no-bundle) and cargo build --release -p relay-gateway -p relay-tests; invite page needs headless Chrome (RELAY_CHROME); see app/README.md
 tests/compose_drill.sh                       # deploy/compose.yaml end to end in Docker (own project, ports and data folder; about 6 minutes): join, request, dashboard, event stream over 2 minutes, Bugsink, VictoriaLogs by request id, backup and restore, memory
 app/release.sh <dir>                         # build, sign (TAURI_SIGNING_PRIVATE_KEY* from env, build machine only) and stage a release for the gateway

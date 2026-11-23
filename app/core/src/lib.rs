@@ -19,6 +19,7 @@
 pub mod config;
 pub mod donor;
 pub mod join;
+pub mod keychain;
 pub mod launch;
 pub mod link;
 pub mod logs;

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- macOS menu-bar template image: black and alpha only; macOS tints it for the menu bar. -->
+  <mask id="m"><rect width="64" height="64" fill="#fff"/><circle cx="50" cy="14" r="17" fill="#000"/></mask>
+  <g mask="url(#m)" opacity="0.45"><path d="M14 42 C 22 18, 42 18, 50 42" fill="none" stroke="#000" stroke-width="6" stroke-linecap="round"/><circle cx="14" cy="42" r="9"/><circle cx="50" cy="42" r="9"/></g>
+  <circle cx="50" cy="14" r="11" fill="none" stroke="#000" stroke-width="4"/><line x1="42" y1="22" x2="58" y2="6" stroke="#000" stroke-width="4"/>
+</svg>

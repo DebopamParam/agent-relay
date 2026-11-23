@@ -3,7 +3,8 @@
 //! in place, in the person's own config dir:
 //!
 //! - Codex: `codex mcp list` with `CODEX_HOME` set to that dir;
-//! - Claude Code: `claude -p /status` with `CLAUDE_CONFIG_DIR` set to that dir.
+//! - Claude Code: `claude -p /status` with `CLAUDE_CONFIG_DIR` set to that dir (left unset
+//!   for the default `~/.claude` when the person has not set it: see [`claude_config_dir`]).
 //!
 //! The command runs from an empty directory with stdin closed and a 60 s limit. Success is
 //! the expiry in the file moving later, not the exit code. If it did not move, the device
@@ -140,8 +141,15 @@ impl Renewer {
             }
             Provider::Claude => {
                 let mut c = tokio::process::Command::new(&self.commands.claude);
-                c.args(["-p", "/status"])
-                    .env("CLAUDE_CONFIG_DIR", &self.logins.claude_dir);
+                c.args(["-p", "/status"]);
+                match claude_config_dir(
+                    &self.logins.claude_dir,
+                    std::env::var_os("CLAUDE_CONFIG_DIR"),
+                    std::env::var_os("HOME"),
+                ) {
+                    Some(dir) => c.env("CLAUDE_CONFIG_DIR", dir),
+                    None => c.env_remove("CLAUDE_CONFIG_DIR"),
+                };
                 c
             }
         };
@@ -159,7 +167,22 @@ impl Renewer {
             }
         }
         let _ = std::fs::remove_dir_all(&empty);
+        crate::keychain::forget_reads(); // the CLI may have renewed the keychain's copy
     }
+}
+
+/// The `CLAUDE_CONFIG_DIR` to run Claude Code with: none for the default `~/.claude` when the
+/// person's environment does not set it. On macOS Claude Code names its keychain item after
+/// that variable (`Claude Code-credentials` without it, with a suffix when it is set, even to
+/// `~/.claude`), so setting it there would make the CLI look for a login that is not there.
+fn claude_config_dir(
+    dir: &std::path::Path,
+    env: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let set = env.is_some_and(|v| !v.is_empty());
+    let default = home.map(|h| PathBuf::from(h).join(".claude"));
+    (set || default.as_deref() != Some(dir)).then(|| dir.to_path_buf())
 }
 
 fn tempdir() -> std::io::Result<PathBuf> {
@@ -185,6 +208,32 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn claude_runs_with_the_persons_own_config_dir() {
+        let home = Some(std::ffi::OsString::from("/Users/sam"));
+        let default = std::path::Path::new("/Users/sam/.claude");
+        let other = std::path::Path::new("/Users/sam/.claude-work");
+        // The default dir, as the person runs claude: no variable, the unsuffixed item.
+        assert_eq!(claude_config_dir(default, None, home.clone()), None);
+        assert_eq!(
+            claude_config_dir(default, Some("".into()), home.clone()),
+            None
+        );
+        // Set by the person (even to the default), or another dir: passed on as it is.
+        assert_eq!(
+            claude_config_dir(default, Some("/Users/sam/.claude".into()), home.clone()),
+            Some(default.to_path_buf())
+        );
+        assert_eq!(
+            claude_config_dir(other, Some("/Users/sam/.claude-work".into()), home.clone()),
+            Some(other.to_path_buf())
+        );
+        assert_eq!(
+            claude_config_dir(other, None, home),
+            Some(other.to_path_buf())
+        );
+    }
 
     fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
@@ -227,6 +276,7 @@ printf '{{"claudeAiOauth":{{"accessToken":"sk-ant-oat-test-456","expiresAt":{lat
         let logins = Logins {
             codex_home: dir.path().join("codex-home"),
             claude_dir: claude_dir.clone(),
+            items: None,
         };
 
         let mut r = Renewer::new(

@@ -94,7 +94,7 @@ impl Engine {
     }
 
     pub fn log_path(&self) -> PathBuf {
-        self.paths.home.join("logs").join("app.log")
+        self.paths.logs().join("app.log")
     }
 
     fn joined(&self) -> Option<(Device, protocol::DeviceKey)> {
@@ -516,6 +516,7 @@ impl Engine {
             "start_error": st.start_error,
             "proxy_error": st.proxy_error,
             "host_name": config::host_name(),
+            "misplaced": misplaced(),
         });
         drop(st);
         let mut v = base;
@@ -661,7 +662,7 @@ impl Engine {
             device.as_ref().map_or("-", |d| d.device_id.as_str()),
         );
         let zip = crate::zip::store(&[("app.log", &log), ("info.txt", info.as_bytes())]);
-        let dir = downloads_dir().unwrap_or_else(|| self.paths.home.join("logs"));
+        let dir = downloads_dir().unwrap_or_else(|| self.paths.logs());
         let stamp = config::now() as u64;
         let path = dir.join(format!("agent-relay-logs-{stamp}.zip"));
         config::private_write(&path, &zip).map_err(|e| format!("Cannot save the logs: {e}"))?;
@@ -698,13 +699,47 @@ fn downloads_dir() -> Option<PathBuf> {
     d.is_dir().then_some(d)
 }
 
+/// macOS: the app runs from its disk image, or from a copy macOS moved to a random read-only
+/// folder (App Translocation: a quarantined app that Finder did not move, such as one copied
+/// in Terminal). From there updates cannot replace it, and start at login and the `relay`
+/// command would point at a folder that goes away, so the window asks to move it first.
+pub fn misplaced() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::current_exe()
+            .map(|p| misplaced_path(&p))
+            .unwrap_or(false)
+}
+
+fn misplaced_path(exe: &std::path::Path) -> bool {
+    let s = exe.to_string_lossy();
+    s.starts_with("/Volumes/") || s.contains("/AppTranslocation/")
+}
+
 /// The `relay` command: on the PATH (the .deb puts it in /usr/bin), or shipped next to the
 /// app (the AppImage) and not installed yet.
 pub fn cli_state() -> Value {
+    // macOS: apps do not see the Terminal's PATH, so look where the app puts the command.
+    if let Some(to) = mac_cli_link().filter(|p| p.exists()) {
+        return json!({"installed": true, "path": to});
+    }
     if let Some(p) = launch::which("relay") {
         return json!({"installed": true, "path": p});
     }
-    json!({"installed": false, "bundled": bundled_cli().is_some(), "target": user_bin().map(|d| d.join("relay"))})
+    let target = mac_cli_link().or_else(|| user_bin().map(|d| d.join("relay")));
+    json!({"installed": false, "bundled": bundled_cli().is_some(), "target": target})
+}
+
+/// macOS: where the `relay` command goes, `/usr/local/bin/relay` (on the Terminal's PATH from
+/// /etc/paths), or `RELAY_CLI_DIR` (tests). None elsewhere.
+fn mac_cli_link() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let dir = std::env::var_os("RELAY_CLI_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/local/bin"));
+    Some(dir.join("relay"))
 }
 
 fn bundled_cli() -> Option<PathBuf> {
@@ -721,9 +756,14 @@ fn user_bin() -> Option<PathBuf> {
     )
 }
 
-/// Copies the bundled `relay` into `~/.local/bin` (for the AppImage, which installs nothing).
+/// Installs the bundled `relay`: on macOS a link to it in `/usr/local/bin` (see
+/// [`install_mac_cli`]); elsewhere a copy in `~/.local/bin` (for the AppImage, which installs
+/// nothing).
 pub fn install_cli() -> Result<PathBuf, String> {
     let from = bundled_cli().ok_or("This copy of the app has no relay command to install.")?;
+    if let Some(to) = mac_cli_link() {
+        return install_mac_cli(&from, &to).map(|_| to);
+    }
     let dir = user_bin().ok_or("No home folder.")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let to = dir.join("relay");
@@ -739,9 +779,84 @@ pub fn install_cli() -> Result<PathBuf, String> {
     Ok(to)
 }
 
+/// macOS: a symbolic link `to` → the `relay` inside the app, so an update of the app updates
+/// the command too. Made directly when the folder is writable, else by
+/// `do shell script … with administrator privileges`, which shows macOS's own password
+/// prompt. The paths go to the script as arguments (`quoted form of`), never into its text.
+fn install_mac_cli(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    let dir = to.parent().ok_or("No folder for the relay command.")?;
+    let direct = std::fs::create_dir_all(dir).and_then(|_| {
+        let tmp = dir.join(".relay.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(from, &tmp)?;
+        std::fs::rename(&tmp, to)
+    });
+    match direct {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => return Err(e.to_string()),
+        Err(_) => {}
+    }
+    let script = [
+        "on run argv",
+        "do shell script \"/bin/mkdir -p \" & quoted form of item 1 of argv & \" && /bin/ln -sfn \" & quoted form of item 2 of argv & \" \" & quoted form of item 3 of argv with prompt \"Agent Relay wants to install the relay command.\" with administrator privileges",
+        "end run",
+    ];
+    let mut cmd = std::process::Command::new("/usr/bin/osascript");
+    for line in script {
+        cmd.args(["-e", line]);
+    }
+    let out = cmd
+        .arg(dir)
+        .arg(from)
+        .arg(to)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("Cannot ask for the password: {e}"))?;
+    if out.status.success() && to.exists() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&out.stderr);
+    if why.contains("-128") {
+        return Err("Not installed: the password prompt was cancelled.".into());
+    }
+    Err(format!("Cannot install the relay command: {}", why.trim()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The paths seen on macOS 26: run from the mounted dmg, and from a translocated copy.
+    #[test]
+    fn a_disk_image_or_translocated_copy_is_misplaced() {
+        let p = std::path::Path::new;
+        assert!(misplaced_path(p(
+            "/Volumes/Agent Relay/Agent Relay.app/Contents/MacOS/agent-relay"
+        )));
+        assert!(misplaced_path(p("/private/var/folders/p7/f_99/T/AppTranslocation/E1740D56-15CA/d/Agent Relay.app/Contents/MacOS/agent-relay")));
+        assert!(!misplaced_path(p(
+            "/Applications/Agent Relay.app/Contents/MacOS/agent-relay"
+        )));
+        assert!(!misplaced_path(p(
+            "/Users/sam/Applications/Agent Relay.app/Contents/MacOS/agent-relay"
+        )));
+    }
+
+    /// macOS: the link goes straight into a writable folder (no prompt) and follows the app.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_relay_command_is_a_link_into_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("Agent Relay.app/Contents/MacOS/relay");
+        std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+        std::fs::write(&from, "#!/bin/sh\n").unwrap();
+        let to = dir.path().join("bin/relay");
+        install_mac_cli(&from, &to).unwrap();
+        assert_eq!(std::fs::read_link(&to).unwrap(), from);
+        install_mac_cli(&from, &to).unwrap(); // again: replaces the link
+        assert_eq!(std::fs::read_link(&to).unwrap(), from);
+    }
 
     #[test]
     fn hosts_from_gateway_urls() {

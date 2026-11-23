@@ -8,6 +8,8 @@ The v2 desktop app (build plan M4, updates in M5). A Tauri 2 window and tray ico
 | `ui/` | The window: plain HTML, CSS and ES modules with the same vendored `preact.js` as the dashboard. No build step, no npm packages. |
 | `package.json` | The Tauri CLI, a build tool only. Nothing from npm ships in the app. |
 | `build-linux.sh` | Builds the `.deb` and `.AppImage`, with signed updater files when a key is given. |
+| `build-macos.sh` | On a Mac: builds the universal `.app`, `.dmg` and the updater's `.app.tar.gz` (signed later, by `release.sh --macos` on the build machine). |
+| `smoke-mac.py` | The smoke run on macOS, through the debug build's test hook (`src-tauri/src/testhook.rs`). |
 | `release.sh` | Builds, signs and stages a release (installers and `latest.json`) for the gateway's releases folder. |
 
 ## What a person sees
@@ -16,13 +18,13 @@ The v2 desktop app (build plan M4, updates in M5). A Tauri 2 window and tray ico
 2. **First run.** Which logins this computer has, and one slider per agent and window, stopped at the admin's share. They can lower a share, never raise it. "Keep logins fresh" (on by default) and "Start with this computer". Nothing is shared before **Start**.
 3. **Tabs.** *This computer*: sharing state, pause, use against each share, logins, served today. *Relay account*: the local proxy, the `relay` command and use today. *Settings*: start at login, keep logins fresh, gateway, version, **Updates** (check, and install a newer version from the gateway), and **Send logs**, which saves a zip of the app's log to Downloads (uploading it comes later).
 4. **Update required.** When the admin's minimum version applies, the gateway closes the app's connection (4426) and the window shows only *Update required*, the version needed, and **Update**, which installs it from the gateway and restarts (or the gateway's download page, in a build without an update key).
-5. **Tray.** Four states (sharing, paused, needs attention, offline after a minute without the gateway) and a menu: the current state, Open, Pause or Resume sharing, Quit. Closing the window keeps the app in the tray.
+5. **Tray.** Four states (sharing, paused, needs attention, offline after a minute without the gateway) and a menu: the current state, Open, Pause or Resume sharing, Quit. Closing the window keeps the app in the tray. On macOS the tray is a template icon in the menu bar, and closing the window hides the Dock icon too.
 
 ![The four tray states](../docs/design/app-shots/8-tray-states.png)
 
 Screens are in [docs/design/app-shots](../docs/design/app-shots), taken by `app/smoke.py`.
 
-The device key stays a file only the user can read (mode 600, as for `relay`). TODO: the system keychain on macOS and Windows.
+The device key stays a file only the user can read (mode 600, as for `relay`); on macOS it is an item in the login keychain, and Claude Code's login is read from its keychain item ([docs/design/macos.md](../docs/design/macos.md)). Windows comes later.
 
 ## Install on Linux
 
@@ -31,6 +33,10 @@ sudo apt install ./Agent\ Relay_0.1.0_arm64.deb     # puts agent-relay and relay
 ```
 
 Or make the `.AppImage` executable and run it. The `.deb` is the one that registers `relay://` links with the desktop; with the AppImage, paste the invite link instead.
+
+## Install on macOS
+
+Open the `.dmg`, drag **Agent Relay** onto **Applications**, and open it from there. It is signed ad hoc and not notarized yet, so macOS asks once: click **Done**, then **System Settings → Privacy & Security → Open Anyway**, **Open Anyway** again and the Mac password. The invite page shows the same steps; [docs/design/macos.md](../docs/design/macos.md) has screenshots. *Install the relay command* (Relay account tab) links `/usr/local/bin/relay` into the app, after the Mac password.
 
 ## Build
 
@@ -47,6 +53,15 @@ cd app
 
 The build first builds `relay` (`cargo build --release -p relay-core --bin relay`), which the `.deb` puts in `/usr/bin`. `npm ci` runs the first time, for the Tauri CLI only.
 
+On a Mac (Xcode command line tools, Rust with `rustup target add aarch64-apple-darwin x86_64-apple-darwin`, Node):
+
+```bash
+RELAY_UPDATER_PUBKEY=$(cat updater.key.pub) app/build-macos.sh ~/relay-out   # universal .dmg and .app.tar.gz
+app/build-macos.sh --no-bundle                                              # just the .app
+```
+
+The updater's file is not signed on the Mac: copy `~/relay-out` to the build machine and stage it there with `app/release.sh --macos ~/relay-out ~/relay-release` (below). The private key never goes to the Mac.
+
 ### Releases and updates
 
 The app updates itself from the gateway it joined: it asks `<gateway>/v2/update/{target}/{arch}/{version}` at launch, every 6 hours, from Settings, and at once when the admin's minimum version applies. Tauri's updater plugin downloads the file and checks its signature against the public key built into the app, and that the signature names the version offered (`requireSignedVersion`), before it replaces anything. The gateway holds no key (S5 in [docs/SECURITY.md](../docs/SECURITY.md)). A build without `RELAY_UPDATER_PUBKEY` has no updater and sends people to the download page.
@@ -62,7 +77,7 @@ app/release.sh ~/relay-release "What changed"     # build, sign, stage
 rsync -a ~/relay-release/ vps:/var/lib/agent-relay/releases/
 ```
 
-`release.sh` takes the version from `[workspace.package]` in `Cargo.toml` (raise it there first), runs `build-linux.sh` with the key, copies `agent-relay_<version>_<arch>.AppImage` and `.deb` into the folder, checks that each `.sig` names that version, and writes `latest.json` (updater entries for `linux-<arch>-appimage`, `linux-<arch>-deb` and `linux-<arch>`, and the download list with sizes and sha256). Run it on each architecture into the same folder; it merges. `--no-build` stages what is already built. The gateway serves the folder at `/get/app` (download page), `/get/app/latest.json` and `/get/app/<file>`, and offers the newest build on the invite page ([docs/API.md](../docs/API.md#downloads-and-updates)).
+`release.sh --macos <dir>` signs a Mac build's `.app.tar.gz` (bound to the version) and adds it as `darwin-aarch64-app`, `darwin-x86_64-app`, `darwin-aarch64` and `darwin-x86_64`, with the `.dmg` as the macOS download. `release.sh` takes the version from `[workspace.package]` in `Cargo.toml` (raise it there first), runs `build-linux.sh` with the key, copies `agent-relay_<version>_<arch>.AppImage` and `.deb` into the folder, checks that each `.sig` names that version, and writes `latest.json` (updater entries for `linux-<arch>-appimage`, `linux-<arch>-deb` and `linux-<arch>`, and the download list with sizes and sha256). Run it on each architecture into the same folder; it merges. `--no-build` stages what is already built. The gateway serves the folder at `/get/app` (download page), `/get/app/latest.json` and `/get/app/<file>`, and offers the newest build on the invite page ([docs/API.md](../docs/API.md#downloads-and-updates)).
 
 A key change needs every computer to install the new build once by hand, since the old app trusts only the old key.
 
@@ -78,5 +93,7 @@ python3 app/smoke.py --shots docs/design/app-shots      # from the repository ro
 ```
 
 `app/smoke.py` is a dev script, the one piece of Python outside `deprecated/`: it drives a browser and the app over WebDriver, which the Rust tests do not. It needs `target/release/relay-gateway`, `target/release/agent-relay` and `target/release/stand-in` (the Rust stand-in provider of the test harness, `tests/src/bin/stand-in.rs`), plus Xvfb, `dbus-run-session`, WebKitWebDriver (`apt install xvfb dbus webkitgtk-webdriver`) and `cargo install tauri-driver`. It starts the Rust gateway with a stand-in provider, makes a real invite through the admin API, renders the invite page in headless Chrome (`RELAY_CHROME`, or `chrome-headless-shell`/`chromium` on the PATH) and checks its Open button carries the same `relay://` link, opens the app with that link and walks first run, the tabs, pause, Send logs, a request through the local proxy served by another person's computer, going offline, and the *Update required* screen after the admin sets a minimum version, checking each step against the gateway. Everything runs in throwaway homes; it never reads your own logins.
+
+On a Mac, `app/smoke-mac.py` does the same through the debug build's test hook (macOS has no WebDriver for the web view): warm and cold `relay://` links, the device key in the keychain, a test Claude Code login read from the keychain, the menu-bar tray, pause and resume, the LaunchAgent, the `relay` link, close to the menu bar, a second launch, quit. Its docstring has the build commands; it uses the account's real `~/Library` folders and refuses to run when the app already has a home there.
 
 The tray itself does not show under Xvfb (there is no tray host), so the smoke test checks the same state in the window; `logic.rs` tests the tray rules.

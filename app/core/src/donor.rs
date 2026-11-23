@@ -6,8 +6,11 @@
 //! back as `res_head`, binary frames within the window, and `res_end` or `res_abort`.
 //!
 //! Logins are read on every request and never written, copied or sent: Codex from
-//! `$CODEX_HOME/auth.json`, Claude Code from `$CLAUDE_CONFIG_DIR/.credentials.json`. A login
-//! the provider rejects is left out of `status` until it changes on the device.
+//! `$CODEX_HOME/auth.json`, Claude Code from `$CLAUDE_CONFIG_DIR/.credentials.json`. On macOS
+//! Claude Code keeps its login in the login keychain (the file only when the keychain refused
+//! it), and Codex there when `cli_auth_credentials_store` says so: both are read from there,
+//! read-only, through [`crate::keychain`]. A login the provider rejects is left out of
+//! `status` until it changes on the device.
 
 use crate::config::{self, Paths};
 use crate::link::{self, Out};
@@ -40,6 +43,19 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct Logins {
     pub codex_home: PathBuf,
     pub claude_dir: PathBuf,
+    /// The agents' keychain items (macOS), or None to read the files only.
+    pub items: Option<LoginItems>,
+}
+
+/// Where the agents keep their logins in the keychain, as they name the items themselves
+/// ([`crate::keychain::claude_service`], [`crate::keychain::codex_item`]).
+#[derive(Clone, Debug)]
+pub struct LoginItems {
+    pub keychain: crate::keychain::Keychain,
+    /// Claude Code's service name (any account).
+    pub claude: String,
+    /// Codex's service and account.
+    pub codex: (String, String),
 }
 
 /// A login read from its file: the provider headers, every secret to redact from errors,
@@ -69,9 +85,19 @@ impl Logins {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".claude"));
+        let items = cfg!(target_os = "macos").then(|| LoginItems {
+            keychain: crate::keychain::Keychain::from_env(),
+            claude: crate::keychain::claude_service(
+                std::env::var_os("CLAUDE_CONFIG_DIR")
+                    .filter(|v| !v.is_empty())
+                    .as_deref(),
+            ),
+            codex: crate::keychain::codex_item(&codex_home),
+        });
         Logins {
             codex_home,
             claude_dir,
+            items,
         }
     }
 
@@ -90,18 +116,37 @@ impl Logins {
     }
 
     fn json(&self, provider: Provider) -> Result<Value, String> {
+        use crate::keychain::Error as Kc;
         let path = self.file(provider);
-        match std::fs::read(&path) {
-            Ok(raw) => serde_json::from_slice(&raw).map_err(|_| "unreadable login file".into()),
-            Err(e) => {
-                #[cfg(target_os = "macos")]
-                if provider == Provider::Claude && e.kind() == std::io::ErrorKind::NotFound {
-                    // TODO: Claude Code on macOS keeps the login in the keychain
-                    // ("Claude Code-credentials"); read it with Security.framework.
-                    return Err("no Claude Code login file (keychain support comes later)".into());
-                }
-                Err(format!("no login file ({})", e.kind()))
+        let file = || match std::fs::read(&path) {
+            Ok(raw) => {
+                Some(serde_json::from_slice(&raw).map_err(|_| "unreadable login file".into()))
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(Err(format!("no login file ({})", e.kind()))),
+        };
+        let Some(items) = &self.items else {
+            return file().unwrap_or_else(|| Err("no login file (NotFound)".into()));
+        };
+        // Codex keeps a file unless told to use the keychain; Claude Code reads the keychain
+        // first and its file only when the keychain refused to keep the login.
+        let (service, account) = match provider {
+            Provider::Codex => match file() {
+                Some(found) => return found,
+                None => (items.codex.0.as_str(), Some(items.codex.1.as_str())),
+            },
+            Provider::Claude => (items.claude.as_str(), None),
+        };
+        match items.keychain.find_cached(service, account) {
+            Ok(secret) => crate::keychain::json(&secret)
+                .ok_or_else(|| "unreadable login in the keychain".into()),
+            Err(Kc::NotFound) => file().unwrap_or_else(|| Err("no login file or keychain item (NotFound)".into())),
+            Err(Kc::Denied(why)) => file().unwrap_or_else(|| {
+                Err(format!(
+                    "macOS did not let Agent Relay read the {} login from the keychain ({why}). Allow it when macOS asks.",
+                    provider.name()
+                ))
+            }),
         }
     }
 
@@ -901,6 +946,7 @@ mod tests {
         Logins {
             codex_home: dir.join("codex"),
             claude_dir: dir.join("claude"),
+            items: None,
         }
     }
 
@@ -935,6 +981,71 @@ mod tests {
         assert_eq!(
             l.available().keys().copied().collect::<Vec<_>>(),
             vec![Provider::Codex]
+        );
+    }
+
+    /// macOS: Claude Code's login from its keychain item before its file, Codex's from its
+    /// file before its item, in a throwaway keychain under test service names.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn logins_read_from_the_keychain() {
+        let t = crate::keychain::tests::Throwaway::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = logins(dir.path());
+        let codex_item = (
+            "Agent Relay test Codex Auth".to_string(),
+            "cli|0123456789abcdef".to_string(),
+        );
+        l.items = Some(LoginItems {
+            keychain: t.kc.clone(),
+            claude: "Agent Relay test Claude Code-credentials".into(),
+            codex: codex_item.clone(),
+        });
+        assert!(l.read(Provider::Claude).unwrap_err().contains("NotFound"));
+        let later = (config::now() + 3600.0) * 1000.0;
+        let login =
+            json!({"claudeAiOauth": {"accessToken": "sk-ant-oat-keychain-1", "expiresAt": later}});
+        // Claude Code writes its item as hex through `security -X`; `-w` prints it as text.
+        t.kc.set(
+            "Agent Relay test Claude Code-credentials",
+            "someone",
+            "x",
+            login.to_string().as_bytes(),
+        )
+        .unwrap();
+        crate::keychain::forget_reads();
+        std::fs::create_dir_all(dir.path().join("claude")).unwrap();
+        std::fs::write(
+            l.file(Provider::Claude),
+            json!({"claudeAiOauth": {"accessToken": "sk-ant-oat-file-2"}}).to_string(),
+        )
+        .unwrap();
+        let got = l.read(Provider::Claude).unwrap();
+        assert_eq!(got.headers[0].1, "Bearer sk-ant-oat-keychain-1");
+        assert_eq!(l.expiry(Provider::Claude), Some(later / 1000.0));
+
+        let codex = json!({"tokens": {"access_token": "codex-keychain-123", "account_id": "a"}});
+        t.kc.set(
+            &codex_item.0,
+            &codex_item.1,
+            "x",
+            codex.to_string().as_bytes(),
+        )
+        .unwrap();
+        crate::keychain::forget_reads();
+        assert_eq!(
+            l.read(Provider::Codex).unwrap().headers[0].1,
+            "Bearer codex-keychain-123"
+        );
+        std::fs::create_dir_all(dir.path().join("codex")).unwrap();
+        std::fs::write(
+            l.file(Provider::Codex),
+            json!({"tokens": {"access_token": "codex-file-456"}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            l.read(Provider::Codex).unwrap().headers[0].1,
+            "Bearer codex-file-456"
         );
     }
 

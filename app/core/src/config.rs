@@ -1,10 +1,12 @@
 //! Where the app keeps its files, and the device it joined as.
 //!
-//! The app home is `$RELAY_APP_HOME`, else `$XDG_CONFIG_HOME/agent-relay`, else
-//! `~/.config/agent-relay`. It holds:
+//! The app home is `$RELAY_APP_HOME`, else on macOS `~/Library/Application Support/Agent
+//! Relay`, else `$XDG_CONFIG_HOME/agent-relay`, else `~/.config/agent-relay`. It holds:
 //!
 //! - `device.json`: the gateway, device id, person and roles (no secret);
-//! - `device.key`: the Ed25519 device key, base64, mode 600;
+//! - `device.key`: the Ed25519 device key, base64, mode 600. On macOS the key is kept in the
+//!   login keychain instead (item "Agent Relay device key", account: the app home), and this
+//!   file only when the keychain refuses ([`device_key`], [`store_device_key`]);
 //! - `local.json`: the local proxy key of `relay serve`, mode 600;
 //! - `owner.json`: the owner's pauses and limits and the owner page key, mode 600;
 //! - `usage.json`: this device's own requests through the pool (counts, no content);
@@ -50,16 +52,47 @@ pub struct Paths {
     pub home: PathBuf,
 }
 
+/// The app home when `RELAY_APP_HOME` is not set.
+pub fn default_home() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        let home = home_dir().join("Library/Application Support/Agent Relay");
+        // A `relay` set up before the app moved its files keeps its old home.
+        let old = home_dir().join(".config").join("agent-relay");
+        if !home.join("device.json").exists() && old.join("device.json").exists() {
+            return old;
+        }
+        return home;
+    }
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+        return PathBuf::from(x).join("agent-relay");
+    }
+    home_dir().join(".config").join("agent-relay")
+}
+
 impl Paths {
     pub fn from_env() -> Paths {
-        let home = if let Some(h) = std::env::var_os("RELAY_APP_HOME") {
-            PathBuf::from(h)
-        } else if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
-            PathBuf::from(x).join("agent-relay")
-        } else {
-            home_dir().join(".config").join("agent-relay")
+        let home = match std::env::var_os("RELAY_APP_HOME").filter(|h| !h.is_empty()) {
+            Some(h) => PathBuf::from(h),
+            None => default_home(),
         };
         Paths { home }
+    }
+
+    /// Where the logs go: `~/Library/Logs/Agent Relay` on macOS for the default home, else
+    /// `logs/` in the app home.
+    pub fn logs(&self) -> PathBuf {
+        if cfg!(target_os = "macos") && std::env::var_os("RELAY_APP_HOME").is_none() {
+            return home_dir().join("Library/Logs/Agent Relay");
+        }
+        self.home.join("logs")
+    }
+
+    /// The `relay` command's own log: in [`Paths::logs`] on macOS, else `relay.log` in the home.
+    pub fn relay_log(&self) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            return self.logs().join("relay.log");
+        }
+        self.home.join("relay.log")
     }
 
     pub fn device(&self) -> PathBuf {
@@ -177,13 +210,49 @@ pub fn load(paths: &Paths) -> Result<(Device, DeviceKey), String> {
         )
     };
     let device: Device = read_json(&paths.device()).ok_or_else(missing)?;
-    let key = load_key(&paths.key()).ok_or_else(missing)?;
+    let key = device_key(paths)?.ok_or_else(missing)?;
     Ok((device, key))
 }
 
-pub fn load_key(path: &Path) -> Option<DeviceKey> {
+/// Where the device key is kept: the login keychain on macOS (unless `RELAY_KEY_STORE=file`),
+/// a mode-600 file elsewhere.
+pub fn key_in_keychain() -> bool {
+    cfg!(target_os = "macos") && std::env::var("RELAY_KEY_STORE").as_deref() != Ok("file")
+}
+
+/// The keychain item of the device key: this service, and the app home as the account.
+pub const KEY_SERVICE: &str = "Agent Relay device key";
+
+fn key_account(paths: &Paths) -> String {
+    paths.home.to_string_lossy().into_owned()
+}
+
+/// Keys read from the keychain this run, and keychain refusals with their time, so the app
+/// (which looks every second) asks the keychain once, not every time.
+type KeyCache = std::collections::HashMap<PathBuf, Result<[u8; 32], (std::time::Instant, String)>>;
+static KEYS: std::sync::Mutex<Option<KeyCache>> = std::sync::Mutex::new(None);
+/// A keychain refusal is asked again after this long.
+const KEYCHAIN_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn cached_key(paths: &Paths) -> Option<Result<DeviceKey, String>> {
+    let keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    match keys.as_ref()?.get(&paths.home)? {
+        Ok(secret) => Some(Ok(DeviceKey::from_bytes(secret))),
+        Err((at, why)) if at.elapsed() < KEYCHAIN_RETRY => Some(Err(why.clone())),
+        Err(_) => None,
+    }
+}
+
+fn cache_key(paths: &Paths, value: Result<[u8; 32], String>) {
+    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let value = value.map_err(|why| (std::time::Instant::now(), why));
+    keys.get_or_insert_with(Default::default)
+        .insert(paths.home.clone(), value);
+}
+
+fn parse_key(text: &[u8]) -> Option<DeviceKey> {
     use base64::Engine as _;
-    let text = fs::read_to_string(path).ok()?;
+    let text = std::str::from_utf8(text).ok()?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(text.trim())
         .ok()?;
@@ -191,10 +260,121 @@ pub fn load_key(path: &Path) -> Option<DeviceKey> {
     Some(DeviceKey::from_bytes(&secret))
 }
 
-pub fn save_key(path: &Path, key: &DeviceKey) -> io::Result<()> {
+fn key_text(key: &DeviceKey) -> String {
     use base64::Engine as _;
-    let text = base64::engine::general_purpose::STANDARD.encode(key.secret_bytes());
-    private_write(path, format!("{text}\n").as_bytes())
+    base64::engine::general_purpose::STANDARD.encode(key.secret_bytes())
+}
+
+/// The device key. Ok(None): this device has not joined. On macOS a `device.key` file is
+/// moved into the keychain when the keychain takes it (the file is newer: it is written
+/// only when the keychain refused), and the keychain is read otherwise. Err: the keychain
+/// refused and there is no file.
+pub fn device_key(paths: &Paths) -> Result<Option<DeviceKey>, String> {
+    if !key_in_keychain() {
+        return Ok(load_key(&paths.key()));
+    }
+    device_key_in(paths, &crate::keychain::Keychain::from_env())
+}
+
+fn device_key_in(
+    paths: &Paths,
+    kc: &crate::keychain::Keychain,
+) -> Result<Option<DeviceKey>, String> {
+    if let Some(file) = load_key(&paths.key()) {
+        if matches!(cached_key(paths), Some(Err(_))) {
+            return Ok(Some(file)); // the keychain refused a minute ago: the file it is
+        }
+        let account = key_account(paths);
+        let moved = kc
+            .set(
+                KEY_SERVICE,
+                &account,
+                KEY_SERVICE,
+                key_text(&file).as_bytes(),
+            )
+            .and_then(|_| kc.find(KEY_SERVICE, Some(&account)))
+            .map(|back| parse_key(&back).is_some_and(|b| b.public_b64() == file.public_b64()));
+        match moved {
+            Ok(true) => {
+                let _ = fs::remove_file(paths.key());
+                cache_key(paths, Ok(file.secret_bytes()));
+                crate::say("the device key moved from its file into the keychain");
+            }
+            Ok(false) => cache_key(paths, Err("the keychain kept a different key".into())),
+            Err(e) => cache_key(paths, Err(e.to_string())),
+        }
+        return Ok(Some(file));
+    }
+    if let Some(cached) = cached_key(paths) {
+        return cached.map(Some);
+    }
+    match kc.find(KEY_SERVICE, Some(&key_account(paths))) {
+        Ok(text) => match parse_key(&text) {
+            Some(key) => {
+                cache_key(paths, Ok(key.secret_bytes()));
+                Ok(Some(key))
+            }
+            None => Err(
+                "The device key in the keychain is damaged. Join again with a new invite.".into(),
+            ),
+        },
+        Err(crate::keychain::Error::NotFound) => Ok(None),
+        Err(e) => {
+            let why = format!("Cannot read the device key ({e}).");
+            cache_key(paths, Err(why.clone()));
+            Err(why)
+        }
+    }
+}
+
+/// Saves a new device key: into the keychain on macOS (and removes an older `device.key`),
+/// else, or when the keychain refuses, into `device.key` (mode 600). Returns where it went,
+/// for the person.
+pub fn store_device_key(paths: &Paths, key: &DeviceKey) -> io::Result<String> {
+    store_device_key_in(
+        paths,
+        key,
+        key_in_keychain()
+            .then(crate::keychain::Keychain::from_env)
+            .as_ref(),
+    )
+}
+
+fn store_device_key_in(
+    paths: &Paths,
+    key: &DeviceKey,
+    kc: Option<&crate::keychain::Keychain>,
+) -> io::Result<String> {
+    if let Some(kc) = kc {
+        let account = key_account(paths);
+        match kc.set(KEY_SERVICE, &account, KEY_SERVICE, key_text(key).as_bytes()) {
+            Ok(()) => {
+                let _ = fs::remove_file(paths.key());
+                cache_key(paths, Ok(key.secret_bytes()));
+                return Ok(format!("the login keychain (\"{KEY_SERVICE}\")"));
+            }
+            Err(e) => crate::say(&format!("device key: {e}; keeping it in a file instead")),
+        }
+    }
+    save_key(&paths.key(), key)?;
+    cache_key(paths, Ok(key.secret_bytes()));
+    Ok(paths.key().display().to_string())
+}
+
+/// Where the device key is, for the person: its file when there is one, else the keychain.
+pub fn key_place(paths: &Paths) -> String {
+    if key_in_keychain() && !paths.key().exists() {
+        return format!("the login keychain (\"{KEY_SERVICE}\")");
+    }
+    paths.key().display().to_string()
+}
+
+pub fn load_key(path: &Path) -> Option<DeviceKey> {
+    parse_key(&fs::read(path).ok()?)
+}
+
+pub fn save_key(path: &Path, key: &DeviceKey) -> io::Result<()> {
+    private_write(path, format!("{}\n", key_text(key)).as_bytes())
 }
 
 /// `local.json`: the key apps send the local proxy of `relay serve`.
@@ -208,10 +388,11 @@ pub fn new_local_key() -> String {
     format!("relay-local-{}", protocol::token_urlsafe(24))
 }
 
-/// This device's name, for the dashboard: the host name.
+/// This device's name, for the dashboard: the host name (on macOS the computer's name from
+/// System Settings, as Finder shows it).
 pub fn host_name() -> String {
-    let name = fs::read_to_string("/etc/hostname")
-        .ok()
+    let name = mac_computer_name()
+        .or_else(|| fs::read_to_string("/etc/hostname").ok())
         .or_else(|| std::env::var("HOSTNAME").ok())
         .or_else(|| std::env::var("COMPUTERNAME").ok())
         .unwrap_or_default();
@@ -221,6 +402,20 @@ pub fn host_name() -> String {
     } else {
         name.chars().take(64).collect()
     }
+}
+
+fn mac_computer_name() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let out = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let name = String::from_utf8(out.stdout).ok()?;
+    (out.status.success() && !name.trim().is_empty()).then_some(name)
 }
 
 pub fn now() -> f64 {
@@ -257,5 +452,64 @@ mod tests {
             );
         }
         assert_eq!(load_key(&path).unwrap().public_b64(), key.public_b64());
+    }
+
+    /// macOS: a `device.key` file moves into the keychain and is read back from there; a new
+    /// key replaces it; a keychain that refuses leaves the file in place. A throwaway keychain
+    /// file, never the login keychain.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_device_key_moves_into_the_keychain() {
+        let t = crate::keychain::tests::Throwaway::new();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().join("home"),
+        };
+        assert_eq!(
+            device_key_in(&paths, &t.kc)
+                .unwrap()
+                .map(|k| k.public_b64()),
+            None
+        );
+        let old = DeviceKey::generate();
+        save_key(&paths.key(), &old).unwrap();
+        let got = device_key_in(&paths, &t.kc).unwrap().unwrap();
+        assert_eq!(got.public_b64(), old.public_b64());
+        assert!(
+            !paths.key().exists(),
+            "the file is gone once the keychain holds the key"
+        );
+        KEYS.lock().unwrap().take();
+        let back = device_key_in(&paths, &t.kc).unwrap().unwrap();
+        assert_eq!(
+            back.public_b64(),
+            old.public_b64(),
+            "read from the keychain"
+        );
+
+        let new = DeviceKey::generate();
+        let place = store_device_key_in(&paths, &new, Some(&t.kc)).unwrap();
+        assert!(place.contains("keychain"), "{place}");
+        KEYS.lock().unwrap().take();
+        assert_eq!(
+            device_key_in(&paths, &t.kc).unwrap().unwrap().public_b64(),
+            new.public_b64()
+        );
+
+        // A keychain that cannot be used: the key stays in its file.
+        let gone = crate::keychain::Keychain {
+            file: Some(dir.path().join("missing.keychain-db")),
+        };
+        let other = Paths {
+            home: dir.path().join("other"),
+        };
+        let place = store_device_key_in(&other, &new, Some(&gone)).unwrap();
+        assert_eq!(place, other.key().display().to_string());
+        KEYS.lock().unwrap().take();
+        assert_eq!(
+            device_key_in(&other, &gone).unwrap().unwrap().public_b64(),
+            new.public_b64()
+        );
+        assert!(other.key().exists());
     }
 }

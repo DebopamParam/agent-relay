@@ -121,7 +121,11 @@ function Welcome({ v }) {
       ${providers.map((p) => html`<section class="card"><div class="row"><h2>${NAMES[p]}</h2><span class="grow"></span>
         <span class="sub">the admin allows up to ${WINDOWS.filter(([w]) => v.admin[p][w] != null).map(([w]) => pct(v.admin[p][w])).join(' · ')}</span></div>
         <${ShareSliders} provider=${p} admin=${v.admin[p]} values=${own[p] || {}}
-          onChange=${(w, x) => setShares({ ...own, [p]: { ...(own[p] || {}), [w]: x } })} />
+          onChange=${(w, x) => setShares((cur) => {
+            // From the latest state: two changes before a redraw must not undo each other.
+            const o = cur ?? (v.owner.shares || {});
+            return { ...o, [p]: { ...(o[p] || {}), [w]: x } };
+          })} />
         <p class="note">You can lower your share or pause any time. It never goes above the admin's.</p></section>`)}
       <label class="check"><input type="checkbox" id="keep-fresh" checked=${fresh} onChange=${(e) => setFresh(e.target.checked)} />
         <span><b>Keep logins fresh</b><span class="sub">so sharing keeps working when nobody opens Claude Code or Codex</span></span></label>`}
@@ -247,7 +251,7 @@ function UpdateRequired({ v }) {
       ${u.error && html`<p class="err" id="update-error">${u.error}</p>`}
       ${!u.enabled && html`<p class="note">Download the new version from the gateway's page and install it over this one:</p><${Cmd} text=${page} />`}
     </section>
-    ${err && html`<p class="err">${err}</p>`}
+    ${err && err !== u.error && html`<p class="err">${err}</p>`}
     <div class="foot">Agent Relay ${v.version}</div>
   </main>`;
 }
@@ -297,7 +301,7 @@ function Main({ v }) {
     ${tab === 'computer' && html`<${ThisComputer} v=${v} act=${act} />`}
     ${tab === 'account' && html`<${RelayAccount} v=${v} act=${act} />`}
     ${tab === 'settings' && html`<${Settings} v=${v} act=${act} />`}
-    ${err && html`<p class="err">${err}</p>`}
+    ${err && err !== v.update?.error && html`<p class="err">${err}</p>`}
     <div class="foot">Agent Relay ${v.version}${v.settings.autostart ? ' · starts with this computer' : ''}</div>
   </main>`;
 }
@@ -319,6 +323,10 @@ function App() {
   }, []);
   if (!v) return html`<p class="loading">${err || 'Starting…'}</p>`;
   document.body.dataset.phase = v.phase;
+  return html`${v.misplaced && html`<p class="err misplaced" id="misplaced">Agent Relay is running from its disk image or a temporary copy. Quit it, drag Agent Relay onto Applications in Finder, and open it from there.</p>`}${phaseView(v)}`;
+}
+
+function phaseView(v) {
   if (v.phase === 'join') return html`<${Join} v=${v} />`;
   if (v.upgrade && v.device) return html`<${UpdateRequired} v=${v} />`;
   if (v.phase === 'welcome') return html`<${Welcome} v=${v} />`;

@@ -76,14 +76,14 @@ On the dashboard, **Add person** asks for their name and the computer's, then wh
 
 ### 3. Join
 
-The link opens the invite page, which says who the invite is for and what it lets the computer do, offers the app for their system (Linux `.deb` and `.AppImage`; macOS and Windows later) and, once it is installed, an **Open in Agent Relay** button (a `relay://join/…` link), or the link to paste into the app. The app shows the gateway, their name and what they are invited to do, and lets them lower (never raise) each share before they press **Start**. Nothing is shared before that.
+The link opens the invite page, which says who the invite is for and what it lets the computer do, offers the app for their system (Linux `.deb` and `.AppImage`, a macOS `.dmg` for Apple Silicon and Intel with the first-launch steps for an app not notarized yet; Windows later) and, once it is installed, an **Open in Agent Relay** button (a `relay://join/…` link), or the link to paste into the app. The app shows the gateway, their name and what they are invited to do, and lets them lower (never raise) each share before they press **Start**. Nothing is shared before that.
 
 From then on the app starts with the computer, sits in the tray (sharing, paused, needs attention, offline) and keeps logins fresh (on by default; **Settings → Keep logins fresh**). The owner can pause an agent, or lower its 5-hour and weekly limits below the ones the admin set; the gateway uses the lower of the two, so the admin's is the hard cap. Closing the window keeps it running; Quit in the tray menu stops it.
 
 The app reads logins where the CLIs keep them, and never copies them:
 
-- **Codex:** `$CODEX_HOME/auth.json`, or `~/.codex/auth.json`. If Codex stores its login in the OS keychain, set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml` and sign in again.
-- **Claude Code:** `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR/.credentials.json`). The macOS keychain comes later.
+- **Codex:** `$CODEX_HOME/auth.json`, or `~/.codex/auth.json`. On macOS, a login Codex keeps in the keychain is read there too (macOS asks once; choose **Always Allow**). On Linux, if Codex stores its login in the OS keychain, set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml` and sign in again.
+- **Claude Code:** `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR/.credentials.json`); on macOS, the login keychain, where Claude Code keeps it ([docs/design/macos.md](docs/design/macos.md)).
 
 When a login expires within 5 minutes, the app renews it in place with the agent's own CLI, and reports "login could not be renewed" when that does not work.
 
