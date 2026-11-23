@@ -24,3 +24,10 @@ unsafe_code = "forbid"
 
 [profile.test]
 opt-level = 1
+
+# Smaller builds: line numbers are enough for backtraces in dev and tests.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
