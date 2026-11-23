@@ -276,6 +276,7 @@ printf '{{"claudeAiOauth":{{"accessToken":"sk-ant-oat-test-456","expiresAt":{lat
         let logins = Logins {
             codex_home: dir.path().join("codex-home"),
             claude_dir: claude_dir.clone(),
+            claude_json: claude_dir.join(".claude.json"),
             items: None,
         };
 

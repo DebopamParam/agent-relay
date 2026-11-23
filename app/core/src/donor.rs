@@ -10,7 +10,9 @@
 //! Claude Code keeps its login in the login keychain (the file only when the keychain refused
 //! it), and Codex there when `cli_auth_credentials_store` says so: both are read from there,
 //! read-only, through [`crate::keychain`]. A login the provider rejects is left out of
-//! `status` until it changes on the device.
+//! `status` until it changes on the device. Which account a login belongs to ([`Identity`]:
+//! email and plan) is read from the same files and Claude Code's `.claude.json`, for the
+//! person on this device only.
 
 use crate::config::{self, Paths};
 use crate::link::{self, Out};
@@ -43,6 +45,9 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct Logins {
     pub codex_home: PathBuf,
     pub claude_dir: PathBuf,
+    /// Claude Code's own settings file, which names the login's account:
+    /// `$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`. Read only for [`Identity`].
+    pub claude_json: PathBuf,
     /// The agents' keychain items (macOS), or None to read the files only.
     pub items: Option<LoginItems>,
 }
@@ -81,10 +86,11 @@ impl Logins {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".codex"));
-        let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        let claude_set = std::env::var_os("CLAUDE_CONFIG_DIR")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".claude"));
+            .map(PathBuf::from);
+        let claude_json = claude_set.as_ref().unwrap_or(&home).join(".claude.json");
+        let claude_dir = claude_set.unwrap_or_else(|| home.join(".claude"));
         let items = cfg!(target_os = "macos").then(|| LoginItems {
             keychain: crate::keychain::Keychain::from_env(),
             claude: crate::keychain::claude_service(
@@ -97,8 +103,16 @@ impl Logins {
         Logins {
             codex_home,
             claude_dir,
+            claude_json,
             items,
         }
+    }
+
+    /// The same files, without the keychain: for `relay status`, which must not make macOS
+    /// ask for a password.
+    pub fn files_only(mut self) -> Logins {
+        self.items = None;
+        self
     }
 
     pub fn file(&self, provider: Provider) -> PathBuf {
@@ -213,6 +227,34 @@ impl Logins {
         }
     }
 
+    /// Which account the agent's login belongs to (email and plan), as the agent's own files
+    /// say; empty when they do not. Read where the login is read, never written. It stays on
+    /// this device: not in `status`, logs or error reports.
+    pub fn identity(&self, provider: Provider) -> Identity {
+        match provider {
+            Provider::Codex => self
+                .json(Provider::Codex)
+                .map(|d| codex_identity(&d))
+                .unwrap_or_default(),
+            Provider::Claude => {
+                // Claude Code reads a non-empty `.config.json` in its folder before `.claude.json`.
+                let legacy = self.claude_dir.join(".config.json");
+                let config = match std::fs::metadata(&legacy) {
+                    Ok(m) if m.is_file() && m.len() > 0 => legacy,
+                    _ => self.claude_json.clone(),
+                };
+                let mut id = claude_config_identity(&config);
+                if id.plan.is_none() {
+                    id.plan = self
+                        .json(Provider::Claude)
+                        .ok()
+                        .and_then(|d| claude_plan(d.get("claudeAiOauth")?));
+                }
+                id
+            }
+        }
+    }
+
     /// provider → fingerprint of its current login. The fingerprint stays on this device.
     pub fn available(&self) -> HashMap<Provider, String> {
         Provider::ALL
@@ -246,14 +288,165 @@ fn fingerprint(headers: &[(String, String)]) -> String {
 
 /// The `exp` of a JWT access token; None when the token is not a JWT.
 pub fn jwt_exp(token: &str) -> Option<f64> {
+    jwt_claims(token)?.get("exp")?.as_f64()
+}
+
+/// A JWT's claims, unverified: only for what this device shows or schedules itself.
+fn jwt_claims(token: &str) -> Option<Value> {
     use base64::Engine as _;
     let mut parts = token.split('.');
     let (_, payload, _) = (parts.next()?, parts.next()?, parts.next()?);
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload.trim_end_matches('='))
         .ok()?;
-    let claims: Value = serde_json::from_slice(&raw).ok()?;
-    claims.get("exp")?.as_f64()
+    serde_json::from_slice(&raw).ok()
+}
+
+/// The account a login belongs to: for the person on this device only (see
+/// [`Logins::identity`]). Its `Debug` shows nothing, so it cannot reach a log by accident.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub email: Option<String>,
+    pub plan: Option<String>,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Identity([on this device only])")
+    }
+}
+
+impl Identity {
+    pub fn is_empty(&self) -> bool {
+        self.email.is_none() && self.plan.is_none()
+    }
+
+    /// `riya@example.com · Claude Max`, or either alone; None when nothing is known.
+    pub fn label(&self) -> Option<String> {
+        let parts: Vec<&str> = [self.email.as_deref(), self.plan.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// `{"email", "plan"}`, each null when not known.
+    pub fn to_json(&self) -> Value {
+        json!({"email": self.email, "plan": self.plan})
+    }
+}
+
+/// A short display value from a file: trimmed, no control characters, at most `max` chars.
+fn shown(v: Option<&Value>, max: usize) -> Option<String> {
+    let s = v?.as_str()?.trim();
+    (!s.is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control))
+        .then(|| s.to_string())
+}
+
+fn email(v: Option<&Value>) -> Option<String> {
+    shown(v, 254).filter(|e| e.contains('@') && !e.contains(char::is_whitespace))
+}
+
+/// `max` → `Max`, `pro_lite` → `Pro Lite`: a plan code as words; None for anything else.
+fn plan_words(code: &str) -> Option<String> {
+    let code = code.trim();
+    if code.is_empty()
+        || code.len() > 32
+        || code.eq_ignore_ascii_case("unknown")
+        || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let words: Vec<String> = code
+        .split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase().to_string() + &c.as_str().to_ascii_lowercase())
+                .unwrap_or_default()
+        })
+        .collect();
+    Some(words.join(" "))
+}
+
+/// Codex keeps the account in the login's `id_token`: `email`, and the ChatGPT plan as
+/// `https://api.openai.com/auth` → `chatgpt_plan_type`.
+fn codex_identity(auth: &Value) -> Identity {
+    let token = auth.get("tokens").and_then(|t| t.get("id_token"));
+    let token = token
+        .and_then(Value::as_str)
+        .or_else(|| token?.get("raw_jwt")?.as_str());
+    let Some(claims) = token.and_then(jwt_claims) else {
+        return Identity::default();
+    };
+    let profile = claims.get("https://api.openai.com/profile");
+    let plan = claims
+        .get("https://api.openai.com/auth")
+        .and_then(|a| a.get("chatgpt_plan_type"))
+        .and_then(Value::as_str)
+        .and_then(|p| match p {
+            "prolite" => Some("Pro Lite".to_string()),
+            p => plan_words(p),
+        })
+        .map(|p| format!("ChatGPT {p}"));
+    Identity {
+        email: email(claims.get("email")).or_else(|| email(profile?.get("email"))),
+        plan,
+    }
+}
+
+/// Claude Code's plan from its login: `subscriptionType` (`max`, `pro`, `team`, …) and, for
+/// Max, the `rateLimitTier` (`default_claude_max_20x`).
+fn claude_plan(oauth: &Value) -> Option<String> {
+    let plan = plan_words(oauth.get("subscriptionType")?.as_str()?)?;
+    let tier = oauth
+        .get("rateLimitTier")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let size = ["20x", "5x"]
+        .into_iter()
+        .find(|x| plan == "Max" && tier.ends_with(&format!("_{x}")));
+    Some(match size {
+        Some(x) => format!("Claude Max {x}"),
+        None => format!("Claude {plan}"),
+    })
+}
+
+/// `oauthAccount.emailAddress` and `planDisplayName` from Claude Code's settings file. The
+/// file also holds project history and can be megabytes, so the last answer is kept until
+/// the file changes.
+fn claude_config_identity(path: &std::path::Path) -> Identity {
+    static LAST: Mutex<Option<(PathBuf, std::time::SystemTime, u64, Identity)>> = Mutex::new(None);
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Identity::default();
+    };
+    let stamp = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((p, m, l, id)) = last.as_ref() {
+        if p == path && (*m, *l) == stamp {
+            return id.clone();
+        }
+    }
+    let id = std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .map(|config| {
+            let account = config.get("oauthAccount");
+            Identity {
+                email: email(account.and_then(|a| a.get("emailAddress"))),
+                plan: shown(account.and_then(|a| a.get("planDisplayName")), 40).map(|p| {
+                    if p.starts_with("Claude") {
+                        p
+                    } else {
+                        format!("Claude {p}")
+                    }
+                }),
+            }
+        })
+        .unwrap_or_default();
+    *last = Some((path.to_path_buf(), stamp.0, stamp.1, id.clone()));
+    id
 }
 
 /// How this device shares, from the command line.
@@ -946,6 +1139,7 @@ mod tests {
         Logins {
             codex_home: dir.join("codex"),
             claude_dir: dir.join("claude"),
+            claude_json: dir.join("claude").join(".claude.json"),
             items: None,
         }
     }
@@ -1060,6 +1254,193 @@ mod tests {
         );
         assert_eq!(jwt_exp(&token), Some(1_700_000_000.0));
         assert_eq!(jwt_exp("not-a-jwt"), None);
+    }
+
+    /// A JWT as the CLIs store it: header, claims, signature (never checked here).
+    fn jwt(claims: Value) -> String {
+        use base64::Engine as _;
+        let b64 = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
+        format!(
+            "{}.{}.{}",
+            b64(br#"{"alg":"RS256","typ":"JWT"}"#),
+            b64(claims.to_string().as_bytes()),
+            b64(b"not-a-real-signature")
+        )
+    }
+
+    /// The files of two signed-in agents with made-up accounts, shaped as Codex 0.170 and
+    /// Claude Code 2.1 write them.
+    fn signed_in(l: &Logins) {
+        std::fs::create_dir_all(&l.codex_home).unwrap();
+        std::fs::create_dir_all(&l.claude_dir).unwrap();
+        let id_token = jwt(json!({
+            "iss": "https://auth.openai.com", "aud": ["app_test"], "exp": 1_900_000_000,
+            "email": "riya.codex@example.com", "email_verified": true,
+            "https://api.openai.com/auth": {"chatgpt_plan_type": "plus", "chatgpt_account_id": "acct-1",
+                                            "chatgpt_user_id": "user-1"},
+        }));
+        std::fs::write(
+            l.file(Provider::Codex),
+            json!({"OPENAI_API_KEY": null, "tokens": {"id_token": id_token,
+                   "access_token": jwt(json!({"exp": 1_900_000_000})), "refresh_token": "rt-test-0123456789",
+                   "account_id": "acct-1"}, "last_refresh": "2026-11-20T10:00:00Z"})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            l.file(Provider::Claude),
+            json!({"claudeAiOauth": {"accessToken": "sk-ant-oat01-test-0123456789",
+                   "refreshToken": "sk-ant-ort01-test-0123456789", "expiresAt": (config::now() + 3600.0) * 1000.0,
+                   "scopes": ["user:inference", "user:profile"], "subscriptionType": "max",
+                   "rateLimitTier": "default_claude_max_20x"}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &l.claude_json,
+            json!({"numStartups": 12, "projects": {"/home/riya/code": {"allowedTools": []}},
+                   "oauthAccount": {"accountUuid": "00000000-0000-4000-8000-000000000001",
+                                    "emailAddress": "riya.claude@example.com",
+                                    "organizationUuid": "00000000-0000-4000-8000-000000000002",
+                                    "organizationName": "riya.claude@example.com's Organization",
+                                    "displayName": "Riya", "billingType": "stripe_subscription"}})
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn identity_comes_from_the_agents_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = logins(dir.path());
+        assert!(l.identity(Provider::Codex).is_empty());
+        assert!(l.identity(Provider::Claude).is_empty());
+        assert_eq!(l.identity(Provider::Claude).label(), None);
+
+        signed_in(&l);
+        let codex = l.identity(Provider::Codex);
+        assert_eq!(codex.email.as_deref(), Some("riya.codex@example.com"));
+        assert_eq!(codex.plan.as_deref(), Some("ChatGPT Plus"));
+        let claude = l.identity(Provider::Claude);
+        assert_eq!(
+            claude.label().as_deref(),
+            Some("riya.claude@example.com · Claude Max 20x"),
+            "the plan from the login when the settings file has none"
+        );
+        assert_eq!(format!("{claude:?}"), "Identity([on this device only])");
+
+        // The plan name Claude Code saved wins; a legacy .config.json wins over .claude.json.
+        let config = |email: &str, plan: &str| {
+            json!({"oauthAccount": {"emailAddress": email, "planDisplayName": plan}}).to_string()
+        };
+        std::fs::write(&l.claude_json, config("riya.claude@example.com", "Pro")).unwrap();
+        assert_eq!(
+            l.identity(Provider::Claude).plan.as_deref(),
+            Some("Claude Pro")
+        );
+        std::fs::write(
+            l.claude_dir.join(".config.json"),
+            config("old@example.com", "Claude Team"),
+        )
+        .unwrap();
+        assert_eq!(
+            l.identity(Provider::Claude).label().as_deref(),
+            Some("old@example.com · Claude Team")
+        );
+        std::fs::write(l.claude_dir.join(".config.json"), "").unwrap();
+        assert_eq!(
+            l.identity(Provider::Claude).email.as_deref(),
+            Some("riya.claude@example.com"),
+            "an empty legacy file is not read"
+        );
+
+        // Unreadable or odd values show nothing rather than something wrong.
+        std::fs::write(&l.claude_json, "{not json").unwrap();
+        std::fs::write(
+            l.file(Provider::Claude),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-x"}}"#,
+        )
+        .unwrap();
+        assert!(l.identity(Provider::Claude).is_empty());
+        std::fs::write(
+            &l.claude_json,
+            json!({"oauthAccount": {"emailAddress": "not an email", "planDisplayName": "x\u{7}y"}})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(l.identity(Provider::Claude).is_empty());
+        // An API-key Codex login has no account; an id_token that is not a JWT neither.
+        std::fs::write(
+            l.file(Provider::Codex),
+            r#"{"OPENAI_API_KEY":"sk-test","tokens":null}"#,
+        )
+        .unwrap();
+        assert!(l.identity(Provider::Codex).is_empty());
+        std::fs::write(
+            l.file(Provider::Codex),
+            r#"{"tokens":{"id_token":"garbage","access_token":"a"}}"#,
+        )
+        .unwrap();
+        assert!(l.identity(Provider::Codex).is_empty());
+
+        assert_eq!(plan_words("pro_lite").as_deref(), Some("Pro Lite"));
+        assert_eq!(plan_words("unknown"), None);
+        assert_eq!(plan_words("a b"), None);
+        assert_eq!(
+            claude_plan(&json!({"subscriptionType": "team"})).as_deref(),
+            Some("Claude Team")
+        );
+    }
+
+    /// The account's email is for the person on this device: what the app sends the gateway
+    /// (`status`, the owner page) never holds it, and an error report that quotes it loses it.
+    #[tokio::test]
+    async fn an_account_email_never_leaves_this_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = logins(dir.path());
+        signed_in(&l);
+        let emails = ["riya.codex@example.com", "riya.claude@example.com"];
+        assert!(emails.iter().all(|e| {
+            let ids = [l.identity(Provider::Codex), l.identity(Provider::Claude)];
+            ids.iter().any(|i| i.email.as_deref() == Some(*e))
+        }));
+        let d = Donor::new(
+            Paths {
+                home: dir.path().join("app"),
+            },
+            "http://127.0.0.1:9".into(),
+            l.clone(),
+            Settings {
+                slots: 1,
+                stop_at: 100.0,
+            },
+        )
+        .unwrap();
+        let (logins, slots, owner, renew_failed) = d.report();
+        assert_eq!(logins.len(), 2);
+        let status = Control::Status {
+            logins,
+            slots,
+            owner,
+            version: "0.0.0".into(),
+            share: true,
+            renew_failed,
+        }
+        .encode();
+        let page = d.page_state().to_string();
+        let mut event = json!({
+            "message": format!("could not read the login of {}", emails[1]),
+            "extra": {"account": emails[0]},
+            "breadcrumbs": [{"message": format!("signed in as {}", emails[1])}],
+        });
+        provider::scrub::scrub_event(&mut event, &[]);
+        let event = event.to_string();
+        for e in emails {
+            assert!(!status.contains(e), "{status}");
+            assert!(!page.contains(e), "{page}");
+            assert!(!event.contains(e), "{event}");
+        }
+        assert!(!status.contains('@') && !page.contains('@'));
     }
 
     #[tokio::test]

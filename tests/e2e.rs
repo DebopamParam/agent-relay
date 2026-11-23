@@ -39,6 +39,8 @@ const RIYA_LAPTOP: u16 = GW + 43;
 const ADMIN: &str = "test-admin-token-0123456789";
 const DONOR_ACCESS: &str = "donor-access-token-abcdefghijklmnop";
 const DONOR_CLAUDE: &str = "sk-ant-oat-donor-claude-login-0123456789";
+/// The accounts the donor's logins belong to (Codex, Claude Code): shown on the donor, never sent.
+const DONOR_EMAILS: [&str; 2] = ["donor.codex@example.com", "donor.claude@example.com"];
 const CODEX_CLIENT: [(&str, &str); 2] = [
     ("originator", "codex_exec"),
     ("User-Agent", "codex_exec/0.164.0 (test)"),
@@ -241,18 +243,37 @@ impl E2e {
     fn main(&self) {
         let tmp = &self.tmp;
         let donor_home = tmp.join("donor");
+        // The donor's logins name their accounts, as the CLIs write them: Codex in the
+        // id_token's claims, Claude Code in its settings file. The app shows them on this
+        // device only.
+        let b64 = |v: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
+        let id_token = format!(
+            "{}.{}.{}",
+            b64(r#"{"alg":"RS256"}"#),
+            b64(
+                &json!({"email": DONOR_EMAILS[0], "https://api.openai.com/auth":
+                         {"chatgpt_plan_type": "pro"}})
+                .to_string()
+            ),
+            b64("signature")
+        );
         write(
             donor_home.join(".codex/auth.json"),
             json!({"tokens": {"access_token": DONOR_ACCESS, "account_id": "acct-donor",
-                              "refresh_token": "refresh-secret-xyz"}})
+                              "refresh_token": "refresh-secret-xyz", "id_token": id_token}})
             .to_string(),
         );
         write(
             donor_home.join(".claude/.credentials.json"),
             json!({"claudeAiOauth": {"accessToken": DONOR_CLAUDE,
                                      "refreshToken": "sk-ant-ort-refresh-secret",
-                                     "expiresAt": (now() as i64 + 3600) * 1000}})
+                                     "expiresAt": (now() as i64 + 3600) * 1000,
+                                     "subscriptionType": "pro"}})
             .to_string(),
+        );
+        write(
+            donor_home.join(".claude/.claude.json"),
+            json!({"oauthAccount": {"emailAddress": DONOR_EMAILS[1]}}).to_string(),
         );
         let consumer_home = tmp.join("consumer");
         let own = [
@@ -918,7 +939,20 @@ impl E2e {
             &d,
         );
 
+        let status = run(self.relay_cmd(&["status", "--json"], &denv), 30);
+        let logins = &serde_json::from_str::<Value>(&status.stdout).unwrap_or_default()["logins"];
+        self.check(
+            "relay status shows whose logins this computer shares",
+            logins["codex"] == json!({"email": DONOR_EMAILS[0], "plan": "ChatGPT Pro"})
+                && logins["claude"] == json!({"email": DONOR_EMAILS[1], "plan": "Claude Pro"}),
+            status.tail(),
+        );
         let body = get(GW, "/api/state", admin).text();
+        self.check(
+            "the logins' emails never reach the gateway",
+            DONOR_EMAILS.iter().all(|e| !body.contains(e)),
+            (),
+        );
         self.check(
             "no secrets in the snapshot",
             !body.contains(DONOR_ACCESS)
@@ -1064,6 +1098,14 @@ impl E2e {
                 && !log.contains(&donor_token)
                 && !secrets_out.iter().any(|k| log.contains(k.as_str()))
                 && !log.contains(&device.local_key),
+            (),
+        );
+        let saved_state = read(tmp.join("data/state.json"));
+        self.check(
+            "no login's email in the gateway's log or state",
+            DONOR_EMAILS
+                .iter()
+                .all(|e| !log.contains(e) && !saved_state.contains(e)),
             (),
         );
         self.pool_checks();

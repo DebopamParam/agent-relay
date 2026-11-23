@@ -462,6 +462,14 @@ async fn cmd_status(mut args: Args, paths: &Paths) -> ExitCode {
     let owner: serde_json::Value =
         config::read_json(&paths.owner()).unwrap_or(serde_json::Value::Null);
     let owner = policy::clean_owner(&owner).to_json();
+    // Which account each agent's login belongs to, for the person reading this. Files only:
+    // a status must not make macOS ask for the keychain.
+    let logins = Logins::from_env().files_only();
+    let accounts: Vec<(provider::Provider, relay_core::donor::Identity)> = provider::Provider::ALL
+        .iter()
+        .map(|p| (*p, logins.identity(*p)))
+        .filter(|(_, id)| !id.is_empty())
+        .collect();
     if as_json {
         let out = serde_json::json!({
             "home": paths.home, "gateway": device.gateway, "device_id": device.device_id,
@@ -469,6 +477,8 @@ async fn cmd_status(mut args: Args, paths: &Paths) -> ExitCode {
             "roles": welcome.as_ref().map(|w| w.roles.clone()).unwrap_or(device.roles.clone()),
             "connected": up, "refused": fatal.as_ref().map(|f| f.message()),
             "warning": welcome.and_then(|w| w.warning), "owner": owner, "usage": store,
+            "logins": accounts.iter().map(|(p, id)| (p.as_str().to_string(), id.to_json()))
+                .collect::<serde_json::Map<_, _>>(),
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     } else {
@@ -484,6 +494,11 @@ async fn cmd_status(mut args: Args, paths: &Paths) -> ExitCode {
         println!("State    {state}");
         if let Some(w) = welcome.and_then(|w| w.warning) {
             println!("Warning  {w}");
+        }
+        for (p, id) in &accounts {
+            if let Some(label) = id.label() {
+                println!("Login    {}: {label}", p.name());
+            }
         }
         for (p, t) in &store.totals {
             println!(
