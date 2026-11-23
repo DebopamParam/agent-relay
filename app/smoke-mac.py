@@ -1,7 +1,10 @@
 """Smoke run of the Agent Relay app on macOS (the Linux one is tests/app_smoke.py).
 
-    (cd app && npx tauri build --debug --bundles app)     # a debug app: it has the test hook
     cargo build -p relay-gateway -p relay-core
+    mkdir -p target/relay-cli && cp target/debug/relay target/relay-cli/relay-aarch64-apple-darwin
+    (cd app && CI=true npx tauri build --debug --bundles app --config \
+      "{\"build\":{\"beforeBuildCommand\":\"\"},\"bundle\":{\"externalBin\":[\"$PWD/../target/relay-cli/relay\"]}}")
+                                                          # a debug app with relay inside: it has the test hook
     python3 app/smoke-mac.py [--shots docs/design/app-shots]
 
 Run it in the Mac's desktop session (Terminal), or over ssh as
@@ -31,6 +34,7 @@ import getpass
 import http.client
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -180,6 +184,18 @@ def launch_agents():
     return [p for p in folder.glob("*.plist") if "agent-relay" in p.read_text(errors="replace")] if folder.is_dir() else []
 
 
+LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+
+def other_copies():
+    """Other copies of the app that macOS knows (an installed one, a mounted .dmg, a release
+    build): `open relay://…` could go to one of them instead of the app under test."""
+    out = subprocess.run([LSREGISTER, "-dump"], capture_output=True, text=True, timeout=60).stdout
+    paths = {line.split(":", 1)[1].strip().rsplit(" (0x", 1)[0] for line in out.splitlines()
+             if line.startswith("path:") and line.rstrip().split(" (0x")[0].endswith("Agent Relay.app")}
+    return sorted(p for p in paths if Path(p) != APP)
+
+
 def quit_app():
     try:
         hook("/menu/quit", "POST")
@@ -198,6 +214,12 @@ def main():
             return 2
     if APP_HOME.exists() or launch_agents() or app_pids():
         print(f"Agent Relay already has a home ({APP_HOME}), a LaunchAgent or a running copy here: not touching it.")
+        return 2
+    others = other_copies()
+    if others:
+        print("Other copies of Agent Relay are registered for relay:// links; unregister them first:")
+        for p in others:
+            print(f"  {LSREGISTER} -u {shlex.quote(p)}")
         return 2
     user = getpass.getuser()
     tmp = Path(tempfile.mkdtemp(prefix="relay-mac-smoke-"))
