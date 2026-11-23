@@ -352,7 +352,7 @@ An invite works once. Each computer of a person joins with its own invite; the c
 
 The page offers the app's download for the visitor's system (from `/get/app/latest.json`), the `relay://join/…` link as an **Open in Agent Relay** button, and the same link to paste into **Join** in the app.
 
-An invite works once. The device keeps its key in a file only it can read (mode 600, in a folder of mode 700; the system keychain comes later); the key never leaves the device.
+An invite works once. The device keeps its key in a file only it can read (mode 600, in a folder of mode 700); on macOS in the login keychain instead (item `Agent Relay device key`, account the app's home folder; `docs/design/macos.md`). The key never leaves the device.
 
 ### Socket
 
@@ -447,6 +447,8 @@ The gateway serves the builds that `app/release.sh` writes into its releases fol
 | `GET /get/app/latest.json` | 200 Tauri's static updater manifest with absolute addresses, `{"version", "notes", "pub_date", "platforms": {"linux-aarch64-appimage": {"url", "signature"}, …}, "downloads": [{"os", "arch", "kind", "file", "size", "sha256", "url"}]}`. 404 when there is no release. Platforms without a signature are left out. |
 | `GET /get/app/<file>` | An installer the manifest lists, as an attachment. 404 for anything else. |
 | `GET /v2/update/{target}/{arch}/{current_version}?bundle={bundle_type}` | The updater's endpoint. 200 `{"version", "notes", "pub_date", "url", "signature"}` for the entry `{target}-{arch}-{bundle}`, else `{target}-{arch}`, when the release is newer than `current_version`; 204 when it is not, or nothing fits; 404 for a malformed path. |
+
+Platforms are `linux-<arch>-appimage`, `linux-<arch>-deb` and `linux-<arch>` from `release.sh`, and from `release.sh --macos` `darwin-aarch64-app`, `darwin-x86_64-app`, `darwin-aarch64` and `darwin-x86_64`, all four the one universal `.app.tar.gz`. Downloads have `os` `linux` or `macos`, `arch` `x86_64`, `aarch64` or (macOS) `universal`, and `kind` `deb`, `appimage` or `dmg`. Browsers on a Mac report Intel whatever the chip, so the invite page offers the universal build to every Mac.
 
 `latest.json` in the folder has the same form with bare file names as `url`. `signature` is the base64 of the minisign `.sig` the Tauri CLI writes, whose trusted comment names the file and the version. The app's updater (Tauri's updater plugin, `requireSignedVersion`) checks the signature against the public key built into the app and that it was made for the version announced, before it replaces anything. The app asks at launch, every 6 hours, from **Settings → Updates**, and at once when a minimum version applies.
 
