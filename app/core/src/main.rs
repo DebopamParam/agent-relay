@@ -43,6 +43,8 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
   relay skill path     the folder of the skill a coding agent reads to set the account up in
                        an app (kept current in the app's home); relay skill print: its text
   relay send-logs      send this device's log to the relay admin
+  relay ask-donors     ask donors on the relay's Slack channel to come online (at most once
+                       per 12 hours; the admin can pause it)
   relay owner [pause|resume <codex|claude>]
 
 Files live in $RELAY_APP_HOME (default ~/.config/agent-relay).";
@@ -139,6 +141,7 @@ fn main() -> ExitCode {
             "account" => cmd_account(Args { rest }, &paths).await,
             "skill" => cmd_skill(Args { rest }, &paths),
             "send-logs" => cmd_send_logs(Args { rest }, &paths).await,
+            "ask-donors" => cmd_ask_donors(Args { rest }, &paths).await,
             "owner" => cmd_owner(rest, &paths),
             "version" | "--version" | "-V" => {
                 println!("relay {}", config::version());
@@ -434,6 +437,39 @@ async fn cmd_send_logs(args: Args, paths: &Paths) -> ExitCode {
         Ok(id) => {
             println!("Logs sent ({id}). The admin can download them from the dashboard.");
             ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// `relay ask-donors`: the person's "Ask donors to come online". The gateway posts to the
+/// relay's Slack channel and tells donors who are not sharing; it keeps the 12-hour limit.
+async fn cmd_ask_donors(args: Args, paths: &Paths) -> ExitCode {
+    if let Err(e) = args.done() {
+        return fail(e);
+    }
+    let (device, key) = match config::load(paths) {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    std::env::set_var("RELAY_QUIET", "1");
+    let link = match Link::new(device, key, None) {
+        Ok(l) => Arc::new(l),
+        Err(e) => return fail(e),
+    };
+    let runner = tokio::spawn(link.clone().run());
+    let result = link.ask_donors().await;
+    link.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), runner).await;
+    match result {
+        Ok(reply) => {
+            let (text, sent) = relay_core::alerts::outcome_text(&reply, config::now() as i64);
+            if sent {
+                println!("{text}");
+                ExitCode::SUCCESS
+            } else {
+                fail(text)
+            }
         }
         Err(e) => fail(e),
     }

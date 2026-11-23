@@ -20,6 +20,7 @@
 //! - [`zip`]: the zip writer.
 
 pub mod account;
+pub mod alerts;
 pub mod config;
 pub mod donor;
 pub mod join;
