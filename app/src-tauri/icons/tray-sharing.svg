@@ -1,6 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <path d="M14 42 C 22 18, 42 18, 50 42" fill="none" stroke="#2f9e66" stroke-width="6" stroke-linecap="round"/>
-  <circle cx="14" cy="42" r="9" fill="#2f9e66"/>
-  <circle cx="50" cy="42" r="9" fill="#2f9e66"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24">
+  <!-- Linux tray icon, sharing: the ring mark on a dark tile. -->
+  <mask id="m"><rect width="24" height="24" fill="#fff"/></mask>
+  <g mask="url(#m)"><rect x="1" y="1" width="22" height="22" rx="6" fill="#141415"/>
+  <rect x="1.25" y="1.25" width="21.5" height="21.5" rx="5.75" fill="none" stroke="#fff" stroke-opacity="0.14" stroke-width="0.5"/>
+  <g transform="translate(12 12) scale(0.78) translate(-12 -12)"><path d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6" fill="none" stroke="#ededee" stroke-width="3" stroke-linecap="round"/><path d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4" fill="none" stroke="#8ea2ff" stroke-width="3" stroke-linecap="round"/></g></g>
   
 </svg>

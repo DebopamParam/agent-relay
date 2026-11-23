@@ -1,7 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-  <rect x="24" y="24" width="464" height="464" rx="104" fill="#1f5c43"/>
-  <path d="M150 330 C 210 170, 302 170, 362 330" fill="none" stroke="#e9f3ec" stroke-width="34" stroke-linecap="round"/>
-  <circle cx="150" cy="330" r="52" fill="#e9f3ec"/>
-  <circle cx="362" cy="330" r="52" fill="#9fd9b5"/>
-  <circle cx="256" cy="196" r="30" fill="#e9f3ec"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Agent Relay app icon: the dashboard's ring mark on its dark panel. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1e1e21"/><stop offset="1" stop-color="#0b0b0c"/></linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#8ea2ff" stop-opacity="0.16"/><stop offset="1" stop-color="#8ea2ff" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#glow)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="#fff" stroke-opacity="0.12" stroke-width="3"/>
+  <g transform="translate(512 512) scale(23) translate(-12 -12)"><path d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6" fill="none" stroke="#ededee" stroke-width="2.7" stroke-linecap="round"/><path d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4" fill="none" stroke="#8ea2ff" stroke-width="2.7" stroke-linecap="round"/></g>
 </svg>

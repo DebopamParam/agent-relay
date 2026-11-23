@@ -1,6 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <path d="M14 42 C 22 18, 42 18, 50 42" fill="none" stroke="#d0482f" stroke-width="6" stroke-linecap="round"/>
-  <circle cx="14" cy="42" r="9" fill="#d0482f"/>
-  <circle cx="50" cy="42" r="9" fill="#d0482f"/>
-  <circle cx="50" cy="14" r="13" fill="#d0482f"/><rect x="48" y="5" width="4" height="11" fill="#fff"/><rect x="48" y="19" width="4" height="4" fill="#fff"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24">
+  <!-- Linux tray icon, attention: the ring mark on a dark tile. -->
+  <mask id="m"><rect width="24" height="24" fill="#fff"/><circle cx="19.2" cy="4.8" r="6" fill="#000"/></mask>
+  <g mask="url(#m)"><rect x="1" y="1" width="22" height="22" rx="6" fill="#141415"/>
+  <rect x="1.25" y="1.25" width="21.5" height="21.5" rx="5.75" fill="none" stroke="#fff" stroke-opacity="0.14" stroke-width="0.5"/>
+  <g transform="translate(12 12) scale(0.78) translate(-12 -12)"><path d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6" fill="none" stroke="#ededee" stroke-width="3" stroke-linecap="round"/><path d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4" fill="none" stroke="#8ea2ff" stroke-width="3" stroke-linecap="round"/></g></g>
+  <circle cx="19.2" cy="4.8" r="4.6" fill="#f2636a"/><rect x="18.5" y="1.7999999999999998" width="1.4" height="3.6" rx="0.5" fill="#0b0b0c"/><circle cx="19.2" cy="6.9" r="0.8" fill="#0b0b0c"/>
 </svg>

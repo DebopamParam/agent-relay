@@ -123,9 +123,10 @@ class WebDriver:
         png = base64.b64decode(self.req("GET", f"/session/{self.sid}/screenshot"))
         path = SHOTS / f"{name}.png"
         path.write_bytes(png)
-        # Small files: 8-bit palette when ImageMagick is there.
+        # Small files: 8-bit palette when ImageMagick is there, without dithering (it speckles
+        # the dark theme's subtle tones).
         if shutil.which("convert"):
-            subprocess.run(["convert", str(path), "-strip", "-colors", "128", f"PNG8:{path}"], check=False)
+            subprocess.run(["convert", str(path), "-strip", "-dither", "None", "-colors", "128", f"PNG8:{path}"], check=False)
         print(f"     screenshot {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}", flush=True)
 
 

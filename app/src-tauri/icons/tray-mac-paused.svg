@@ -1,7 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <!-- macOS menu-bar template image: black and alpha only; macOS tints it for the menu bar. -->
-  <mask id="m"><rect width="64" height="64" fill="#fff"/><rect x="34" y="-2" width="32" height="32" rx="8" fill="#000"/></mask>
-  <g mask="url(#m)"><path d="M14 42 C 22 18, 42 18, 50 42" fill="none" stroke="#000" stroke-width="6" stroke-linecap="round"/><circle cx="14" cy="42" r="9"/><circle cx="50" cy="42" r="9"/></g>
-  <mask id="b"><rect width="64" height="64" fill="#fff"/><rect x="44" y="7" width="4" height="14" fill="#000"/><rect x="52" y="7" width="4" height="14" fill="#000"/></mask>
-  <rect x="38" y="2" width="24" height="24" rx="6" mask="url(#b)"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 24 24">
+  <!-- macOS menu-bar template image, paused: black and alpha only; macOS tints it for the menu bar. -->
+  <mask id="m"><rect width="24" height="24" fill="#fff"/><circle cx="19.2" cy="4.8" r="6.2" fill="#000"/></mask>
+  <g mask="url(#m)"><g transform="translate(12 12) scale(0.84) translate(-12 -12)"><path d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6" fill="none" stroke="#000" stroke-width="2.9" stroke-linecap="round"/><path d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4" fill="none" stroke="#000" stroke-width="2.9" stroke-linecap="round"/></g></g>
+  <mask id="b"><rect width="24" height="24" fill="#fff"/><rect x="17.3" y="2.5999999999999996" width="1.3" height="4.4" rx="0.4" fill="#000"/><rect x="19.8" y="2.5999999999999996" width="1.3" height="4.4" rx="0.4" fill="#000"/></mask><circle cx="19.2" cy="4.8" r="4.6" mask="url(#b)"/>
 </svg>

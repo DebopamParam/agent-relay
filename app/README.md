@@ -5,7 +5,7 @@ The v2 desktop app (build plan M4, updates in M5). A Tauri 2 window and tray ico
 | Path | What it is |
 | --- | --- |
 | `src-tauri/` | The app crate `agent-relay`: `engine.rs` (join, first-run preview, one relay-core session), `logic.rs` (lowering a share, tray state), `zip.rs` (Send logs), `update.rs` (updates from the gateway), `lib.rs` (window, tray, plugins, commands). |
-| `ui/` | The window: plain HTML, CSS and ES modules with the same vendored `preact.js` as the dashboard. No build step, no npm packages. |
+| `ui/` | The window: plain HTML, CSS and ES modules with the same vendored `preact.js` as the dashboard. Dark only, on the dashboard's colours, type and parts (`gateway/web/ui.css`), with its ring mark. No build step, no npm packages. |
 | `package.json` | The Tauri CLI, a build tool only. Nothing from npm ships in the app. |
 | `build-linux.sh` | Builds the `.deb` and `.AppImage`, with signed updater files when a key is given. |
 | `build-macos.sh` | On a Mac: builds the universal `.app`, `.dmg` and the updater's `.app.tar.gz` (signed later, by `release.sh --macos` on the build machine). |
@@ -18,7 +18,7 @@ The v2 desktop app (build plan M4, updates in M5). A Tauri 2 window and tray ico
 2. **First run.** Which logins this computer has, and one slider per agent and window, stopped at the admin's share. They can lower a share, never raise it. "Keep logins fresh" (on by default) and "Start with this computer". Nothing is shared before **Start**.
 3. **Tabs.** *This computer*: sharing state, pause, use against each share, logins, served today. *Relay account*: the local proxy, the `relay` command and use today. *Settings*: start at login, keep logins fresh, gateway, version, **Updates** (check, and install a newer version from the gateway), and **Send logs**, which saves a zip of the app's log to Downloads (uploading it comes later).
 4. **Update required.** When the admin's minimum version applies, the gateway closes the app's connection (4426) and the window shows only *Update required*, the version needed, and **Update**, which installs it from the gateway and restarts (or the gateway's download page, in a build without an update key).
-5. **Tray.** Four states (sharing, paused, needs attention, offline after a minute without the gateway) and a menu: the current state, Open, Pause or Resume sharing, Quit. Closing the window keeps the app in the tray. On macOS the tray is a template icon in the menu bar, and closing the window hides the Dock icon too.
+5. **Tray.** Four states (sharing, paused, needs attention, offline after a minute without the gateway) and a menu: the current state, Open, Pause or Resume sharing, Quit. Closing the window keeps the app in the tray. On Linux the icon is the ring mark on a small dark tile, with a badge for paused, needs attention and offline; on macOS it is a template icon of the mark in the menu bar, and closing the window hides the Dock icon too.
 
 ![The four tray states](../docs/design/app-shots/8-tray-states.png)
 
