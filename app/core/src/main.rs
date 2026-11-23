@@ -32,6 +32,7 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
   relay codex [args]   start Codex through the relay (arguments pass through)
   relay claude [args]  start Claude Code through the relay
   relay status [--json]
+  relay send-logs      send this device's log to the relay admin
   relay owner [pause|resume <codex|claude>]
 
 Files live in $RELAY_APP_HOME (default ~/.config/agent-relay).";
@@ -106,6 +107,16 @@ fn main() -> ExitCode {
         Err(e) => return fail(e),
     };
     let paths = Paths::from_env();
+    // Panics and reported errors are scrubbed and queued here, and reach the admin's error
+    // tracker through the gateway once connected (see obs.rs).
+    let _errors = relay_core::obs::init(&paths.home, "relay");
+    if matches!(
+        command.as_str(),
+        "share" | "serve" | "codex" | "run" | "claude" | "send-logs"
+    ) {
+        // The log "Send logs" uploads: the same lines as on the terminal.
+        let _ = relay_core::log_to(&paths.home.join("relay.log"));
+    }
     rt.block_on(async move {
         match command.as_str() {
             // Everything after the agent name goes to the agent untouched, flags included.
@@ -115,6 +126,7 @@ fn main() -> ExitCode {
             "share" => cmd_share(Args { rest }, &paths, true).await,
             "serve" => cmd_share(Args { rest }, &paths, false).await,
             "status" => cmd_status(Args { rest }, &paths).await,
+            "send-logs" => cmd_send_logs(Args { rest }, &paths).await,
             "owner" => cmd_owner(rest, &paths),
             "version" | "--version" | "-V" => {
                 println!("relay {}", config::version());
@@ -383,6 +395,34 @@ async fn run_agent(agent: &str, extra: Vec<String>, paths: &Paths) -> ExitCode {
     }
     match child.wait().await {
         Ok(status) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
+        Err(e) => fail(e),
+    }
+}
+
+/// `relay send-logs`: the person's "Send logs". Uploads `relay.log` (scrubbed) and an info
+/// file to the gateway, for the admin to download.
+async fn cmd_send_logs(args: Args, paths: &Paths) -> ExitCode {
+    if let Err(e) = args.done() {
+        return fail(e);
+    }
+    let (device, key) = match config::load(paths) {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    std::env::set_var("RELAY_QUIET", "1");
+    let link = match Link::new(device, key, None) {
+        Ok(l) => Arc::new(l),
+        Err(e) => return fail(e),
+    };
+    let runner = tokio::spawn(link.clone().run());
+    let result = link.send_logs().await;
+    link.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), runner).await;
+    match result {
+        Ok(id) => {
+            println!("Logs sent ({id}). The admin can download them from the dashboard.");
+            ExitCode::SUCCESS
+        }
         Err(e) => fail(e),
     }
 }

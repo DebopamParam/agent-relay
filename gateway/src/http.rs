@@ -64,11 +64,22 @@ pub fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
 /// loopback and the proxy's `X-Forwarded-For` (its last entry) names the client, else
 /// `CF-Connecting-IP`, as server.py does.
 ///
-/// Hook for M7: when Caddy fronts the gateway behind Cloudflare, Caddy's `trusted_proxies`
-/// (Cloudflare's published ranges) decides whether `CF-Connecting-IP` is believed, and passes
-/// the result on in `X-Forwarded-For`. This function stays the one place that reads them.
+/// In the v2 deployment (deploy/compose.yaml) Caddy runs in its own container, so its
+/// address is listed in `RELAY_TRUSTED_PROXIES`. From such a peer, and only from it, the
+/// gateway believes `X-Real-IP`, which Caddy sets to its `{client_ip}`: the socket address,
+/// or behind Cloudflare `CF-Connecting-IP` when the connection came from Cloudflare's
+/// published ranges (Caddy's `trusted_proxies`). This function stays the one place that reads
+/// them.
 pub fn client_ip(peer: SocketAddr, headers: &HeaderMap) -> String {
-    let ip = peer.ip().to_canonical().to_string();
+    let peer_ip = peer.ip().to_canonical();
+    let ip = peer_ip.to_string();
+    if trusted_proxies().contains(&peer_ip) {
+        let real = header_text(headers, "x-real-ip").unwrap_or_default();
+        return match real.trim().parse::<std::net::IpAddr>() {
+            Ok(r) => r.to_canonical().to_string(),
+            Err(_) => ip,
+        };
+    }
     if ip != "127.0.0.1" && ip != "::1" {
         return ip;
     }
@@ -86,6 +97,20 @@ pub fn client_ip(peer: SocketAddr, headers: &HeaderMap) -> String {
         Some(cf) if !cf.is_empty() => cf,
         _ => ip,
     }
+}
+
+/// `RELAY_TRUSTED_PROXIES`: addresses (comma separated) of reverse proxies whose `X-Real-IP`
+/// names the client. Read once.
+fn trusted_proxies() -> &'static [std::net::IpAddr] {
+    static LIST: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_proxies(&std::env::var("RELAY_TRUSTED_PROXIES").unwrap_or_default()))
+}
+
+fn parse_proxies(text: &str) -> Vec<std::net::IpAddr> {
+    text.split(',')
+        .filter_map(|p| p.trim().parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .collect()
 }
 
 // --- Responses ----------------------------------------------------------------
@@ -318,6 +343,14 @@ async fn get(relay: Arc<Relay>, req: Req) -> Response {
     if path == "/login" {
         return send_file(&relay.web.join("login.html"));
     }
+    if path == "/auth/admin" {
+        // Caddy's forward_auth for the Bugsink and VictoriaLogs pages: admins only.
+        return if is_admin(&relay, &req) {
+            send_json(204, None, &[])
+        } else {
+            redirect("/login")
+        };
+    }
     if let Some(script) = client_script(&relay, path) {
         return send_file(&script);
     }
@@ -344,6 +377,9 @@ async fn get(relay: Arc<Relay>, req: Req) -> Response {
     }
     if let Some((_, page)) = PAGES.iter().find(|(p, _)| *p == path) {
         return send_file(&relay.web.join(page));
+    }
+    if let Some(id) = path.strip_prefix("/api/logs/") {
+        return crate::logs::download(&relay, id);
     }
     match path {
         "/api/state" => json_ok(200, relay.snapshot()),
@@ -395,6 +431,9 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     if path == "/v2/invite" {
         return crate::people::invite_info(relay, req).await;
     }
+    if path == "/v2/logs" {
+        return crate::logs::upload(relay, req).await;
+    }
     if path == "/api/login" {
         return admin::login(relay, req).await;
     }
@@ -428,6 +467,16 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     if path == "/api/models" {
         return crate::people::set_models(relay, req).await;
     }
+    if path == "/api/test-error" {
+        return test_error(&req);
+    }
+    if let Some(id) = path
+        .strip_prefix("/api/devices/")
+        .and_then(|r| r.strip_suffix("/logs"))
+    {
+        let id = id.to_string();
+        return crate::logs::ask(relay, &id).await;
+    }
     if let Some(id) = path
         .strip_prefix("/api/devices/")
         .and_then(|r| r.strip_suffix("/shares"))
@@ -436,4 +485,37 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
         return crate::people::set_shares(relay, req, &id).await;
     }
     not_found()
+}
+
+/// `POST /api/test-error`: the admin checks error reporting. The gateway reports an error
+/// with a fresh request id (also in a log line), so it can be found in Bugsink and
+/// VictoriaLogs alike.
+fn test_error(req: &Req) -> Response {
+    if !req.header("content-type").starts_with("application/json") {
+        return api_error(415, "JSON required", "relay_error");
+    }
+    let rid = protocol::new_request_id();
+    tracing::info!(event = "test_error", rid = rid.as_str());
+    let event_id = crate::obs::capture(
+        "Test error from the dashboard",
+        Some(&rid),
+        &[("kind", "test")],
+    );
+    crate::obs::flush(5);
+    json_ok(
+        200,
+        json!({"rid": rid, "event_id": event_id, "errors": crate::obs::enabled()}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxies() {
+        let list = parse_proxies(" 172.30.53.10, ::ffff:10.0.0.1 ,nonsense,");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].to_string(), "10.0.0.1");
+    }
 }

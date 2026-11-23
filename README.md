@@ -53,6 +53,8 @@ You need a VPS with a subdomain pointed at it, one donor device signed in to Cod
 
 ### 1. Gateway on the VPS
 
+**v2:** the Rust gateway runs in Docker with Caddy, Bugsink (error reports) and VictoriaLogs (logs), all state in `/srv/agent-relay`, started and backed up by one script: `deploy/relay init`, `deploy/relay up`. See [deploy/README-v2.md](deploy/README-v2.md) for a fresh Ubuntu VM, DNS, Cloudflare's proxy, backup, restore and the memory budget. v1 devices work against it unchanged. The steps below set up the v1 Python gateway.
+
 The gateway listens on 127.0.0.1:8787. Caddy, on the same server, serves it on your subdomain over HTTPS and gets the certificate by itself.
 
 1. **DNS.** Add an `A` record (and `AAAA` for IPv6) for the subdomain, for example `relay.example.com`, pointing at the server. If the DNS is on Cloudflare, set it to "DNS only": Cloudflare's proxy ends long requests after 100 seconds.
@@ -165,7 +167,13 @@ RELAY_GATEWAY_BIN=$PWD/target/release/relay-gateway python3 tests/e2e.py      # 
 python3 tests/state_diff.py                               # same traffic against both gateways, /api/state compared
 ```
 
-It reads two extra variables: `RELAY_WEB`, the dashboard directory, which defaults to `gateway/web` of the checkout it was built from, and `RELAY_RELEASES`, the folder of app releases it serves at `/get/app` (default `releases` in `RELAY_DATA`). Behind Cloudflare it also keeps quiet streamed answers alive with `: keep-alive` SSE comments after 30 seconds without a byte.
+It reads a few extra variables: `RELAY_WEB`, the dashboard directory, which defaults to `gateway/web` of the checkout it was built from; `RELAY_RELEASES`, the folder of app releases it serves at `/get/app` (default `releases` in `RELAY_DATA`); `RELAY_SENTRY_DSN` (and `RELAY_SENTRY_ENVIRONMENT`), where scrubbed error reports go, Bugsink or Sentry; `RELAY_LOG_URL`, a VictoriaLogs JSON-lines address that gets every log line too; and `RELAY_TRUSTED_PROXIES`, reverse proxies whose `X-Real-IP` it believes. Behind Cloudflare it also keeps quiet streamed answers alive with `: keep-alive` SSE comments after 30 seconds without a byte.
+
+Every relay request has an id, `req_…`, made by the app's proxy (or the gateway for v1 devices), returned as `X-Relay-Request-Id`, and logged as `rid` by the app, the gateway and the donor, so one search finds a request everywhere. On the dashboard, each computer under **People** has **Ask for logs**, which has the app upload its log (scrubbed, as a zip) for the admin; a person can send theirs with **Send logs** in the app or `relay send-logs`.
+
+```bash
+tests/compose_drill.sh      # the compose stack end to end on this machine: join, request, Bugsink, VictoriaLogs, backup and restore
+```
 
 ### The `relay` app (v2, headless)
 
@@ -180,6 +188,7 @@ relay serve                                        # local proxy on 127.0.0.1:47
 relay share --serve                                # both at once, over one socket
 relay status                                       # connected, refused or offline; --json for scripts
 relay owner pause codex                            # the owner's own limits, also on http://127.0.0.1:47900
+relay send-logs                                    # send this device's log to the relay admin
 ```
 
 It reads logins from `~/.codex/auth.json` and `~/.claude/.credentials.json` (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`), never copies them, and when one expires within 5 minutes renews it in place with the agent's own CLI, reporting "login could not be renewed" when that does not work. The macOS keychain and Windows come later. The tests run the same checks with it: `python3 tests/e2e.py --client rust` and `python3 tests/fanout.py --client rust` (or `RELAY_CLIENT=rust`), against the Rust gateway.

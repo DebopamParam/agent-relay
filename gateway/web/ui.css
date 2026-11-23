@@ -406,6 +406,8 @@ div.rel { cursor: default; }
 div.rel:hover { background: none; }
 .block.device { display: flex; flex-direction: column; gap: 9px; }
 .block.device > header { margin-bottom: 0; flex-wrap: nowrap; }
+.dev-logs { display: flex; flex-direction: column; gap: 6px; }
+.dev-logs .rels { margin: 0; }
 .block.device .dev-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; margin-right: auto; }
 .block.device .dev-name { color: var(--text); font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .block.device .host { color: var(--faint, var(--muted)); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

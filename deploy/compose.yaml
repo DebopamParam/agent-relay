@@ -1,0 +1,140 @@
+# Agent Relay v2 on one small VM: Caddy, the gateway, Bugsink (error reports) and VictoriaLogs
+# (logs). Start and look after it with deploy/relay (see deploy/README-v2.md); the settings
+# are in deploy/.env (from .env.v2.example) and, for Bugsink, deploy/bugsink.env, which
+# `deploy/relay init` writes.
+#
+# All state lives under RELAY_DATA_DIR (default /srv/agent-relay), one folder per service:
+#   gateway/        state.json, usage.json, releases/ (app updates), logs/ (log uploads)
+#   bugsink/        db.sqlite3
+#   victorialogs/   the log store
+#   caddy/data      certificates (and certs/origin.* in Cloudflare mode); caddy/config
+# Only Caddy publishes ports. Bugsink and VictoriaLogs are reached through Caddy, by the
+# admin only (deploy/Caddyfile.v2).
+#
+# Memory (limits): caddy 128M, gateway 256M, bugsink 512M, victorialogs 384M: 1.25 GiB in all.
+
+name: agent-relay
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+networks:
+  relay:
+    ipam:
+      config:
+        - subnet: ${RELAY_SUBNET:-172.30.53.0/24}
+
+services:
+  caddy:
+    image: caddy:2.11.9
+    restart: unless-stopped
+    ports:
+      - "${RELAY_HTTP_PORT:-80}:80"
+      - "${RELAY_HTTPS_PORT:-443}:443"
+      - "${RELAY_HTTPS_PORT:-443}:443/udp"
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN in deploy/.env}
+      RELAY_EDGE: ${RELAY_EDGE:-auto}
+    volumes:
+      - ./Caddyfile.v2:/etc/caddy/Caddyfile:ro
+      - ${RELAY_DATA_DIR:-/srv/agent-relay}/caddy/data:/data
+      - ${RELAY_DATA_DIR:-/srv/agent-relay}/caddy/config:/config
+    networks:
+      relay:
+        # The gateway believes X-Real-IP from this address only.
+        ipv4_address: ${RELAY_CADDY_IP:-172.30.53.10}
+    depends_on:
+      gateway:
+        condition: service_healthy
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging: *logging
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: agent-relay-gateway:${RELAY_IMAGE_TAG:-local}
+    restart: unless-stopped
+    env_file:
+      - path: ${RELAY_ENV_FILE:-.env}
+        required: true
+    environment:
+      RELAY_BIND: 0.0.0.0
+      RELAY_PORT: "8787"
+      RELAY_DATA: /data
+      RELAY_TRUSTED_PROXIES: ${RELAY_CADDY_IP:-172.30.53.10}
+      # Every log line also goes to VictoriaLogs, with the request id as `rid`.
+      RELAY_LOG_URL: ${RELAY_LOG_URL:-http://victorialogs:9428/logs/insert/jsonline?_stream_fields=service&_time_field=time&_msg_field=event}
+    volumes:
+      - ${RELAY_DATA_DIR:-/srv/agent-relay}/gateway:/data
+    networks:
+      - relay
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/relay-gateway", "health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    logging: *logging
+
+  bugsink:
+    image: bugsink/bugsink:2.6.3
+    restart: unless-stopped
+    env_file:
+      - path: ${RELAY_BUGSINK_ENV:-bugsink.env}
+        required: true
+    environment:
+      BASE_URL: ${RELAY_PUBLIC_URL:?set RELAY_PUBLIC_URL in deploy/.env}/bugsink
+      # "bugsink" is the name the gateway sends its reports to, inside the network.
+      ALLOWED_HOSTS: ${RELAY_DOMAIN},bugsink,127.0.0.1,localhost
+      BEHIND_HTTPS_PROXY: ${BUGSINK_BEHIND_HTTPS:-true}
+      USE_X_REAL_IP: "true"
+      # Retention: 30 days, and at most this many events in all.
+      MAX_EVENT_AGE_DAYS: "30"
+      MAX_RETENTION_EVENT_COUNT: ${BUGSINK_MAX_EVENTS:-10000}
+      MAX_EVENTS_PER_HOUR: "2000"
+      SINGLE_USER: "true"
+      USER_REGISTRATION: "closed"
+      PHONEHOME: "false"
+      SNAPPEA_NUM_WORKERS: "1"
+    volumes:
+      - ${RELAY_DATA_DIR:-/srv/agent-relay}/bugsink:/data
+    networks:
+      - relay
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    logging: *logging
+
+  victorialogs:
+    image: victoriametrics/victoria-logs:v1.54.0
+    restart: unless-stopped
+    command:
+      - -storageDataPath=/vlogs
+      - -httpListenAddr=:9428
+      - -http.pathPrefix=/logs
+      # Retention: 30 days, and never more than 3 GiB on disk (oldest days go first).
+      - -retentionPeriod=30d
+      - -retention.maxDiskSpaceUsageBytes=3GiB
+      - -memory.allowedPercent=60
+    volumes:
+      - ${RELAY_DATA_DIR:-/srv/agent-relay}/victorialogs:/vlogs
+    networks:
+      - relay
+    mem_limit: 384m
+    # The image has no shell or HTTP client for a healthcheck; `deploy/relay status` asks it
+    # through the gateway's network instead.
+    logging: *logging

@@ -12,24 +12,31 @@
 //! - [`usage`]: this device's own use of the pool.
 //! - [`session`]: one running session (link, sharing, local proxy), as `relay share` and the
 //!   desktop app start it.
+//! - [`obs`]: error reports (scrubbed, queued, sent over the socket).
+//! - [`logs`]: "Send logs": the zip and its upload to the gateway.
+//! - [`zip`]: the zip writer.
 
 pub mod config;
 pub mod donor;
 pub mod join;
 pub mod launch;
 pub mod link;
+pub mod logs;
 pub mod net;
+pub mod obs;
 pub mod panel;
 pub mod proxy;
 pub mod refresh;
 pub mod session;
 pub mod usage;
+pub mod zip;
 
 use std::io::Write as _;
 use std::sync::{Mutex, OnceLock};
 
 /// The log file of the desktop app, when [`log_to`] set one.
 static LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+static LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 /// A log file is cut to its last half when it grows past this.
 pub const LOG_LIMIT: u64 = 2 * 1024 * 1024;
 
@@ -54,7 +61,13 @@ pub fn log_to(path: &std::path::Path) -> std::io::Result<()> {
     }
     let file = opts.open(path)?;
     let _ = LOG.set(Mutex::new(file));
+    let _ = LOG_PATH.set(path.to_path_buf());
     Ok(())
+}
+
+/// The file [`log_to`] writes, if it was called.
+pub fn log_path() -> Option<&'static std::path::Path> {
+    LOG_PATH.get().map(|p| p.as_path())
 }
 
 /// A line on the terminal, with the time (UTC), as donor.py's `say`.

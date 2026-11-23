@@ -1,0 +1,20 @@
+# Build context for deploy/Dockerfile: the sources the gateway needs, nothing else.
+target
+**/target
+.git
+.github
+.agents
+memory
+docs
+tests
+data
+deploy/data
+app/node_modules
+app/src-tauri/gen
+# The image's own toolchain builds it; the file would make rustup fetch components.
+rust-toolchain.toml
+**/__pycache__
+**/*.pyc
+.env
+deploy/.env
+deploy/bugsink.env

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import io
 import json
 import os
 import shutil
@@ -302,12 +303,15 @@ def main():
         wd.click("#tab-settings")
         check("settings show the gateway", wait_for(lambda: wd.text("#gateway") == f"http://127.0.0.1:{GW}"))
         wd.click("#send-logs")
-        check("Send logs saves a zip", wait_for(lambda: "Saved to" in (wd.text("#logs-result") or "")), wd.text("#logs-result"))
-        zips = list((home / "Downloads").glob("agent-relay-logs-*.zip"))
-        if check("the zip is in Downloads", len(zips) == 1):
-            z = zipfile.ZipFile(zips[0])
+        check("Send logs uploads to the gateway",
+              wait_for(lambda: "Sent to your relay admin" in (wd.text("#logs-result") or ""), 30), wd.text("#logs-result"))
+        state = json.loads(call("GET", "/api/state", headers=admin)[1])
+        uploads = state["v2"].get("logs") or []
+        if check("the upload is listed for the admin", len(uploads) == 1, uploads):
+            status, raw, _ = call("GET", uploads[0]["url"], headers=admin)
+            z = zipfile.ZipFile(io.BytesIO(raw))
             log = z.read("app.log").decode()
-            check("the zip holds the app log and no login", "app session started" in log
+            check("the zip holds the app log and no login", status == 200 and "app session started" in log
                   and "sk-ant-oat" not in log and invite["token"] not in log, log[-300:])
         wd.shot("6-settings")
 

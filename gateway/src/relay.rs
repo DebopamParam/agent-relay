@@ -101,6 +101,8 @@ pub struct Inner {
     pub next_conn: u64,
     /// Requests and tokens over time, and models seen (`usage.json`).
     pub usage: crate::usage::Book,
+    /// Log uploads from devices, and the tokens out for them.
+    pub logs: crate::logs::Uploads,
 }
 
 /// A message on the event bus: the SSE event name and its JSON text.
@@ -171,6 +173,11 @@ impl Relay {
                 wire: HashMap::new(),
                 next_conn: 0,
                 usage,
+                logs: crate::logs::Uploads::load(
+                    state_path
+                        .parent()
+                        .map_or_else(|| PathBuf::from("logs"), |p| p.join("logs")),
+                ),
             }),
             changed: Notify::new(),
             dirty: Notify::new(),
@@ -205,6 +212,7 @@ impl Relay {
         );
         if let Err(e) = store::write(&self.state_path, &bytes) {
             tracing::info!(event = "save_failed", error = %e.kind());
+            crate::obs::capture("state file not saved", None, &[("kind", "save_failed")]);
         }
     }
 
@@ -231,6 +239,8 @@ impl Relay {
         );
         let mut v2 = crate::devices::snapshot(&inner, t);
         v2["release"] = release.map_or(Value::Null, |r| r.summary());
+        v2["logs"] = inner.logs.public();
+        v2["errors"] = json!(crate::obs::enabled());
         let providers: Map<String, Value> = provider::Provider::ALL
             .iter()
             .map(|p| (p.as_str().into(), json!(p.name())))

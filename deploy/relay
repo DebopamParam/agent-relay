@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# Agent Relay v2 on one VM: set up, start, stop, back up, restore and update the services in
+# deploy/compose.yaml. See deploy/README-v2.md.
+#
+#   deploy/relay init               write deploy/.env and deploy/bugsink.env, make the data folders
+#   deploy/relay up                 build and start everything; create Bugsink's project on first start
+#   deploy/relay down               stop everything (state stays in the data folder)
+#   deploy/relay status             containers, health, memory
+#   deploy/relay logs [service]     follow the logs (all services, or one)
+#   deploy/relay update             back up, rebuild the gateway, pull the other images, restart
+#   deploy/relay backup [dir]       one consistent .tar.gz of all state (default <data>/backups)
+#   deploy/relay restore <tar.gz>   into an empty data folder (a fresh VM), then `up`
+#
+# Files in the data folder belong to the services' users (gateway 10001, Bugsink 14237), so
+# copies run in a short-lived helper container: the user running this needs Docker only.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Another settings file or project name (tests/compose_drill.sh runs a second stack this way).
+ENV_FILE="${RELAY_ENV_FILE:-$DIR/.env}"
+BUGSINK_ENV="${RELAY_BUGSINK_ENV:-$DIR/bugsink.env}"
+PROJECT="${RELAY_PROJECT:-agent-relay}"
+export RELAY_ENV_FILE="$ENV_FILE" RELAY_BUGSINK_ENV="$BUGSINK_ENV"
+TOOLBOX="caddy:2.11.9" # an image the stack pulls anyway, with a shell, tar and chown
+GATEWAY_UID=10001
+BUGSINK_UID=14237
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'relay: %s\n' "$*" >&2; exit 1; }
+
+compose() {
+	docker compose --project-directory "$DIR" -f "$DIR/compose.yaml" --env-file "$ENV_FILE" -p "$PROJECT" "$@"
+}
+
+# A value from deploy/.env (the last assignment wins), or the default.
+envget() {
+	local v=""
+	if [[ -f "$ENV_FILE" ]]; then
+		v="$(grep -E "^$1=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
+	fi
+	printf '%s' "${v:-${2:-}}"
+}
+
+envset() {
+	local key="$1" value="$2" tmp
+	tmp="$(mktemp "$ENV_FILE.XXXXXX")"
+	if grep -qE "^$key=" "$ENV_FILE"; then
+		awk -v k="$key" -v v="$value" 'BEGIN{FS=OFS="="} $1==k {print k "=" v; next} {print}' "$ENV_FILE" >"$tmp"
+	else
+		cat "$ENV_FILE" >"$tmp"
+		printf '%s=%s\n' "$key" "$value" >>"$tmp"
+	fi
+	chmod 600 "$tmp"
+	mv "$tmp" "$ENV_FILE"
+}
+
+data_dir() { envget RELAY_DATA_DIR /srv/agent-relay; }
+
+secret() { head -c 96 /dev/urandom | base64 | tr -d '/+=\n' | head -c "${1:-32}"; }
+
+# Runs a shell command in the helper container with the data folder at /d.
+toolbox() {
+	local data
+	data="$(data_dir)"
+	docker run --rm --network none -v "$data:/d" "${@:2}" "$TOOLBOX" sh -c "$1"
+}
+
+make_dirs() {
+	local data
+	data="$(data_dir)"
+	mkdir -p "$data" 2>/dev/null || sudo mkdir -p "$data"
+	toolbox "set -e
+		mkdir -p /d/gateway /d/bugsink /d/victorialogs /d/caddy/data /d/caddy/config /d/backups
+		chown -R $GATEWAY_UID:$GATEWAY_UID /d/gateway
+		chown -R $BUGSINK_UID:$BUGSINK_UID /d/bugsink
+		chmod 700 /d/gateway /d/bugsink /d/victorialogs /d/caddy /d/backups"
+}
+
+cmd_init() {
+	[[ -f "$ENV_FILE" ]] || {
+		install -m 600 "$DIR/.env.v2.example" "$ENV_FILE"
+		envset RELAY_ADMIN_TOKEN "$(secret 32)"
+		say "Wrote $ENV_FILE. Set RELAY_DOMAIN and RELAY_PUBLIC_URL in it before the first start."
+	}
+	if [[ "$(envget RELAY_ADMIN_TOKEN)" == "replace-me" ]]; then
+		envset RELAY_ADMIN_TOKEN "$(secret 32)"
+	fi
+	if [[ ! -f "$BUGSINK_ENV" ]]; then
+		local pw
+		pw="$(secret 24)"
+		umask 077
+		cat >"$BUGSINK_ENV" <<-EOF
+			# Bugsink's own secrets (deploy/relay init). Keep this file at mode 600.
+			SECRET_KEY=$(secret 50)
+			CREATE_SUPERUSER=admin@relay.example.com:$pw
+		EOF
+		say "Bugsink login: admin@relay.example.com / $pw  (also in $BUGSINK_ENV)"
+	fi
+	make_dirs
+	say "Data folder: $(data_dir)"
+	say "Dashboard admin token: $(envget RELAY_ADMIN_TOKEN)"
+}
+
+# Creates (or finds) Bugsink's project for the gateway and points RELAY_SENTRY_DSN at it,
+# inside the network. Skipped when the admin set a DSN, or "off".
+ensure_dsn() {
+	local dsn
+	dsn="$(envget RELAY_SENTRY_DSN)"
+	[[ -z "$dsn" ]] || return 0
+	say "Creating the gateway's project in Bugsink..."
+	local out=""
+	for _ in $(seq 1 30); do
+		out="$(compose exec -T bugsink bugsink-manage shell -c "
+from teams.models import Team
+from projects.models import Project
+team, _ = Team.objects.get_or_create(name='Agent Relay')
+p = Project.objects.filter(name='gateway', is_deleted=False).first() or Project.objects.create(team=team, name='gateway')
+print('PROJECT', p.id, p.sentry_key.hex)
+" 2>/dev/null | grep '^PROJECT' || true)"
+		[[ -n "$out" ]] && break
+		sleep 2
+	done
+	[[ -n "$out" ]] || die "Bugsink did not answer; run 'deploy/relay up' again once it is healthy."
+	local id key
+	read -r _ id key <<<"$out"
+	envset RELAY_SENTRY_DSN "http://$key@bugsink:8000/$id"
+	compose up -d --no-deps gateway
+	say "Error reports go to Bugsink (project $id)."
+}
+
+cmd_up() {
+	[[ -f "$ENV_FILE" && -f "$BUGSINK_ENV" ]] || cmd_init
+	[[ "$(envget RELAY_DOMAIN)" != "relay.example.com" || "$(envget RELAY_EDGE)" == "local" ]] ||
+		die "Set RELAY_DOMAIN and RELAY_PUBLIC_URL in $ENV_FILE first."
+	make_dirs
+	if [[ "$(envget RELAY_EDGE)" == "cloudflare" ]]; then
+		toolbox 'test -s /d/caddy/data/certs/origin.pem && test -s /d/caddy/data/certs/origin.key' ||
+			die "RELAY_EDGE=cloudflare needs Cloudflare's origin certificate in $(data_dir)/caddy/data/certs/origin.pem and origin.key (deploy/README-v2.md, section 5)."
+	fi
+	compose up -d --build --wait --wait-timeout 300
+	ensure_dsn
+	compose up -d --wait --wait-timeout 120
+	say "Up: $(envget RELAY_PUBLIC_URL)"
+}
+
+cmd_down() { compose down; }
+
+cmd_logs() { compose logs -f --tail 200 "$@"; }
+
+cmd_status() {
+	compose ps
+	local vl bs
+	vl="$(compose exec -T caddy wget -q -O - http://victorialogs:9428/logs/health 2>/dev/null || echo down)"
+	bs="$(compose exec -T caddy wget -q -O - http://bugsink:8000/health/ready 2>/dev/null >/dev/null && echo OK || echo down)"
+	say "victorialogs: $vl   bugsink: $bs"
+	# Memory from each container's cgroup (docker stats shows 0B under some runtimes, such as gVisor).
+	local svc bytes
+	for svc in caddy gateway bugsink; do
+		bytes="$(compose exec -T "$svc" sh -c 'cd /sys/fs/cgroup; [ -f memory.current ] || cd memory
+			u=$(cat memory.current 2>/dev/null || cat memory.usage_in_bytes)
+			i=$(awk "\$1 == \"total_inactive_file\" || \$1 == \"inactive_file\" {print \$2; exit}" memory.stat)
+			echo $((u - ${i:-0}))' 2>/dev/null || echo 0)"
+		say "$(printf '%-13s %4d MiB' "$svc" $((${bytes:-0} / 1048576)))"
+	done
+	bytes="$(compose exec -T caddy wget -q -O - http://victorialogs:9428/logs/metrics 2>/dev/null |
+		awk '/^process_resident_memory_bytes/ {print int($2)}')"
+	say "$(printf '%-13s %4d MiB' victorialogs $((${bytes:-0} / 1048576)))"
+	local data
+	data="$(data_dir)"
+	toolbox "du -sh /d/gateway /d/bugsink /d/victorialogs /d/caddy 2>/dev/null" || true
+}
+
+# One consistent .tar.gz: the gateway's files (each written by an atomic rename, partial log
+# uploads left out), Bugsink's database through SQLite's online backup, VictoriaLogs' files
+# while it is stopped for a moment (the gateway keeps its log lines in memory meanwhile),
+# Caddy's certificates, and deploy/.env and bugsink.env.
+cmd_backup() {
+	local data out stamp name
+	data="$(data_dir)"
+	out="${1:-$data/backups}"
+	stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+	name="agent-relay-$stamp.tar.gz"
+	mkdir -p "$out" 2>/dev/null || true
+	out="$(cd "$out" && pwd)"
+	local running=""
+	running="$(compose ps -q --status running 2>/dev/null || true)"
+	if [[ -n "$running" ]]; then
+		compose exec -T bugsink python -c "
+import sqlite3
+src = sqlite3.connect('/data/db.sqlite3')
+dst = sqlite3.connect('/data/.backup.sqlite3')
+src.backup(dst)
+dst.close()
+src.close()
+"
+		compose stop victorialogs >/dev/null
+	fi
+	local rc=0
+	docker run --rm --network none -v "$data:/d" -v "$out:/out" \
+		-v "$ENV_FILE:/cfg/.env:ro" -v "$BUGSINK_ENV:/cfg/bugsink.env:ro" "$TOOLBOX" sh -c "set -e
+		s=/tmp/snap; mkdir -p \$s/gateway \$s/bugsink \$s/config
+		tar -C /d/gateway --exclude='logs/*.part' -cf - . | tar -C \$s/gateway -xf -
+		if [ -f /d/bugsink/.backup.sqlite3 ]; then cp /d/bugsink/.backup.sqlite3 \$s/bugsink/db.sqlite3; rm -f /d/bugsink/.backup.sqlite3;
+		elif [ -f /d/bugsink/db.sqlite3 ]; then cp /d/bugsink/db.sqlite3 \$s/bugsink/db.sqlite3; fi
+		cp -a /d/victorialogs \$s/victorialogs
+		cp -a /d/caddy \$s/caddy
+		cp /cfg/.env /cfg/bugsink.env \$s/config/
+		echo 'Agent Relay backup $stamp' > \$s/BACKUP
+		tar -C \$s -czf /out/$name .
+		chmod 600 /out/$name" || rc=$?
+	if [[ -n "$running" ]]; then
+		compose start victorialogs >/dev/null
+	fi
+	[[ $rc -eq 0 ]] || die "backup failed"
+	say "$out/$name"
+}
+
+# Into an empty data folder, as on a fresh VM: the data, and deploy/.env and bugsink.env
+# unless they already exist here. Then `up`.
+cmd_restore() {
+	local tarball="${1:-}"
+	[[ -f "$tarball" ]] || die "usage: deploy/relay restore <backup.tar.gz>"
+	tarball="$(cd "$(dirname "$tarball")" && pwd)/$(basename "$tarball")"
+	local data
+	if [[ ! -f "$ENV_FILE" ]]; then
+		tar -xzf "$tarball" -O ./config/.env >"$ENV_FILE.tmp" && chmod 600 "$ENV_FILE.tmp" && mv "$ENV_FILE.tmp" "$ENV_FILE"
+		say "Restored $ENV_FILE from the backup."
+	fi
+	if [[ ! -f "$BUGSINK_ENV" ]]; then
+		(umask 077 && tar -xzf "$tarball" -O ./config/bugsink.env >"$BUGSINK_ENV")
+	fi
+	data="$(data_dir)"
+	mkdir -p "$data" 2>/dev/null || sudo mkdir -p "$data"
+	local busy
+	busy="$(docker run --rm --network none -v "$data:/d" "$TOOLBOX" sh -c \
+		'find /d -mindepth 2 -type f ! -path "/d/backups/*" | head -n 1')"
+	[[ -z "$busy" ]] || die "$data is not empty ($busy). Restore into a fresh data folder."
+	compose down >/dev/null 2>&1 || true
+	docker run --rm --network none -v "$data:/d" -v "$tarball:/backup.tar.gz:ro" "$TOOLBOX" sh -c "set -e
+		s=/tmp/snap; mkdir -p \$s; tar -C \$s -xzf /backup.tar.gz
+		mkdir -p /d/gateway /d/bugsink /d/victorialogs /d/caddy /d/backups
+		cp -a \$s/gateway/. /d/gateway/
+		[ ! -f \$s/bugsink/db.sqlite3 ] || cp \$s/bugsink/db.sqlite3 /d/bugsink/db.sqlite3
+		cp -a \$s/victorialogs/. /d/victorialogs/
+		cp -a \$s/caddy/. /d/caddy/"
+	make_dirs
+	say "Restored into $data."
+	cmd_up
+}
+
+cmd_update() {
+	cmd_backup >/dev/null && say "Backed up first."
+	compose pull caddy bugsink victorialogs
+	compose build --pull gateway
+	compose up -d --wait --wait-timeout 300
+	say "Updated."
+}
+
+case "${1:-}" in
+init) cmd_init ;;
+up) cmd_up ;;
+down) cmd_down ;;
+status) cmd_status ;;
+logs) shift; cmd_logs "$@" ;;
+update) cmd_update ;;
+backup) shift; cmd_backup "$@" ;;
+restore) shift; cmd_restore "$@" ;;
+*) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

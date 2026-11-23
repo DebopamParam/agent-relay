@@ -225,6 +225,9 @@ struct Job {
     pending: Option<Pending>,
     credit: Arc<Semaphore>,
     task: Option<AbortHandle>,
+    /// What the log calls the job: the request id the consumer's app made (the same on the
+    /// gateway's and the consumer's lines), else the start of the socket id.
+    label: String,
 }
 
 struct State {
@@ -455,6 +458,7 @@ impl Donor {
 
     // --- Jobs from the socket ---------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)] // the fields of one wire message
     pub async fn job(
         self: &Arc<Self>,
         out: Out,
@@ -463,7 +467,9 @@ impl Donor {
         path: String,
         headers: Vec<(String, String)>,
         body_len: u64,
+        rid: Option<String>,
     ) {
+        let label = rid.unwrap_or_else(|| short(id));
         let asm = match BodyAssembler::new(id, body_len) {
             Ok(a) if self.lock().jobs.len() < MAX_JOBS && !self.lock().jobs.contains_key(&id) => a,
             _ => {
@@ -483,6 +489,7 @@ impl Donor {
                     pending: None,
                     credit: credit.clone(),
                     task: None,
+                    label,
                 },
             );
             self.start(out, id, provider, path, headers, Bytes::new(), credit);
@@ -493,6 +500,7 @@ impl Donor {
                     pending: Some((asm, provider, path, headers)),
                     credit,
                     task: None,
+                    label,
                 },
             );
         }
@@ -547,11 +555,16 @@ impl Donor {
         credit: Arc<Semaphore>,
     ) {
         let me = self.clone();
+        let label = self
+            .lock()
+            .jobs
+            .get(&id)
+            .map_or_else(|| short(id), |j| j.label.clone());
         let task = tokio::spawn(async move {
             let started = config::now();
             crate::say(&format!(
                 "→ {}  {} request received, using this device's {} login",
-                short(id),
+                label,
                 provider.name(),
                 provider.name()
             ));
@@ -560,6 +573,7 @@ impl Donor {
                 out,
                 id,
                 credit,
+                label,
             };
             let status = job.serve(provider, &path, &headers, body).await;
             let mut st = me.lock();
@@ -592,7 +606,7 @@ impl Donor {
             job.credit.close();
             if let Some(t) = job.task {
                 t.abort();
-                crate::say(&format!("■ {}  cancelled", short(id)));
+                crate::say(&format!("■ {}  cancelled", job.label));
             }
         }
     }
@@ -652,6 +666,7 @@ struct JobRun {
     out: Out,
     id: RequestId,
     credit: Arc<Semaphore>,
+    label: String,
 }
 
 impl JobRun {
@@ -720,7 +735,7 @@ impl JobRun {
     ) -> u16 {
         let d = &self.donor;
         let name = provider.name();
-        let id = short(self.id);
+        let id = self.label.clone();
         if let Err(decline) =
             donor_side::check_job(provider, path, d.paused(provider), d.limited(provider))
         {

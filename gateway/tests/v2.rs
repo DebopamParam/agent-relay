@@ -32,6 +32,7 @@ struct Gateway {
     child: Child,
     port: u16,
     cookie: String,
+    data: PathBuf,
 }
 
 impl Drop for Gateway {
@@ -68,10 +69,11 @@ fn now() -> i64 {
 impl Gateway {
     fn start(name: &str, env: &[(&str, &str)]) -> Gateway {
         let port = free_port();
+        let data = scratch(name).join("data");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_relay-gateway"));
         cmd.env("RELAY_ADMIN_TOKEN", ADMIN)
             .env("RELAY_PORT", port.to_string())
-            .env("RELAY_DATA", scratch(name).join("data"))
+            .env("RELAY_DATA", &data)
             .stdout(Stdio::null());
         for (k, v) in env {
             cmd.env(k, v);
@@ -81,6 +83,7 @@ impl Gateway {
             child,
             port,
             cookie: String::new(),
+            data,
         };
         let until = Instant::now() + Duration::from_secs(10);
         while gw.call("GET", "/health", None, &[]).0 != 200 {
@@ -542,6 +545,11 @@ impl Ws {
 
     /// Sends a request with its body; returns its id.
     async fn req(&mut self, body: &[u8]) -> RequestId {
+        self.req_with(body, protocol::new_request_id()).await
+    }
+
+    /// The same with a given request id (`rid`, as the app's proxy makes it).
+    async fn req_with(&mut self, body: &[u8], rid: String) -> RequestId {
         let id = RequestId::random();
         let msg = Control::Req {
             id,
@@ -550,6 +558,7 @@ impl Ws {
             query: String::new(),
             headers: codex_headers(),
             body_len: body.len() as u64,
+            rid: Some(rid),
         };
         self.send(&msg).await;
         for f in frame::split(id, body) {
@@ -1394,4 +1403,416 @@ async fn updates_and_downloads_come_from_the_releases_folder() {
     }
     let release = &gw.state()["v2"]["release"];
     assert_eq!(release["version"], "0.2.0");
+}
+
+// --- Error reports, log shipping and log uploads (M6) ------------------------------------
+
+/// A stand-in for Bugsink (Sentry's envelope endpoint) and VictoriaLogs (`/insert/jsonline`):
+/// records every request's path and body and answers 200.
+#[derive(Clone, Default)]
+struct Collector {
+    seen: Seen,
+}
+
+/// Each request's path and body.
+type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+impl Collector {
+    fn start() -> (Collector, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let c = Collector::default();
+        let seen = c.seen.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let seen = seen.clone();
+                std::thread::spawn(move || serve_collector(conn, &seen));
+            }
+        });
+        (c, port)
+    }
+
+    /// Bodies of requests whose path contains `path`, as text.
+    fn bodies(&self, path: &str) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p.contains(path))
+            .map(|(_, b)| String::from_utf8_lossy(b).to_string())
+            .collect()
+    }
+
+    /// Waits until a body at `path` contains every one of `needles`; returns it.
+    fn wait_for(&self, path: &str, needles: &[&str], wait: Duration) -> String {
+        let until = Instant::now() + wait;
+        loop {
+            if let Some(b) = self
+                .bodies(path)
+                .into_iter()
+                .find(|b| needles.iter().all(|n| b.contains(n)))
+            {
+                return b;
+            }
+            assert!(
+                Instant::now() < until,
+                "nothing at {path} with {needles:?}; got {:?}",
+                self.bodies(path)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn everything(&self) -> String {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, b)| format!("{p}\n{}\n", String::from_utf8_lossy(b)))
+            .collect()
+    }
+}
+
+fn serve_collector(mut conn: TcpStream, seen: &std::sync::Mutex<Vec<(String, Vec<u8>)>>) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 65536];
+    loop {
+        // One request: head, then a Content-Length or chunked body.
+        let head_end = loop {
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i;
+            }
+            match conn.read(&mut tmp) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+        let path = head.split(' ').nth(1).unwrap_or("").to_string();
+        let len: Option<usize> = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok());
+        let chunked = head.contains("transfer-encoding: chunked");
+        let mut body_start = head_end + 4;
+        let body = if chunked {
+            loop {
+                if buf[body_start..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                    break;
+                }
+                match conn.read(&mut tmp) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            let end = buf[body_start..]
+                .windows(5)
+                .position(|w| w == b"0\r\n\r\n")
+                .unwrap()
+                + body_start
+                + 5;
+            let b = dechunk(&buf[body_start..end]);
+            body_start = end;
+            b
+        } else {
+            let len = len.unwrap_or(0);
+            while buf.len() < body_start + len {
+                match conn.read(&mut tmp) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            let b = buf[body_start..body_start + len].to_vec();
+            body_start += len;
+            b
+        };
+        buf.drain(..body_start);
+        seen.lock().unwrap().push((path, body));
+        let reply =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        if conn.write_all(reply).is_err() {
+            return;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_ids_errors_and_logs_reach_the_trackers() {
+    let (store, port) = Collector::start();
+    let dsn = format!("http://0123456789abcdef0123456789abcdef@127.0.0.1:{port}/1");
+    let logs = format!("http://127.0.0.1:{port}/insert/jsonline");
+    let gw = Gateway::start(
+        "obs",
+        &[("RELAY_SENTRY_DSN", &dsn), ("RELAY_LOG_URL", &logs)],
+    );
+    let c = gw.consumer("Ada");
+    let d = gw.donor("Desk");
+
+    // The welcome says error reports are taken.
+    let (welcome, mut cc) = hello(gw.port, &c.id, &c.key, VERSION, 0).await.welcomed();
+    assert!(matches!(welcome, Control::Welcome { errors: true, .. }));
+    let mut da = sharing(&gw, &d, 1).await;
+
+    // The app's request id travels to the donor and is in every log line about the request.
+    let rid = protocol::new_request_id();
+    let id = cc.req_with(&codex_body("hello"), rid.clone()).await;
+    let Msg::Text(Control::Job {
+        id: wid,
+        rid: job_rid,
+        ..
+    }) = da
+        .expect("job", 10 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::Job { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(job_rid.as_deref(), Some(rid.as_str()));
+    // The body frames, then the answer.
+    let _ = da.next(SECOND).await;
+    da.answer(wid, b"data: ok\n\n").await;
+    let (status, _, end) = cc.response(id, 10 * SECOND).await;
+    assert_eq!((status, end), (200, End::Done));
+    let rid_field = format!("\"rid\":\"{rid}\"");
+    let line = store.wait_for(
+        "/insert/jsonline",
+        &[&rid_field, "\"phase\":\"done\"", "\"service\":\"gateway\""],
+        10 * SECOND,
+    );
+    assert!(line.contains("\"time\":\""), "{line}");
+    for phase in ["received", "routed", "done"] {
+        store.wait_for(
+            "/insert/jsonline",
+            &[&rid_field, &format!("\"phase\":\"{phase}\"")],
+            5 * SECOND,
+        );
+    }
+
+    // A v1 request gets an id from the gateway, in the response header.
+    let (status, head, _) = gw.call(
+        "POST",
+        "/v1/responses",
+        Some(b"{}"),
+        &[("Content-Type", "application/json".into())],
+    );
+    assert_eq!(status, 401);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("x-relay-request-id: req_"),
+        "{head}"
+    );
+
+    // A forced gateway error reaches the tracker with its request id, and no admin token.
+    let (status, got) = gw.json("POST", "/api/test-error", json!({}));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["errors"], true);
+    let test_rid = got["rid"].as_str().unwrap().to_string();
+    let envelope = store.wait_for("/api/1/envelope", &[&test_rid, "request_id"], 10 * SECOND);
+    assert!(
+        envelope.contains("Test error from the dashboard"),
+        "{envelope}"
+    );
+    // ... and the log line with the same id.
+    store.wait_for(
+        "/insert/jsonline",
+        &[
+            "\"event\":\"test_error\"",
+            &format!("\"rid\":\"{test_rid}\""),
+        ],
+        10 * SECOND,
+    );
+
+    // An app's error report: scrubbed again, tagged with the device, sent on.
+    let secret = "sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789";
+    let report = json!({
+        "event_id": "0123456789abcdef0123456789abcdef",
+        "level": "error",
+        "message": format!("login {secret} failed for ada@example.com in /home/ada/project"),
+        "server_name": "adas-laptop",
+        "user": {"ip_address": "203.0.113.7"},
+        "request": {"url": "http://127.0.0.1:14788/anthropic/v1/messages", "headers": {"authorization": "Bearer x"}},
+        "tags": {"request_id": rid, "token": secret},
+        "extra": {"api_key": secret},
+    });
+    cc.send(&Control::ErrorReport { event: report }).await;
+    let forwarded = store.wait_for(
+        "/api/1/envelope",
+        &[&rid, "\"source\":\"app\"", &c.id],
+        10 * SECOND,
+    );
+    for bad in [
+        secret,
+        "ada@example.com",
+        "/home/ada",
+        "adas-laptop",
+        "203.0.113.7",
+        "Bearer x",
+    ] {
+        assert!(
+            !forwarded.contains(bad),
+            "{bad} reached the tracker: {forwarded}"
+        );
+    }
+
+    // Nothing the gateway sent anywhere holds the admin token or a device key.
+    let all = store.everything();
+    assert!(!all.contains(ADMIN));
+    assert!(!all.contains(secret));
+    assert!(!all.contains(&c.key.public_b64()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn log_uploads_need_a_token_and_reach_the_admin() {
+    let gw = Gateway::start("logs", &[]);
+    let c = gw.consumer("Ada");
+
+    // Offline: nothing to ask.
+    let (status, _) = gw.json("POST", &format!("/api/devices/{}/logs", c.id), json!({}));
+    assert_eq!(status, 409);
+    let (status, _) = gw.json("POST", "/api/devices/dev_nope/logs", json!({}));
+    assert_eq!(status, 404);
+
+    // The admin asks; the app gets a one-use token.
+    let mut cc = connect(&gw, &c).await;
+    let (status, asked) = gw.json("POST", &format!("/api/devices/{}/logs", c.id), json!({}));
+    assert_eq!(status, 202, "{asked}");
+    let Msg::Text(Control::LogsRequest { upload_id, token }) = cc
+        .expect("logs_request", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::LogsRequest { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(asked["upload_id"], upload_id);
+    assert!(token.starts_with("lgt_"));
+
+    let mut zip = b"PK\x03\x04".to_vec();
+    zip.extend((0..100_000u32).map(|i| (i % 251) as u8));
+    let total = zip.len().to_string();
+    let put = |tok: &str, offset: usize, chunk: &[u8]| {
+        gw.call(
+            "POST",
+            "/v2/logs",
+            Some(chunk),
+            &[
+                ("Authorization", format!("Bearer {tok}")),
+                ("X-Relay-Offset", offset.to_string()),
+                ("X-Relay-Total", total.clone()),
+                ("Content-Type", "application/zip".into()),
+            ],
+        )
+    };
+    // No token, a wrong token, a wrong offset.
+    assert_eq!(put("lgt_wrong", 0, &zip[..10]).0, 401);
+    let (status, _, _) = gw.call("POST", "/v2/logs", Some(&zip[..10]), &[]);
+    assert_eq!(status, 401);
+    let (status, _, body) = put(&token, 5, &zip[..10]);
+    assert_eq!(status, 409);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["received"],
+        0
+    );
+    // Two chunks.
+    let (status, _, body) = put(&token, 0, &zip[..60_000]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = put(&token, 60_000, &zip[60_000..]);
+    assert_eq!(status, 200);
+    let done: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(done["done"], true);
+    // The token is used up.
+    assert_eq!(put(&token, 0, &zip[..10]).0, 401);
+
+    let state = gw.state();
+    let listed = &state["v2"]["logs"][0];
+    assert_eq!(listed["id"], upload_id);
+    assert_eq!(listed["device_id"], c.id.as_str());
+    assert_eq!(listed["by"], "admin");
+    assert_eq!(listed["bytes"], zip.len());
+    let url = listed["url"].as_str().unwrap();
+    let (status, head, body) = gw.call("GET", url, None, &[("Cookie", gw.cookie.clone())]);
+    assert_eq!(status, 200);
+    assert!(head.to_ascii_lowercase().contains("application/zip"));
+    assert_eq!(body, zip);
+    // Only for the admin.
+    assert_eq!(gw.call("GET", url, None, &[]).0, 401);
+    let data = scratch_files(&gw, "logs");
+    assert!(
+        data.iter()
+            .any(|(n, mode)| n.ends_with(".zip") && *mode == 0o600),
+        "{data:?}"
+    );
+
+    // The person pressed Send logs: the same, by the app's own offer, at most every 30 s.
+    cc.send(&Control::LogsOffer {}).await;
+    let Msg::Text(Control::LogsRequest { token: t2, .. }) = cc
+        .expect("logs_request", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::LogsRequest { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    cc.send(&Control::LogsOffer {}).await;
+    assert!(
+        cc.next(2 * SECOND)
+            .await
+            .is_none_or(|m| !matches!(m, Msg::Text(Control::LogsRequest { .. }))),
+        "a second offer within 30 s is ignored"
+    );
+    // Not a zip: refused.
+    let (status, _, _) = gw.call(
+        "POST",
+        "/v2/logs",
+        Some(b"hello"),
+        &[
+            ("Authorization", format!("Bearer {t2}")),
+            ("X-Relay-Offset", "0".into()),
+            ("X-Relay-Total", "5".into()),
+        ],
+    );
+    assert_eq!(status, 400);
+    // Too large: refused before reading.
+    let (status, _, _) = gw.call(
+        "POST",
+        "/v2/logs",
+        Some(b"PK"),
+        &[
+            ("Authorization", format!("Bearer {t2}")),
+            ("X-Relay-Offset", "0".into()),
+            (
+                "X-Relay-Total",
+                (protocol::messages::MAX_LOG_UPLOAD + 1).to_string(),
+            ),
+        ],
+    );
+    assert_eq!(status, 413);
+
+    // The admin deletes it.
+    let (status, _) = gw.json("DELETE", url, json!({}));
+    assert_eq!(status, 204);
+    assert_eq!(gw.state()["v2"]["logs"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        gw.call("GET", url, None, &[("Cookie", gw.cookie.clone())])
+            .0,
+        404
+    );
+}
+
+/// Files in the gateway's data folder `sub`, with their modes.
+fn scratch_files(gw: &Gateway, sub: &str) -> Vec<(String, u32)> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::read_dir(gw.data.join(sub))
+        .map(|d| {
+            d.flatten()
+                .map(|e| {
+                    (
+                        e.file_name().to_string_lossy().to_string(),
+                        e.metadata().unwrap().permissions().mode() & 0o777,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }

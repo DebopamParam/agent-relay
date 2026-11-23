@@ -70,6 +70,14 @@ fn fail(code: u16, message: &str) -> Response {
     resp
 }
 
+/// Adds the request id header (`X-Relay-Request-Id`), so the agent's side can name it too.
+fn with_rid(mut resp: Response, rid: &str) -> Response {
+    if let Ok(v) = HeaderValue::from_str(rid) {
+        resp.headers_mut().insert(protocol::REQUEST_ID_HEADER, v);
+    }
+    resp
+}
+
 fn local_key(headers: &HeaderMap) -> String {
     let get = |n: &str| {
         headers
@@ -133,40 +141,56 @@ async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
     let Some((provider, upstream, query)) = route else {
         return fail(404, "Not relayed");
     };
+    // One id for the request on every side: this proxy's log, the gateway's (and
+    // VictoriaLogs), the donor's, error reports, and the response header.
+    let rid = protocol::new_request_id();
+    let name = provider.name();
     let Ok(body) = axum::body::to_bytes(body, protocol::frame::MAX_BODY).await else {
-        return fail(413, "Request too large");
+        crate::say(&format!("✗ {rid}  {name}  request too large"));
+        return with_rid(fail(413, "Request too large"), &rid);
     };
     let headers = pass_headers(&parts.headers);
     let started = Instant::now();
     let mut stream = match p
         .link
-        .request(provider, upstream, query, headers, body)
+        .request(provider, upstream, query, headers, body, Some(rid.clone()))
         .await
     {
         Ok(s) => s,
-        Err(ReqError::Fatal(f)) => return fail(401, &f.message()),
-        Err(ReqError::NotUser) => {
-            return fail(
-                403,
-                "This device does not use the pool. Ask the admin for an invite that does.",
-            )
+        Err(e) => {
+            let (code, message) = match e {
+                ReqError::Fatal(f) => (401, f.message()),
+                ReqError::NotUser => (
+                    403,
+                    "This device does not use the pool. Ask the admin for an invite that does."
+                        .into(),
+                ),
+                ReqError::Offline => (502, "Cannot reach the relay gateway".into()),
+            };
+            crate::say(&format!("✗ {rid}  {name}  not sent ({code})"));
+            return with_rid(fail(code, &message), &rid);
         }
-        Err(ReqError::Offline) => return fail(502, "Cannot reach the relay gateway"),
     };
     let (status, meta) = loop {
         match stream.next().await {
             Some(Event::Head { status, meta }) => break (status, meta),
             Some(Event::Data(_)) => continue,
             Some(Event::End(_)) | Some(Event::Abort(_)) | None => {
-                return match p.link.fatal() {
+                crate::say(&format!("✗ {rid}  {name}  dropped before an answer"));
+                let resp = match p.link.fatal() {
                     Some(f) => fail(401, &f.message()),
-                    None => fail(502, "The relay gateway dropped the request"),
-                }
+                    None => {
+                        crate::obs::capture("The relay gateway dropped a request", Some(&rid));
+                        fail(502, "The relay gateway dropped the request")
+                    }
+                };
+                return with_rid(resp, &rid);
             }
         }
     };
-    let mut builder =
-        Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
+    let mut builder = Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY))
+        .header(protocol::REQUEST_ID_HEADER, rid.as_str());
     for (k, v) in &meta {
         if k.starts_with("relay-") {
             continue;
@@ -177,8 +201,10 @@ async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
         }
     }
     let paths = p.paths.clone();
+    let tag = rid.clone();
     let body = futures_util::stream::unfold(Some(stream), move |state| {
         let paths = paths.clone();
+        let rid = tag.clone();
         async move {
             let mut stream = state?;
             loop {
@@ -187,6 +213,12 @@ async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
                     Some(Event::Head { .. }) => continue,
                     Some(Event::End(usage)) => {
                         let secs = started.elapsed().as_secs_f64();
+                        crate::say(&format!(
+                            "{} {rid}  {name}  {status}  {secs:.1}s  {} in {} out",
+                            if status == 200 { "✓" } else { "✗" },
+                            usage.input,
+                            usage.output
+                        ));
                         tokio::task::spawn_blocking(move || {
                             crate::usage::record(&paths, provider, status, usage, secs)
                         });
@@ -194,7 +226,8 @@ async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
                     }
                     // The stream broke: end the response short, so the agent sees it.
                     Some(Event::Abort(_)) | None => {
-                        return Some((Err(io::Error::other("stream interrupted")), None))
+                        crate::say(&format!("✗ {rid}  {name}  stream interrupted"));
+                        return Some((Err(io::Error::other("stream interrupted")), None));
                     }
                 }
             }

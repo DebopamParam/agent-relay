@@ -28,6 +28,10 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 bytes = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+# Errors to Bugsink (M6): the Sentry SDK without its default transport (reqwest, native-tls);
+# ureq with rustls sends the envelopes and the log batches.
+sentry = { version = "=0.42.0", default-features = false, features = ["backtrace", "contexts", "panic", "ureq", "rustls"] }
+ureq = { version = "3", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

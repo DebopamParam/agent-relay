@@ -14,7 +14,7 @@
 pub mod engine;
 pub mod logic;
 pub mod update;
-pub mod zip;
+pub use relay_core::zip;
 
 use engine::Engine;
 use relay_core::config::{self, Paths};
@@ -192,9 +192,8 @@ async fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
 
 #[tauri::command]
 async fn send_logs(engine: State<'_, Arc<Engine>>) -> Result<String, String> {
-    engine
-        .collect_logs()
-        .map(|p| p.to_string_lossy().into_owned())
+    let engine = engine.inner().clone();
+    engine.send_logs().await
 }
 
 #[tauri::command]
@@ -211,6 +210,9 @@ fn hide_window(app: AppHandle) {
 
 pub fn run() {
     let paths = Paths::from_env();
+    // Panics and reported errors are scrubbed and queued, and reach the admin's error
+    // tracker through the gateway once connected (relay_core::obs).
+    let _errors = relay_core::obs::init(&paths.home, "app");
     let engine = Engine::new(paths);
     if let Err(e) = relay_core::log_to(&engine.log_path()) {
         eprintln!("no log file: {e}");

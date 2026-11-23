@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 mod scanner;
+pub mod scrub;
 pub use scanner::UsageScanner;
+pub use scrub::{scrub_text, scrub_text_with};
 
 /// The two agents the relay serves. The route decides the provider, never the model name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

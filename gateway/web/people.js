@@ -334,6 +334,33 @@ export function initPeople(ctx) {
     </div>`;
   }
 
+  /* A computer's logs (M6): the admin asks the app for its log; uploads the app sent, by the
+     admin's ask or its person's Send logs, are kept 30 days. */
+  function DeviceLogs({ device, snap }) {
+    const [msg, setMsg] = useState('');
+    const mine = ((snap.v2 && snap.v2.logs) || []).filter((l) => l.device_id === device.id);
+    const ask = async () => {
+      const r = await api('POST', `/api/devices/${encodeURIComponent(device.id)}/logs`, {});
+      setMsg(r.ok ? 'Asked. The upload shows here when it arrives.' : errText(r.data, `The gateway answered ${r.status}.`));
+    };
+    const remove = async (l) => {
+      const r = await api('DELETE', `/api/logs/${encodeURIComponent(l.id)}`);
+      if (r.ok || r.status === 404) patchSnap((sn) => { sn.v2.logs = (sn.v2.logs || []).filter((x) => x.id !== l.id); });
+    };
+    const kb = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+    return html`<div class="dev-logs">
+      <div class="row-acts">
+        <button class="btn btn-sm" type="button" disabled=${!device.online} title=${device.online ? 'Ask the app to send its log' : 'The computer is offline'} onClick=${ask}>Ask for logs</button>
+        ${msg ? html`<span class="hint">${msg}</span>` : null}
+      </div>
+      ${mine.length ? html`<ul class="rels">${mine.map((l) => html`<li key=${l.id}><div class="rel t-note">
+        <i class="dot"></i><span class="who"><b>Logs ${Fmt.ago(l.at)}</b><em>${l.by === 'admin' ? 'you asked' : 'sent by the person'} · ${kb(l.bytes)}</em></span>
+        <a class="btn btn-sm btn-quiet" href=${l.url} download>Download</a>
+        <${Confirm} label="Delete these logs" ask="Delete?" icon=${Icon.trash()} onConfirm=${() => remove(l)} />
+      </div></li>`)}</ul>` : null}
+    </div>`;
+  }
+
   function PersonPanel({ name, snap, onClose, onSelect }) {
     const p = people(snap).find((x) => x.name === name);
     if (!p) return html`<div class="pane"><header class="pane-head"><div class="title"><span class="kind">Person</span><h2>${name}</h2></div>
@@ -389,6 +416,7 @@ export function initPeople(ctx) {
             ${d.renew_failed && d.renew_failed.length ? html`<p class="alert bad">${renewText(d.renew_failed)}. The person should sign in to it again on this computer.</p>` : null}
             ${behind ? html`<p class="alert ${behind}">${below ? below.text : `Version ${latest} is out.`}</p>` : null}
             ${donor ? html`<${ShareEditor} device=${d} donor=${donor} />` : null}
+            <${DeviceLogs} device=${d} snap=${snap} />
             <div class="links">
               ${d.consumer_id ? html`<button class="btn btn-sm btn-quiet" type="button" onClick=${() => onSelect('consumer', d.consumer_id)}>Its requests →</button>` : null}
               ${d.donor_id ? html`<button class="btn btn-sm btn-quiet" type="button" onClick=${() => onSelect('donor', d.donor_id)}>What it serves →</button>` : null}
@@ -482,6 +510,24 @@ export function initPeople(ctx) {
     </section>`;
   }
 
+  /* Error reports and logs (M6): where they are, and a test error to check the path. */
+  function Observability({ snap }) {
+    const [msg, setMsg] = useState('');
+    const test = async () => {
+      const r = await api('POST', '/api/test-error', {});
+      if (!r.ok) return setMsg(errText(r.data, `The gateway answered ${r.status}.`));
+      setMsg(r.data.errors ? `Sent with request id ${r.data.rid}. Find it in Bugsink, and its log line in VictoriaLogs.` : 'Error reports are off: set RELAY_SENTRY_DSN.');
+    };
+    return html`<section class="block"><header><h3>Errors and logs</h3><span class="sub">${snap.v2.errors ? 'Error reports on' : 'Error reports off'}</span></header>
+      <div class="row-acts">
+        <a class="btn btn-sm btn-quiet" href="/bugsink/" target="_blank" rel="noopener">Bugsink →</a>
+        <a class="btn btn-sm btn-quiet" href="/logs/select/vmui/" target="_blank" rel="noopener">VictoriaLogs →</a>
+        <button class="btn btn-sm" type="button" onClick=${test}>Send a test error</button>
+      </div>
+      ${msg ? html`<p class="hint">${msg}</p>` : null}
+    </section>`;
+  }
+
   function SettingsPanel({ snap, onClose }) {
     return html`<div class="pane">
       <header class="pane-head">
@@ -490,6 +536,7 @@ export function initPeople(ctx) {
       </header>
       <div class="pane-body">
         <${Updates} snap=${snap} />
+        <${Observability} snap=${snap} />
         <h3 class="pane-sub">Models seen in the last 7 days</h3>
         <${Models} snap=${snap} provider="claude" />
         <${Models} snap=${snap} provider="codex" />

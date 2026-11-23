@@ -279,7 +279,7 @@ def script(run: Run):
 TIME_KEYS = {"at", "created_at", "last_seen", "bound_at", "started_at", "key_expires", "last_at",
              "read_at", "reset_at", "since", "until", "limited_until"}
 MS_KEYS = {"ms", "first_byte_ms", "first_byte_ms_p50"}
-ID = re.compile(r"\b(dnr|csm|dev|req)_[0-9a-f]{6}\b")
+ID = re.compile(r"\b(dnr|csm|dev|req)_[0-9a-f]{6}(?:[0-9a-f]{10})?\b")  # request ids: 16 hex in Rust (PARITY.md)
 
 
 class Normal:

@@ -295,6 +295,7 @@ fn every_message_round_trips() {
             shares: serde_json::json!({"codex": {"5h": 20}}),
             policy: serde_json::json!({"account_ceiling": 90}),
             warning: None,
+            errors: true,
         },
         Control::Refused {
             reason: "unknown_device".into(),
@@ -318,6 +319,7 @@ fn every_message_round_trips() {
             query: "beta=true".into(),
             headers: vec![("x-app".into(), "cli".into())],
             body_len: 10,
+            rid: Some("req_0123456789abcdef".into()),
         },
         Control::Job {
             id,
@@ -325,6 +327,7 @@ fn every_message_round_trips() {
             path: "/responses".into(),
             headers: vec![],
             body_len: 0,
+            rid: None,
         },
         Control::ResHead {
             id,
@@ -357,6 +360,11 @@ fn every_message_round_trips() {
         },
         Control::LogsRequest {
             upload_id: "up_1".into(),
+            token: "lgt_abc".into(),
+        },
+        Control::LogsOffer {},
+        Control::ErrorReport {
+            event: serde_json::json!({"message": "boom", "tags": {"request_id": "req_0123456789abcdef"}}),
         },
     ] {
         round_trip(msg);
@@ -402,6 +410,7 @@ fn bounds_are_checked_on_decode() {
         query: String::new(),
         headers: vec![("originator".into(), value.into())],
         body_len,
+        rid: None,
     };
     assert!(Control::decode(&req("/responses", "codex_exec", 1).encode()).is_ok());
     assert_eq!(
@@ -420,6 +429,24 @@ fn bounds_are_checked_on_decode() {
         Control::decode(&req("/responses", "a", MAX_BODY as u64 + 1).encode()),
         Err(MessageError::Bounds("body_len"))
     );
+    let mut bad_rid = req("/responses", "a", 1);
+    if let Control::Req { rid, .. } = &mut bad_rid {
+        *rid = Some("req_NOT-HEX".into());
+    }
+    assert_eq!(
+        Control::decode(&bad_rid.encode()),
+        Err(MessageError::Bounds("rid"))
+    );
+    assert_eq!(
+        Control::decode(r#"{"type":"error_report","event":[1]}"#),
+        Err(MessageError::Bounds("event"))
+    );
+    // An older app's welcome (no `errors`) still decodes.
+    let old = r#"{"type":"welcome","person":"Ada","roles":["uses"]}"#;
+    assert!(matches!(
+        Control::decode(old),
+        Ok(Control::Welcome { errors: false, .. })
+    ));
     let big = format!(
         r#"{{"type":"refused","reason":"{}"}}"#,
         "x".repeat(MAX_CONTROL)
@@ -443,6 +470,7 @@ fn errors_and_debug_never_quote_the_message() {
         query: String::new(),
         headers: vec![("authorization".into(), secret.into())],
         body_len: 0,
+        rid: None,
     };
     let debug = format!("{msg:?}");
     assert!(!debug.contains(secret));

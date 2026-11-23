@@ -390,6 +390,10 @@ pub async fn delete(relay: Arc<Relay>, req: Req) -> axum::response::Response {
                 drop(inner);
                 return crate::people::revoke_invite(&relay, item);
             }
+            "logs" => {
+                drop(inner);
+                return crate::logs::delete(&relay, item);
+            }
             "devices" => {
                 let gone = crate::devices::remove_device(&relay, &mut inner, item);
                 drop(inner);

@@ -197,12 +197,29 @@ impl Drop for Slot {
     }
 }
 
-/// `consumer_request`: checks a signed request and relays it.
+/// `consumer_request`: checks a signed request and relays it. v1 consumers send no request
+/// id: the gateway makes one, logs it on every line about the request, gives it to the
+/// donor as the job id, and returns it in `X-Relay-Request-Id`, refusals included.
 pub async fn request(
+    relay: Arc<Relay>,
+    req: Req,
+    provider: Provider,
+    upstream: String,
+) -> Response {
+    let rid = protocol::new_request_id();
+    let mut resp = request_with(relay, req, provider, upstream, &rid).await;
+    if let Ok(v) = HeaderValue::from_str(&rid) {
+        resp.headers_mut().insert(protocol::REQUEST_ID_HEADER, v);
+    }
+    resp
+}
+
+async fn request_with(
     relay: Arc<Relay>,
     mut req: Req,
     provider: Provider,
     upstream: String,
+    rid: &str,
 ) -> Response {
     let s = spec(provider);
     let errors = &s.errors;
@@ -221,6 +238,7 @@ pub async fn request(
             }
             tracing::info!(
                 event = "request_refused",
+                rid = rid,
                 provider = provider.as_str(),
                 why = why
             );
@@ -237,6 +255,7 @@ pub async fn request(
         relay,
         consumer_id,
         req.client_ip(),
+        Some(rid.to_string()),
         provider,
         upstream,
         headers,
@@ -286,6 +305,7 @@ pub async fn admit(
     relay: Arc<Relay>,
     consumer_id: String,
     ip: String,
+    rid: Option<String>,
     provider: Provider,
     upstream: String,
     headers: Vec<(String, String)>,
@@ -293,6 +313,25 @@ pub async fn admit(
     mut reply: Reply,
 ) {
     let errors = &spec(provider).errors;
+    // The request id the app's proxy made (or the v1 handler), unless it is malformed or a
+    // request with that id is still open: then a new one, logged so the two can be joined.
+    let rid = {
+        let inner = relay.lock();
+        match rid {
+            Some(r) if protocol::valid_request_id(&r) && !inner.live.contains_key(&r) => r,
+            other => {
+                let new = protocol::new_request_id();
+                if let Some(old) = other.filter(|r| protocol::valid_request_id(r)) {
+                    tracing::info!(
+                        event = "rid_replaced",
+                        rid = new.as_str(),
+                        was = old.as_str()
+                    );
+                }
+                new
+            }
+        }
+    };
     let header = |name: &str| {
         headers
             .iter()
@@ -334,6 +373,7 @@ pub async fn admit(
                     .collect();
                 tracing::info!(
                     event = "client_unknown",
+                    rid = rid.as_str(),
                     provider = provider.as_str(),
                     originator = originator.as_str(),
                     agent = agent.as_str()
@@ -341,6 +381,7 @@ pub async fn admit(
             }
             tracing::info!(
                 event = "request_refused",
+                rid = rid.as_str(),
                 consumer = consumer_id.as_str(),
                 provider = provider.as_str(),
                 why = r.why
@@ -382,6 +423,7 @@ pub async fn admit(
         let why = format!("budget_{}", limit.as_str());
         tracing::info!(
             event = "request_refused",
+            rid = rid.as_str(),
             consumer = consumer_id.as_str(),
             provider = provider.as_str(),
             why = why.as_str()
@@ -400,7 +442,7 @@ pub async fn admit(
         .1
         .is_some();
     let session = session_key(&consumer_id, provider, &headers, Some(&vetted.parsed));
-    match Flow::new(relay, slot, provider, upstream, session, sub, vetted) {
+    match Flow::new(relay, rid, slot, provider, upstream, session, sub, vetted) {
         Some(mut flow) => {
             if let Reply::Ws(w) = &reply {
                 flow.watch = Some(w.ctl.clone());
@@ -459,6 +501,7 @@ impl Flow {
     #[allow(clippy::too_many_arguments)]
     fn new(
         relay: Arc<Relay>,
+        job_id: String,
         slot: Slot,
         provider: Provider,
         upstream: String,
@@ -466,7 +509,6 @@ impl Flow {
         sub: bool,
         vetted: Vetted,
     ) -> Option<Flow> {
-        let job_id = new_id("req");
         let (live, (rx, wrx)) = Live::new(vetted.headers, Bytes::from(vetted.body));
         let started = live.started.clone();
         {
@@ -544,6 +586,7 @@ impl Flow {
             event
         };
         self.relay.publish("request", &event);
+        log_request(&event);
         if phase == "done" || phase == "failed" {
             let mut inner = self.relay.lock();
             inner.recent.push_front(event);
@@ -673,7 +716,7 @@ impl Flow {
             tracing::info!(
                 event = "donor_lost",
                 donor = donor_id.as_deref().unwrap_or(""),
-                request = self.job_id.as_str(),
+                rid = self.job_id.as_str(),
                 alive = alive.unwrap_or(false)
             );
             self.relay.mark_dirty();
@@ -736,7 +779,7 @@ impl Flow {
                     failovers += 1;
                     tracing::info!(
                         event = "failover",
-                        request = self.job_id.as_str(),
+                        rid = self.job_id.as_str(),
                         donor = donor_id.as_str(),
                         provider = self.provider.as_str(),
                         fault = "disconnected"
@@ -809,7 +852,7 @@ impl Flow {
             failovers += 1;
             tracing::info!(
                 event = "failover",
-                request = self.job_id.as_str(),
+                rid = self.job_id.as_str(),
                 donor = donor_id.as_str(),
                 provider = self.provider.as_str(),
                 fault = fault.as_str()
@@ -1083,6 +1126,29 @@ impl Flow {
         }
         self.relay.save(inner);
     }
+}
+
+/// One log line per request event, with the request id as `rid`: the line VictoriaLogs
+/// finds by id. Ids, counts and timings only, as every log line.
+fn log_request(e: &Value) {
+    let s = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("");
+    let n = |k: &str| e.get(k).and_then(Value::as_i64).unwrap_or(-1);
+    tracing::info!(
+        event = "request",
+        rid = s("id"),
+        phase = s("phase"),
+        consumer = s("consumer_id"),
+        donor = s("donor_id"),
+        provider = s("provider"),
+        route = s("route"),
+        model = provider::scrub_text(&s("model").chars().take(80).collect::<String>()).as_str(),
+        status = n("status"),
+        ms = n("ms"),
+        first_byte_ms = n("first_byte_ms"),
+        input_tokens = n("input_tokens"),
+        output_tokens = n("output_tokens"),
+        reason = s("reason")
+    );
 }
 
 fn total(totals: &Map<String, Value>, key: &str) -> i64 {

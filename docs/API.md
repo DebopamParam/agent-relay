@@ -193,6 +193,11 @@ All need an admin login, except `/login`, `POST /api/login` and `/health`. A log
 | `DELETE /api/devices/<id>` | v2. 204. Removes the device with its donor and consumer, and closes its sockets with 4401. |
 | `DELETE /api/invites/<id>` | v2. 204: the unused invite stops working at once. 404 for an unknown id, 409 for an invite already used (remove the device instead). |
 | `POST /api/devices/<id>/shares` | v2. Body `{"shares": {"claude": {"5h": 20, "week": 10}}}`, as in `POST /api/donors`. The admin's share for a computer that shares; the next request uses it, and the app gets a new `welcome` so the owner's sliders stop at it. 200 `{donor, shares}`; 400 for bad shares or a computer that does not share, 404 for an unknown device. |
+| `POST /api/devices/<id>/logs` | v2. Body `{}`. Asks the device's app for its log: the gateway sends `logs_request` with a one-use upload token on the device's socket, and the app uploads a zip to `POST /v2/logs`. 202 `{upload_id}`; 409 when the device is offline, 404 for an unknown device. The upload shows in the snapshot's `v2.logs` when it is complete. |
+| `GET /api/logs/<id>` | v2. The uploaded zip, as an attachment. 404 for an unknown id. |
+| `DELETE /api/logs/<id>` | v2. 204. Deletes the upload now; the gateway deletes every upload 30 days after it arrived anyway. |
+| `POST /api/test-error` | v2. Body `{}`. Sends a test error to the error tracker (`RELAY_SENTRY_DSN`) and logs `event=test_error` with its request id. 200 `{"rid": "req_…", "event_id": "<32 hex>" or null, "errors": <is a tracker set>}`. |
+| `GET /auth/admin` | v2. 204 for an admin login, else 302 to `/login`. For a reverse proxy's `forward_auth`: `deploy/Caddyfile.v2` puts Bugsink (`/bugsink/`) and VictoriaLogs (`/logs/`) behind it. |
 | `POST /api/models` | v2. Body `{"provider": "codex" \| "claude", "models": ["claude-opus-*", "claude-sonnet-4-6"]}`: exact names, or a prefix ending in `*`; at most 50. An empty list allows the provider's whole family again. Saved in the state file and used over `RELAY_CODEX_MODELS` and `RELAY_CLAUDE_MODELS` from then on; enforced by the same model check as those. 200 `{policy}`; 400 for a name of the other provider's family (Claude Code takes `claude-*` only, Codex any other). |
 
 `token` is shown once and never returned again. `commands` is a list of shell lines to paste on the device, for example:
@@ -223,13 +228,13 @@ Every `POST` and `DELETE` must send `Content-Type: application/json`. The gatewa
   "v2": { "devices": [ "Device" ], "invites": [ "Invite, without its token" ], "invite_history": [ "Used or expired invite" ],
           "min_version": null, "usage": { "<consumer or donor id>": "Usage" },
           "models": { "codex": [ { "model": "gpt-5.5", "requests": 12, "last_at": 1793500000 } ], "claude": [] },
-          "release": null }
+          "release": null, "logs": [ "Log upload" ], "errors": true }
 }
 ```
 
 `relay-gateway` alone sends `v2`. A device is `{"id": "app_…", "name", "person", "roles": ["shares", "uses"], "consumer_id", "donor_id", "created_at", "last_seen", "version", "os", "online", "renew_failed": ["claude"]}`: its donor and consumer also appear in `donors` and `consumers`, with the token `v2:<device id>`. `min_version` is `{"version": "2.1.0", "enforce": "now" | "never" | <Unix time>}`.
 
-An invite is `{"id", "name", "person", "roles", "shares", "budget", "created_at", "expires_at", "used", "device_id", "opened_at"}`; `opened_at` is when the invite page first showed it, and `invite_history` adds `expired`. Usage is `{"hour", "day", "week", "month"}`: the last 60 minutes, the last 24 hours, and the last 7 and 30 calendar days (UTC), each `{"requests", "failed", "refused", "input_tokens", "cached_tokens", "output_tokens"}`, for a consumer id (what the device used) and a donor id (what it gave). Counts live in `usage.json` beside the state file. `models` lists per route the models requested in the last 7 days, most used first. `release` is what the releases folder offers (`{"version", "pub_date", "platforms", "downloads"}`, see Downloads and updates), or null.
+An invite is `{"id", "name", "person", "roles", "shares", "budget", "created_at", "expires_at", "used", "device_id", "opened_at"}`; `opened_at` is when the invite page first showed it, and `invite_history` adds `expired`. Usage is `{"hour", "day", "week", "month"}`: the last 60 minutes, the last 24 hours, and the last 7 and 30 calendar days (UTC), each `{"requests", "failed", "refused", "input_tokens", "cached_tokens", "output_tokens"}`, for a consumer id (what the device used) and a donor id (what it gave). Counts live in `usage.json` beside the state file. `models` lists per route the models requested in the last 7 days, most used first. `release` is what the releases folder offers (`{"version", "pub_date", "platforms", "downloads"}`, see Downloads and updates), or null. A log upload is `{"id": "logs_…", "device_id", "device", "person", "by": "admin" | "person", "at", "bytes", "url": "/api/logs/<id>"}`, newest first; `errors` says whether error reports go to a tracker.
 
 ### Event stream
 
@@ -255,7 +260,16 @@ These carry agent traffic. They are not for browsers.
 | `POST /donor/heartbeat` | Donor agent, every 5 s, empty body. 200 with `{"donor": <the donor object above>}` for the owner's page. | `Authorization: Bearer dnr_…` |
 | `POST /donor/result/<request id>` | Donor agent, streams the provider's response | `Authorization: Bearer dnr_…` |
 
-A relay answer carries the provider's status, its `content-type` and rate-limit headers, and its body as it streams. `relay-gateway` adds one thing: when a 200 `text/event-stream` answer has sent nothing for 30 seconds, it sends a `: keep-alive` comment, only between events, so proxies such as Cloudflare do not cut a model that is thinking. SSE readers skip comment lines. Nothing is sent before the status is known, so a request that waits more than about 100 seconds for a donor can still be cut by such a proxy.
+A relay answer carries the provider's status, its `content-type` and rate-limit headers, and its body as it streams. `relay-gateway` also sends `X-Relay-Request-Id: req_<16 hex>` on every answer to these routes, refusals included (see Request ids). `relay-gateway` adds one thing: when a 200 `text/event-stream` answer has sent nothing for 30 seconds, it sends a `: keep-alive` comment, only between events, so proxies such as Cloudflare do not cut a model that is thinking. SSE readers skip comment lines. Nothing is sent before the status is known, so a request that waits more than about 100 seconds for a donor can still be cut by such a proxy.
+
+### Request ids
+
+`relay-gateway` gives every relay request one id, `req_` and 16 lowercase hex digits, that follows it from the consumer to the donor and back, in every log line as `rid` and in error reports as a tag:
+
+- A v2 app's proxy makes the id, logs it, sends it as `rid` in `req`, and returns it to the CLI as `X-Relay-Request-Id`. The gateway takes it unless it is malformed or already in use; then it makes its own and logs `rid_replaced` with both.
+- For a signed v1 request the gateway makes it and returns it as `X-Relay-Request-Id`.
+- The gateway uses it as the job id: a v2 donor gets it as `rid` in `job`, and a v1 donor sees it as the request id in `/donor/poll` and `/donor/result/<id>`.
+- Each request ends with one log line `event=request`: `rid`, `phase` (`done` or `failed`), `consumer`, `donor`, `provider`, `route`, `model`, `status`, `ms`, `first_byte_ms`, tokens and `reason`. No prompt or header is ever logged.
 
 ### Device enrollment and signatures
 
@@ -349,7 +363,7 @@ An invite works once. The device keeps its key in a file only it can read (mode 
 1. The gateway sends `{"type": "challenge", "nonce": "<base64, 32 bytes>", "time": <Unix seconds>, "min_version": "2.1.0" or null, "deadline": <Unix seconds> or null}`.
 2. The app answers within 10 s with `{"type": "hello", "device_id", "version", "os", "time", "signature"}`. The signature is Ed25519 over `"relay-v2-hello" ‖ nonce ‖ device_id ‖ time (8 bytes, big-endian)`, and `time` must be within 300 s of the gateway's clock.
 3. The gateway answers with one of:
-   - `{"type": "welcome", "person", "roles", "shares", "policy", "warning"}`, where `shares` is the admin's share for this device in the form of `POST /api/invites` (`{"codex": {"5h": 20, "week": 10}}`, or null when it shares nothing; the app caps the owner's sliders at it) and `warning` is set while the app is older than a minimum that applies later;
+   - `{"type": "welcome", "person", "roles", "shares", "policy", "warning", "errors"}`, where `errors` is true when the gateway forwards error reports (see `error_report`), and `shares` is the admin's share for this device in the form of `POST /api/invites` (`{"codex": {"5h": 20, "week": 10}}`, or null when it shares nothing; the app caps the owner's sliders at it) and `warning` is set while the app is older than a minimum that applies later;
    - `{"type": "refused", "reason"}` and close 4403, where `reason` is `unknown_device`, `bad_signature`, `clock_skew`, `bad_key` or `protocol`;
    - `{"type": "upgrade_required", "min_version"}` and close 4426, once the minimum applies.
 
@@ -359,15 +373,17 @@ An invite works once. The device keeps its key in a file only it can read (mode 
 | --- | --- | --- |
 | `status` | app → gw | `logins` (`["codex", "claude"]`), `slots` (at most 64), `owner` (as `X-Donor-Owner`), `version`, `share`, `renew_failed`. Sent every 5 s and on change. `share` is true only on the socket that takes jobs (`relay share`); a second sharing socket of the same device replaces the first, which is closed with 4409. A donor is offline 15 s after its last `status`. `renew_failed` lists logins whose renewal did not move their expiry (see Login refresh). |
 | `donor_view` | gw → app | `view`: the donor object above, after each `status` of a sharing socket, for the owner's page. |
-| `req` | app → gw | `id`, `provider`, `path` (`/responses` for Codex; `/v1/messages` or `/v1/messages/count_tokens` for Claude), `query`, `headers` (at most 32 pairs), `body_len`; then `body_len` bytes of frames. It goes through the same checks as a signed HTTP request: allowlists, re-encoding, models, budgets, routing. At most 256 open requests and 64 MiB of half-sent bodies per socket. |
-| `job` | gw → app | `id`, `provider`, `path`, `headers`, `body_len`; then the gateway's re-encoded body as frames. The id is the gateway's, not the consumer's. |
+| `req` | app → gw | `id`, `provider`, `path` (`/responses` for Codex; `/v1/messages` or `/v1/messages/count_tokens` for Claude), `query`, `headers` (at most 32 pairs), `body_len`, and optionally `rid`, the request id the app's proxy made (see Request ids); then `body_len` bytes of frames. It goes through the same checks as a signed HTTP request: allowlists, re-encoding, models, budgets, routing. At most 256 open requests and 64 MiB of half-sent bodies per socket. |
+| `job` | gw → app | `id`, `provider`, `path`, `headers`, `body_len`, `rid` (the request id, for the donor's log lines); then the gateway's re-encoded body as frames. The id is the gateway's, not the consumer's. |
 | `res_head` | donor → gw → consumer | `id`, `status`, `meta`: content type, rate-limit headers and `relay-reason`, as `X-Upstream-Meta`. |
 | `res_end` | donor → gw → consumer | `id`, `usage` (`{"input", "cached", "output"}`), `first_byte_ms`. |
 | `res_abort` | donor → gw → consumer | `id`, `reason`: the provider stream broke, or the donor went away after the first byte. |
 | `cancel` | either way | `id`, `reason`. From a consumer: drop the request; the gateway tells the donor. From the gateway to a donor: stop the job. From a donor: as `res_abort`. |
 | `ack` | receiver → sender of a response | `id`, `bytes`: see Flow control. |
 | `notice` | gw → app | `kind` (`update_available`, `share_changed`, `login_not_renewed`, `come_online`), `text`. The app shows `text`. `relay-gateway` sends none yet (M9); an update warning comes in `welcome`, a share change as a new `welcome`. |
-| `logs_request` | gw → app | `upload_id`. Not sent yet (M6). |
+| `logs_request` | gw → app | `upload_id`, `token` (`lgt_…`, one use, 15 minutes). The app zips its log (`relay.log` or `app.log`, scrubbed of keys, tokens, addresses and home paths, plus a short `info.txt` of version and OS) and uploads it to `POST /v2/logs` with the token. Sent after `POST /api/devices/<id>/logs`, or as the answer to `logs_offer`. |
+| `logs_offer` | app → gw | No fields. The person pressed **Send logs** (or ran `relay send-logs`). The gateway answers with `logs_request`; at most one per device every 30 seconds, others are ignored. |
+| `error_report` | app → gw | `event`: one Sentry event, already scrubbed by the app. Sent only when `welcome.errors` is true. The gateway scrubs it again, tags it `source=app`, `device` and `app_version`, and forwards it to its tracker. At most 20 per socket in 10 minutes and 256 KiB each; more are dropped. |
 
 The gateway checks every field's bounds and closes the socket with 4400 on a message it cannot read or does not expect.
 
@@ -392,6 +408,20 @@ The gateway checks every field's bounds and closes the socket with 4400 on a mes
 | 4403 | Refused at the handshake. | Stops. |
 | 4409 | Another process of the device took over sharing. | Keeps the socket for its own use and stops sharing. |
 | 4426 | Upgrade required. | Stops and says which version is needed. |
+
+### Log uploads
+
+`POST /v2/logs`, with `Authorization: Bearer lgt_…` from `logs_request`, `X-Relay-Total: <bytes of the whole zip>` and `X-Relay-Offset: <bytes sent so far>`, and the next chunk as the body (`application/zip` or `application/octet-stream`). The zip is at most 50 MiB, a chunk at most 8 MiB.
+
+| Status | Meaning |
+| --- | --- |
+| 200 | `{"received": <bytes>, "done": false}`; send the next chunk from `received`. When the last one arrives: `{"received", "done": true, "upload_id"}`. |
+| 400 | Missing headers, an empty chunk, or a finished file that is not a zip (the upload is discarded). |
+| 401 | No token, or an unknown, used or expired one. |
+| 409 | `{"error": "offset", "received": <bytes>}`: the offset or total does not match what arrived; resume from `received`. Also while another chunk of the same upload is being written. |
+| 413 | Over 50 MiB in all, or a chunk over 8 MiB. |
+
+The gateway keeps uploads in `$RELAY_DATA/logs/` (`<id>.zip` and `<id>.json`, mode 600, in a folder of mode 700) for the admin (`GET /api/logs/<id>`), and deletes them after 30 days. A partial upload whose token expired is deleted within the hour.
 
 ### Local side
 

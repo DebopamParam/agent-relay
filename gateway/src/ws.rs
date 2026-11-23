@@ -398,6 +398,7 @@ async fn run(relay: Arc<Relay>, socket: WebSocket, ip: String) {
         pending_bytes: 0,
         running: Arc::new(Mutex::new(HashMap::new())),
         renew_failed: device.renew_failed.clone(),
+        reports: Default::default(),
     };
     let why = session.read_loop(&mut stream, &done).await;
     session.cleanup();
@@ -452,6 +453,7 @@ struct Pending {
     upstream: String,
     headers: Vec<(String, String)>,
     len: u64,
+    rid: Option<String>,
 }
 
 struct Session {
@@ -465,9 +467,42 @@ struct Session {
     pending_bytes: u64,
     running: Running,
     renew_failed: Vec<Provider>,
+    /// When this socket's recent `error_report`s arrived (at most [`ERROR_REPORTS`] per
+    /// [`ERROR_WINDOW`]).
+    reports: std::collections::VecDeque<Instant>,
 }
 
+/// Error reports one socket may send per [`ERROR_WINDOW`]; more are dropped.
+const ERROR_REPORTS: usize = 20;
+const ERROR_WINDOW: Duration = Duration::from_secs(600);
+
 impl Session {
+    /// An app's scrubbed error, sent on to the error tracker (scrubbed again there).
+    fn error_report(&mut self, event: serde_json::Value) {
+        let now = Instant::now();
+        while self
+            .reports
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > ERROR_WINDOW)
+        {
+            self.reports.pop_front();
+        }
+        if self.reports.len() >= ERROR_REPORTS || event.to_string().len() > 256 * 1024 {
+            tracing::info!(
+                event = "error_report_dropped",
+                device = self.device_id.as_str()
+            );
+            return;
+        }
+        self.reports.push_back(now);
+        let sent = crate::obs::forward(&self.device_id, &self.version, event);
+        tracing::info!(
+            event = "error_report",
+            device = self.device_id.as_str(),
+            sent = sent
+        );
+    }
+
     async fn read_loop(&mut self, stream: &mut Stream, done: &Notify) -> &'static str {
         let mut last = Instant::now();
         let mut tick = tokio::time::interval(PING);
@@ -560,9 +595,18 @@ impl Session {
                 query,
                 headers,
                 body_len,
+                rid,
             } => {
-                self.request(id, provider, path, query, headers, body_len)
+                self.request(id, provider, path, query, headers, body_len, rid)
                     .await
+            }
+            Control::LogsOffer {} => {
+                crate::logs::offer(&self.relay, &self.device_id, &self.out);
+                Ok(())
+            }
+            Control::ErrorReport { event } => {
+                self.error_report(event);
+                Ok(())
             }
             Control::Ack { id, bytes } => {
                 let ctl = self
@@ -787,6 +831,7 @@ impl Session {
 
     // --- The device as a consumer ------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)] // the fields of one wire message
     async fn request(
         &mut self,
         id: RequestId,
@@ -795,6 +840,7 @@ impl Session {
         query: String,
         headers: Vec<(String, String)>,
         body_len: u64,
+        rid: Option<String>,
     ) -> Result<(), &'static str> {
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner()).len();
         if self.pending.contains_key(&id)
@@ -835,7 +881,7 @@ impl Session {
         }
         let asm = BodyAssembler::new(id, body_len).map_err(|_| "body too large")?;
         if body_len == 0 {
-            self.admit(id, provider, upstream, headers, Bytes::new());
+            self.admit(id, provider, upstream, headers, Bytes::new(), rid);
             return Ok(());
         }
         drop(reply);
@@ -848,6 +894,7 @@ impl Session {
                 upstream,
                 headers,
                 len: body_len,
+                rid,
             },
         );
         Ok(())
@@ -860,7 +907,14 @@ impl Session {
             if let Some(body) = body {
                 let p = self.pending.remove(&id).expect("found above");
                 self.pending_bytes -= p.len;
-                self.admit(id, p.provider, p.upstream, p.headers, Bytes::from(body));
+                self.admit(
+                    id,
+                    p.provider,
+                    p.upstream,
+                    p.headers,
+                    Bytes::from(body),
+                    p.rid,
+                );
             }
             return Ok(());
         }
@@ -875,6 +929,7 @@ impl Session {
         upstream: String,
         headers: Vec<(String, String)>,
         body: Bytes,
+        rid: Option<String>,
     ) {
         let ctl = Arc::new(ReqCtl::default());
         self.running
@@ -922,6 +977,7 @@ impl Session {
                 relay,
                 consumer_id,
                 ip,
+                rid,
                 provider,
                 upstream,
                 headers,
@@ -1012,6 +1068,7 @@ async fn dispatch(relay: Arc<Relay>, conn: u64, donor_id: String) {
                             path: job.path.clone(),
                             headers: live.headers.clone(),
                             body_len: live.body.len() as u64,
+                            rid: protocol::valid_request_id(&job_id).then(|| job_id.clone()),
                         };
                         let body = live.body.clone();
                         inner.wire.insert(
@@ -1109,6 +1166,7 @@ fn welcome_for(
         shares,
         policy: inner.pool.cfg.policy_view(),
         warning,
+        errors: crate::obs::enabled(),
     }
 }
 

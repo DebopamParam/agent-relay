@@ -92,6 +92,8 @@ pub struct Welcomed {
     /// The admin's shares for this device's donor, `{"claude": {"5h": 20, "week": 10}}`;
     /// null when the device does not share.
     pub shares: serde_json::Value,
+    /// The gateway takes error reports (`error_report`).
+    pub errors: bool,
 }
 
 /// One response stream on the consumer side.
@@ -114,6 +116,10 @@ struct State {
     connects: u64,
     /// When the socket last came up or went down; None before the first try ended.
     since: Option<Instant>,
+    /// [`Link::send_logs`] waiting for the upload's outcome.
+    logs_waiter: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
+    /// An upload is running.
+    uploading: bool,
 }
 
 pub struct Link {
@@ -130,6 +136,8 @@ pub struct Link {
     quiet: bool,
     /// Set by [`Link::shutdown`].
     quit: tokio::sync::watch::Sender<bool>,
+    /// Makes the zip "Send logs" uploads.
+    log_source: Mutex<crate::logs::Source>,
 }
 
 #[derive(Debug)]
@@ -159,7 +167,106 @@ impl Link {
             donor,
             quiet: std::env::var_os("RELAY_QUIET").is_some(),
             quit: tokio::sync::watch::channel(false).0,
+            log_source: Mutex::new(Arc::new(crate::logs::bundle)),
         })
+    }
+
+    /// Sets what "Send logs" uploads (the desktop app adds its own files).
+    pub fn set_log_source(&self, source: crate::logs::Source) {
+        *self.log_source.lock().unwrap_or_else(|e| e.into_inner()) = source;
+    }
+
+    /// "Send logs", pressed by the person: asks the gateway for an upload token, uploads the
+    /// zip, and returns the upload's id. Errors are for the person.
+    pub async fn send_logs(self: &Arc<Self>) -> Result<String, String> {
+        if !self.wait_up(Duration::from_secs(10)).await {
+            return Err("Not connected to the relay gateway. Try again once connected.".into());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let out = {
+            let mut s = self.lock();
+            s.logs_waiter = Some(tx);
+            s.out.clone()
+        };
+        let sent = match out {
+            Some(out) => send(&out, &Control::LogsOffer {}).await,
+            None => false,
+        };
+        if !sent {
+            self.lock().logs_waiter = None;
+            return Err("Not connected to the relay gateway. Try again once connected.".into());
+        }
+        match tokio::time::timeout(Duration::from_secs(300), rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) | Err(_) => {
+                self.lock().logs_waiter = None;
+                Err("The gateway did not ask for the logs. Try again in a minute.".into())
+            }
+        }
+    }
+
+    /// `logs_request`: upload the zip with the token. Tells a waiting [`Link::send_logs`].
+    fn upload_logs(self: &Arc<Self>, upload_id: String, token: String) {
+        {
+            let mut s = self.lock();
+            if s.uploading {
+                return;
+            }
+            s.uploading = true;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let source = me
+                .log_source
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let device = me.device.clone();
+            let zip = tokio::task::spawn_blocking(move || source(&device))
+                .await
+                .unwrap_or_else(|_| Err("Cannot collect the logs.".into()));
+            let result = match zip {
+                Ok(zip) => crate::logs::upload(&me.target, &token, &zip)
+                    .await
+                    .map(|_| upload_id.clone()),
+                Err(e) => Err(e),
+            };
+            match &result {
+                Ok(id) => me.say(&format!("logs sent to the gateway ({id})")),
+                Err(e) => me.say(&format!("! logs not sent: {e}")),
+            }
+            let waiter = {
+                let mut s = me.lock();
+                s.uploading = false;
+                s.logs_waiter.take()
+            };
+            if let Some(w) = waiter {
+                let _ = w.send(result);
+            }
+        });
+    }
+
+    /// Sends queued error reports, if the gateway takes them.
+    async fn send_errors(&self, out: &Out) {
+        if !self.lock().welcome.as_ref().is_some_and(|w| w.errors) || !crate::obs::pending() {
+            return;
+        }
+        let mut events = crate::obs::take().into_iter();
+        while let Some(event) = events.next() {
+            if !send(
+                out,
+                &Control::ErrorReport {
+                    event: event.clone(),
+                },
+            )
+            .await
+            {
+                let mut rest = vec![event];
+                rest.extend(events);
+                crate::obs::requeue(rest);
+                return;
+            }
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -365,6 +472,7 @@ impl Link {
                     roles,
                     warning,
                     shares,
+                    errors,
                     ..
                 }))) => {
                     break Welcomed {
@@ -372,6 +480,7 @@ impl Link {
                         roles,
                         warning,
                         shares,
+                        errors,
                     }
                 }
                 Ok(Ok(Ok(Control::Refused { reason }))) => {
@@ -436,6 +545,7 @@ impl Link {
                 if !send(&status_out, &msg).await {
                     break;
                 }
+                me.send_errors(&status_out).await;
                 let changed = me.changed.notified();
                 let _ = tokio::time::timeout(STATUS, changed).await;
             }
@@ -513,7 +623,7 @@ impl Link {
     }
 
     /// Handles one control message. False closes the socket.
-    async fn control(&self, msg: Control, out: &Out) -> bool {
+    async fn control(self: &Arc<Self>, msg: Control, out: &Out) -> bool {
         match msg {
             Control::ResHead { id, status, meta } => self.event(id, Event::Head { status, meta }),
             Control::ResEnd { id, usage, .. } => {
@@ -543,9 +653,10 @@ impl Link {
                 path,
                 headers,
                 body_len,
+                rid,
             } => match &self.donor {
                 Some(d) => {
-                    d.job(out.clone(), id, provider, path, headers, body_len)
+                    d.job(out.clone(), id, provider, path, headers, body_len, rid)
                         .await
                 }
                 None => {
@@ -583,6 +694,7 @@ impl Link {
                 roles,
                 warning,
                 shares,
+                errors,
                 ..
             } => {
                 self.lock().welcome = Some(Welcomed {
@@ -590,13 +702,19 @@ impl Link {
                     roles,
                     warning,
                     shares,
+                    errors,
                 });
             }
-            // TODO(M5): log upload after a person pressed "Send logs".
-            Control::LogsRequest { .. } => {}
-            Control::Challenge { .. } | Control::Hello { .. } | Control::Status { .. } => {
-                return false
+            Control::LogsRequest { upload_id, token } => {
+                if token.starts_with("lgt_") {
+                    self.upload_logs(upload_id, token);
+                }
             }
+            Control::Challenge { .. }
+            | Control::Hello { .. }
+            | Control::Status { .. }
+            | Control::LogsOffer {}
+            | Control::ErrorReport { .. } => return false,
             Control::Req { .. } => return false,
         }
         true
@@ -636,6 +754,7 @@ impl Link {
         query: String,
         headers: Vec<(String, String)>,
         body: Bytes,
+        rid: Option<String>,
     ) -> Result<Stream, ReqError> {
         if !self.device.uses() {
             return Err(ReqError::NotUser);
@@ -671,6 +790,7 @@ impl Link {
             query,
             headers,
             body_len: body.len() as u64,
+            rid,
         };
         let mut ok = send(&out, &req).await;
         for f in frame::split(id, &body) {

@@ -29,6 +29,10 @@ pub const MAX_PATH: usize = 256;
 pub const MAX_NOTICE: usize = 1000;
 /// Longest owner settings, serialized (as `X-Donor-Owner`).
 pub const MAX_OWNER: usize = 2048;
+/// Largest log upload (`POST /v2/logs`), all chunks together.
+pub const MAX_LOG_UPLOAD: u64 = 50 * 1024 * 1024;
+/// Largest chunk of a log upload: well under Cloudflare's 100 MB body limit.
+pub const MAX_LOG_CHUNK: u64 = 8 * 1024 * 1024;
 
 /// What a person may do in the pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +92,9 @@ pub enum Control {
         policy: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
+        /// The gateway takes `error_report`s (it has an error tracker configured).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        errors: bool,
     },
     /// gw → app: the socket closes.
     Refused { reason: String },
@@ -117,6 +124,10 @@ pub enum Control {
         query: String,
         headers: Vec<(String, String)>,
         body_len: u64,
+        /// The trace id the local proxy made ([`crate::new_request_id`]); the gateway uses it
+        /// for the request unless it is malformed or already in use.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rid: Option<String>,
     },
     /// gw → app (sharing), then the re-encoded body as binary frames.
     Job {
@@ -125,6 +136,9 @@ pub enum Control {
         path: String,
         headers: Vec<(String, String)>,
         body_len: u64,
+        /// The request's trace id, for the donor's log.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rid: Option<String>,
     },
     /// donor → gw → consumer: upstream status and quota meta (with `relay-reason`).
     ResHead {
@@ -150,8 +164,18 @@ pub enum Control {
     DonorView { view: serde_json::Value },
     /// gw → app.
     Notice { kind: NoticeKind, text: String },
-    /// gw → app: upload logs, only after a person or admin pressed "Send logs".
-    LogsRequest { upload_id: String },
+    /// gw → app: upload logs to `POST /v2/logs` with `token` (good for one upload, 15
+    /// minutes), only after a person or admin pressed "Send logs".
+    LogsRequest {
+        upload_id: String,
+        #[serde(default)]
+        token: String,
+    },
+    /// app → gw: the person pressed "Send logs"; the gateway answers with `logs_request`.
+    LogsOffer {},
+    /// app → gw: one error event (Sentry's event JSON), already scrubbed on the device. The
+    /// gateway scrubs it again and forwards it to its error tracker, if it has one.
+    ErrorReport { event: serde_json::Value },
 }
 
 /// Debug shows the type and request id only: headers, meta and signatures stay out of logs.
@@ -220,6 +244,8 @@ impl Control {
             Control::DonorView { .. } => "donor_view",
             Control::Notice { .. } => "notice",
             Control::LogsRequest { .. } => "logs_request",
+            Control::LogsOffer {} => "logs_offer",
+            Control::ErrorReport { .. } => "error_report",
         }
     }
 
@@ -307,8 +333,10 @@ impl Control {
                 query,
                 headers,
                 body_len,
+                rid,
                 ..
             } => {
+                check(rid.as_deref().is_none_or(crate::valid_request_id), "rid")?;
                 check(
                     short(path, MAX_PATH) && path.starts_with('/') && !path.contains('?'),
                     "path",
@@ -321,8 +349,10 @@ impl Control {
                 path,
                 headers,
                 body_len,
+                rid,
                 ..
             } => {
+                check(rid.as_deref().is_none_or(crate::valid_request_id), "rid")?;
                 check(short(path, MAX_PATH) && path.starts_with('/'), "path")?;
                 check(*body_len <= MAX_BODY as u64, "body_len")?;
                 check_headers(headers)
@@ -341,7 +371,13 @@ impl Control {
                 check((1..=crate::frame::WINDOW).contains(bytes), "bytes")
             }
             Control::Notice { text, .. } => check(text.len() <= MAX_NOTICE, "text"),
-            Control::LogsRequest { upload_id } => check(short(upload_id, MAX_SHORT), "upload_id"),
+            Control::LogsRequest { upload_id, token } => {
+                check(short(upload_id, MAX_SHORT), "upload_id")?;
+                check(short(token, MAX_SHORT), "token")
+            }
+            Control::LogsOffer {} => Ok(()),
+            // The whole message is capped at MAX_CONTROL; the event must be an object.
+            Control::ErrorReport { event } => check(event.is_object(), "event"),
         }
     }
 

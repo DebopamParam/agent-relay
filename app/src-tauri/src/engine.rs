@@ -625,7 +625,30 @@ impl Engine {
         v
     }
 
-    /// "Send logs": the app's log and a short info file in one zip, saved on this computer.
+    /// "Send logs": uploads the app's log and a short info file to the gateway for the admin
+    /// (over the running session's link). Returns the text for the person. Without a session
+    /// or when the upload fails, the zip is saved on this computer instead.
+    pub async fn send_logs(&self) -> Result<String, String> {
+        let link = self.lock().session.as_ref().map(|s| s.link.clone());
+        let failed = match link {
+            Some(link) => match link.send_logs().await {
+                Ok(id) => {
+                    return Ok(format!(
+                        "Sent to your relay admin ({id}). They can download it from the dashboard."
+                    ))
+                }
+                Err(e) => e,
+            },
+            None => "The app is not connected to the relay.".to_string(),
+        };
+        let path = self.collect_logs()?;
+        Ok(format!(
+            "{failed} Saved to {} instead; send this file to your admin.",
+            path.display()
+        ))
+    }
+
+    /// The app's log and a short info file in one zip, saved on this computer.
     /// Uploading it to the gateway comes later (build plan M6).
     pub fn collect_logs(&self) -> Result<PathBuf, String> {
         let log = std::fs::read(self.log_path()).unwrap_or_default();

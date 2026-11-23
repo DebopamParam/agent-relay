@@ -32,7 +32,7 @@ Same variables as server.py (`RELAY_ADMIN_TOKEN`, `RELAY_PORT`, `RELAY_BIND`, `R
 - **`/donor/poll`** returns within 25 s (`POLL_SECONDS`), under the 50 s limit.
 - **Streamed answers** get `: keep-alive\n\n` after 30 s without a byte from the donor, so a long silent stretch (a model thinking) does not hit Cloudflare's 100 s cut. Only when the answer is a 200 `text/event-stream`, and only between events (the last bytes passed on ended in a blank line), so a comment never lands inside an event. Both CLIs' SSE parsers skip comment lines. The keep-alive bytes are not fed to the usage scanner and do not count as the first byte or reset the gateway's 300 s idle limit.
 - **Not done: bytes before the response head.** While a request waits in the queue or for the donor's first part, nothing can be sent: the status code depends on the donor's answer, HTTP/1.1 offers no harmless bytes before the head (hyper sends no informational responses but `100 Continue`, and Python's `http.client` skips only 100), and an early 200 would change the wire. A request queued for more than about 100 s behind Cloudflare therefore still gets a 524, as with server.py. M3's WebSocket protocol removes the wait from the HTTP path.
-- **Client address.** As server.py: the socket peer, unless it is loopback, then the last `X-Forwarded-For` entry, then `CF-Connecting-IP`. `http::client_ip` is the one place that reads them, for M7's Caddy setup.
+- **Client address.** As server.py: the socket peer, unless it is loopback, then the last `X-Forwarded-For` entry, then `CF-Connecting-IP`. `http::client_ip` is the one place that reads them. In the M7 compose stack, `RELAY_TRUSTED_PROXIES` names Caddy, whose `X-Real-IP` is then used (below).
 
 ## Differences
 
@@ -81,6 +81,22 @@ These are not in server.py at all; v1 clients never see them.
 - `state.json` gains `model_allowlist` once the admin sets one; it is used over `RELAY_*_MODELS` from then on. Invites keep `opened_at`.
 - `usage.json` beside the state file holds request and token counts per consumer and donor id (per minute for a day, per day for 30 days) and the models seen; ids and numbers only. v1 consumers and donors are counted too, but only the v2 dashboard views show it.
 - A v2 consumer is never routed to a donor of another computer of the same person.
+
+### Changes and additions for v2 (M6, M7)
+
+These change what v1 clients see, deliberately:
+
+- **Request ids.** The gateway gives every relay request an id, `req_` and 16 hex digits (server.py: `req_` and 6), and returns it as `X-Relay-Request-Id` on every answer to `/v1/responses` and `/anthropic/…`, refusals included; the id appears as `rid` in every log line of the request and as the job id a donor sees. A v2 app's proxy makes the id itself and the gateway keeps it (docs/API.md, Request ids). `tests/state_diff.py` maps both lengths to the same placeholder. v1 donors take the longer id unchanged (they echo it).
+- **Request log line.** Each request ends with one `event=request` line (rid, phase, consumer, donor, provider, route, model, status, timings, tokens, reason), beside the lines server.py writes.
+- **Client address.** With `RELAY_TRUSTED_PROXIES` set (the compose stack sets Caddy's address), a connection from one of those addresses gives its client as `X-Real-IP`; without it, as server.py.
+
+Additions v1 clients never see:
+
+- Routes: `POST /v2/logs` (log uploads), `GET /auth/admin` (Caddy's `forward_auth`), `POST /api/test-error`, `POST /api/devices/<id>/logs`, `GET` and `DELETE /api/logs/<id>`; socket messages `logs_request`, `logs_offer`, `error_report`, `welcome.errors`, and `rid` on `req` and `job` (docs/API.md).
+- `/api/state` `v2` gains `logs` and `errors`; still dropped by `tests/state_diff.py`.
+- Log uploads live in `logs/` beside the state file and are deleted after 30 days.
+- With `RELAY_SENTRY_DSN` set, errors (a failed state save, a test error, the app's forwarded reports, panics) go to Sentry or Bugsink, scrubbed (D5 in docs/SECURITY.md). With `RELAY_LOG_URL` set, every log line also goes to VictoriaLogs' JSON-lines endpoint, kept in memory while it is down.
+- `relay-gateway health` asks the running gateway's `/health` and exits 0 or 1, for container healthchecks.
 
 ### Inherited from the M1 crates
 

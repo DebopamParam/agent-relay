@@ -272,8 +272,8 @@ function Settings({ v, act }) {
         : html`<p class="note">This build updates by hand: download the new version from the gateway's page.</p><${Cmd} text=${`${d.gateway.replace(/\/$/, '')}/get/app`} />`}
       ${v.update?.error && html`<p class="err">${v.update.error}</p>`}</section>
     <section class="card"><h2>Problems?</h2>
-      <p class="note">Send logs collects this app's log into one file. It holds ids and timings, never prompts or logins.</p>
-      <button id="send-logs" onClick=${async () => { try { setLogs(`Saved to ${await call('send_logs')}. Uploading logs arrives in a later version; for now send this file to your admin.`); } catch (x) { setLogs(String(x)); } }}>Send logs</button>
+      <p class="note">Send logs sends this app's log to your relay admin. It holds ids and timings, never prompts or logins.</p>
+      <button id="send-logs" onClick=${async () => { setLogs('Sending…'); try { setLogs(await call('send_logs')); } catch (x) { setLogs(String(x)); } }}>Send logs</button>
       ${logs && html`<p class="note" id="logs-result">${logs}</p>`}</section>`;
 }
 

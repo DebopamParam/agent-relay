@@ -12,3 +12,6 @@ __pycache__/
 # Tauri app: generated schemas, npm dev tool, local bundles
 /app/src-tauri/gen/
 /app/node_modules/
+# deploy/relay init: the v2 stack's secrets
+deploy/.env
+deploy/bugsink.env

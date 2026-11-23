@@ -2,6 +2,10 @@
 //! (see README.md), plus `RELAY_WEB` for the dashboard files.
 
 fn main() {
+    // `relay-gateway health`: the container's healthcheck, with no HTTP client in the image.
+    if std::env::args().nth(1).as_deref() == Some("health") {
+        std::process::exit(if health() { 0 } else { 1 });
+    }
     relay_gateway::logging::init();
     let settings = match relay_gateway::Settings::from_env() {
         Ok(s) => s,
@@ -11,6 +15,9 @@ fn main() {
         Ok(c) => c,
         Err(e) => exit(&e.to_string()),
     };
+    // Error reports go to Bugsink (or any Sentry-protocol tracker) when RELAY_SENTRY_DSN is
+    // set; the guard flushes them when the process ends.
+    let _errors = relay_gateway::obs::init(&settings.admin_token);
     let relay = match relay_gateway::open(&settings, cfg) {
         Ok(r) => r,
         Err(e) => exit(&e),
@@ -25,6 +32,28 @@ fn main() {
     if let Err(e) = runtime.block_on(relay_gateway::serve(settings, relay)) {
         exit(&e);
     }
+}
+
+/// Whether `GET /health` on the gateway's own port answers 200.
+fn health() -> bool {
+    use std::io::{Read as _, Write as _};
+    let port = std::env::var("RELAY_PORT").unwrap_or_else(|_| "8787".into());
+    let Ok(port) = port.trim().parse::<u16>() else {
+        return false;
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(3))
+    else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    if s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut head = [0u8; 12];
+    s.read_exact(&mut head).is_ok() && head.starts_with(b"HTTP/1.1 200")
 }
 
 fn exit(message: &str) -> ! {
