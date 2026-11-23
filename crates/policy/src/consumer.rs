@@ -114,6 +114,14 @@ pub struct Device {
     pub ip: String,
 }
 
+/// A v2 app device that uses this consumer. It proves itself with its Ed25519 key on the
+/// socket, so there is no secret here (unlike [`Device`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppLink {
+    pub id: String,
+    pub bound_at: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Flag {
     pub at: f64,
@@ -145,6 +153,8 @@ pub struct Consumer {
     pub key_expires: Option<f64>,
     /// The donor on this person's own machine. Their requests never go there.
     pub donor_id: Option<String>,
+    /// The v2 app device using this consumer, if any.
+    pub app: Option<AppLink>,
 }
 
 impl Consumer {
@@ -170,6 +180,7 @@ impl Consumer {
             active: 0,
             key_expires: None,
             donor_id: None,
+            app: None,
         }
     }
 
@@ -234,7 +245,14 @@ impl Consumer {
         let device = self
             .device
             .as_ref()
-            .map(|d| serde_json::json!({"id": d.id, "bound_at": d.bound_at, "ip": d.ip}));
+            .map(|d| serde_json::json!({"id": d.id, "bound_at": d.bound_at, "ip": d.ip}))
+            .or_else(|| {
+                self.app.as_ref().map(|a| {
+                    serde_json::json!({"id": a.id, "bound_at": a.bound_at,
+                                       "ip": self.last_ip.clone().unwrap_or_default(), "app": true})
+                })
+            });
+        let bound = self.device.is_some() || self.app.is_some();
         let used: serde_json::Map<String, serde_json::Value> = BudgetWindow::ALL
             .iter()
             .map(|w| (w.as_str().to_string(), self.used(*w, t).into()))
@@ -245,7 +263,7 @@ impl Consumer {
             "budget": self.budget, "used": used,
             "active": self.active, "flags": &self.flags[..self.flags.len().min(5)], "flag_count": self.flag_count,
             "last_ip": self.last_ip, "donor_id": self.donor_id,
-            "key_expires": if self.device.is_some() { None } else { self.key_expires },
+            "key_expires": if bound { None } else { self.key_expires },
         })
     }
 }

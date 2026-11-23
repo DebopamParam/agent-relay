@@ -1,6 +1,6 @@
 # Agent Relay v2: build plan
 
-Status: M0–M2 done (notes in `docs/design/spikes/`, crates in `crates/`, Rust gateway in `gateway/`); M3 in progress. Decisions come from the v2 architecture notes; this file orders the work.
+Status: M0–M3 done (notes in `docs/design/spikes/`, crates in `crates/`, Rust gateway in `gateway/`, headless app in `app/core/`); M4 in progress. Decisions come from the v2 architecture notes; this file orders the work.
 
 ## 1. Goal
 

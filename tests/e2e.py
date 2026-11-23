@@ -4,6 +4,8 @@ Runs every role as a separate process on loopback with throwaway homes, then
 asserts the behaviour the demo depends on. Exit code 0 means every check passed.
 
     python3 tests/e2e.py
+    python3 tests/e2e.py --client rust     # or RELAY_CLIENT=rust: the `relay` app in place of
+                                           # donor.py and consumer.py, over the v2 socket
 """
 from __future__ import annotations
 
@@ -26,10 +28,20 @@ ROOT = Path(__file__).resolve().parent.parent
 # RELAY_GATEWAY_BIN=<path to relay-gateway> runs the Rust gateway in place of server.py.
 GATEWAY = ([os.environ["RELAY_GATEWAY_BIN"]] if os.environ.get("RELAY_GATEWAY_BIN")
            else [sys.executable, str(ROOT / "gateway/server.py")])
+# --client rust (or RELAY_CLIENT=rust) runs the `relay` binary (RELAY_BIN, default
+# target/release/relay) for the donors and consumers: devices join with invites and talk to
+# the gateway over the v2 WebSocket. The pool checks then mix v1 and v2 donors.
+CLIENT = sys.argv[sys.argv.index("--client") + 1] if "--client" in sys.argv else os.environ.get("RELAY_CLIENT", "python")
+RUST = CLIENT == "rust"
+RELAY = os.environ.get("RELAY_BIN") or str(ROOT / "target/release/relay")
+DONOR_CMD = [RELAY, "share"] if RUST else [sys.executable, str(ROOT / "donor/donor.py")]
+CONSUMER_CMD = [RELAY] if RUST else [sys.executable, str(ROOT / "consumer/consumer.py")]
+SETTINGS = "local.json" if RUST else "relay.json"  # where the local proxy key is kept
 # Below the ports the system hands out by itself (32768 and up on Linux, 16000 and up in gVisor),
 # so a client connection made during the test cannot take one first.
 GW, UP = 14787, 14900
 PANEL = GW + 50  # the owner page of the pool's Good donor
+DIRECT = GW + 41  # rust mode: the `relay serve` the direct checks go through
 ADMIN = "test-admin-token-0123456789"
 DONOR_ACCESS = "donor-access-token-abcdefghijklmnop"
 DONOR_CLAUDE = "sk-ant-oat-donor-claude-login-0123456789"
@@ -41,6 +53,7 @@ results = []
 
 
 def check(name, ok, detail=""):
+    ok = bool(ok)
     results.append(ok)
     print(("PASS " if ok else "FAIL ") + name + (f"  ({detail})" if detail and not ok else ""), flush=True)
 
@@ -78,7 +91,34 @@ def signature(device, method, path, body, stamp=None, nonce=None):
 
 def signed(device, path, body, headers=None, **sig):
     raw = json.dumps(body).encode() if isinstance(body, dict) else body
+    if "local_key" in device:  # a v2 device: through its local proxy, which holds the device key
+        return call("POST", path, raw, {**(headers or {}), "Authorization": "Bearer " + device["local_key"]},
+                    port=device["port"])
     return call("POST", path, raw, {**(headers or {}), **signature(device, "POST", path, raw, **sig)})
+
+
+def invite(body, admin, port=GW):
+    """An invite for one v2 device: (status, the invite with its link)."""
+    status, raw, _ = call("POST", "/api/invites", body, admin, port=port)
+    return status, json.loads(raw) if raw else {}
+
+
+def relay_join(link, env, home):
+    """`relay join` into the app home `home`."""
+    return subprocess.run([RELAY, "join", link], env={**env, "RELAY_APP_HOME": str(home)},
+                          capture_output=True, text=True, timeout=30)
+
+
+def relay_device(home, port, env, procs, log):
+    """A long-running `relay serve` for a joined v2 device; returns the device as the direct
+    checks use it (its id, local key and proxy port)."""
+    procs.append(subprocess.Popen([RELAY, "serve", "--port", str(port)], env={**env, "RELAY_APP_HOME": str(home)},
+                                  stdout=open(log, "w"), stderr=subprocess.STDOUT))
+    wait_for(lambda: (Path(home) / "local.json").exists())
+    key = json.loads((Path(home) / "local.json").read_text())["local_key"]
+    wait_for(lambda: call("GET", "/v1/whoami", headers={"Authorization": "Bearer " + key}, port=port)[0] == 200)
+    device = json.loads((Path(home) / "device.json").read_text())
+    return {"device_id": device["device_id"], "local_key": key, "port": port}
 
 
 def responses(device, session, test=None, model="gpt-6.1-sol", **extra):
@@ -103,23 +143,30 @@ def pool_checks(tmp, env, procs):
     port = GW + 1
     procs.append(subprocess.Popen(GATEWAY, env={
         **env, "RELAY_ADMIN_TOKEN": ADMIN, "RELAY_PORT": str(port), "RELAY_DATA": str(tmp / "data2"),
-        "RELAY_MAX_DONORS": "2"}, stdout=open(tmp / "gateway2.log", "w")))
+        "RELAY_MAX_DONORS": "3" if RUST else "2"}, stdout=open(tmp / "gateway2.log", "w")))
     if not wait_for(lambda: call("GET", "/health", port=port)[0] == 200):
         check("second gateway starts", False)
         return
     admin = {"Cookie": call("POST", "/api/login", {"token": ADMIN}, port=port)[2].getheader("Set-Cookie").split(";")[0]}
     homes = {}
     for name, login, slots in (("Good", "good-donor-login-0123456789", "1"), ("Stale", "expired-donor-login-0123456789", "2")):
-        body = json.loads(call("POST", "/api/donors", {"name": name, "shares": {"codex": {"5h": 50, "week": 50}}},
-                               admin, port=port)[1])
         home = homes[name] = tmp / f"pool-{name}"
         (home / ".codex").mkdir(parents=True)
         (home / ".codex" / "auth.json").write_text(json.dumps({"tokens": {"access_token": login}}))
         denv = {**env, "HOME": str(home), "CODEX_HOME": str(home / ".codex"), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
-                "AGENT_RELAY_DONOR_HOME": str(home / ".relay"), "AGENT_RELAY_CODEX_UPSTREAM": f"http://127.0.0.1:{UP}"}
+                "AGENT_RELAY_DONOR_HOME": str(home / ".relay"), "AGENT_RELAY_CODEX_UPSTREAM": f"http://127.0.0.1:{UP}",
+                "RELAY_APP_HOME": str(home / ".relay")}
+        panel = ["--panel-port", str(PANEL)] if name == "Good" else ["--no-panel"]
+        shares = {"codex": {"5h": 50, "week": 50}}
+        if RUST:
+            out = relay_join(invite({"name": name, "shares": shares}, admin, port)[1]["link"], denv, home / ".relay")
+            check(f"pool donor {name} joins with an invite", out.returncode == 0, out.stderr)
+            procs.append(subprocess.Popen([RELAY, "share", "--slots", slots, *panel], env=denv,
+                                          stdout=open(home / "donor.log", "w"), stderr=subprocess.STDOUT))
+            continue
+        body = json.loads(call("POST", "/api/donors", {"name": name, "shares": shares}, admin, port=port)[1])
         subprocess.run([sys.executable, str(ROOT / "donor/donor.py"), "enroll", "--gateway", f"http://127.0.0.1:{port}",
                         "--token", body["token"]], env=denv, check=True, stdout=subprocess.DEVNULL)
-        panel = ["--panel-port", str(PANEL)] if name == "Good" else ["--no-panel"]
         procs.append(subprocess.Popen([sys.executable, str(ROOT / "donor/donor.py"), "--concurrency", slots, *panel],
                                       env=denv, stdout=open(home / "donor.log", "w")))
 
@@ -175,6 +222,38 @@ def pool_checks(tmp, env, procs):
     log = (tmp / "gateway2.log").read_text()
     check("the pool gateway log has no logins", "donor-login" not in log and '"failover"' in log)
     owner_checks(homes["Good"], donors, ask)
+    if RUST:
+        mixed_checks(tmp, env, procs, port, admin, ask, donors)
+
+
+def mixed_checks(tmp, env, procs, port, admin, ask, donors):
+    """A v1 donor (donor.py) joins the pool of v2 donors. With the v2 donors paused, a v1
+    consumer and a v2 consumer both get their answers from it: one pool, both protocols."""
+    for d in donors().values():
+        call("POST", f"/api/donors/{d['id']}/pause", {}, admin, port=port)
+    body = json.loads(call("POST", "/api/donors", {"name": "Old", "shares": {"codex": {"5h": 50, "week": 50}}},
+                           admin, port=port)[1])
+    home = tmp / "pool-Old"
+    (home / ".codex").mkdir(parents=True)
+    (home / ".codex" / "auth.json").write_text(json.dumps({"tokens": {"access_token": "old-v1-donor-login-0123456789"}}))
+    denv = {**env, "HOME": str(home), "CODEX_HOME": str(home / ".codex"), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+            "AGENT_RELAY_DONOR_HOME": str(home / ".relay"), "AGENT_RELAY_CODEX_UPSTREAM": f"http://127.0.0.1:{UP}"}
+    subprocess.run([sys.executable, str(ROOT / "donor/donor.py"), "enroll", "--gateway", f"http://127.0.0.1:{port}",
+                    "--token", body["token"]], env=denv, check=True, stdout=subprocess.DEVNULL)
+    procs.append(subprocess.Popen([sys.executable, str(ROOT / "donor/donor.py"), "--no-panel"], env=denv,
+                                  stdout=open(home / "donor.log", "w")))
+    check("a v1 donor joins the pool of v2 donors", wait_for(lambda: donors().get("Old", {}).get("state") == "ready"),
+          donors().get("Old"))
+    app = tmp / "mixed-app"
+    out = relay_join(invite({"name": "Mixed", "uses": True}, admin, port)[1]["link"], {**env, "HOME": str(tmp)}, app)
+    device = relay_device(app, GW + 42, {**env, "HOME": str(tmp)}, procs, tmp / "mixed.log") if out.returncode == 0 else None
+    tried = len(json.loads(call("GET", "/", port=UP)[1]))
+    v1 = ask("mixed-v1")
+    v2 = responses(device, "mixed-v2") if device else (0, b"", None)
+    hits = json.loads(call("GET", "/", port=UP)[1])[tried:]
+    check("a v1 and a v2 consumer are both served by the v1 donor", v1[0] == 200 and v2[0] == 200
+          and len(hits) >= 2 and all("old-v1-donor" in (h["authorization"] or "") for h in hits),
+          (v1[0], v2[0], [h["authorization"] for h in hits]))
 
 
 def owner_checks(home, donors, ask):
@@ -250,10 +329,10 @@ def app_server_turn(env, client_name, cwd):
 def serve_checks(tmp, cenv, consumer_home, device, procs):
     """consumer.py serve: a fixed proxy that apps which start the CLI themselves point at."""
     port = GW + 40
-    serve = subprocess.Popen([sys.executable, str(ROOT / "consumer/consumer.py"), "serve", "--port", str(port)],
+    serve = subprocess.Popen(CONSUMER_CMD + ["serve", "--port", str(port)],
                              env=cenv, stdout=open(tmp / "serve.log", "w"), stderr=subprocess.STDOUT)
     procs.append(serve)
-    settings = consumer_home / ".agent-relay" / "relay.json"
+    settings = consumer_home / ".agent-relay" / SETTINGS
     up = wait_for(lambda: call("GET", "/v1/whoami", port=port)[0] in (401, 200))
     key = json.loads(settings.read_text()).get("local_key", "")
     check("serve keeps its local key in the private settings file", up and key.startswith("relay-local-")
@@ -283,7 +362,7 @@ def serve_checks(tmp, cenv, consumer_home, device, procs):
           signed(device, "/v1/responses", {"model": "gpt-6.1-sol", "stream": True, "input": []}, other)[0] == 403)
     serve.terminate()
     serve.wait(10)
-    serve = subprocess.Popen([sys.executable, str(ROOT / "consumer/consumer.py"), "serve", "--port", str(port)],
+    serve = subprocess.Popen(CONSUMER_CMD + ["serve", "--port", str(port)],
                              env=cenv, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     procs.append(serve)
     wait_for(lambda: call("GET", "/v1/whoami", port=port)[0] in (401, 200))
@@ -361,25 +440,48 @@ def main():
         check("share outside 1-100% refused", bad({"codex": {"5h": 0, "week": 10}})
               and bad({"claude": {"5h": 20, "week": 150}}))
         check("donor needs a known provider", bad({}) and bad({"gemini": {"5h": 10, "week": 10}}))
-        status, body, _ = call("POST", "/api/donors", {"name": "Studio MacBook", "shares": SHARES}, admin)
-        donor = json.loads(body)
-        check("donor created", status == 201 and donor["token"].startswith("dnr_"))
-        status, body, _ = call("POST", "/api/donors", {"name": "Second", "shares": SHARES}, admin)
-        check("second donor blocked by pool limit", status == 409 and json.loads(body)["error"] == "pool_limit")
-        status, body, _ = call("POST", "/api/consumers", {"name": "Desk PC"}, admin)
-        consumer = json.loads(body)
-        check("consumer created", status == 201)
-
         denv = {**env, "HOME": str(donor_home), "CODEX_HOME": str(donor_home / ".codex"),
                 "CLAUDE_CONFIG_DIR": str(donor_home / ".claude"),
                 "AGENT_RELAY_DONOR_HOME": str(donor_home / ".relay"),
+                "RELAY_APP_HOME": str(donor_home / ".relay"),
                 "AGENT_RELAY_CODEX_UPSTREAM": f"http://127.0.0.1:{UP}",
                 "AGENT_RELAY_CLAUDE_UPSTREAM": f"http://127.0.0.1:{UP}"}
-        subprocess.run([sys.executable, str(ROOT / "donor/donor.py"), "enroll", "--gateway",
-                        f"http://127.0.0.1:{GW}", "--token", donor["token"]], env=denv, check=True,
-                       stdout=subprocess.DEVNULL)
-        procs.append(subprocess.Popen([sys.executable, str(ROOT / "donor/donor.py")], env=denv,
-                                      stdout=open(tmp / "donor.log", "w")))
+        if RUST:
+            # A v2 device joins with a one-time invite; its donor exists once it has joined.
+            status, donor = invite({"name": "Studio MacBook", "shares": SHARES}, admin)
+            check("donor invite created", status == 201 and donor["token"].startswith("inv_")
+                  and donor["link"].endswith("/join#" + donor["token"]))
+            out = relay_join(donor["link"], denv, donor_home / ".relay")
+            check("donor device joins with the invite", out.returncode == 0, out.stderr)
+            key_file = donor_home / ".relay" / "device.key"
+            check("the device key is private", key_file.stat().st_mode & 0o777 == 0o600)
+            donor["donor"] = {"id": json.loads(call("GET", "/api/state", headers=admin)[1])["donors"][0]["id"]}
+            secrets_out = [key_file.read_text().strip()]
+        else:
+            status, body, _ = call("POST", "/api/donors", {"name": "Studio MacBook", "shares": SHARES}, admin)
+            donor = json.loads(body)
+            check("donor created", status == 201 and donor["token"].startswith("dnr_"))
+            secrets_out = []
+        status, body, _ = call("POST", "/api/donors", {"name": "Second", "shares": SHARES}, admin)
+        check("second donor blocked by pool limit", status == 409 and json.loads(body)["error"] == "pool_limit")
+        if RUST:
+            status, extra = invite({"name": "Second", "shares": SHARES}, admin)
+            out = relay_join(extra["link"], denv, tmp / "second-donor")
+            check("a sharing invite cannot join a full pool", out.returncode != 0 and "as many sharing devices" in out.stderr,
+                  out.stderr)
+            status, consumer = invite({"name": "Desk PC", "uses": True}, admin)
+        else:
+            status, body, _ = call("POST", "/api/consumers", {"name": "Desk PC"}, admin)
+            consumer = json.loads(body)
+        check("consumer created", status == 201)
+
+        if not RUST:
+            subprocess.run([sys.executable, str(ROOT / "donor/donor.py"), "enroll", "--gateway",
+                            f"http://127.0.0.1:{GW}", "--token", donor["token"]], env=denv, check=True,
+                           stdout=subprocess.DEVNULL)
+        donor_proc = subprocess.Popen(DONOR_CMD + (["--no-panel"] if RUST else []), env=denv,
+                                      stdout=open(tmp / "donor.log", "w"), stderr=subprocess.STDOUT)
+        procs.append(donor_proc)
 
         def donor_now():
             return json.loads(call("GET", "/api/state", headers=admin)[1])["donors"][0]
@@ -391,46 +493,74 @@ def main():
         check("donor reports both logins", donor_now()["logins"] == ["claude", "codex"], donor_now()["logins"])
 
         cenv = {**env, "HOME": str(consumer_home), "OPENAI_API_KEY": "sk-personal-should-not-leak",
-                "ANTHROPIC_API_KEY": "sk-ant-personal-should-not-leak"}
+                "ANTHROPIC_API_KEY": "sk-ant-personal-should-not-leak",
+                "RELAY_APP_HOME": str(consumer_home / ".agent-relay")}
         for k in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"):
             cenv.pop(k, None)
-        out = subprocess.run([sys.executable, str(ROOT / "consumer/consumer.py"), "setup", "--gateway",
-                              f"http://127.0.0.1:{GW}", "--token", consumer["token"]], env=cenv,
-                             capture_output=True, text=True)
-        check("consumer profile created", out.returncode == 0, out.stderr)
-        device = json.loads((consumer_home / ".agent-relay" / "relay.json").read_text())
-        check("setup trades the key for a device secret", "token" not in device and device["device_id"].startswith("dev_"))
-        out = subprocess.run([sys.executable, str(ROOT / "consumer/consumer.py"), "setup", "--gateway",
-                              f"http://127.0.0.1:{GW}", "--token", consumer["token"]],
-                             env={**cenv, "AGENT_RELAY_HOME": str(tmp / "second-device")}, capture_output=True, text=True)
-        check("setup key works on one device only", out.returncode != 0 and "already used" in out.stderr, out.stderr)
         plain = {"model": "gpt-6.1-sol", "stream": True, "input": []}
-        check("the setup key cannot send requests", call("POST", "/v1/responses", plain,
-              {"Authorization": "Bearer " + consumer["token"], **CODEX_CLIENT})[0] == 401)
-        wrong = {**device, "secret": "not-the-device-secret"}
-        check("a wrong device secret is refused", responses(wrong, "s")[0] == 401)
-        check("an unknown device is refused", responses({**device, "device_id": "dev_000000"}, "s")[0] == 401)
-        check("an old signature is refused",
-              signed(device, "/v1/responses", plain, CODEX_CLIENT, stamp=int(time.time()) - 900)[0] == 401)
-        raw = json.dumps({**plain, "input": [{"role": "developer", "content": "x"}]}).encode()
-        sig = signature(device, "POST", "/v1/responses", raw)
-        first_try = call("POST", "/v1/responses", raw, {**sig, "session_id": "replay", **CODEX_CLIENT})[0]
-        check("a replayed request is refused", first_try == 200
-              and call("POST", "/v1/responses", raw, {**sig, "session_id": "replay", **CODEX_CLIENT})[0] == 401)
-        swapped = json.dumps({**plain, "model": "gpt-6.1-other"}).encode()
-        check("a changed body breaks the signature",
-              call("POST", "/v1/responses", swapped, {**signature(device, "POST", "/v1/responses", raw), **CODEX_CLIENT})[0] == 401)
+        if RUST:
+            out = relay_join(consumer["link"], cenv, consumer_home / ".agent-relay")
+            check("consumer profile created", out.returncode == 0, out.stderr)
+            saved = json.loads((consumer_home / ".agent-relay" / "device.json").read_text())
+            check("joining trades the invite for a device key", "token" not in saved and "inv_" not in json.dumps(saved)
+                  and saved["device_id"].startswith("app_"))
+            out = relay_join(consumer["link"], cenv, tmp / "second-device")
+            check("an invite works on one device only", out.returncode != 0 and "already used" in out.stderr, out.stderr)
+            check("the invite cannot send requests", call("POST", "/v1/responses", plain,
+                  {"Authorization": "Bearer " + consumer["token"], **CODEX_CLIENT})[0] == 401)
+            device = relay_device(consumer_home / ".agent-relay", DIRECT, cenv, procs, tmp / "direct.log")
+            secrets_out.append((consumer_home / ".agent-relay" / "device.key").read_text().strip())
+            device["secret"] = secrets_out[-1]
+            check("the local proxy refuses a wrong local key",
+                  call("POST", "/v1/responses", plain, {"Authorization": "Bearer relay-local-wrong", **CODEX_CLIENT},
+                       port=DIRECT)[0] == 401)
+            # A device the gateway does not know, and one whose key is not the enrolled one.
+            for label, change in (("an unknown device is refused", {"device_id": "app_000000"}),
+                                  ("a wrong device key is refused", {})):
+                forged = tmp / ("forged-" + str(len(change)))
+                shutil.copytree(consumer_home / ".agent-relay", forged)
+                (forged / "device.json").write_text(json.dumps({**saved, **change}))
+                if not change:
+                    (forged / "device.key").write_text(base64.b64encode(os.urandom(32)).decode() + "\n")
+                out = subprocess.run([RELAY, "status", "--json"], env={**cenv, "RELAY_APP_HOME": str(forged)},
+                                     capture_output=True, text=True, timeout=30)
+                check(label, out.returncode == 2 and json.loads(out.stdout)["refused"], out.stdout[-300:])
+        else:
+            out = subprocess.run([sys.executable, str(ROOT / "consumer/consumer.py"), "setup", "--gateway",
+                                  f"http://127.0.0.1:{GW}", "--token", consumer["token"]], env=cenv,
+                                 capture_output=True, text=True)
+            check("consumer profile created", out.returncode == 0, out.stderr)
+            device = json.loads((consumer_home / ".agent-relay" / "relay.json").read_text())
+            check("setup trades the key for a device secret", "token" not in device and device["device_id"].startswith("dev_"))
+            out = subprocess.run([sys.executable, str(ROOT / "consumer/consumer.py"), "setup", "--gateway",
+                                  f"http://127.0.0.1:{GW}", "--token", consumer["token"]],
+                                 env={**cenv, "AGENT_RELAY_HOME": str(tmp / "second-device")}, capture_output=True, text=True)
+            check("setup key works on one device only", out.returncode != 0 and "already used" in out.stderr, out.stderr)
+            check("the setup key cannot send requests", call("POST", "/v1/responses", plain,
+                  {"Authorization": "Bearer " + consumer["token"], **CODEX_CLIENT})[0] == 401)
+            wrong = {**device, "secret": "not-the-device-secret"}
+            check("a wrong device secret is refused", responses(wrong, "s")[0] == 401)
+            check("an unknown device is refused", responses({**device, "device_id": "dev_000000"}, "s")[0] == 401)
+            check("an old signature is refused",
+                  signed(device, "/v1/responses", plain, CODEX_CLIENT, stamp=int(time.time()) - 900)[0] == 401)
+            raw = json.dumps({**plain, "input": [{"role": "developer", "content": "x"}]}).encode()
+            sig = signature(device, "POST", "/v1/responses", raw)
+            first_try = call("POST", "/v1/responses", raw, {**sig, "session_id": "replay", **CODEX_CLIENT})[0]
+            check("a replayed request is refused", first_try == 200
+                  and call("POST", "/v1/responses", raw, {**sig, "session_id": "replay", **CODEX_CLIENT})[0] == 401)
+            swapped = json.dumps({**plain, "model": "gpt-6.1-other"}).encode()
+            check("a changed body breaks the signature",
+                  call("POST", "/v1/responses", swapped, {**signature(device, "POST", "/v1/responses", raw), **CODEX_CLIENT})[0] == 401)
 
         if shutil.which("codex"):
-            out = subprocess.run([sys.executable, str(ROOT / "consumer/consumer.py"), "run", "exec",
-                                  "--skip-git-repo-check", "--ephemeral", "Say hello"],
+            out = subprocess.run(CONSUMER_CMD + ["run", "exec", "--skip-git-repo-check", "--ephemeral", "Say hello"],
                                  env=cenv, capture_output=True, text=True, timeout=120, cwd=tmp,
                                  stdin=subprocess.DEVNULL)
             check("real Codex CLI answers through the relay", "RELAY_OK" in out.stdout, out.stdout[-600:] + out.stderr[-1500:])
         else:
             check("real Codex CLI answers through the relay", False, "codex not installed")
         if shutil.which("claude"):
-            out = subprocess.run([sys.executable, str(ROOT / "consumer/consumer.py"), "claude", "-p", "Say hello"],
+            out = subprocess.run(CONSUMER_CMD + ["claude", "-p", "Say hello"],
                                  env=cenv, capture_output=True, text=True, timeout=120, cwd=tmp,
                                  stdin=subprocess.DEVNULL)
             check("real Claude Code CLI answers through the relay", "RELAY_OK" in out.stdout,
@@ -576,8 +706,9 @@ def main():
         saved = (tmp / "data" / "state.json").read_text()
         check("gateway stores only key hashes", donor["token"] not in saved and consumer["token"] not in saved)
 
-        cid = consumer["consumer"]["id"]
         state = json.loads(call("GET", "/api/state", headers=admin)[1])
+        cid = (next(d["consumer_id"] for d in state["v2"]["devices"] if d["id"] == device["device_id"]) if RUST
+               else consumer["consumer"]["id"])
         me = next(c for c in state["consumers"] if c["id"] == cid)
         check("dashboard shows the bound device, usage and flags", me["device"]["id"] == device["device_id"]
               and me["used"]["hour"] > 0 and me["flag_count"] > 0 and "secret" not in json.dumps(me))
@@ -589,19 +720,36 @@ def main():
         call("POST", f"/api/consumers/{cid}/limits", {"budget": {"hour": 10**9, "day": 10**10}}, admin)
         check("raised budget lets it through", messages(key, "budget-2")[0] == 200)
         status, body, _ = call("POST", f"/api/consumers/{cid}/reset", {}, admin)
-        check("resetting the device revokes its secret", status == 200 and messages(key, "reset-1")[0] == 401
+        # A v2 device loses its socket at once; its proxy answers 401 from then on.
+        check("resetting the device revokes its secret", status == 200
+              and wait_for(lambda: messages(key, "reset-1")[0] == 401, 5)
               and json.loads(body)["token"].startswith("csm_"))
+        if RUST:
+            state = json.loads(call("GET", "/api/state", headers=admin)[1])
+            check("a reset v2 device is removed", all(d["id"] != device["device_id"] for d in state["v2"]["devices"]))
         kinds = {json.loads(line).get("kind") for line in (tmp / "gateway.log").read_text().splitlines()
                  if '"consumer_flag"' in line}
-        check("bypass attempts are flagged", {"reused_key", "bad_signature", "stale", "replay", "refused_model",
-                                              "refused_field", "refused_tools", "budget_hour"} <= kinds, kinds)
+        # Signatures, replays and reused setup keys are v1 only: a v2 device proves its key once per socket.
+        wanted = {"refused_model", "refused_field", "refused_tools", "budget_hour"}
+        if not RUST:
+            wanted |= {"reused_key", "bad_signature", "stale", "replay"}
+        check("bypass attempts are flagged", wanted <= kinds, kinds)
         status = call("DELETE", f"/api/donors/{donor['donor']['id']}", {}, admin)[0]
-        check("removing a donor revokes its key", status == 204
-              and call("GET", "/donor/poll", headers={"Authorization": "Bearer " + donor["token"]})[0] == 401
-              and json.loads(call("GET", "/api/state", headers=admin)[1])["donors"] == [])
+        if RUST:
+            # The device had only the donor role: it is removed and its socket closed (4401).
+            gone = wait_for(lambda: donor_proc.poll() is not None, 5)
+            check("removing a donor removes its device and closes its socket", status == 204 and gone
+                  and donor_proc.returncode == 2
+                  and json.loads(call("GET", "/api/state", headers=admin)[1])["donors"] == []
+                  and json.loads(call("GET", "/api/state", headers=admin)[1])["v2"]["devices"] == [])
+        else:
+            check("removing a donor revokes its key", status == 204
+                  and call("GET", "/donor/poll", headers={"Authorization": "Bearer " + donor["token"]})[0] == 401
+                  and json.loads(call("GET", "/api/state", headers=admin)[1])["donors"] == [])
         log = (tmp / "gateway.log").read_text()
         check("gateway log has no keys", consumer["token"] not in log and device["secret"] not in log
-              and donor["token"] not in log)
+              and donor["token"] not in log and not any(k in log for k in secrets_out)
+              and device.get("local_key", "relay-local-") not in log)
         pool_checks(tmp, env, procs)
     finally:
         for p in procs:

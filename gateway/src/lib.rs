@@ -8,12 +8,14 @@
 
 pub mod admin;
 pub mod consumer;
+pub mod devices;
 pub mod donor;
 pub mod events;
 pub mod http;
 pub mod logging;
 pub mod relay;
 pub mod store;
+pub mod ws;
 
 use relay::Relay;
 use std::net::SocketAddr;
@@ -106,6 +108,7 @@ pub fn open(settings: &Settings, cfg: policy::Config) -> Result<Arc<Relay>, Stri
 /// The HTTP application: one handler that routes as server.py's `Handler` does.
 pub fn app(relay: Arc<Relay>) -> axum::Router {
     axum::Router::new()
+        .route("/v2/ws", axum::routing::get(ws::upgrade))
         .fallback(http::dispatch)
         .with_state(relay)
 }

@@ -19,9 +19,10 @@ pub mod spec;
 
 pub use access::{AdminSessions, Attempts, Invite};
 pub use config::{Config, ConfigError, ModelAllowlist};
-pub use consumer::{parse_budget, Budget, BudgetWindow, Consumer, Limit};
+pub use consumer::{parse_budget, AppLink, Budget, BudgetWindow, Consumer, Limit};
 pub use donor::{
-    parse_owner, Donor, DonorState, Fault, FaultState, Owner, ProviderState, WindowState,
+    clean_owner, parse_owner, Donor, DonorState, Fault, FaultState, Owner, ProviderState,
+    WindowState,
 };
 pub use json::{Json, JsonError, Object};
 pub use provider::{Provider, Quota, Window};

@@ -1,0 +1,972 @@
+//! Sharing this device's logins: donor.py over the v2 socket.
+//!
+//! A job arrives as `job` plus its body frames. The donor repeats the gateway's checks
+//! (endpoint, the owner's pause, the local stop-at, body fields, model), reads the login
+//! from its file at that moment, swaps it in, calls the provider and streams the answer
+//! back as `res_head`, binary frames within the window, and `res_end` or `res_abort`.
+//!
+//! Logins are read on every request and never written, copied or sent: Codex from
+//! `$CODEX_HOME/auth.json`, Claude Code from `$CLAUDE_CONFIG_DIR/.credentials.json`. A login
+//! the provider rejects is left out of `status` until it changes on the device.
+
+use crate::config::{self, Paths};
+use crate::link::{self, Out};
+use crate::net::{self, Target};
+use bytes::Bytes;
+use policy::donor_side::{self, Decline};
+use protocol::frame::{self, BodyAssembler, MAX_CHUNK};
+use protocol::messages::Usage;
+use protocol::{Control, RequestId, WINDOW};
+use provider::{Meta, Provider, UsageScanner};
+use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::AbortHandle;
+use tokio_tungstenite::tungstenite::Message;
+
+/// Jobs one donor holds at once, running or receiving their body. The gateway sends at most
+/// `slots` (64 at most); anything past this is cancelled.
+const MAX_JOBS: usize = 96;
+/// Upstream timeout for the head and for each read, as donor.py's socket timeout.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Where this device's own logins are. Resolved once from the environment, as the agents
+/// themselves resolve them.
+#[derive(Clone, Debug)]
+pub struct Logins {
+    pub codex_home: PathBuf,
+    pub claude_dir: PathBuf,
+}
+
+/// A login read from its file: the provider headers, every secret to redact from errors,
+/// and when it expires (Unix seconds) if the file says.
+pub struct Login {
+    pub headers: Vec<(String, String)>,
+    pub secrets: Vec<String>,
+    pub expires: Option<f64>,
+}
+
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Login([redacted])")
+    }
+}
+
+impl Logins {
+    pub fn from_env() -> Logins {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".codex"));
+        let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".claude"));
+        Logins {
+            codex_home,
+            claude_dir,
+        }
+    }
+
+    pub fn file(&self, provider: Provider) -> PathBuf {
+        match provider {
+            Provider::Codex => self.codex_home.join("auth.json"),
+            Provider::Claude => self.claude_dir.join(".credentials.json"),
+        }
+    }
+
+    pub fn read(&self, provider: Provider) -> Result<Login, String> {
+        match provider {
+            Provider::Codex => self.codex(),
+            Provider::Claude => self.claude(),
+        }
+    }
+
+    fn json(&self, provider: Provider) -> Result<Value, String> {
+        let path = self.file(provider);
+        match std::fs::read(&path) {
+            Ok(raw) => serde_json::from_slice(&raw).map_err(|_| "unreadable login file".into()),
+            Err(e) => {
+                #[cfg(target_os = "macos")]
+                if provider == Provider::Claude && e.kind() == std::io::ErrorKind::NotFound {
+                    // TODO(M4): Claude Code on macOS keeps the login in the keychain
+                    // ("Claude Code-credentials"); read it with Security.framework.
+                    return Err("no Claude Code login file (keychain support comes in M4)".into());
+                }
+                Err(format!("no login file ({})", e.kind()))
+            }
+        }
+    }
+
+    fn codex(&self) -> Result<Login, String> {
+        let data = self.json(Provider::Codex)?;
+        let tokens = data.get("tokens").cloned().unwrap_or(Value::Null);
+        let access = tokens
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|a| !a.is_empty())
+            .ok_or("Codex is not signed in with ChatGPT on this device. Run `codex login`.")?;
+        let mut headers = vec![("Authorization".to_string(), format!("Bearer {access}"))];
+        if let Some(account) = tokens
+            .get("account_id")
+            .and_then(Value::as_str)
+            .filter(|a| !a.is_empty())
+        {
+            headers.push(("ChatGPT-Account-ID".to_string(), account.to_string()));
+        }
+        Ok(Login {
+            headers,
+            secrets: secrets_of(&tokens),
+            expires: jwt_exp(access),
+        })
+    }
+
+    fn claude(&self) -> Result<Login, String> {
+        let data = self.json(Provider::Claude)?;
+        let oauth = data.get("claudeAiOauth").cloned().unwrap_or(Value::Null);
+        let access = oauth
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .filter(|a| !a.is_empty())
+            .ok_or("Claude Code is not signed in with a Claude account on this device. Run `claude` and /login.")?;
+        let expires = oauth
+            .get("expiresAt")
+            .and_then(Value::as_f64)
+            .filter(|e| *e > 0.0)
+            .map(|e| e / 1000.0);
+        if expires.is_some_and(|e| e < config::now()) {
+            return Err(
+                "The Claude Code login has expired. Open Claude Code on this device once to refresh it."
+                    .into(),
+            );
+        }
+        Ok(Login {
+            headers: vec![("Authorization".to_string(), format!("Bearer {access}"))],
+            secrets: secrets_of(&oauth),
+            expires,
+        })
+    }
+
+    /// When the login expires, without the expired-login refusal: for the renewal.
+    pub fn expiry(&self, provider: Provider) -> Option<f64> {
+        let data = self.json(provider).ok()?;
+        match provider {
+            Provider::Codex => jwt_exp(data.get("tokens")?.get("access_token")?.as_str()?),
+            Provider::Claude => data
+                .get("claudeAiOauth")?
+                .get("expiresAt")?
+                .as_f64()
+                .filter(|e| *e > 0.0)
+                .map(|e| e / 1000.0),
+        }
+    }
+
+    /// provider → fingerprint of its current login. The fingerprint stays on this device.
+    pub fn available(&self) -> HashMap<Provider, String> {
+        Provider::ALL
+            .iter()
+            .filter_map(|p| Some((*p, fingerprint(&self.read(*p).ok()?.headers))))
+            .collect()
+    }
+}
+
+fn secrets_of(obj: &Value) -> Vec<String> {
+    obj.as_object()
+        .map(|o| {
+            o.values()
+                .filter_map(Value::as_str)
+                .filter(|v| v.len() >= provider::MIN_SECRET_LEN)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn fingerprint(headers: &[(String, String)]) -> String {
+    let sorted: std::collections::BTreeMap<&str, &str> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let text = serde_json::to_string(&sorted).unwrap_or_default();
+    let digest = Sha256::digest(text.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The `exp` of a JWT access token; None when the token is not a JWT.
+pub fn jwt_exp(token: &str) -> Option<f64> {
+    use base64::Engine as _;
+    let mut parts = token.split('.');
+    let (_, payload, _) = (parts.next()?, parts.next()?, parts.next()?);
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&raw).ok()?;
+    claims.get("exp")?.as_f64()
+}
+
+/// How this device shares, from the command line.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub slots: u32,
+    pub stop_at: f64,
+}
+
+/// A job whose body is still arriving: assembler, provider, path, headers.
+type Pending = (BodyAssembler, Provider, String, Vec<(String, String)>);
+
+struct Job {
+    pending: Option<Pending>,
+    credit: Arc<Semaphore>,
+    task: Option<AbortHandle>,
+}
+
+struct State {
+    owner: policy::Owner,
+    panel_key: String,
+    owner_stamp: Option<std::time::SystemTime>,
+    weekly_pct: HashMap<Provider, f64>,
+    logins: (Option<Instant>, HashMap<Provider, String>),
+    rejected: HashMap<Provider, String>,
+    view: Value,
+    view_at: f64,
+    history: VecDeque<Value>,
+    jobs: HashMap<RequestId, Job>,
+    renew_failed: Vec<Provider>,
+}
+
+pub struct Donor {
+    pub logins: Logins,
+    pub settings: Settings,
+    pub paths: Paths,
+    pub gateway: String,
+    upstream: HashMap<Provider, Target>,
+    st: Mutex<State>,
+    /// A change the gateway should hear now (the link sends `status`).
+    pub changed: Arc<Notify>,
+}
+
+impl Donor {
+    pub fn new(
+        paths: Paths,
+        gateway: String,
+        logins: Logins,
+        settings: Settings,
+    ) -> Result<Donor, String> {
+        let mut upstream = HashMap::new();
+        for (p, var, default) in [
+            (
+                Provider::Codex,
+                "AGENT_RELAY_CODEX_UPSTREAM",
+                "https://chatgpt.com/backend-api/codex",
+            ),
+            (
+                Provider::Claude,
+                "AGENT_RELAY_CLAUDE_UPSTREAM",
+                "https://api.anthropic.com",
+            ),
+        ] {
+            let url = std::env::var(var).unwrap_or_else(|_| default.to_string());
+            upstream.insert(p, Target::parse(&url)?);
+        }
+        let (owner, panel_key, stamp) = load_owner(&paths);
+        Ok(Donor {
+            logins,
+            settings,
+            paths,
+            gateway,
+            upstream,
+            st: Mutex::new(State {
+                owner,
+                panel_key,
+                owner_stamp: stamp,
+                weekly_pct: HashMap::new(),
+                logins: (None, HashMap::new()),
+                rejected: HashMap::new(),
+                view: Value::Null,
+                view_at: 0.0,
+                history: VecDeque::new(),
+                jobs: HashMap::new(),
+                renew_failed: Vec::new(),
+            }),
+            changed: Arc::new(Notify::new()),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn panel_key(&self) -> String {
+        self.lock().panel_key.clone()
+    }
+
+    pub fn owner(&self) -> policy::Owner {
+        self.lock().owner.clone()
+    }
+
+    /// The owner changed their settings (page or `relay owner`): keep and report at once.
+    pub fn set_owner(&self, data: &Value) -> policy::Owner {
+        let owner = policy::clean_owner(data);
+        {
+            let mut st = self.lock();
+            st.owner = owner.clone();
+            let mut saved = owner.to_json();
+            saved["key"] = json!(st.panel_key);
+            let _ = config::write_json(&self.paths.owner(), &saved);
+            st.owner_stamp = stamp(&self.paths);
+        }
+        self.changed.notify_one();
+        owner
+    }
+
+    /// Picks up `owner.json` written by another process (`relay owner`).
+    pub fn reload_owner(&self) {
+        let now = stamp(&self.paths);
+        let changed = {
+            let st = self.lock();
+            now != st.owner_stamp
+        };
+        if changed {
+            let (owner, key, s) = load_owner(&self.paths);
+            let mut st = self.lock();
+            st.owner = owner;
+            st.panel_key = key;
+            st.owner_stamp = s;
+            drop(st);
+            self.changed.notify_one();
+        }
+    }
+
+    pub fn set_view(&self, view: Value) {
+        let mut st = self.lock();
+        st.view = view;
+        st.view_at = config::now();
+    }
+
+    pub fn set_renew_failed(&self, failed: Vec<Provider>) {
+        let changed = {
+            let mut st = self.lock();
+            let changed = st.renew_failed != failed;
+            st.renew_failed = failed;
+            changed
+        };
+        if changed {
+            self.changed.notify_one();
+        }
+    }
+
+    /// The logins this device can serve. A login the provider rejected is left out until it
+    /// changes on the device, so the gateway stops routing to it and starts again by itself.
+    pub fn current_logins(&self) -> Vec<Provider> {
+        let stale = {
+            let st = self.lock();
+            let ttl = if st.rejected.is_empty() { 30 } else { 5 };
+            st.logins
+                .0
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(ttl))
+        };
+        if stale {
+            let found = self.logins.available();
+            let mut back = Vec::new();
+            {
+                let mut st = self.lock();
+                st.logins = (Some(Instant::now()), found.clone());
+                let rejected: Vec<(Provider, String)> =
+                    st.rejected.iter().map(|(p, m)| (*p, m.clone())).collect();
+                for (p, mark) in rejected {
+                    if found.get(&p) != Some(&mark) {
+                        st.rejected.remove(&p);
+                        if found.contains_key(&p) {
+                            back.push(p);
+                        }
+                    }
+                }
+            }
+            for p in back {
+                crate::say(&format!(
+                    "the {} login changed. Offering it again.",
+                    p.name()
+                ));
+            }
+        }
+        let st = self.lock();
+        Provider::ALL
+            .iter()
+            .copied()
+            .filter(|p| st.logins.1.contains_key(p) && !st.rejected.contains_key(p))
+            .collect()
+    }
+
+    /// The provider refused this device's login: stop offering it until it changes.
+    fn reject(&self, provider: Provider) {
+        let mark = self.logins.available().remove(&provider);
+        let mut st = self.lock();
+        if let Some(mark) = mark {
+            st.rejected.insert(provider, mark);
+        }
+        st.logins.0 = None;
+        drop(st);
+        self.changed.notify_one();
+    }
+
+    /// What `status` carries for this donor.
+    pub fn report(&self) -> (Vec<Provider>, u32, Value, Vec<Provider>) {
+        let logins = self.current_logins();
+        let st = self.lock();
+        (
+            logins,
+            self.settings.slots,
+            st.owner.to_json(),
+            st.renew_failed.clone(),
+        )
+    }
+
+    /// The owner page's state.
+    pub fn page_state(&self) -> Value {
+        let logins: Vec<&str> = self.current_logins().iter().map(|p| p.as_str()).collect();
+        let st = self.lock();
+        let history: Vec<Value> = st.history.iter().rev().cloned().collect();
+        json!({
+            "gateway": self.gateway,
+            "logins": logins,
+            "owner": st.owner.to_json(),
+            "view": st.view,
+            "view_age": if st.view_at > 0.0 { json!(provider::py_round(config::now() - st.view_at, 1)) } else { Value::Null },
+            "history": history,
+            "renew_failed": st.renew_failed.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+        })
+    }
+
+    fn paused(&self, provider: Provider) -> bool {
+        self.lock().owner.paused.contains(&provider)
+    }
+
+    fn limited(&self, provider: Provider) -> bool {
+        let pct = self.lock().weekly_pct.get(&provider).copied();
+        donor_side::limited_locally(self.settings.stop_at, pct)
+    }
+
+    // --- Jobs from the socket ---------------------------------------------------------
+
+    pub async fn job(
+        self: &Arc<Self>,
+        out: Out,
+        id: RequestId,
+        provider: Provider,
+        path: String,
+        headers: Vec<(String, String)>,
+        body_len: u64,
+    ) {
+        let asm = match BodyAssembler::new(id, body_len) {
+            Ok(a) if self.lock().jobs.len() < MAX_JOBS && !self.lock().jobs.contains_key(&id) => a,
+            _ => {
+                let cancel = Control::Cancel {
+                    id,
+                    reason: "refused".into(),
+                };
+                link::send(&out, &cancel).await;
+                return;
+            }
+        };
+        let credit = Arc::new(Semaphore::new(WINDOW as usize));
+        if body_len == 0 {
+            self.lock().jobs.insert(
+                id,
+                Job {
+                    pending: None,
+                    credit: credit.clone(),
+                    task: None,
+                },
+            );
+            self.start(out, id, provider, path, headers, Bytes::new(), credit);
+        } else {
+            self.lock().jobs.insert(
+                id,
+                Job {
+                    pending: Some((asm, provider, path, headers)),
+                    credit,
+                    task: None,
+                },
+            );
+        }
+    }
+
+    /// A body frame of a job.
+    pub async fn frame(self: &Arc<Self>, out: Out, id: RequestId, data: &[u8]) {
+        let done = {
+            let mut st = self.lock();
+            let Some(job) = st.jobs.get_mut(&id) else {
+                return;
+            };
+            let Some((asm, ..)) = job.pending.as_mut() else {
+                return;
+            };
+            match asm.push(data) {
+                Ok(Some(body)) => {
+                    let (_, p, path, headers) = job.pending.take().expect("checked");
+                    Some(Ok((p, path, headers, body, job.credit.clone())))
+                }
+                Ok(None) => None,
+                Err(_) => {
+                    st.jobs.remove(&id);
+                    Some(Err(()))
+                }
+            }
+        };
+        match done {
+            Some(Ok((p, path, headers, body, credit))) => {
+                self.start(out, id, p, path, headers, Bytes::from(body), credit)
+            }
+            Some(Err(())) => {
+                let cancel = Control::Cancel {
+                    id,
+                    reason: "bad body".into(),
+                };
+                link::send(&out, &cancel).await;
+            }
+            None => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        self: &Arc<Self>,
+        out: Out,
+        id: RequestId,
+        provider: Provider,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+        credit: Arc<Semaphore>,
+    ) {
+        let me = self.clone();
+        let task = tokio::spawn(async move {
+            let started = config::now();
+            crate::say(&format!(
+                "→ {}  {} request received, using this device's {} login",
+                short(id),
+                provider.name(),
+                provider.name()
+            ));
+            let job = JobRun {
+                donor: me.clone(),
+                out,
+                id,
+                credit,
+            };
+            let status = job.serve(provider, &path, &headers, body).await;
+            let mut st = me.lock();
+            st.jobs.remove(&id);
+            st.history.push_back(json!({
+                "id": id.to_string(), "provider": provider.as_str(), "at": started,
+                "seconds": provider::py_round(config::now() - started, 2), "status": status,
+            }));
+            while st.history.len() > 30 {
+                st.history.pop_front();
+            }
+        });
+        if let Some(job) = self.lock().jobs.get_mut(&id) {
+            job.task = Some(task.abort_handle());
+        }
+    }
+
+    /// The gateway acknowledged `bytes` of a job's stream.
+    pub fn ack(&self, id: RequestId, bytes: u64) {
+        let st = self.lock();
+        if let Some(job) = st.jobs.get(&id) {
+            let room = (WINDOW as usize).saturating_sub(job.credit.available_permits());
+            job.credit.add_permits((bytes as usize).min(room));
+        }
+    }
+
+    /// The gateway dropped a job: stop it, and the provider request with it.
+    pub fn cancel(&self, id: RequestId) {
+        if let Some(job) = self.lock().jobs.remove(&id) {
+            job.credit.close();
+            if let Some(t) = job.task {
+                t.abort();
+                crate::say(&format!("■ {}  cancelled", short(id)));
+            }
+        }
+    }
+
+    /// The socket closed: every job stops (the gateway requeues or ends them).
+    pub fn drop_all(&self) {
+        let jobs: Vec<Job> = self.lock().jobs.drain().map(|(_, j)| j).collect();
+        for job in jobs {
+            job.credit.close();
+            if let Some(t) = job.task {
+                t.abort();
+            }
+        }
+    }
+
+    pub fn active(&self) -> usize {
+        self.lock().jobs.len()
+    }
+}
+
+fn short(id: RequestId) -> String {
+    id.to_string()[..8].to_string()
+}
+
+fn stamp(paths: &Paths) -> Option<std::time::SystemTime> {
+    std::fs::metadata(paths.owner())
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+/// (settings, page key, file time). The key is made once and kept, so a bookmarked page
+/// keeps working.
+fn load_owner(paths: &Paths) -> (policy::Owner, String, Option<std::time::SystemTime>) {
+    let data: Value = config::read_json(&paths.owner()).unwrap_or(Value::Null);
+    let owner = policy::clean_owner(&data);
+    let key = data
+        .get("key")
+        .and_then(Value::as_str)
+        .filter(|k| k.len() >= 24)
+        .map(String::from);
+    let key = match key {
+        Some(k) => k,
+        None => {
+            let k = protocol::token_urlsafe(24);
+            let mut saved = owner.to_json();
+            saved["key"] = json!(k);
+            let _ = config::write_json(&paths.owner(), &saved);
+            k
+        }
+    };
+    (owner, key, stamp(paths))
+}
+
+/// One job being served.
+struct JobRun {
+    donor: Arc<Donor>,
+    out: Out,
+    id: RequestId,
+    credit: Arc<Semaphore>,
+}
+
+impl JobRun {
+    async fn send(&self, msg: Control) -> bool {
+        link::send(&self.out, &msg).await
+    }
+
+    /// Data within the window: each frame waits for its credit.
+    async fn data(&self, data: &[u8]) -> bool {
+        for chunk in data.chunks(MAX_CHUNK) {
+            let cost = frame::cost(chunk.len()) as u32;
+            match self.credit.acquire_many(cost).await {
+                Ok(p) => p.forget(),
+                Err(_) => return false,
+            }
+            let Ok(f) = frame::encode(self.id, chunk) else {
+                return false;
+            };
+            if self
+                .out
+                .send(Message::Binary(Bytes::from(f)))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A whole answer: head, body, end.
+    async fn answer(&self, status: u16, meta: Meta, body: &[u8]) -> u16 {
+        let _ = self
+            .send(Control::ResHead {
+                id: self.id,
+                status,
+                meta,
+            })
+            .await
+            && self.data(body).await
+            && self
+                .send(Control::ResEnd {
+                    id: self.id,
+                    usage: Usage::default(),
+                    first_byte_ms: None,
+                })
+                .await;
+        status
+    }
+
+    async fn refuse(&self, provider: Provider, decline: Decline) -> u16 {
+        let mut meta = Meta::new();
+        if let Some(r) = decline.reason() {
+            meta.insert("relay-reason".into(), r.into());
+        }
+        let body = error_body(&decline.message(provider), decline.kind());
+        self.answer(decline.status(), meta, &body).await
+    }
+
+    async fn serve(
+        &self,
+        provider: Provider,
+        path: &str,
+        headers: &[(String, String)],
+        body: Bytes,
+    ) -> u16 {
+        let d = &self.donor;
+        let name = provider.name();
+        let id = short(self.id);
+        if let Err(decline) =
+            donor_side::check_job(provider, path, d.paused(provider), d.limited(provider))
+        {
+            crate::say(&match decline {
+                Decline::Paused => format!("■ {id}  {name} is paused on this device. Declining."),
+                Decline::StopAt => format!(
+                    "■ weekly {name} usage past --stop-at {:.0}%. Declining.",
+                    d.settings.stop_at
+                ),
+                _ => format!("✗ {id}  refused: not a relayed endpoint"),
+            });
+            return self.refuse(provider, decline).await;
+        }
+        let login = match d.logins.read(provider) {
+            Ok(l) => l,
+            Err(e) => {
+                crate::say(&format!("✗ cannot read the {name} login: {e}"));
+                d.lock().logins.0 = None; // report it missing at once
+                d.changed.notify_one();
+                let mut meta = Meta::new();
+                meta.insert("relay-reason".into(), "login_unavailable".into());
+                return self
+                    .answer(
+                        503,
+                        meta,
+                        &error_body("Donor login unavailable", "api_error"),
+                    )
+                    .await;
+            }
+        };
+        if let Err(decline) = donor_side::check_body(provider, &body) {
+            crate::say(&format!("✗ {id}  refused: {}", decline.message(provider)));
+            return self.refuse(provider, decline).await;
+        }
+        let send_headers = donor_side::provider_headers(provider, headers, &login.headers);
+        let target = &d.upstream[&provider];
+        let started = Instant::now();
+        let resp = tokio::time::timeout(
+            UPSTREAM_TIMEOUT,
+            net::request(target, "POST", path, &send_headers, body),
+        )
+        .await;
+        let mut resp = match resp {
+            Ok(Ok(r)) => r,
+            _ => {
+                crate::say(&format!("✗ {id}  could not reach the {name} provider"));
+                let mut meta = Meta::new();
+                meta.insert("relay-reason".into(), "unreachable".into());
+                return self
+                    .answer(
+                        502,
+                        meta,
+                        &error_body("Donor could not reach the provider", "api_error"),
+                    )
+                    .await;
+            }
+        };
+        let mut meta = provider::meta_from_headers(
+            provider,
+            resp.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        if let Some(pct) = provider::weekly_pct(provider, &meta) {
+            d.lock().weekly_pct.insert(provider, pct);
+        }
+        if resp.status != 200 {
+            let raw = tokio::time::timeout(
+                UPSTREAM_TIMEOUT,
+                resp.read_limited(provider::ERROR_BODY_LIMIT),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+            let secrets: Vec<&str> = login.secrets.iter().map(String::as_str).collect();
+            let raw = provider::redact(&raw, &secrets);
+            match resp.status {
+                429 => {
+                    meta.insert("relay-reason".into(), "upstream_limit".into());
+                    crate::say(&format!("! {name} provider answered 429"));
+                }
+                401 => {
+                    // The gateway sends this request to another donor; this one stops
+                    // offering the login.
+                    meta.insert("relay-reason".into(), "login_rejected".into());
+                    d.reject(provider);
+                    crate::say(&format!("✗ provider rejected the {name} login. Open {name} once on this device to refresh it."));
+                }
+                s => crate::say(&format!("! {name} provider answered {s}")),
+            }
+            return self.answer(resp.status, meta, &raw).await;
+        }
+        if !self
+            .send(Control::ResHead {
+                id: self.id,
+                status: 200,
+                meta,
+            })
+            .await
+        {
+            return 200;
+        }
+        let mut scanner = UsageScanner::new(provider);
+        let mut first: Option<Duration> = None;
+        let mut bytes = 0usize;
+        loop {
+            match tokio::time::timeout(UPSTREAM_TIMEOUT, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    first.get_or_insert_with(|| started.elapsed());
+                    bytes += chunk.len();
+                    scanner.feed(&chunk);
+                    if !self.data(&chunk).await {
+                        return 200; // cancelled or the socket went
+                    }
+                }
+                Ok(Ok(None)) => break,
+                _ => {
+                    crate::say(&format!("✗ {id}  transport error"));
+                    self.send(Control::ResAbort {
+                        id: self.id,
+                        reason: "upstream_broke".into(),
+                    })
+                    .await;
+                    return 200;
+                }
+            }
+        }
+        let (input, cached, output) = scanner.tokens();
+        let usage = Usage {
+            input: input.max(0) as u64,
+            cached: cached.max(0) as u64,
+            output: output.max(0) as u64,
+        };
+        self.send(Control::ResEnd {
+            id: self.id,
+            usage,
+            first_byte_ms: first.map(|f| f.as_millis() as u64),
+        })
+        .await;
+        let pct = d.lock().weekly_pct.get(&provider).copied();
+        crate::say(&format!(
+            "✓ {id}  {name}  first token {}  total {:.1}s  {:.0} KB{}",
+            first.map_or("-".into(), |f| format!("{:.1}s", f.as_secs_f64())),
+            started.elapsed().as_secs_f64(),
+            bytes as f64 / 1024.0,
+            pct.map_or(String::new(), |p| format!("  weekly {p:.0}%"))
+        ));
+        200
+    }
+}
+
+pub fn error_body(message: &str, kind: &str) -> Vec<u8> {
+    json!({"type": "error", "error": {"message": message, "type": kind}})
+        .to_string()
+        .into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn logins(dir: &std::path::Path) -> Logins {
+        Logins {
+            codex_home: dir.join("codex"),
+            claude_dir: dir.join("claude"),
+        }
+    }
+
+    #[test]
+    fn logins_read_from_files_only_where_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = logins(dir.path());
+        assert!(l.read(Provider::Codex).is_err());
+        std::fs::create_dir_all(dir.path().join("codex")).unwrap();
+        std::fs::write(
+            l.file(Provider::Codex),
+            r#"{"tokens":{"access_token":"access-token-123456","account_id":"acct","refresh_token":"refresh-123456789"}}"#,
+        )
+        .unwrap();
+        let got = l.read(Provider::Codex).unwrap();
+        assert_eq!(got.headers[0].1, "Bearer access-token-123456");
+        assert_eq!(got.headers[1], ("ChatGPT-Account-ID".into(), "acct".into()));
+        assert!(got.secrets.contains(&"refresh-123456789".to_string()));
+        assert!(!got.secrets.contains(&"acct".to_string()));
+        assert_eq!(got.expires, None);
+
+        std::fs::create_dir_all(dir.path().join("claude")).unwrap();
+        let past = (config::now() - 10.0) * 1000.0;
+        std::fs::write(
+            l.file(Provider::Claude),
+            json!({"claudeAiOauth": {"accessToken": "sk-ant-oat-xyz-123", "expiresAt": past}})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(l.read(Provider::Claude).unwrap_err().contains("expired"));
+        assert!(l.expiry(Provider::Claude).is_some());
+        assert_eq!(
+            l.available().keys().copied().collect::<Vec<_>>(),
+            vec![Provider::Codex]
+        );
+    }
+
+    #[test]
+    fn jwt_expiry() {
+        use base64::Engine as _;
+        let b = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let token = format!(
+            "{}.{}.sig",
+            b.encode(b"{\"alg\":\"none\"}"),
+            b.encode(b"{\"exp\":1700000000}")
+        );
+        assert_eq!(jwt_exp(&token), Some(1_700_000_000.0));
+        assert_eq!(jwt_exp("not-a-jwt"), None);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_login_is_offered_again_once_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = logins(dir.path());
+        std::fs::create_dir_all(&l.codex_home).unwrap();
+        std::fs::write(
+            l.file(Provider::Codex),
+            r#"{"tokens":{"access_token":"first-login-123456"}}"#,
+        )
+        .unwrap();
+        let paths = Paths {
+            home: dir.path().join("app"),
+        };
+        let d = Donor::new(
+            paths,
+            "http://127.0.0.1:9".into(),
+            l.clone(),
+            Settings {
+                slots: 1,
+                stop_at: 100.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(d.current_logins(), vec![Provider::Codex]);
+        d.reject(Provider::Codex);
+        assert!(d.current_logins().is_empty());
+        std::fs::write(
+            l.file(Provider::Codex),
+            r#"{"tokens":{"access_token":"renewed-login-123456"}}"#,
+        )
+        .unwrap();
+        d.lock().logins.0 = None;
+        assert_eq!(d.current_logins(), vec![Provider::Codex]);
+    }
+}

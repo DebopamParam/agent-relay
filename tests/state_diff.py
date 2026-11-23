@@ -81,7 +81,9 @@ class Run:
         return status, json.loads(data) if data else None
 
     def state(self):
-        return json.loads(call(self.port, "GET", "/api/state", None, self.admin)[1])
+        state = json.loads(call(self.port, "GET", "/api/state", None, self.admin)[1])
+        state.pop("v2", None)  # relay-gateway only: v2 devices and invites (gateway/PARITY.md)
+        return state
 
     # Donors
 

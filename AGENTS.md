@@ -11,7 +11,8 @@ Reproduce a bug before you fix it, fix the root cause, keep changes small, and v
 | Path | What it is |
 | --- | --- |
 | `gateway/server.py` | The whole gateway: device signatures, request policy, budgets, sticky routing, donor queue, dashboard API and event stream. |
-| `gateway/src/`, `crates/` | v2 in Rust: `relay-gateway`, a drop-in for `server.py` (differences in `gateway/PARITY.md`), on the `policy`, `protocol` and `provider` crates. Its crates are the one exception to standard library only (S4 in `docs/SECURITY.md`). |
+| `gateway/src/`, `crates/` | v2 in Rust: `relay-gateway`, a drop-in for `server.py` (differences in `gateway/PARITY.md`), on the `policy`, `protocol` and `provider` crates. It also serves the v2 app socket (`/v2/ws`, `POST /v2/join`; `gateway/src/ws.rs`, `devices.rs`). Its crates are an exception to standard library only (S4 in `docs/SECURITY.md`). |
+| `app/core/` | v2 `relay` binary and library: join by invite, sharing (as `donor.py`), the local proxy and CLI launcher (as `consumer.py`), login refresh, owner page, local usage. The other S4 exception. |
 | `gateway/web/` | Dashboard (`index.html`, `app.js`, `wizards.js`, `ui.css`), login page, and the presentation deck (`present.*`, `flow.js`, `app.css`). No build step: `app.js` is an ES module that imports the vendored `preact.js`. |
 | `donor/donor.py` | Donor agent. One file, served by the gateway at `/get/donor.py`. |
 | `consumer/consumer.py` | Consumer setup, signing proxy and CLI launcher. One file, served at `/get/consumer.py`. |
@@ -29,6 +30,7 @@ python3 tests/e2e.py                        # every role as its own process, abo
 python3 tests/fanout.py                     # sub-agents of real CLIs over four donors, under a minute
 cargo test                                  # Rust crates and relay-gateway; cargo fmt --check and cargo clippy --all-targets -- -D warnings too
 RELAY_GATEWAY_BIN=$PWD/target/release/relay-gateway python3 tests/e2e.py   # e2e and fanout against the Rust gateway
+RELAY_GATEWAY_BIN=$PWD/target/release/relay-gateway python3 tests/e2e.py --client rust   # same, with the relay binary (target/release/relay) as donor and consumer
 python3 tests/state_diff.py                 # /api/state of both gateways after the same traffic
 python3 tests/ui_fixture.py                 # dashboard with simulated traffic at http://127.0.0.1:8765 (token relay-dev)
 ```

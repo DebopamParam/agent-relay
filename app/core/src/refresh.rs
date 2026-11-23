@@ -1,0 +1,261 @@
+//! Login renewal (spike a). Codex and Claude Code renew their own logins when they run, so
+//! when a shared login is within 5 minutes of its expiry the app runs the agent's own CLI,
+//! in place, in the person's own config dir:
+//!
+//! - Codex: `codex mcp list` with `CODEX_HOME` set to that dir;
+//! - Claude Code: `claude -p /status` with `CLAUDE_CONFIG_DIR` set to that dir.
+//!
+//! The command runs from an empty directory with stdin closed and a 60 s limit. Success is
+//! the expiry in the file moving later, not the exit code. If it did not move, the device
+//! tells the gateway (`renew_failed` in `status`, shown as "login could not be renewed") and
+//! does not try that login again until its file changes: no retry loop.
+//!
+//! Never on a copy of the login: renewing a copy logs the real one out. The app never
+//! writes the credential files; only the agent's own CLI does.
+
+use crate::donor::{Donor, Logins};
+use provider::Provider;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Renew when the login expires within this many seconds.
+pub const WINDOW_SECONDS: f64 = 300.0;
+/// Longest a renewal command may run.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often the expiries are looked at.
+pub const CHECK: Duration = Duration::from_secs(30);
+
+/// The CLIs to run, from `RELAY_CODEX_BIN` and `RELAY_CLAUDE_BIN` or the PATH.
+#[derive(Clone, Debug)]
+pub struct Commands {
+    pub codex: PathBuf,
+    pub claude: PathBuf,
+}
+
+impl Commands {
+    pub fn from_env() -> Commands {
+        let get = |var: &str, name: &str| {
+            std::env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(name))
+        };
+        Commands {
+            codex: get("RELAY_CODEX_BIN", "codex"),
+            claude: get("RELAY_CLAUDE_BIN", "claude"),
+        }
+    }
+}
+
+/// What one look at a login found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outcome {
+    /// Not near its expiry, or no expiry known.
+    Fine,
+    /// Renewed: the expiry moved later.
+    Renewed,
+    /// Tried, and the expiry did not move.
+    Failed,
+    /// Failed before at this same expiry: not tried again.
+    Skipped,
+}
+
+/// Renews logins near their expiry, one at a time.
+pub struct Renewer {
+    pub logins: Logins,
+    pub commands: Commands,
+    /// provider → the expiry a renewal failed at.
+    failed: HashMap<Provider, f64>,
+}
+
+impl Renewer {
+    pub fn new(logins: Logins, commands: Commands) -> Renewer {
+        Renewer {
+            logins,
+            commands,
+            failed: HashMap::new(),
+        }
+    }
+
+    /// The logins whose renewal failed and that have not changed since.
+    pub fn failed(&self) -> Vec<Provider> {
+        Provider::ALL
+            .iter()
+            .copied()
+            .filter(|p| self.failed.contains_key(p))
+            .collect()
+    }
+
+    /// Looks at one login and renews it if it is near its expiry.
+    pub async fn check(&mut self, provider: Provider, now: f64) -> Outcome {
+        let Some(before) = self.logins.expiry(provider) else {
+            self.failed.remove(&provider);
+            return Outcome::Fine;
+        };
+        if let Some(at) = self.failed.get(&provider) {
+            if *at == before {
+                return Outcome::Skipped;
+            }
+            self.failed.remove(&provider); // the file changed: the person or the agent renewed it
+        }
+        if before - now > WINDOW_SECONDS {
+            return Outcome::Fine;
+        }
+        crate::say(&format!(
+            "the {} login expires soon; renewing it with the agent's own CLI",
+            provider.name()
+        ));
+        self.run(provider).await;
+        match self.logins.expiry(provider) {
+            Some(after) if after > before => {
+                crate::say(&format!("✓ the {} login was renewed", provider.name()));
+                Outcome::Renewed
+            }
+            _ => {
+                crate::say(&format!(
+                    "✗ the {} login could not be renewed. Open {} once on this device.",
+                    provider.name(),
+                    provider.name()
+                ));
+                self.failed.insert(provider, before);
+                Outcome::Failed
+            }
+        }
+    }
+
+    /// Runs the CLI in place. Its exit code does not matter; the file does.
+    async fn run(&self, provider: Provider) {
+        let Ok(empty) = tempdir() else {
+            return;
+        };
+        let mut cmd = match provider {
+            Provider::Codex => {
+                let mut c = tokio::process::Command::new(&self.commands.codex);
+                c.args(["mcp", "list"])
+                    .env("CODEX_HOME", &self.logins.codex_home);
+                c
+            }
+            Provider::Claude => {
+                let mut c = tokio::process::Command::new(&self.commands.claude);
+                c.args(["-p", "/status"])
+                    .env("CLAUDE_CONFIG_DIR", &self.logins.claude_dir);
+                c
+            }
+        };
+        cmd.current_dir(&empty)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Ok(mut child) = cmd.spawn() {
+            if tokio::time::timeout(COMMAND_TIMEOUT, child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+}
+
+fn tempdir() -> std::io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("relay-renew-{}", protocol::token_hex(8)));
+    crate::config::make_dir(&dir)?;
+    Ok(dir)
+}
+
+/// The sharing process's renewal loop.
+pub async fn watch(donor: Arc<Donor>) {
+    let mut renewer = Renewer::new(donor.logins.clone(), Commands::from_env());
+    loop {
+        for p in Provider::ALL {
+            renewer.check(p, crate::config::now()).await;
+        }
+        donor.set_renew_failed(renewer.failed());
+        tokio::time::sleep(CHECK).await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn claude_file(dir: &std::path::Path, expires_ms: f64) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(".credentials.json"),
+            json!({"claudeAiOauth": {"accessToken": "sk-ant-oat-test-123", "expiresAt": expires_ms}})
+                .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// Fake CLIs in a throwaway home: one renews (rewrites the file with a later expiry, as
+    /// the real CLI would), one does nothing. The real logins are never touched.
+    #[tokio::test]
+    async fn renews_in_place_and_reports_a_failure_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join("claude-home");
+        let now = crate::config::now();
+        claude_file(&claude_dir, (now + 60.0) * 1000.0);
+        let later = (now + 7200.0) * 1000.0;
+        // The fake checks it runs in the given dir, from an empty cwd, with stdin closed.
+        let renew = script(
+            dir.path(),
+            "claude-renews",
+            &format!(
+                r#"[ "$1" = "-p" ] && [ "$2" = "/status" ] || exit 3
+[ -z "$(ls -A .)" ] || exit 4
+read x && exit 5
+printf '{{"claudeAiOauth":{{"accessToken":"sk-ant-oat-test-456","expiresAt":{later}}}}}' > "$CLAUDE_CONFIG_DIR/.credentials.json""#
+            ),
+        );
+        let stuck = script(dir.path(), "claude-stuck", "exit 0");
+        let logins = Logins {
+            codex_home: dir.path().join("codex-home"),
+            claude_dir: claude_dir.clone(),
+        };
+
+        let mut r = Renewer::new(
+            logins.clone(),
+            Commands {
+                codex: dir.path().join("none"),
+                claude: renew,
+            },
+        );
+        assert_eq!(r.check(Provider::Codex, now).await, Outcome::Fine);
+        assert_eq!(r.check(Provider::Claude, now).await, Outcome::Renewed);
+        assert_eq!(logins.expiry(Provider::Claude), Some(later / 1000.0));
+        assert_eq!(r.check(Provider::Claude, now).await, Outcome::Fine);
+
+        claude_file(&claude_dir, (now + 60.0) * 1000.0);
+        let mut r = Renewer::new(
+            logins.clone(),
+            Commands {
+                codex: dir.path().join("none"),
+                claude: stuck,
+            },
+        );
+        assert_eq!(r.check(Provider::Claude, now).await, Outcome::Failed);
+        assert_eq!(r.failed(), vec![Provider::Claude]);
+        // No retry loop: the same expiry is not tried again...
+        assert_eq!(r.check(Provider::Claude, now).await, Outcome::Skipped);
+        // ...until the file changes.
+        claude_file(&claude_dir, (now + 3600.0) * 1000.0);
+        assert_eq!(r.check(Provider::Claude, now).await, Outcome::Fine);
+        assert!(r.failed().is_empty());
+    }
+}

@@ -8,6 +8,7 @@
 
 use crate::http::{api_error, json_body, json_ok, read_body, Req};
 use crate::relay::{new_id, Live, Piece, Relay};
+use crate::ws::WsReply;
 use axum::body::Body;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -230,7 +231,75 @@ pub async fn request(
             );
         }
     };
-    let ip = req.client_ip();
+    let (reply, answer) = oneshot::channel();
+    let headers = req.header_list();
+    admit(
+        relay,
+        consumer_id,
+        req.client_ip(),
+        provider,
+        upstream,
+        headers,
+        body,
+        Reply::Http(Some(reply)),
+    )
+    .await;
+    answer.await.unwrap_or_else(|_| {
+        api_error(500, "Request failed", "relay_error") // the task ended without an answer
+    })
+}
+
+/// Where a request's answer goes.
+pub enum Reply {
+    /// A v1 HTTP request: the handler waits for the response head.
+    Http(Option<oneshot::Sender<Response>>),
+    /// A v2 socket request.
+    Ws(WsReply),
+}
+
+impl Reply {
+    fn gone(&self) -> bool {
+        match self {
+            Reply::Http(r) => r.as_ref().is_none_or(|r| r.is_closed()),
+            Reply::Ws(w) => w.ctl.is_gone() || w.out.is_closed(),
+        }
+    }
+
+    /// An error the gateway makes, if nothing was answered yet.
+    async fn error(&mut self, code: u16, message: &str, kind: &str) {
+        match self {
+            Reply::Http(r) => {
+                if let Some(r) = r.take() {
+                    let _ = r.send(api_error(code, message, kind));
+                }
+            }
+            Reply::Ws(w) => w.error(code, message, kind).await,
+        }
+    }
+}
+
+/// The checks every relayed request passes, v1 or v2, then its `Flow`: the consumer's
+/// address, the policy and re-encoding (`vet_request`), the budget, then routing. Errors are
+/// answered through `reply`.
+#[allow(clippy::too_many_arguments)]
+pub async fn admit(
+    relay: Arc<Relay>,
+    consumer_id: String,
+    ip: String,
+    provider: Provider,
+    upstream: String,
+    headers: Vec<(String, String)>,
+    body: Bytes,
+    mut reply: Reply,
+) {
+    let errors = &spec(provider).errors;
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
+    };
     let moved = {
         let mut inner = relay.lock();
         inner.pool.consumer_mut(&consumer_id).is_some_and(|c| {
@@ -250,15 +319,13 @@ pub async fn request(
     // gets the gateway's re-encoding of a checked body, a fixed path, allowlisted headers, and
     // capped values.
     let cfg = relay.lock().pool.cfg.clone();
-    let headers = req.header_list();
     let vetted = match vet_request(&cfg, provider, &upstream, &headers, &body) {
         Ok(v) => v,
         Err(r) => {
             if r.why == "client" {
                 // Name the client (not secret) so a new CLI release that changes it is easy to spot.
-                let originator: String = req.header("originator").chars().take(40).collect();
-                let ua = req.header("user-agent");
-                let agent: String = ua
+                let originator: String = header("originator").chars().take(40).collect();
+                let agent: String = header("user-agent")
                     .split(' ')
                     .next()
                     .unwrap_or("")
@@ -279,7 +346,10 @@ pub async fn request(
                 why = r.why
             );
             relay.flag(&consumer_id, &format!("refused_{}", r.why), &r.message);
-            return api_error(r.code, &r.message, "invalid_request_error");
+            reply
+                .error(r.code, &r.message, "invalid_request_error")
+                .await;
+            return;
         }
     };
     for kind in &vetted.anomalies {
@@ -312,25 +382,29 @@ pub async fn request(
             why = why.as_str()
         );
         relay.flag(&consumer_id, &why, "");
-        return api_error(429, &message, errors.limit);
+        reply.error(429, &message, errors.limit).await;
+        return;
     }
     let slot = Slot {
         relay: relay.clone(),
         consumer_id: consumer_id.clone(),
         held: true,
     };
-    let (reply, answer) = oneshot::channel();
     let sub = session_ids(provider, &headers, Some(&vetted.parsed))
         .1
         .is_some();
     let session = session_key(&consumer_id, provider, &headers, Some(&vetted.parsed));
-    let Some(flow) = Flow::new(relay, slot, reply, provider, upstream, session, sub, vetted) else {
-        return api_error(404, "Not found", "relay_error"); // the consumer was removed meanwhile
-    };
-    tokio::spawn(flow.run());
-    answer.await.unwrap_or_else(|_| {
-        api_error(500, "Request failed", "relay_error") // the task ended without an answer
-    })
+    match Flow::new(relay, slot, provider, upstream, session, sub, vetted) {
+        Some(mut flow) => {
+            if let Reply::Ws(w) = &reply {
+                flow.watch = Some(w.ctl.clone());
+            }
+            flow.reply = reply;
+            tokio::spawn(flow.run());
+        }
+        // The consumer was removed meanwhile.
+        None => reply.error(404, "Not found", "relay_error").await,
+    }
 }
 
 /// What `next_chunk` gives the stream.
@@ -350,12 +424,18 @@ enum Next {
 struct Flow {
     relay: Arc<Relay>,
     slot: Slot,
-    reply: Option<oneshot::Sender<Response>>,
+    reply: Reply,
     job_id: String,
     provider: Provider,
     model: String,
     route: Option<How>,
     rx: mpsc::Receiver<Piece>,
+    /// v2 donors' pieces; acked to the donor as they are passed on.
+    wrx: mpsc::UnboundedReceiver<Piece>,
+    /// Window cost taken from `wrx` and not yet acked.
+    unacked: u64,
+    /// A v2 consumer's cancel flag, watched while the answer streams.
+    watch: Option<Arc<crate::ws::ReqCtl>>,
     started: Arc<tokio::sync::Notify>,
     began: Instant,
 }
@@ -365,7 +445,6 @@ impl Flow {
     fn new(
         relay: Arc<Relay>,
         slot: Slot,
-        reply: oneshot::Sender<Response>,
         provider: Provider,
         upstream: String,
         session: String,
@@ -373,7 +452,7 @@ impl Flow {
         vetted: Vetted,
     ) -> Option<Flow> {
         let job_id = new_id("req");
-        let (live, rx) = Live::new(vetted.headers, Bytes::from(vetted.body));
+        let (live, (rx, wrx)) = Live::new(vetted.headers, Bytes::from(vetted.body));
         let started = live.started.clone();
         {
             let mut inner = relay.lock();
@@ -396,12 +475,15 @@ impl Flow {
         Some(Flow {
             relay,
             slot,
-            reply: Some(reply),
+            reply: Reply::Http(None),
             job_id,
             provider,
             model: vetted.model,
             route: None,
             rx,
+            wrx,
+            unacked: 0,
+            watch: None,
             started,
             began: Instant::now(),
         })
@@ -414,13 +496,14 @@ impl Flow {
         if let Some(job) = inner.pool.job_mut(&self.job_id) {
             job.cancelled = true;
         }
+        crate::ws::drop_wire(&mut inner, &self.job_id, "request over");
         inner.pool.release(&self.job_id);
         inner.pool.remove_job(&self.job_id);
         inner.live.remove(&self.job_id);
     }
 
     fn client_gone(&self) -> bool {
-        self.reply.as_ref().is_none_or(|r| r.is_closed())
+        self.reply.gone()
     }
 
     /// `Relay.emit`: a request event for the dashboards.
@@ -490,13 +573,38 @@ impl Flow {
     }
 
     /// `fail()` in `relay_job`: the request ends with an error the gateway makes.
-    fn fail(&mut self, code: u16, message: &str, reason: &str, kind: &str) {
+    async fn fail(&mut self, code: u16, message: &str, reason: &str, kind: &str) {
         self.release();
         self.failed();
         self.emit_with("failed", json!({"status": code, "reason": reason}));
-        if let Some(reply) = self.reply.take() {
-            let _ = reply.send(api_error(code, message, kind));
+        self.reply.error(code, message, kind).await;
+    }
+
+    /// A v2 donor's socket dropped before the first byte (`Live::lost`); clears the mark.
+    fn take_lost(&self) -> bool {
+        let mut inner = self.relay.lock();
+        inner
+            .live
+            .get_mut(&self.job_id)
+            .is_some_and(|l| std::mem::take(&mut l.lost))
+    }
+
+    /// Takes the request back from its donor for another attempt: fresh queues, and the
+    /// donor (if v2 and still sending) told to stop.
+    fn retake(&mut self, donor_id: String) {
+        if let Some(job) = self.relay.lock().pool.job_mut(&self.job_id) {
+            job.avoid = Some(donor_id);
         }
+        self.release();
+        let mut inner = self.relay.lock();
+        crate::ws::drop_wire(&mut inner, &self.job_id, "failover");
+        if let Some(job) = inner.pool.job_mut(&self.job_id) {
+            job.reset();
+        }
+        if let Some(live) = inner.live.get_mut(&self.job_id) {
+            (self.rx, self.wrx) = live.reset();
+        }
+        self.unacked = 0;
     }
 
     fn assign(&self) -> Option<How> {
@@ -582,13 +690,44 @@ impl Flow {
         let mut how = self.assign();
         let (status, meta) = loop {
             let Some(h) = how else {
-                self.fail(429, &busy, "No donor capacity", errors.limit);
+                self.fail(429, &busy, "No donor capacity", errors.limit)
+                    .await;
                 return;
             };
             self.route = Some(h);
             self.emit_with("routed", json!({}));
             let started = loop {
                 let _ = tokio::time::timeout(Duration::from_secs(1), self.started.notified()).await;
+                if self.take_lost() {
+                    // A v2 donor went away before the first byte: as a failover.
+                    let donor_id = self
+                        .relay
+                        .lock()
+                        .pool
+                        .job(&self.job_id)
+                        .and_then(|j| j.donor.clone())
+                        .unwrap_or_default();
+                    failovers += 1;
+                    tracing::info!(
+                        event = "failover",
+                        request = self.job_id.as_str(),
+                        donor = donor_id.as_str(),
+                        provider = self.provider.as_str(),
+                        fault = "disconnected"
+                    );
+                    if failovers > MAX_FAILOVERS {
+                        self.fail(
+                            503,
+                            "No donor could serve the request right now. Try again.",
+                            "Donor failed",
+                            errors.server,
+                        )
+                        .await;
+                        return;
+                    }
+                    self.retake(donor_id);
+                    break false;
+                }
                 if self.is_started() {
                     break true;
                 }
@@ -596,7 +735,8 @@ impl Flow {
                     if let Some(job) = self.relay.lock().pool.job_mut(&self.job_id) {
                         job.cancelled = true;
                     }
-                    self.fail(499, "Client went away", "Client went away", errors.server);
+                    self.fail(499, "Client went away", "Client went away", errors.server)
+                        .await;
                     return;
                 }
                 if self.tend() {
@@ -609,11 +749,12 @@ impl Flow {
                     .job(&self.job_id)
                     .is_some_and(|j| j.claimed);
                 if !claimed && Instant::now() > deadline && self.withdraw() {
-                    self.fail(429, &busy, "Queue timeout", errors.limit);
+                    self.fail(429, &busy, "Queue timeout", errors.limit).await;
                     return;
                 }
             };
             if !started {
+                crate::ws::drop_wire(&mut self.relay.lock(), &self.job_id, "taken back");
                 how = self.assign(); // taken back from a lost or unsuitable donor
                 continue;
             }
@@ -661,19 +802,7 @@ impl Flow {
                 DonorFault::Unreachable => self.mark_fault(&donor_id, FaultState::Unreachable),
                 _ => self.mark_fault(&donor_id, FaultState::LoginRejected),
             }
-            if let Some(job) = self.relay.lock().pool.job_mut(&self.job_id) {
-                job.avoid = Some(donor_id);
-            }
-            self.release();
-            {
-                let mut inner = self.relay.lock();
-                if let Some(job) = inner.pool.job_mut(&self.job_id) {
-                    job.reset();
-                }
-                if let Some(live) = inner.live.get_mut(&self.job_id) {
-                    self.rx = live.reset();
-                }
-            }
+            self.retake(donor_id);
             how = self.assign();
         };
         if status == 200 {
@@ -693,7 +822,8 @@ impl Flow {
                 "No donor could serve the request right now. Try again.",
                 "Donor failed",
                 errors.server,
-            );
+            )
+            .await;
             return;
         }
         self.stream_back(status, meta).await;
@@ -739,12 +869,33 @@ impl Flow {
                 }
                 wait = wait.min(k - now);
             }
-            match tokio::time::timeout(wait, self.rx.recv()).await {
+            if self.unacked > 0 && (self.unacked >= crate::ws::ACK_BATCH || self.wrx.is_empty()) {
+                self.ack_donor().await;
+            }
+            let ctl = self.watch.clone();
+            let gone = async {
+                match &ctl {
+                    Some(c) => c.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let piece = tokio::select! {
+                p = self.rx.recv() => Ok(p),
+                p = self.wrx.recv() => {
+                    if let Some(Piece::Data(b)) = &p {
+                        self.unacked += protocol::frame::cost(b.len());
+                    }
+                    Ok(p)
+                }
+                _ = gone => return Next::Empty,
+                _ = tokio::time::sleep(wait) => Err(()),
+            };
+            match piece {
                 Ok(Some(Piece::Data(b))) => return Next::Data(b),
                 Ok(Some(Piece::End)) => return Next::End,
                 Ok(Some(Piece::Abort)) => return Next::Abort,
                 Ok(None) => return Next::Empty,
-                Err(_) => {
+                Err(()) => {
                     if keepalive_at.is_some_and(|k| Instant::now() >= k) {
                         continue; // the keep-alive is due; the donor check waits its turn
                     }
@@ -753,6 +904,20 @@ impl Flow {
                     }
                 }
             }
+        }
+    }
+
+    /// Frees what the consumer side took from a v2 donor's window.
+    async fn ack_donor(&mut self) {
+        let bytes = std::mem::take(&mut self.unacked);
+        let wid = self
+            .relay
+            .lock()
+            .live
+            .get(&self.job_id)
+            .and_then(|l| l.donor_wire);
+        if let Some(wid) = wid {
+            crate::ws::ack_donor(&self.relay, wid, bytes).await;
         }
     }
 
@@ -786,26 +951,8 @@ impl Flow {
             .to_string()
         });
         let sse = ok && content_type.starts_with("text/event-stream");
-        let (tx, mut body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
-        let body = futures_util::stream::poll_fn(move |cx| body_rx.poll_recv(cx));
-        let mut head = Response::builder()
-            .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY))
-            .header(
-                header::CONTENT_TYPE,
-                HeaderValue::from_str(&content_type)
-                    .unwrap_or(HeaderValue::from_static("application/octet-stream")),
-            )
-            .header(header::CACHE_CONTROL, "no-cache");
-        if !adjusted.is_empty() {
-            if let Ok(v) = HeaderValue::from_str(&adjusted.join(", ")) {
-                head = head.header("x-relay-adjusted", v);
-            }
-        }
-        let response = head
-            .header(header::CONNECTION, "close")
-            .body(Body::from_stream(body))
-            .expect("valid response");
-        let mut sent = self.reply.take().is_some_and(|r| r.send(response).is_ok());
+        let reply = std::mem::replace(&mut self.reply, Reply::Http(None));
+        let (mut sink, mut sent) = Sink::open(reply, status, &content_type, &adjusted).await;
 
         let mut scanner = UsageScanner::new(self.provider);
         let mut first_byte_ms: Option<i64> = None;
@@ -813,11 +960,12 @@ impl Flow {
         let deadline = Instant::now() + Duration::from_secs_f64(STREAM_LIMIT_SECONDS);
         let idle = Duration::from_secs_f64(STREAM_IDLE_SECONDS);
         let mut idle_until = Instant::now() + idle;
-        // Keep-alive comments go only between SSE events, so they never split one.
+        // Keep-alive comments go only between SSE events, so they never split one. A socket
+        // has its own pings, so v2 answers need none.
         let mut boundary = true;
         let mut last_write = Instant::now();
         while sent {
-            let keepalive_at = (sse && boundary).then(|| last_write + KEEPALIVE);
+            let keepalive_at = (sse && boundary && sink.is_http()).then(|| last_write + KEEPALIVE);
             match self.next_chunk(idle_until, deadline, keepalive_at).await {
                 Next::Data(chunk) => {
                     if first_byte_ms.is_none() {
@@ -831,14 +979,11 @@ impl Flow {
                     boundary = chunk.ends_with(b"\n\n") || chunk.ends_with(b"\r\n\r\n");
                     idle_until = Instant::now() + idle;
                     last_write = Instant::now();
-                    sent = tx.send(Ok(chunk)).await.is_ok();
+                    sent = sink.data(chunk).await;
                 }
                 Next::KeepAlive => {
                     last_write = Instant::now();
-                    sent = tx
-                        .send(Ok(Bytes::from_static(KEEPALIVE_TEXT)))
-                        .await
-                        .is_ok();
+                    sent = sink.data(Bytes::from_static(KEEPALIVE_TEXT)).await;
                 }
                 Next::End => {
                     complete = true;
@@ -847,22 +992,23 @@ impl Flow {
                 Next::Abort => break,
                 Next::Empty => {
                     // Cut the answer short: no last chunk, so the consumer sees a broken stream.
-                    let _ = tx
-                        .send(Err(std::io::Error::other("donor went silent")))
-                        .await;
+                    sink.broken().await;
                     sent = false;
                 }
             }
+        }
+        if self.unacked > 0 {
+            self.ack_donor().await;
         }
         if !sent {
             complete = false;
         }
         // The consumer may send its next request as soon as this one ends: free its slot first.
         self.slot.free();
-        drop(tx); // the last chunk
+        let usage = scanner.tokens();
+        sink.finish(sent, complete, usage, first_byte_ms).await;
         let ms = (self.began.elapsed().as_secs_f64() * 1000.0).round() as i64;
         if ok && complete {
-            let usage = scanner.tokens();
             self.finish(usage, first_byte_ms);
             self.emit_with(
                 "done",
@@ -911,4 +1057,133 @@ fn total(totals: &Map<String, Value>, key: &str) -> i64 {
         .get(key)
         .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
         .unwrap_or(0)
+}
+
+/// Where `stream_back` writes: a v1 chunked HTTP body, or `res_head`, frames and `res_end` on
+/// a v2 socket.
+enum Sink {
+    Http(mpsc::Sender<Result<Bytes, std::io::Error>>),
+    Ws(WsReply),
+    None,
+}
+
+impl Sink {
+    /// Sends the head. The bool is whether the consumer is still there.
+    async fn open(
+        reply: Reply,
+        status: u16,
+        content_type: &str,
+        adjusted: &[String],
+    ) -> (Sink, bool) {
+        match reply {
+            Reply::Http(r) => {
+                let (tx, mut body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+                let body = futures_util::stream::poll_fn(move |cx| body_rx.poll_recv(cx));
+                let mut head = Response::builder()
+                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY))
+                    .header(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_str(content_type)
+                            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+                    )
+                    .header(header::CACHE_CONTROL, "no-cache");
+                if !adjusted.is_empty() {
+                    if let Ok(v) = HeaderValue::from_str(&adjusted.join(", ")) {
+                        head = head.header("x-relay-adjusted", v);
+                    }
+                }
+                let response = head
+                    .header(header::CONNECTION, "close")
+                    .body(Body::from_stream(body))
+                    .expect("valid response");
+                let sent = r.is_some_and(|r| r.send(response).is_ok());
+                (Sink::Http(tx), sent)
+            }
+            Reply::Ws(w) => {
+                let mut meta = provider::Meta::new();
+                meta.insert(
+                    "content-type".into(),
+                    content_type.chars().take(200).collect(),
+                );
+                if !adjusted.is_empty() {
+                    meta.insert(
+                        "x-relay-adjusted".into(),
+                        adjusted.join(", ").chars().take(1000).collect(),
+                    );
+                }
+                let head = protocol::Control::ResHead {
+                    id: w.id,
+                    status: status.clamp(100, 599),
+                    meta,
+                };
+                let sent = w.send(head).await;
+                (Sink::Ws(w), sent)
+            }
+        }
+    }
+
+    fn is_http(&self) -> bool {
+        matches!(self, Sink::Http(_))
+    }
+
+    async fn data(&mut self, chunk: Bytes) -> bool {
+        match self {
+            Sink::Http(tx) => tx.send(Ok(chunk)).await.is_ok(),
+            Sink::Ws(w) => w.data(&chunk).await,
+            Sink::None => false,
+        }
+    }
+
+    /// The donor went silent: the consumer must see a broken stream, not an end.
+    async fn broken(&mut self) {
+        match self {
+            Sink::Http(tx) => {
+                let _ = tx
+                    .send(Err(std::io::Error::other("donor went silent")))
+                    .await;
+            }
+            Sink::Ws(w) => {
+                w.send(protocol::Control::ResAbort {
+                    id: w.id,
+                    reason: "donor went silent".into(),
+                })
+                .await;
+                *self = Sink::None;
+            }
+            Sink::None => {}
+        }
+    }
+
+    /// The last chunk (HTTP), or `res_end` / `res_abort` (socket).
+    async fn finish(
+        self,
+        sent: bool,
+        complete: bool,
+        usage: (i64, i64, i64),
+        first_byte_ms: Option<i64>,
+    ) {
+        match self {
+            Sink::Http(tx) => drop(tx),
+            Sink::Ws(w) if sent => {
+                let msg = if complete {
+                    protocol::Control::ResEnd {
+                        id: w.id,
+                        usage: protocol::messages::Usage {
+                            input: usage.0.max(0) as u64,
+                            cached: usage.1.max(0) as u64,
+                            output: usage.2.max(0) as u64,
+                        },
+                        first_byte_ms: first_byte_ms.map(|m| m.max(0) as u64),
+                    }
+                } else {
+                    protocol::Control::ResAbort {
+                        id: w.id,
+                        reason: "stream interrupted".into(),
+                    }
+                };
+                w.send(msg).await;
+            }
+            _ => {}
+        }
+    }
 }

@@ -18,6 +18,8 @@ Same variables as server.py (`RELAY_ADMIN_TOKEN`, `RELAY_PORT`, `RELAY_BIND`, `R
 | Check | Command |
 | --- | --- |
 | Rust tests: enroll, signature refusal, lockout, state across a restart, event stream pings, consumer hang-up, stream keep-alive | `cargo test -p relay-gateway` |
+| Rust tests of the v2 socket (`gateway/tests/v2.rs`): invites, handshake refusals, versions, pings and the frame cap, donor drops, cancel, flow control | `cargo test -p relay-gateway --test v2` |
+| The Python suites with the `relay` binary as donor and consumer, including a pool of v1 and v2 donors | `RELAY_GATEWAY_BIN=... python3 tests/e2e.py --client rust` and the same for `tests/fanout.py` |
 | The Python suites against the Rust binary | `RELAY_GATEWAY_BIN=target/release/relay-gateway python3 tests/e2e.py` and the same for `tests/fanout.py` |
 | `/api/state` key by key, same scripted traffic against both gateways | `python3 tests/state_diff.py` (0 differences) |
 | No keys in the log | part of `e2e.py` and `fanout.py` |
@@ -61,6 +63,16 @@ Same variables as server.py (`RELAY_ADMIN_TOKEN`, `RELAY_PORT`, `RELAY_BIND`, `R
 | Log line keys | insertion order, `at` first | sorted | Every log reader parses JSON. |
 | Request flow | a thread per connection, blocking queues | a task per request; the HTTP handler waits for the response head | Hyper drops the handler when the consumer hangs up before the head; the task sees that as server.py's `client_gone` and ends with 499 "Client went away" (tested). |
 | Order of sessions with the same `last_at` in `/api/state` | dict order | hash order | Ties only; `state_diff.py` compares sessions as a set. |
+
+### Additions for v2 (M3)
+
+These are not in server.py at all; v1 clients never see them.
+
+- Routes: `GET /v2/ws`, `POST /v2/join`, `POST /api/invites`, `POST /api/min-version`, `DELETE /api/devices/<id>` (docs/API.md, Relay app).
+- `/api/state` has a `v2` key (devices, invites, minimum version); `tests/state_diff.py` drops it before comparing.
+- `state.json` gains top-level `devices`, `invites` and `min_version` once there is something v2 to keep; a v1-only file stays as server.py writes it. server.py ignores keys it does not know, so the file still loads there, without the v2 devices. A v2 device's donor and consumer are ordinary entries with the token `v2:<device id>`, which no bearer key can match.
+- A v2 donor is offline 15 s after its last `status` message, as a v1 donor after its last heartbeat; v1 and v2 donors are routed from one pool.
+- v2 requests raise no `bad_signature`, `stale` or `replay` flags: they carry no per-request signature (C2 in docs/SECURITY.md).
 
 ### Inherited from the M1 crates
 

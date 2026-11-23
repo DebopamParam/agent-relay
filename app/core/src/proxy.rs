@@ -1,0 +1,229 @@
+//! The local proxy on 127.0.0.1, as `consumer.py`'s signing proxy: Codex and Claude Code
+//! talk to it with a local key, and it sends their requests to the pool over the device's
+//! socket. The device key never leaves this process; the local key is only good on this
+//! machine.
+//!
+//! - `POST /v1/responses` → Codex `/responses`;
+//! - `POST /anthropic/<path>?<query>` → Claude `/<path>` with its query;
+//! - `GET /v1/whoami` → 200 with the person while the device is welcome, 401 once the
+//!   gateway refused or removed it.
+//!
+//! Hop-by-hop headers and the local key are dropped; the gateway rebuilds every request
+//! from its allowlist anyway.
+
+use crate::config::Paths;
+use crate::link::{Event, Link, ReqError};
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse as _, Response};
+use bytes::Bytes;
+use protocol::messages::{MAX_HEADERS, MAX_HEADER_VALUE};
+use provider::Provider;
+use serde_json::json;
+use std::io;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::net::TcpListener;
+
+/// Headers not passed on: hop-by-hop, and the local key the agent sends.
+pub const DROP: &[&str] = &[
+    "host",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "upgrade",
+    "proxy-connection",
+    "proxy-authorization",
+    "content-length",
+    "authorization",
+    "x-api-key",
+    "accept-encoding",
+];
+
+pub struct Proxy {
+    pub link: Arc<Link>,
+    pub key: String,
+    pub paths: Paths,
+}
+
+/// Listens on loopback only, never another address.
+pub async fn bind(port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind(("127.0.0.1", port)).await
+}
+
+pub async fn serve(listener: TcpListener, proxy: Arc<Proxy>) -> io::Result<()> {
+    let app = axum::Router::new().fallback(handle).with_state(proxy);
+    axum::serve(listener, app).await
+}
+
+fn fail(code: u16, message: &str) -> Response {
+    let body = json!({"type": "error", "error": {"message": message, "type": "relay_error"}});
+    let mut resp = (
+        StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+        body.to_string(),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert("content-type", HeaderValue::from_static("application/json"));
+    resp
+}
+
+fn local_key(headers: &HeaderMap) -> String {
+    let get = |n: &str| {
+        headers
+            .get(n)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let auth = get("authorization");
+    let bearer = auth.strip_prefix("Bearer ").unwrap_or("").to_string();
+    if bearer.is_empty() {
+        get("x-api-key")
+    } else {
+        bearer
+    }
+}
+
+/// The headers passed on: no hop-by-hop or key headers, names and values the socket takes,
+/// at most [`MAX_HEADERS`].
+pub fn pass_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(k, _)| !DROP.contains(&k.as_str()))
+        .filter_map(|(k, v)| {
+            let name = k.as_str();
+            let name_ok = name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+            let value = v.to_str().ok()?;
+            let value_ok =
+                value.len() <= MAX_HEADER_VALUE && value.bytes().all(|b| (0x20..0x7f).contains(&b));
+            (name_ok && value_ok).then(|| (name.to_string(), value.to_string()))
+        })
+        .take(MAX_HEADERS)
+        .collect()
+}
+
+async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    // Only the agent this proxy was started for holds the local key.
+    let key = local_key(&parts.headers);
+    if !protocol::ct_eq(key.as_bytes(), p.key.as_bytes()) {
+        return fail(401, "Unknown local key");
+    }
+    let path = parts.uri.path().to_string();
+    let query = parts.uri.query().unwrap_or("").to_string();
+    if parts.method == Method::GET && path == "/v1/whoami" {
+        return whoami(&p).await;
+    }
+    let route = match (&parts.method, path.as_str()) {
+        (&Method::POST, "/v1/responses") => {
+            Some((Provider::Codex, "/responses".to_string(), String::new()))
+        }
+        (&Method::POST, rest) => rest
+            .strip_prefix("/anthropic")
+            .filter(|r| r.starts_with('/'))
+            .map(|r| (Provider::Claude, r.to_string(), query.clone())),
+        _ => None,
+    };
+    let Some((provider, upstream, query)) = route else {
+        return fail(404, "Not relayed");
+    };
+    let Ok(body) = axum::body::to_bytes(body, protocol::frame::MAX_BODY).await else {
+        return fail(413, "Request too large");
+    };
+    let headers = pass_headers(&parts.headers);
+    let started = Instant::now();
+    let mut stream = match p
+        .link
+        .request(provider, upstream, query, headers, body)
+        .await
+    {
+        Ok(s) => s,
+        Err(ReqError::Fatal(f)) => return fail(401, &f.message()),
+        Err(ReqError::NotUser) => {
+            return fail(
+                403,
+                "This device does not use the pool. Ask the admin for an invite that does.",
+            )
+        }
+        Err(ReqError::Offline) => return fail(502, "Cannot reach the relay gateway"),
+    };
+    let (status, meta) = loop {
+        match stream.next().await {
+            Some(Event::Head { status, meta }) => break (status, meta),
+            Some(Event::Data(_)) => continue,
+            Some(Event::End(_)) | Some(Event::Abort(_)) | None => {
+                return match p.link.fatal() {
+                    Some(f) => fail(401, &f.message()),
+                    None => fail(502, "The relay gateway dropped the request"),
+                }
+            }
+        }
+    };
+    let mut builder =
+        Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
+    for (k, v) in &meta {
+        if k.starts_with("relay-") {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (HeaderName::try_from(k.as_str()), HeaderValue::from_str(v))
+        {
+            builder = builder.header(name, value);
+        }
+    }
+    let paths = p.paths.clone();
+    let body = futures_util::stream::unfold(Some(stream), move |state| {
+        let paths = paths.clone();
+        async move {
+            let mut stream = state?;
+            loop {
+                match stream.next().await {
+                    Some(Event::Data(d)) => return Some((Ok::<Bytes, io::Error>(d), Some(stream))),
+                    Some(Event::Head { .. }) => continue,
+                    Some(Event::End(usage)) => {
+                        let secs = started.elapsed().as_secs_f64();
+                        tokio::task::spawn_blocking(move || {
+                            crate::usage::record(&paths, provider, status, usage, secs)
+                        });
+                        return None;
+                    }
+                    // The stream broke: end the response short, so the agent sees it.
+                    Some(Event::Abort(_)) | None => {
+                        return Some((Err(io::Error::other("stream interrupted")), None))
+                    }
+                }
+            }
+        }
+    });
+    builder
+        .body(Body::from_stream(body))
+        .unwrap_or_else(|_| fail(502, "Bad response"))
+}
+
+async fn whoami(p: &Proxy) -> Response {
+    if let Some(f) = p.link.fatal() {
+        return fail(401, &f.message());
+    }
+    if !p.link.wait_up(std::time::Duration::from_secs(5)).await {
+        return match p.link.fatal() {
+            Some(f) => fail(401, &f.message()),
+            None => fail(502, "Cannot reach the relay gateway"),
+        };
+    }
+    let w = p.link.welcome();
+    let body = json!({
+        "consumer": w.as_ref().map(|w| w.person.clone()),
+        "device": p.link.device.device_id,
+        "gateway": p.link.device.gateway,
+        "roles": w.map(|w| w.roles),
+    });
+    let mut resp = (StatusCode::OK, body.to_string()).into_response();
+    resp.headers_mut()
+        .insert("content-type", HeaderValue::from_static("application/json"));
+    resp
+}

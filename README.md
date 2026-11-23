@@ -167,6 +167,23 @@ python3 tests/state_diff.py                               # same traffic against
 
 It reads one extra variable, `RELAY_WEB`, the dashboard directory, which defaults to `gateway/web` of the checkout it was built from. Behind Cloudflare it also keeps quiet streamed answers alive with `: keep-alive` SSE comments after 30 seconds without a byte.
 
+### The `relay` app (v2, headless)
+
+`relay` (crate `app/core`) does what `donor.py` and `consumer.py` do, in one binary, over one WebSocket to `relay-gateway`. The admin makes an invite for a person in the dashboard API (`POST /api/invites`, see [docs/API.md](docs/API.md#relay-app-v2)), with the roles it carries: sharing, using, or both.
+
+```bash
+cargo build --release -p relay-core                # target/release/relay
+relay join 'https://relay.example/join#inv_…'      # once per device; key in ~/.config/agent-relay (mode 600)
+relay share                                        # share this device's Codex and Claude Code logins, as donor.py
+relay codex …   /   relay claude …                 # run an agent through the pool, as consumer.py
+relay serve                                        # local proxy on 127.0.0.1:47800 for apps that start the CLI
+relay share --serve                                # both at once, over one socket
+relay status                                       # connected, refused or offline; --json for scripts
+relay owner pause codex                            # the owner's own limits, also on http://127.0.0.1:47900
+```
+
+It reads logins from `~/.codex/auth.json` and `~/.claude/.credentials.json` (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`), never copies them, and when one expires within 5 minutes renews it in place with the agent's own CLI, reporting "login could not be renewed" when that does not work. The macOS keychain, the desktop app and Windows come in M4. The tests run the same checks with it: `python3 tests/e2e.py --client rust` and `python3 tests/fanout.py --client rust` (or `RELAY_CLIENT=rust`), against the Rust gateway.
+
 ## Working with coding agents
 
 This repo is set up for AI-assisted development. [AGENTS.md](AGENTS.md) is the brief for any coding agent, and `CLAUDE.md` points Claude Code at it.

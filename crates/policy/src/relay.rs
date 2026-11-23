@@ -147,6 +147,7 @@ impl Pool {
             return false;
         };
         consumer.device = None;
+        consumer.app = None;
         consumer.token_sha = token_sha.to_string();
         consumer.key_expires = Some((t + seconds).round_ties_even());
         true

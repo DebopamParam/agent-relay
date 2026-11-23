@@ -14,6 +14,18 @@ pub const ID_LEN: usize = 16;
 pub const MAX_CHUNK: usize = MAX_FRAME - ID_LEN;
 /// Largest request body, as the gateway's `MAX_BODY`.
 pub const MAX_BODY: usize = 32 * 1024 * 1024;
+/// Flow control of response streams: a sender may have this many bytes of one request in
+/// flight before the receiver acknowledges them (`ack`). A full window pauses that request,
+/// never the socket.
+pub const WINDOW: u64 = 1024 * 1024;
+/// What each binary frame costs against the window on top of its data, so a stream of tiny
+/// frames is bounded in count as well as in bytes.
+pub const FRAME_COST: u64 = 256;
+
+/// The window cost of a frame carrying `len` bytes of data.
+pub fn cost(len: usize) -> u64 {
+    len as u64 + FRAME_COST
+}
 
 /// A request id: 16 random bytes; 32 lowercase hex characters in JSON.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

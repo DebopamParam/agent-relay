@@ -33,33 +33,50 @@ pub const CHUNK_QUEUE: usize = 256;
 pub struct Live {
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
-    /// Woken when the donor's first result part arrives.
+    /// Woken when the donor's first result part arrives (or a v2 donor's socket drops).
     pub started: Arc<Notify>,
-    /// The current attempt's queue. A failover makes a new one, so late parts of an earlier
-    /// attempt cannot reach the consumer.
+    /// The current attempt's queue for a v1 donor. A failover makes a new one, so late parts
+    /// of an earlier attempt cannot reach the consumer.
     pub chunks: mpsc::Sender<Piece>,
+    /// The same for a v2 donor. Unbounded here because the window bounds it: a donor never
+    /// has more than `protocol::WINDOW` of a request unacknowledged, or the request ends.
+    pub wire: mpsc::UnboundedSender<Piece>,
+    /// The v2 request id this attempt has on its donor's socket.
+    pub donor_wire: Option<protocol::RequestId>,
+    /// The v2 donor's socket dropped before the first byte: route the request again.
+    pub lost: bool,
     pub next_part: i64,
 }
 
+/// The receiving ends of an attempt's queues (v1, v2).
+pub type Queues = (mpsc::Receiver<Piece>, mpsc::UnboundedReceiver<Piece>);
+
 impl Live {
-    pub fn new(headers: Vec<(String, String)>, body: Bytes) -> (Live, mpsc::Receiver<Piece>) {
+    pub fn new(headers: Vec<(String, String)>, body: Bytes) -> (Live, Queues) {
         let (tx, rx) = mpsc::channel(CHUNK_QUEUE);
+        let (wtx, wrx) = mpsc::unbounded_channel();
         let live = Live {
             headers,
             body,
             started: Arc::new(Notify::new()),
             chunks: tx,
+            wire: wtx,
+            donor_wire: None,
+            lost: false,
             next_part: 0,
         };
-        (live, rx)
+        (live, (rx, wrx))
     }
 
-    /// `Job.reset()`: a fresh queue for the next attempt.
-    pub fn reset(&mut self) -> mpsc::Receiver<Piece> {
+    /// `Job.reset()`: fresh queues for the next attempt.
+    pub fn reset(&mut self) -> Queues {
         let (tx, rx) = mpsc::channel(CHUNK_QUEUE);
+        let (wtx, wrx) = mpsc::unbounded_channel();
         self.chunks = tx;
+        self.wire = wtx;
+        self.lost = false;
         self.next_part = 0;
-        rx
+        (rx, wrx)
     }
 }
 
@@ -75,6 +92,13 @@ pub struct Inner {
     pub nonces: NonceCache,
     pub admin: AdminSessions,
     pub attempts: Attempts,
+    /// v2 devices, invites and the minimum version (saved).
+    pub v2: crate::devices::V2,
+    /// Open v2 sockets, by connection number.
+    pub conns: HashMap<u64, crate::ws::Conn>,
+    /// Requests sent to v2 donors, by their id on the donor's socket.
+    pub wire: HashMap<protocol::RequestId, crate::ws::WireJob>,
+    pub next_conn: u64,
 }
 
 /// A message on the event bus: the SSE event name and its JSON text.
@@ -132,6 +156,10 @@ impl Relay {
                 nonces: NonceCache::new(),
                 admin: AdminSessions::new(),
                 attempts: Attempts::new(),
+                v2: saved.v2,
+                conns: HashMap::new(),
+                wire: HashMap::new(),
+                next_conn: 0,
             }),
             changed: Notify::new(),
             dirty: Notify::new(),
@@ -158,7 +186,12 @@ impl Relay {
 
     /// `Relay.save()`, called with the lock held so writes land in order.
     pub fn save(&self, inner: &Inner) {
-        let bytes = store::encode(&inner.pool.donors, &inner.pool.consumers, &inner.totals);
+        let bytes = store::encode(
+            &inner.pool.donors,
+            &inner.pool.consumers,
+            &inner.totals,
+            &inner.v2,
+        );
         if let Err(e) = store::write(&self.state_path, &bytes) {
             tracing::info!(event = "save_failed", error = %e.kind());
         }
@@ -198,6 +231,7 @@ impl Relay {
             "sessions": sessions.iter().take(200).map(|s| s.public()).collect::<Vec<_>>(),
             "recent": inner.recent.iter().collect::<Vec<_>>(),
             "totals": totals,
+            "v2": crate::devices::snapshot(&inner, t),
         })
     }
 

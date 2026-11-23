@@ -1,0 +1,1129 @@
+//! The v2 socket (`/v2/ws`, `POST /v2/join`) over real sockets: invites, the handshake and its
+//! refusals, minimum versions, liveness, requests and jobs, donor and consumer drops, cancel,
+//! and per-request flow control.
+//!
+//! Each test starts its own `relay-gateway` on a free loopback port with a throwaway data
+//! directory. Devices are raw WebSocket clients written here, so every message is visible.
+
+use futures_util::{SinkExt as _, StreamExt as _};
+use protocol::frame::{self, MAX_FRAME};
+use protocol::handshake::{self, DeviceKey};
+use protocol::messages::{JoinRequest, Role, Usage};
+use protocol::{close, Control, RequestId, WINDOW};
+use provider::{Meta, Provider};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+
+const ADMIN: &str = "test-admin-token-0123456789";
+const VERSION: &str = "2.0.0";
+const SECOND: Duration = Duration::from_secs(1);
+
+// --- The gateway over HTTP ---------------------------------------------------------------
+
+struct Gateway {
+    child: Child,
+    port: u16,
+    cookie: String,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .expect("a free port")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "relay-gateway-v2-{name}-{}-{}",
+        std::process::id(),
+        protocol::token_hex(4)
+    ));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+impl Gateway {
+    fn start(name: &str, env: &[(&str, &str)]) -> Gateway {
+        let port = free_port();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_relay-gateway"));
+        cmd.env("RELAY_ADMIN_TOKEN", ADMIN)
+            .env("RELAY_PORT", port.to_string())
+            .env("RELAY_DATA", scratch(name).join("data"))
+            .stdout(Stdio::null());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let child = cmd.spawn().expect("gateway starts");
+        let mut gw = Gateway {
+            child,
+            port,
+            cookie: String::new(),
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        while gw.call("GET", "/health", None, &[]).0 != 200 {
+            assert!(Instant::now() < until, "gateway did not come up");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        gw.cookie = gw.login();
+        gw
+    }
+
+    /// One request; returns (status, headers, body).
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, String)],
+    ) -> (u16, String, Vec<u8>) {
+        let Ok(mut s) = TcpStream::connect(("127.0.0.1", self.port)) else {
+            return (0, String::new(), Vec::new());
+        };
+        s.set_read_timeout(Some(Duration::from_secs(30))).ok();
+        let body = body.unwrap_or(b"");
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(raw.len());
+        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let mut rest = raw.get(split + 4..).unwrap_or(&[]).to_vec();
+        if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            rest = dechunk(&rest);
+        }
+        (status, head, rest)
+    }
+
+    fn json(&self, method: &str, path: &str, payload: Value) -> (u16, Value) {
+        let body = payload.to_string();
+        let mut headers = vec![("Content-Type", "application/json".to_string())];
+        if !self.cookie.is_empty() {
+            headers.push(("Cookie", self.cookie.clone()));
+        }
+        let (status, _, body) = self.call(method, path, Some(body.as_bytes()), &headers);
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    fn login(&self) -> String {
+        let (status, head, _) = self.call(
+            "POST",
+            "/api/login",
+            Some(json!({"token": ADMIN}).to_string().as_bytes()),
+            &[("Content-Type", "application/json".into())],
+        );
+        assert_eq!(status, 204);
+        let line = head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .expect("a cookie");
+        line.split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    fn state(&self) -> Value {
+        let (status, _, body) = self.call(
+            "GET",
+            "/api/state",
+            None,
+            &[("Cookie", self.cookie.clone())],
+        );
+        assert_eq!(status, 200);
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// A new invite's token.
+    fn invite(&self, body: Value) -> String {
+        let (status, made) = self.json("POST", "/api/invites", body);
+        assert_eq!(status, 201, "{made}");
+        let token = made["token"].as_str().unwrap().to_string();
+        assert!(made["link"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/join#{token}")));
+        token
+    }
+
+    /// Joins with a new key: Ok(device) or Err((status, body)).
+    fn join(&self, token: &str, name: &str) -> Result<Device, (u16, Value)> {
+        let key = DeviceKey::generate();
+        let req = JoinRequest {
+            invite: token.into(),
+            public_key: key.public_b64(),
+            proof: key.sign_join(token),
+            name: name.into(),
+        };
+        let (status, got) = self.json("POST", "/v2/join", serde_json::to_value(&req).unwrap());
+        if status != 200 {
+            return Err((status, got));
+        }
+        Ok(Device {
+            id: got["device_id"].as_str().unwrap().to_string(),
+            key,
+            joined: got,
+        })
+    }
+
+    /// A device that uses the pool.
+    fn consumer(&self, name: &str) -> Device {
+        let token = self.invite(json!({"name": name, "uses": true}));
+        self.join(&token, name).expect("joins")
+    }
+
+    /// A device that shares Codex.
+    fn donor(&self, name: &str) -> Device {
+        let token =
+            self.invite(json!({"name": name, "shares": {"codex": {"5h": 100, "week": 100}}}));
+        self.join(&token, name).expect("joins")
+    }
+
+    fn donor_state(&self, donor_id: &str) -> Value {
+        self.state()["donors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == donor_id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+}
+
+fn dechunk(mut raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let Some(eol) = raw.windows(2).position(|w| w == b"\r\n") else {
+            return out;
+        };
+        let size = usize::from_str_radix(std::str::from_utf8(&raw[..eol]).unwrap().trim(), 16)
+            .unwrap_or(0);
+        if size == 0 || raw.len() < eol + 2 + size {
+            return out;
+        }
+        out.extend_from_slice(&raw[eol + 2..eol + 2 + size]);
+        raw = &raw[(eol + 4 + size).min(raw.len())..];
+    }
+}
+
+struct Device {
+    id: String,
+    key: DeviceKey,
+    joined: Value,
+}
+
+impl Device {
+    fn donor_id(&self) -> String {
+        self.joined["own_donor"].as_str().unwrap().to_string()
+    }
+}
+
+// --- A device's socket -------------------------------------------------------------------
+
+#[derive(Debug)]
+enum Msg {
+    Text(Control),
+    Bin(RequestId, Vec<u8>),
+    Ping,
+    Closed(Option<u16>),
+}
+
+/// How a connection attempt ended.
+enum Hello {
+    Welcome(Box<(Control, Ws)>),
+    /// The last control message before the close, and the close code.
+    Closed(Option<Control>, Option<u16>),
+}
+
+impl Hello {
+    fn welcomed(self) -> (Control, Ws) {
+        match self {
+            Hello::Welcome(w) => *w,
+            Hello::Closed(c, code) => panic!("not welcomed: {c:?} close {code:?}"),
+        }
+    }
+
+    fn refused(self) -> (Option<Control>, Option<u16>) {
+        match self {
+            Hello::Welcome(_) => panic!("welcomed, expected a refusal"),
+            Hello::Closed(c, code) => (c, code),
+        }
+    }
+}
+
+type Socket = WebSocketStream<tokio::net::TcpStream>;
+
+struct Ws {
+    sock: Socket,
+    /// Logins and slots while sharing: `status` is sent again every 4 s.
+    share: Option<(Vec<Provider>, u32)>,
+    last_status: Instant,
+}
+
+async fn open(port: u16) -> Socket {
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    // Reads up to twice the gateway's cap, so a gateway that sent more would show here.
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(2 * MAX_FRAME))
+        .max_frame_size(Some(2 * MAX_FRAME));
+    let (ws, _) = tokio_tungstenite::client_async_with_config(
+        format!("ws://127.0.0.1:{port}/v2/ws"),
+        tcp,
+        Some(config),
+    )
+    .await
+    .expect("websocket handshake");
+    ws
+}
+
+async fn hello(port: u16, device_id: &str, key: &DeviceKey, version: &str, skew: i64) -> Hello {
+    let mut sock = open(port).await;
+    let challenge = match tokio::time::timeout(5 * SECOND, sock.next()).await {
+        Ok(Some(Ok(Message::Text(t)))) => Control::decode(t.as_str()).unwrap(),
+        other => panic!("no challenge: {other:?}"),
+    };
+    let Control::Challenge { nonce, time, .. } = challenge else {
+        panic!("expected a challenge");
+    };
+    assert!(
+        (time - now()).abs() <= 2,
+        "the challenge carries the server time"
+    );
+    let nonce = handshake::parse_nonce(&nonce).unwrap();
+    let time = now() + skew;
+    let msg = Control::Hello {
+        device_id: device_id.into(),
+        version: version.into(),
+        os: "linux".into(),
+        time,
+        signature: key.sign_hello(&nonce, device_id, time),
+    };
+    sock.send(Message::Text(msg.encode().into())).await.unwrap();
+    let mut last = None;
+    loop {
+        match tokio::time::timeout(5 * SECOND, sock.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => match Control::decode(t.as_str()).unwrap() {
+                w @ Control::Welcome { .. } => {
+                    let ws = Ws {
+                        sock,
+                        share: None,
+                        last_status: Instant::now(),
+                    };
+                    return Hello::Welcome(Box::new((w, ws)));
+                }
+                other => last = Some(other),
+            },
+            Ok(Some(Ok(Message::Close(f)))) => {
+                return Hello::Closed(last, f.map(|f| u16::from(f.code)))
+            }
+            Ok(Some(Ok(_))) => continue,
+            Ok(None) | Ok(Some(Err(_))) => return Hello::Closed(last, None),
+            Err(_) => panic!("no answer to hello"),
+        }
+    }
+}
+
+async fn connect(gw: &Gateway, d: &Device) -> Ws {
+    hello(gw.port, &d.id, &d.key, VERSION, 0).await.welcomed().1
+}
+
+/// A connected device that shares Codex, once the gateway has its first status.
+async fn sharing(gw: &Gateway, d: &Device, slots: u32) -> Ws {
+    let mut ws = connect(gw, d).await;
+    ws.set_share(vec![Provider::Codex], slots).await;
+    ws.expect("donor_view", 5 * SECOND, |m| {
+        matches!(m, Msg::Text(Control::DonorView { .. }))
+    })
+    .await;
+    ws
+}
+
+fn codex_headers() -> Vec<(String, String)> {
+    [
+        ("content-type", "application/json"),
+        ("originator", "codex_exec"),
+        ("user-agent", "codex_exec/0.164.0 (test)"),
+        ("session_id", "s-1"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+fn codex_body(instructions: &str) -> Vec<u8> {
+    json!({"model": "gpt-5", "instructions": instructions, "input": [], "stream": true})
+        .to_string()
+        .into_bytes()
+}
+
+fn sse_meta() -> Meta {
+    let mut meta = Meta::new();
+    meta.insert("content-type".into(), "text/event-stream".into());
+    meta
+}
+
+/// How a response ended on the consumer's socket.
+#[derive(Debug, PartialEq)]
+enum End {
+    Done,
+    Abort(String),
+}
+
+impl Ws {
+    async fn send(&mut self, c: &Control) {
+        self.sock
+            .send(Message::Text(c.encode().into()))
+            .await
+            .expect("send");
+    }
+
+    async fn send_data(&mut self, id: RequestId, chunk: &[u8]) {
+        let f = frame::encode(id, chunk).unwrap();
+        self.sock
+            .send(Message::Binary(f.into()))
+            .await
+            .expect("send");
+    }
+
+    async fn status(&mut self) {
+        let (logins, slots) = self.share.clone().unwrap_or_default();
+        let msg = Control::Status {
+            logins,
+            slots,
+            owner: Value::Null,
+            version: VERSION.into(),
+            share: self.share.is_some(),
+            renew_failed: vec![],
+        };
+        self.send(&msg).await;
+        self.last_status = Instant::now();
+    }
+
+    async fn set_share(&mut self, logins: Vec<Provider>, slots: u32) {
+        self.share = Some((logins, slots));
+        self.status().await;
+    }
+
+    /// The next message within `wait`; None if none came. A sharing socket keeps sending
+    /// its status meanwhile, as the app does.
+    async fn next(&mut self, wait: Duration) -> Option<Msg> {
+        let until = Instant::now() + wait;
+        loop {
+            if self.share.is_some() && self.last_status.elapsed() > 4 * SECOND {
+                self.status().await;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(left.min(SECOND), self.sock.next()).await {
+                Err(_) => continue,
+                Ok(None) | Ok(Some(Err(_))) => return Some(Msg::Closed(None)),
+                Ok(Some(Ok(m))) => {
+                    return Some(match m {
+                        Message::Text(t) => Msg::Text(Control::decode(t.as_str()).unwrap()),
+                        Message::Binary(b) => {
+                            assert!(b.len() <= MAX_FRAME, "a frame over the cap");
+                            let (id, chunk) = frame::decode(&b).unwrap();
+                            Msg::Bin(id, chunk.to_vec())
+                        }
+                        Message::Ping(_) => Msg::Ping,
+                        Message::Close(f) => Msg::Closed(f.map(|f| u16::from(f.code))),
+                        _ => continue,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Skips messages until one matches; panics after `wait`.
+    async fn expect(&mut self, what: &str, wait: Duration, pred: impl Fn(&Msg) -> bool) -> Msg {
+        let until = Instant::now() + wait;
+        let mut seen = Vec::new();
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.next(left).await {
+                Some(m) if pred(&m) => return m,
+                Some(Msg::Closed(code)) => panic!("closed ({code:?}) waiting for {what}"),
+                Some(m) => seen.push(format!("{m:?}")),
+                None => panic!("no {what} within {wait:?}; saw {seen:?}"),
+            }
+        }
+    }
+
+    /// A job and its whole body: (wire id, body).
+    async fn job(&mut self, wait: Duration) -> (RequestId, Vec<u8>) {
+        let Msg::Text(Control::Job {
+            id,
+            provider,
+            body_len,
+            ..
+        }) = self
+            .expect("job", wait, |m| matches!(m, Msg::Text(Control::Job { .. })))
+            .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(provider, Provider::Codex);
+        let mut body = Vec::new();
+        while (body.len() as u64) < body_len {
+            match self.next(5 * SECOND).await {
+                Some(Msg::Bin(fid, chunk)) if fid == id => body.extend_from_slice(&chunk),
+                Some(Msg::Bin(..) | Msg::Text(_) | Msg::Ping) => continue,
+                other => panic!("job body cut short: {other:?}"),
+            }
+        }
+        (id, body)
+    }
+
+    /// The donor's answer, whole.
+    async fn answer(&mut self, id: RequestId, data: &[u8]) {
+        self.send(&Control::ResHead {
+            id,
+            status: 200,
+            meta: sse_meta(),
+        })
+        .await;
+        self.send_data(id, data).await;
+        self.send(&Control::ResEnd {
+            id,
+            usage: Usage::default(),
+            first_byte_ms: Some(1),
+        })
+        .await;
+    }
+
+    /// Sends a request with its body; returns its id.
+    async fn req(&mut self, body: &[u8]) -> RequestId {
+        let id = RequestId::random();
+        let msg = Control::Req {
+            id,
+            provider: Provider::Codex,
+            path: "/responses".into(),
+            query: String::new(),
+            headers: codex_headers(),
+            body_len: body.len() as u64,
+        };
+        self.send(&msg).await;
+        for f in frame::split(id, body) {
+            self.sock.send(Message::Binary(f.into())).await.unwrap();
+        }
+        id
+    }
+
+    /// A response, acking as it reads: (status, body, how it ended).
+    async fn response(&mut self, id: RequestId, wait: Duration) -> (u16, Vec<u8>, End) {
+        let until = Instant::now() + wait;
+        let (mut status, mut body) = (0, Vec::new());
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.next(left).await {
+                Some(Msg::Text(Control::ResHead {
+                    id: i, status: s, ..
+                })) if i == id => status = s,
+                Some(Msg::Bin(i, chunk)) if i == id => {
+                    body.extend_from_slice(&chunk);
+                    let bytes = frame::cost(chunk.len());
+                    self.send(&Control::Ack { id, bytes }).await;
+                }
+                Some(Msg::Text(Control::ResEnd { id: i, .. })) if i == id => {
+                    return (status, body, End::Done)
+                }
+                Some(Msg::Text(Control::ResAbort { id: i, reason })) if i == id => {
+                    return (status, body, End::Abort(reason))
+                }
+                Some(Msg::Closed(code)) => panic!("closed ({code:?}) during a response"),
+                Some(_) => continue,
+                None => panic!("no end of the response within {wait:?}"),
+            }
+        }
+    }
+
+    async fn close(mut self) {
+        let _ = self.sock.close(None).await;
+    }
+}
+
+// --- Tests -------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invites_are_single_use_and_expire() {
+    // An invite lasts about 3 seconds here.
+    let gw = Gateway::start("invites", &[("RELAY_SETUP_KEY_DAYS", "0.000035")]);
+    let token = gw.invite(json!({"name": "Ann", "uses": true}));
+    assert!(token.starts_with("inv_"));
+    let d = gw.join(&token, "laptop").expect("joins");
+    assert!(d.id.starts_with("app_"));
+    assert_eq!(d.joined["person"], "Ann");
+    assert_eq!(d.joined["roles"], json!(["uses"]));
+
+    let (status, again) = gw.join(&token, "another").err().expect("used");
+    assert_eq!(status, 409);
+    assert!(again["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("already used"));
+    let (status, _) = gw.join("inv_nope", "x").err().expect("unknown");
+    assert_eq!(status, 401);
+
+    // A proof over another invite does not carry over.
+    let other = gw.invite(json!({"name": "Bob", "uses": true}));
+    let key = DeviceKey::generate();
+    let forged = JoinRequest {
+        invite: other.clone(),
+        public_key: key.public_b64(),
+        proof: key.sign_join(&token),
+        name: "x".into(),
+    };
+    let (status, _) = gw.json("POST", "/v2/join", serde_json::to_value(&forged).unwrap());
+    assert_eq!(status, 400, "a bad proof is refused");
+
+    tokio::time::sleep(4 * SECOND).await;
+    let (status, expired) = gw.join(&other, "late").err().expect("expired");
+    assert_eq!(status, 401);
+    assert!(expired["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("expired"));
+
+    // Sharing roles come with the invite.
+    let donor = gw.donor("Desk");
+    assert_eq!(donor.joined["roles"], json!(["shares"]));
+    assert!(donor.donor_id().starts_with("dnr_"));
+
+    // Wrong invites lock the address out, as wrong setup keys do; a good invite then waits too.
+    std::thread::scope(|s| {
+        for i in 0..10 {
+            let gw = &gw;
+            s.spawn(move || {
+                gw.join(&format!("inv_wrong{i}"), "x")
+                    .err()
+                    .expect("unknown")
+            });
+        }
+    });
+    let fresh = gw.invite(json!({"name": "Cy", "uses": true}));
+    let (status, _) = gw.join(&fresh, "x").err().expect("locked out");
+    assert_eq!(status, 429);
+
+    let state = gw.state();
+    assert_eq!(state["v2"]["devices"].as_array().unwrap().len(), 2);
+    let text = state.to_string();
+    assert!(
+        !text.contains(&token) && !text.contains(&other),
+        "no invite tokens in state"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_handshake_refuses_strangers() {
+    let gw = Gateway::start("handshake", &[]);
+    let d = gw.consumer("Ann");
+
+    let (msg, code) = hello(gw.port, "app_nobody", &DeviceKey::generate(), VERSION, 0)
+        .await
+        .refused();
+    assert_eq!(code, Some(close::REFUSED));
+    assert!(matches!(msg, Some(Control::Refused { reason }) if reason == "unknown_device"));
+
+    let (msg, code) = hello(gw.port, &d.id, &DeviceKey::generate(), VERSION, 0)
+        .await
+        .refused();
+    assert_eq!(code, Some(close::REFUSED));
+    assert!(matches!(msg, Some(Control::Refused { reason }) if reason == "bad_signature"));
+
+    let (msg, code) = hello(gw.port, &d.id, &d.key, VERSION, -1000)
+        .await
+        .refused();
+    assert_eq!(code, Some(close::REFUSED));
+    assert!(matches!(msg, Some(Control::Refused { reason }) if reason == "clock_skew"));
+
+    let (welcome, ws) = hello(gw.port, &d.id, &d.key, VERSION, 0).await.welcomed();
+    let Control::Welcome {
+        person,
+        roles,
+        warning,
+        ..
+    } = welcome
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (person.as_str(), roles, warning),
+        ("Ann", vec![Role::Uses], None)
+    );
+    ws.close().await;
+
+    // A removed device is closed with 4401 and cannot come back.
+    let mut ws = connect(&gw, &d).await;
+    let (status, _) = gw.json("DELETE", &format!("/api/devices/{}", d.id), json!({}));
+    assert_eq!(status, 204);
+    let m = ws
+        .expect("close", 15 * SECOND, |m| matches!(m, Msg::Closed(_)))
+        .await;
+    assert!(matches!(m, Msg::Closed(Some(close::REVOKED))), "{m:?}");
+    let (_, code) = hello(gw.port, &d.id, &d.key, VERSION, 0).await.refused();
+    assert_eq!(code, Some(close::REFUSED));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_app_is_warned_then_closed_with_4426() {
+    let gw = Gateway::start("version", &[]);
+    let d = gw.consumer("Ann");
+
+    let (status, _) = gw.json(
+        "POST",
+        "/api/min-version",
+        json!({"version": "9.0.0", "enforce": "24h"}),
+    );
+    assert_eq!(status, 200);
+    let (welcome, mut old) = hello(gw.port, &d.id, &d.key, VERSION, 0).await.welcomed();
+    let Control::Welcome { warning, .. } = welcome else {
+        unreachable!()
+    };
+    assert!(
+        warning.unwrap().contains("9.0.0"),
+        "a warning before the deadline"
+    );
+    // The challenge itself names the minimum and its deadline.
+    let mut sock = open(gw.port).await;
+    let Some(Ok(Message::Text(t))) = sock.next().await else {
+        panic!("no challenge")
+    };
+    let Control::Challenge {
+        min_version,
+        deadline,
+        ..
+    } = Control::decode(t.as_str()).unwrap()
+    else {
+        panic!("expected a challenge")
+    };
+    assert_eq!(min_version.as_deref(), Some("9.0.0"));
+    assert!(deadline.unwrap() > now() + 23 * 3600);
+    drop(sock);
+
+    let (status, _) = gw.json(
+        "POST",
+        "/api/min-version",
+        json!({"version": "9.0.0", "enforce": "now"}),
+    );
+    assert_eq!(status, 200);
+    let (msg, code) = hello(gw.port, &d.id, &d.key, VERSION, 0).await.refused();
+    assert_eq!(code, Some(close::UPGRADE));
+    assert!(
+        matches!(msg, Some(Control::UpgradeRequired { min_version }) if min_version == "9.0.0")
+    );
+
+    // The socket that was let in with a warning is told and closed too.
+    old.expect("upgrade_required", 15 * SECOND, |m| {
+        matches!(m, Msg::Text(Control::UpgradeRequired { .. }))
+    })
+    .await;
+    let m = old
+        .expect("close", 5 * SECOND, |m| matches!(m, Msg::Closed(_)))
+        .await;
+    assert!(matches!(m, Msg::Closed(Some(close::UPGRADE))), "{m:?}");
+
+    // A new enough app comes in without a warning.
+    let (welcome, _ws) = hello(gw.port, &d.id, &d.key, "9.0.1", 0).await.welcomed();
+    assert!(matches!(welcome, Control::Welcome { warning: None, .. }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sockets_are_pinged_capped_and_donors_go_offline() {
+    let gw = Gateway::start("liveness", &[]);
+    let c = gw.consumer("Ann");
+    let d = gw.donor("Desk");
+
+    // One status, then silence: offline 15 s after it, while the socket stays open.
+    let mut donor = connect(&gw, &d).await;
+    donor.set_share(vec![Provider::Codex], 2).await;
+    let Msg::Text(Control::DonorView { view }) = donor
+        .expect("donor_view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(view["id"], d.donor_id().as_str());
+    assert_eq!(view["logins"], json!(["codex"]));
+    donor.share = None; // stop the status loop without saying so
+    assert_eq!(gw.donor_state(&d.donor_id())["state"], "ready");
+
+    // The gateway pings within 10 s: a socket behind Cloudflare is never quiet for long.
+    let mut ws = connect(&gw, &c).await;
+    let started = Instant::now();
+    ws.expect("ping", 12 * SECOND, |m| matches!(m, Msg::Ping))
+        .await;
+    assert!(started.elapsed() < 11 * SECOND);
+    // Pongs go back on their own; the donor socket answers its pings while reading.
+    let until = Instant::now() + 7 * SECOND;
+    while Instant::now() < until {
+        let _ = donor.next(SECOND).await;
+    }
+    assert_eq!(gw.donor_state(&d.donor_id())["state"], "offline");
+
+    // A sharing-only device does not use the pool.
+    let id = donor.req(&codex_body("x")).await;
+    let (status, body, end) = donor.response(id, 5 * SECOND).await;
+    assert_eq!((status, end), (403, End::Done));
+    assert!(String::from_utf8_lossy(&body).contains("does not use the pool"));
+
+    // A frame over 256 KiB closes the socket.
+    ws.sock
+        .send(Message::Binary(vec![0u8; MAX_FRAME + 1].into()))
+        .await
+        .unwrap();
+    ws.expect("close", 5 * SECOND, |m| matches!(m, Msg::Closed(_)))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_donor_drop_before_the_first_byte_moves_the_request_and_the_donor_reconnects() {
+    let gw = Gateway::start("requeue", &[]);
+    let c = gw.consumer("Ann");
+    let a = gw.donor("A");
+    let b = gw.donor("B");
+
+    let mut da = sharing(&gw, &a, 2).await;
+    let mut cc = connect(&gw, &c).await;
+    let id = cc.req(&codex_body("one")).await;
+    let (_, body) = da.job(10 * SECOND).await;
+    // The gateway rebuilt the body; nothing of the consumer's framing comes through.
+    let job: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        (job["model"].as_str(), job["instructions"].as_str()),
+        (Some("gpt-5"), Some("one"))
+    );
+
+    let mut db = sharing(&gw, &b, 2).await;
+    da.close().await; // before any byte of the answer
+    let (wid, _) = db.job(15 * SECOND).await;
+    db.answer(wid, b"data: from-b\n\n").await;
+    let (status, body, end) = cc.response(id, 10 * SECOND).await;
+    assert_eq!(
+        (status, body.as_slice(), end),
+        (200, &b"data: from-b\n\n"[..], End::Done)
+    );
+
+    // A reconnects; B stops offering Codex, so the next request can only go to A.
+    let mut da = sharing(&gw, &a, 2).await;
+    db.set_share(vec![], 2).await;
+    db.expect("donor_view", 5 * SECOND, |m| {
+        matches!(m, Msg::Text(Control::DonorView { .. }))
+    })
+    .await;
+    let id = cc.req(&codex_body("two")).await;
+    let (wid, _) = da.job(15 * SECOND).await;
+    da.answer(wid, b"data: from-a\n\n").await;
+    let (status, body, end) = cc.response(id, 10 * SECOND).await;
+    assert_eq!(
+        (status, body.as_slice(), end),
+        (200, &b"data: from-a\n\n"[..], End::Done)
+    );
+    let state = gw.state();
+    assert_eq!(state["totals"]["failed"], 0, "{}", state["totals"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_donor_drop_after_the_first_byte_aborts_the_response() {
+    let gw = Gateway::start("abort", &[]);
+    let c = gw.consumer("Ann");
+    let a = gw.donor("A");
+    let mut da = sharing(&gw, &a, 2).await;
+    let mut cc = connect(&gw, &c).await;
+
+    let id = cc.req(&codex_body("one")).await;
+    let (wid, _) = da.job(10 * SECOND).await;
+    da.send(&Control::ResHead {
+        id: wid,
+        status: 200,
+        meta: sse_meta(),
+    })
+    .await;
+    da.send_data(wid, b"data: partial\n\n").await;
+    // The consumer has the first byte before the donor goes.
+    cc.expect(
+        "res_head",
+        10 * SECOND,
+        |m| matches!(m, Msg::Text(Control::ResHead { id: i, .. }) if *i == id),
+    )
+    .await;
+    da.close().await;
+    let (_, body, end) = cc.response(id, 10 * SECOND).await;
+    assert!(matches!(end, End::Abort(_)), "{end:?}");
+    assert_eq!(body, b"data: partial\n\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_and_a_consumer_drop_reach_the_donor() {
+    let gw = Gateway::start("cancel", &[]);
+    let c = gw.consumer("Ann");
+    let a = gw.donor("A");
+    let mut da = sharing(&gw, &a, 4).await;
+    let mut cc = connect(&gw, &c).await;
+
+    // cancel: consumer → gateway → donor
+    let id = cc.req(&codex_body("one")).await;
+    let (wid, _) = da.job(10 * SECOND).await;
+    da.send(&Control::ResHead {
+        id: wid,
+        status: 200,
+        meta: sse_meta(),
+    })
+    .await;
+    da.send_data(wid, b"data: a\n\n").await;
+    cc.expect(
+        "res_head",
+        10 * SECOND,
+        |m| matches!(m, Msg::Text(Control::ResHead { id: i, .. }) if *i == id),
+    )
+    .await;
+    cc.send(&Control::Cancel {
+        id,
+        reason: "client_gone".into(),
+    })
+    .await;
+    da.expect(
+        "cancel",
+        5 * SECOND,
+        |m| matches!(m, Msg::Text(Control::Cancel { id: i, .. }) if *i == wid),
+    )
+    .await;
+
+    // A consumer whose socket drops mid-request: its job is cancelled on the donor.
+    let id = cc.req(&codex_body("two")).await;
+    let (wid, _) = da.job(10 * SECOND).await;
+    da.send(&Control::ResHead {
+        id: wid,
+        status: 200,
+        meta: sse_meta(),
+    })
+    .await;
+    cc.expect(
+        "res_head",
+        10 * SECOND,
+        |m| matches!(m, Msg::Text(Control::ResHead { id: i, .. }) if *i == id),
+    )
+    .await;
+    cc.close().await;
+    da.expect(
+        "cancel",
+        5 * SECOND,
+        |m| matches!(m, Msg::Text(Control::Cancel { id: i, .. }) if *i == wid),
+    )
+    .await;
+
+    // And before the first byte too.
+    let mut cc = connect(&gw, &c).await;
+    let _ = cc.req(&codex_body("three")).await;
+    let (wid, _) = da.job(10 * SECOND).await;
+    cc.close().await;
+    da.expect(
+        "cancel",
+        5 * SECOND,
+        |m| matches!(m, Msg::Text(Control::Cancel { id: i, .. }) if *i == wid),
+    )
+    .await;
+
+    // The consumer reconnects and carries on.
+    let mut cc = connect(&gw, &c).await;
+    let id = cc.req(&codex_body("four")).await;
+    let (wid, _) = da.job(10 * SECOND).await;
+    da.answer(wid, b"data: ok\n\n").await;
+    let (status, _, end) = cc.response(id, 10 * SECOND).await;
+    assert_eq!((status, end), (200, End::Done));
+}
+
+/// What the donor task saw of the slow request.
+struct DonorReport {
+    /// Bytes of the slow answer sent when its window ran out with no ack for a second.
+    sent_at_stall: Option<usize>,
+}
+
+const SLOW_TOTAL: usize = 3 * 1024 * 1024;
+const PIECE: usize = 64 * 1024;
+
+/// Answers two jobs: "slow" streams [`SLOW_TOTAL`] bytes within its window, "fast" a little
+/// and ends at once.
+async fn backpressure_donor(mut da: Ws) -> DonorReport {
+    let mut ids: HashMap<String, RequestId> = HashMap::new();
+    while ids.len() < 2 {
+        let (wid, body) = da.job(10 * SECOND).await;
+        let job: Value = serde_json::from_slice(&body).unwrap();
+        ids.insert(job["instructions"].as_str().unwrap().to_string(), wid);
+    }
+    let (slow, fast) = (ids["slow"], ids["fast"]);
+    for id in [slow, fast] {
+        da.send(&Control::ResHead {
+            id,
+            status: 200,
+            meta: sse_meta(),
+        })
+        .await;
+    }
+    let piece = vec![b'x'; PIECE];
+    let cost = frame::cost(PIECE);
+    let (mut credit, mut sent) = (WINDOW, 0usize);
+    while credit >= cost {
+        da.send_data(slow, &piece).await;
+        credit -= cost;
+        sent += PIECE;
+    }
+    for _ in 0..4 {
+        da.send_data(fast, &piece).await;
+    }
+    da.send(&Control::ResEnd {
+        id: fast,
+        usage: Usage::default(),
+        first_byte_ms: Some(1),
+    })
+    .await;
+    let mut report = DonorReport {
+        sent_at_stall: None,
+    };
+    let mut quiet_since = Instant::now();
+    let until = Instant::now() + Duration::from_secs(60);
+    while sent < SLOW_TOTAL {
+        assert!(Instant::now() < until, "the slow answer never finished");
+        while credit >= cost && sent < SLOW_TOTAL {
+            da.send_data(slow, &piece).await;
+            credit -= cost;
+            sent += PIECE;
+            quiet_since = Instant::now();
+        }
+        match da.next(Duration::from_millis(200)).await {
+            Some(Msg::Text(Control::Ack { id, bytes })) if id == slow => {
+                assert!(bytes <= WINDOW);
+                credit = (credit + bytes).min(WINDOW);
+            }
+            Some(Msg::Closed(code)) => panic!("donor closed: {code:?}"),
+            _ => {
+                if report.sent_at_stall.is_none() && quiet_since.elapsed() > SECOND {
+                    report.sent_at_stall = Some(sent);
+                }
+            }
+        }
+    }
+    da.send(&Control::ResEnd {
+        id: slow,
+        usage: Usage::default(),
+        first_byte_ms: Some(1),
+    })
+    .await;
+    // Keep the socket (and its status) up until the consumer is done.
+    let _ = da.next(5 * SECOND).await;
+    report
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_request_pauses_alone_while_others_on_the_socket_flow() {
+    let gw = Gateway::start("backpressure", &[]);
+    let c = gw.consumer("Ann");
+    let a = gw.donor("A");
+    let da = sharing(&gw, &a, 4).await;
+    let mut cc = connect(&gw, &c).await;
+
+    let slow = cc.req(&codex_body("slow")).await;
+    let fast = cc.req(&codex_body("fast")).await;
+    let donor = tokio::spawn(backpressure_donor(da));
+
+    // Read everything, ack only the fast request, until it ends and the slow one has been
+    // quiet for a second: its window is full and it waits, the socket does not.
+    let (mut slow_bytes, mut slow_cost, mut fast_bytes) = (0usize, 0u64, 0usize);
+    let (mut fast_done, mut slow_quiet) = (false, Instant::now());
+    while !(fast_done && slow_quiet.elapsed() > SECOND) {
+        match cc.next(Duration::from_millis(200)).await {
+            Some(Msg::Bin(id, chunk)) if id == slow => {
+                slow_bytes += chunk.len();
+                slow_cost += frame::cost(chunk.len());
+                slow_quiet = Instant::now();
+            }
+            Some(Msg::Bin(id, chunk)) if id == fast => {
+                fast_bytes += chunk.len();
+                let bytes = frame::cost(chunk.len());
+                cc.send(&Control::Ack { id, bytes }).await;
+            }
+            Some(Msg::Text(Control::ResEnd { id, .. })) if id == fast => fast_done = true,
+            Some(Msg::Text(Control::ResEnd { id, .. } | Control::ResAbort { id, .. }))
+                if id == slow =>
+            {
+                panic!("the slow request ended while paused")
+            }
+            Some(Msg::Closed(code)) => panic!("consumer closed: {code:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        fast_bytes,
+        4 * PIECE,
+        "the fast request finished while the slow one waited"
+    );
+    assert!(
+        slow_bytes > 0 && slow_cost <= WINDOW,
+        "{slow_bytes} bytes, cost {slow_cost}, past the window"
+    );
+
+    // Ack the slow request: it resumes and completes.
+    cc.send(&Control::Ack {
+        id: slow,
+        bytes: slow_cost,
+    })
+    .await;
+    let (_, rest, end) = cc.response(slow, Duration::from_secs(60)).await;
+    assert_eq!(end, End::Done);
+    assert_eq!(slow_bytes + rest.len(), SLOW_TOTAL);
+
+    let report = donor.await.unwrap();
+    let stalled = report.sent_at_stall.expect("the donor waited for window");
+    // At most the consumer's window plus the donor's own were in flight before the ack.
+    assert!(stalled as u64 <= 2 * WINDOW, "{stalled}");
+}

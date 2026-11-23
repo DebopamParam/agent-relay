@@ -3,7 +3,7 @@
 //! written to `state.tmp` with mode 600 and renamed over the old one, so a crash leaves either
 //! the old or the new state.
 
-use policy::consumer::{Device, Flag};
+use policy::consumer::{AppLink, Device, Flag};
 use policy::{Budget, Consumer, Donor, WindowState};
 use provider::{Provider, Secret, Window};
 use serde_json::{json, Map, Value};
@@ -17,6 +17,8 @@ pub struct Saved {
     pub donors: Vec<Donor>,
     pub consumers: Vec<Consumer>,
     pub totals: Map<String, Value>,
+    /// App devices, invites and the minimum version (v2; server.py ignores these keys).
+    pub v2: crate::devices::V2,
 }
 
 fn f(v: Option<&Value>) -> Option<f64> {
@@ -228,6 +230,12 @@ pub fn consumer_from(v: &Value) -> Result<Consumer, String> {
     c.last_ip = s(m.get("last_ip"));
     c.key_expires = f(m.get("key_expires"));
     c.donor_id = s(m.get("donor_id"));
+    c.app = m.get("app").and_then(Value::as_object).and_then(|a| {
+        Some(AppLink {
+            id: s(a.get("id"))?,
+            bound_at: f(a.get("bound_at")).unwrap_or(0.0),
+        })
+    });
     Ok(c)
 }
 
@@ -236,12 +244,17 @@ pub fn consumer_json(c: &Consumer) -> Value {
         |d| json!({"id": d.id, "secret": d.secret.expose(), "bound_at": d.bound_at, "ip": d.ip}),
     );
     let usage: Vec<Value> = c.usage.iter().map(|(m, n)| json!([m, n])).collect();
-    json!({
+    let mut out = json!({
         "id": c.id, "name": c.name, "token_sha": c.token_sha, "created_at": c.created_at,
         "last_seen": c.last_seen, "requests": c.requests, "device": device, "budget": c.budget,
         "usage": usage, "flags": c.flags, "flag_count": c.flag_count, "last_ip": c.last_ip,
         "key_expires": c.key_expires, "donor_id": c.donor_id,
-    })
+    });
+    if let (Some(a), Value::Object(m)) = (&c.app, &mut out) {
+        // Only for v2 consumers, so a v1-only state file stays byte for byte as server.py's.
+        m.insert("app".into(), json!({"id": a.id, "bound_at": a.bound_at}));
+    }
+    out
 }
 
 /// Reads the state file; a missing file is an empty state.
@@ -269,16 +282,29 @@ pub fn load(path: &Path) -> Result<Saved, String> {
     if let Some(t) = data.get("totals").and_then(Value::as_object) {
         saved.totals = t.clone();
     }
+    saved.v2 = crate::devices::load(&data);
     Ok(saved)
 }
 
 /// `json.dumps(data, indent=1)`, as server.py writes the file.
-pub fn encode(donors: &[Donor], consumers: &[Consumer], totals: &Map<String, Value>) -> Vec<u8> {
-    let data = json!({
+/// The v2 keys are written only once there is something v2 in them, so a v1-only state file
+/// stays as server.py writes it.
+pub fn encode(
+    donors: &[Donor],
+    consumers: &[Consumer],
+    totals: &Map<String, Value>,
+    v2: &crate::devices::V2,
+) -> Vec<u8> {
+    let mut data = json!({
         "donors": donors.iter().map(donor_json).collect::<Vec<_>>(),
         "consumers": consumers.iter().map(consumer_json).collect::<Vec<_>>(),
         "totals": totals,
     });
+    if *v2 != crate::devices::V2::default() {
+        if let Value::Object(m) = &mut data {
+            m.extend(crate::devices::saved(v2));
+        }
+    }
     let mut out = Vec::new();
     let mut ser = serde_json::Serializer::with_formatter(
         &mut out,
@@ -346,7 +372,7 @@ mod tests {
 
         write(
             &path,
-            &encode(&saved.donors, &saved.consumers, &saved.totals),
+            &encode(&saved.donors, &saved.consumers, &saved.totals, &saved.v2),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt as _;

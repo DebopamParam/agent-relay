@@ -1,0 +1,682 @@
+//! v2 devices (M3): app devices that hold an Ed25519 key, the one-time invites that enroll
+//! them (`POST /v2/join`), and the admin's minimum app version. Kept in `state.json` beside
+//! the v1 donors and consumers, under keys server.py ignores (`devices`, `invites`,
+//! `min_version`), so a state file stays readable by both gateways.
+//!
+//! A device with the `shares` role owns a pool `Donor`, and one with `uses` owns a pool
+//! `Consumer`, so v1 and v2 members share one pool and one routing policy. Their key digests
+//! are `v2:<device id>`, which no v1 key can match.
+
+use crate::http::{api_error, json_body, json_ok, py_str, send_json, Req};
+use crate::relay::{new_id, Inner, Relay};
+use axum::response::Response;
+use base64::Engine as _;
+use policy::access::{Invite, InviteCheck};
+use policy::request::digest;
+use policy::{AppLink, Budget, Donor};
+use protocol::messages::{JoinRequest, JoinResponse, Role};
+use protocol::version::Enforce;
+use protocol::{MinVersion, Version};
+use provider::{Provider, Window};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Invites that are used or expired stay this long (for the dashboard), then go.
+const INVITE_KEEP_SECONDS: f64 = 86400.0;
+
+/// One app device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppDevice {
+    pub id: String,
+    pub name: String,
+    pub person: String,
+    /// The Ed25519 public key, base64.
+    pub public_key: String,
+    pub consumer_id: Option<String>,
+    pub donor_id: Option<String>,
+    pub created_at: f64,
+    pub last_seen: Option<f64>,
+    pub version: Option<String>,
+    pub os: Option<String>,
+    /// Logins the app tried to renew and could not (the expiry did not move).
+    pub renew_failed: Vec<Provider>,
+}
+
+impl AppDevice {
+    pub fn roles(&self) -> Vec<Role> {
+        let mut roles = Vec::new();
+        if self.donor_id.is_some() {
+            roles.push(Role::Shares);
+        }
+        if self.consumer_id.is_some() {
+            roles.push(Role::Uses);
+        }
+        roles
+    }
+
+    /// The device in `/api/state`. Never the key.
+    pub fn public(&self, online: bool) -> Value {
+        json!({
+            "id": self.id, "name": self.name, "person": self.person, "roles": self.roles(),
+            "consumer_id": self.consumer_id, "donor_id": self.donor_id,
+            "created_at": self.created_at, "last_seen": self.last_seen,
+            "version": self.version, "os": self.os, "online": online,
+            "renew_failed": self.renew_failed,
+        })
+    }
+}
+
+/// An unused (or recently used) invite.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingInvite {
+    pub id: String,
+    pub invite: Invite,
+    pub name: String,
+    pub person: String,
+    pub uses: bool,
+    /// Empty: the device does not share.
+    pub shares: BTreeMap<Provider, BTreeMap<Window, f64>>,
+    pub budget: Budget,
+    pub created_at: f64,
+    /// The device it enrolled.
+    pub device_id: Option<String>,
+}
+
+impl PendingInvite {
+    pub fn public(&self) -> Value {
+        let mut roles = Vec::new();
+        if !self.shares.is_empty() {
+            roles.push("shares");
+        }
+        if self.uses {
+            roles.push("uses");
+        }
+        json!({
+            "id": self.id, "name": self.name, "person": self.person, "roles": roles,
+            "shares": shares_json(&self.shares), "budget": self.budget,
+            "created_at": self.created_at, "expires_at": self.invite.expires_at,
+            "used": self.invite.used, "device_id": self.device_id,
+        })
+    }
+}
+
+/// Everything v2 keeps in the state file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct V2 {
+    pub devices: Vec<AppDevice>,
+    pub invites: Vec<PendingInvite>,
+    pub min_version: Option<MinVersion>,
+}
+
+impl V2 {
+    pub fn device(&self, id: &str) -> Option<&AppDevice> {
+        self.devices.iter().find(|d| d.id == id)
+    }
+
+    pub fn device_mut(&mut self, id: &str) -> Option<&mut AppDevice> {
+        self.devices.iter_mut().find(|d| d.id == id)
+    }
+
+    /// The device whose consumer this is.
+    pub fn device_of_consumer(&self, consumer_id: &str) -> Option<&AppDevice> {
+        self.devices
+            .iter()
+            .find(|d| d.consumer_id.as_deref() == Some(consumer_id))
+    }
+}
+
+fn shares_json(shares: &BTreeMap<Provider, BTreeMap<Window, f64>>) -> Value {
+    let mut out = Map::new();
+    for (p, windows) in shares {
+        let w: Map<String, Value> = windows
+            .iter()
+            .map(|(w, v)| (w.as_str().to_string(), json!(v)))
+            .collect();
+        out.insert(p.as_str().to_string(), Value::Object(w));
+    }
+    Value::Object(out)
+}
+
+// --- State file -----------------------------------------------------------------------
+
+fn s(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).map(String::from)
+}
+
+fn f(v: Option<&Value>) -> Option<f64> {
+    v.and_then(Value::as_f64)
+}
+
+fn providers(v: Option<&Value>) -> Vec<Provider> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| p.as_str().and_then(Provider::parse))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn load(data: &Value) -> V2 {
+    let list = |key: &str| {
+        data.get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut v2 = V2::default();
+    for d in list("devices") {
+        let (Some(id), Some(public_key)) = (s(d.get("id")), s(d.get("public_key"))) else {
+            continue;
+        };
+        v2.devices.push(AppDevice {
+            id,
+            name: s(d.get("name")).unwrap_or_default(),
+            person: s(d.get("person")).unwrap_or_default(),
+            public_key,
+            consumer_id: s(d.get("consumer_id")),
+            donor_id: s(d.get("donor_id")),
+            created_at: f(d.get("created_at")).unwrap_or(0.0),
+            last_seen: f(d.get("last_seen")),
+            version: s(d.get("version")),
+            os: s(d.get("os")),
+            renew_failed: providers(d.get("renew_failed")),
+        });
+    }
+    for i in list("invites") {
+        let (Some(id), Some(sha)) = (s(i.get("id")), s(i.get("sha"))) else {
+            continue;
+        };
+        let budget = policy::parse_budget(i.get("budget"), Budget::default()).unwrap_or_default();
+        v2.invites.push(PendingInvite {
+            id,
+            invite: Invite {
+                sha,
+                expires_at: f(i.get("expires_at")).unwrap_or(0.0),
+                used: i.get("used").and_then(Value::as_bool).unwrap_or(true),
+            },
+            name: s(i.get("name")).unwrap_or_default(),
+            person: s(i.get("person")).unwrap_or_default(),
+            uses: i.get("uses").and_then(Value::as_bool).unwrap_or(false),
+            shares: crate::admin::parse_shares(i.get("shares")),
+            budget,
+            created_at: f(i.get("created_at")).unwrap_or(0.0),
+            device_id: s(i.get("device_id")),
+        });
+    }
+    v2.min_version = data.get("min_version").and_then(min_version_from);
+    v2
+}
+
+fn min_version_from(v: &Value) -> Option<MinVersion> {
+    let min = Version::parse(v.get("version")?.as_str()?)?;
+    let enforce = match v.get("enforce")? {
+        Value::String(s) if s == "now" => Enforce::Now,
+        Value::String(s) if s == "never" => Enforce::Never,
+        Value::Number(n) => Enforce::Deadline(n.as_i64()?),
+        _ => return None,
+    };
+    Some(MinVersion { min, enforce })
+}
+
+fn min_version_json(m: &MinVersion) -> Value {
+    let enforce = match m.enforce {
+        Enforce::Now => json!("now"),
+        Enforce::Never => json!("never"),
+        Enforce::Deadline(at) => json!(at),
+    };
+    json!({"version": m.min.to_string(), "enforce": enforce})
+}
+
+/// The v2 keys of the state file.
+pub fn saved(v2: &V2) -> Map<String, Value> {
+    let mut out = Map::new();
+    let devices: Vec<Value> = v2
+        .devices
+        .iter()
+        .map(|d| {
+            json!({
+                "id": d.id, "name": d.name, "person": d.person, "public_key": d.public_key,
+                "consumer_id": d.consumer_id, "donor_id": d.donor_id,
+                "created_at": d.created_at, "last_seen": d.last_seen,
+                "version": d.version, "os": d.os, "renew_failed": d.renew_failed,
+            })
+        })
+        .collect();
+    let invites: Vec<Value> = v2
+        .invites
+        .iter()
+        .map(|i| {
+            json!({
+                "id": i.id, "sha": i.invite.sha, "expires_at": i.invite.expires_at,
+                "used": i.invite.used, "name": i.name, "person": i.person, "uses": i.uses,
+                "shares": shares_json(&i.shares), "budget": i.budget,
+                "created_at": i.created_at, "device_id": i.device_id,
+            })
+        })
+        .collect();
+    out.insert("devices".into(), Value::Array(devices));
+    out.insert("invites".into(), Value::Array(invites));
+    out.insert(
+        "min_version".into(),
+        v2.min_version
+            .as_ref()
+            .map_or(Value::Null, min_version_json),
+    );
+    out
+}
+
+/// The `v2` part of `/api/state`.
+pub fn snapshot(inner: &Inner, t: f64) -> Value {
+    let online = |id: &str| inner.conns.values().any(|c| c.device_id == id);
+    let devices: Vec<Value> = inner
+        .v2
+        .devices
+        .iter()
+        .map(|d| d.public(online(&d.id)))
+        .collect();
+    let invites: Vec<Value> = inner
+        .v2
+        .invites
+        .iter()
+        .filter(|i| !i.invite.used && t <= i.invite.expires_at)
+        .map(PendingInvite::public)
+        .collect();
+    json!({
+        "devices": devices,
+        "invites": invites,
+        "min_version": inner.v2.min_version.as_ref().map(min_version_json),
+    })
+}
+
+// --- Admin API ------------------------------------------------------------------------
+
+/// `str(data.get(key, "")).strip()[:limit]`.
+fn text_of(data: &Map<String, Value>, key: &str, limit: usize) -> String {
+    let raw = match data.get(key) {
+        None | Some(Value::Null) => String::new(),
+        v => py_str(v),
+    };
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(limit)
+        .collect()
+}
+
+/// The join link of an invite: the token rides in the fragment, so it never reaches a
+/// server log on the way to the page.
+pub fn join_link(public_url: &str, token: &str) -> String {
+    format!("{public_url}/join#{token}")
+}
+
+/// `POST /api/invites`: a one-time invite for one device.
+///
+/// Body: `{"name": "Ana's laptop", "person": "Ana", "uses": true,
+/// "shares": {"claude": {"5h": 50, "week": 30}}, "budget": {...}}`. At least one of `uses`
+/// and `shares` is required.
+pub async fn create_invite(relay: Arc<Relay>, mut req: Req) -> Response {
+    let data = match json_body(&mut req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let name = text_of(&data, "name", 40);
+    let person = {
+        let p = text_of(&data, "person", 40);
+        if p.is_empty() {
+            name.clone()
+        } else {
+            p
+        }
+    };
+    let uses = data.get("uses").and_then(Value::as_bool).unwrap_or(false);
+    let shares = match data.get("shares") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        raw => {
+            let shares = crate::admin::parse_shares(raw);
+            let in_range = shares
+                .values()
+                .flat_map(|s| s.values())
+                .all(|x| *x > 0.0 && *x <= 100.0);
+            if shares.is_empty() || !in_range {
+                return api_error(
+                    400,
+                    "Shares must name an agent and be between 1 and 100 percent",
+                    "relay_error",
+                );
+            }
+            shares
+        }
+    };
+    let budget = policy::parse_budget(
+        data.get("budget").filter(|v| !v.is_null()),
+        Budget::default(),
+    );
+    let (false, Some(budget)) = (name.is_empty(), budget) else {
+        return api_error(
+            400,
+            "A name is required, and limits must be positive, with the hourly limit no more than the daily one",
+            "relay_error",
+        );
+    };
+    if !uses && shares.is_empty() {
+        return api_error(
+            400,
+            "An invite needs a role: uses, shares, or both",
+            "relay_error",
+        );
+    }
+    let token = format!("inv_{}", protocol::token_urlsafe(32));
+    let t = crate::now();
+    let public = {
+        let mut inner = relay.lock();
+        let seconds = inner.pool.cfg.setup_key_seconds;
+        let mut invite = Invite::new(digest(&token), t);
+        invite.expires_at = (t + seconds).round_ties_even();
+        let pending = PendingInvite {
+            id: new_id("inv"),
+            invite,
+            name,
+            person,
+            uses,
+            shares,
+            budget,
+            created_at: provider::py_round(t, 3),
+            device_id: None,
+        };
+        let public = pending.public();
+        inner.v2.invites.retain(|i| {
+            !(i.invite.used || t > i.invite.expires_at) || t - i.created_at < INVITE_KEEP_SECONDS
+        });
+        inner.v2.invites.push(pending);
+        relay.save(&inner);
+        public
+    };
+    relay.mark_dirty();
+    tracing::info!(
+        event = "invite_added",
+        invite = public["id"].as_str().unwrap_or("")
+    );
+    let link = join_link(&relay.public_url, &token);
+    json_ok(
+        201,
+        json!({"invite": public, "token": token, "link": link,
+               "commands": [format!("relay join '{link}'"), "relay share   # or: relay codex, relay claude"]}),
+    )
+}
+
+/// `POST /api/min-version`: `{"version": "2.1.0", "enforce": "now" | "24h" | "never"}`, or
+/// `{"version": null}` to clear it. Sockets of older apps close with 4426 when it applies.
+pub async fn set_min_version(relay: Arc<Relay>, mut req: Req) -> Response {
+    let data = match json_body(&mut req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let min = match data.get("version") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(v)) => {
+            let Some(min) = Version::parse(v) else {
+                return api_error(400, "Not a version (major.minor.patch)", "relay_error");
+            };
+            let now = crate::now() as i64;
+            let enforce = match data.get("enforce").and_then(Value::as_str).unwrap_or("24h") {
+                "now" => Enforce::Now,
+                "never" => Enforce::Never,
+                "24h" => MinVersion::in_24h(min.clone(), now).enforce,
+                _ => return api_error(400, "enforce is now, 24h or never", "relay_error"),
+            };
+            Some(MinVersion { min, enforce })
+        }
+        Some(_) => return api_error(400, "Not a version (major.minor.patch)", "relay_error"),
+    };
+    let view = {
+        let mut inner = relay.lock();
+        inner.v2.min_version = min;
+        relay.save(&inner);
+        inner.v2.min_version.as_ref().map(min_version_json)
+    };
+    // Apps already connected learn it when the minimum applies (see ws::enforce_versions).
+    relay.notify_all();
+    relay.mark_dirty();
+    tracing::info!(event = "min_version", x_json = %json!(view));
+    json_ok(200, json!({"min_version": view}))
+}
+
+/// Removes a device, its donor and consumer, and closes its sockets. With the lock held.
+pub fn remove_device(relay: &Relay, inner: &mut Inner, device_id: &str) -> bool {
+    let Some(i) = inner.v2.devices.iter().position(|d| d.id == device_id) else {
+        return false;
+    };
+    let device = inner.v2.devices.remove(i);
+    let pool = &mut inner.pool;
+    for item in [device.donor_id.as_deref(), device.consumer_id.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        pool.donors.retain(|d| d.id != item);
+        pool.consumers.retain(|c| c.id != item);
+        pool.sessions
+            .retain(|_, s| s.donor_id != item && s.consumer_id != item);
+        for c in &mut pool.consumers {
+            if c.donor_id.as_deref() == Some(item) {
+                c.donor_id = None;
+            }
+        }
+    }
+    crate::ws::close_device(inner, device_id, protocol::close::REVOKED, "device removed");
+    relay.save(inner);
+    true
+}
+
+/// A donor or consumer was removed or reset by the admin: the device loses that role, and
+/// goes when it has none left. With the lock held.
+pub fn unlink(inner: &mut Inner, item: &str) {
+    let mut gone = Vec::new();
+    for d in &mut inner.v2.devices {
+        if d.donor_id.as_deref() == Some(item) {
+            d.donor_id = None;
+        }
+        if d.consumer_id.as_deref() == Some(item) {
+            d.consumer_id = None;
+        }
+        if d.donor_id.is_none() && d.consumer_id.is_none() {
+            gone.push(d.id.clone());
+        }
+    }
+    for id in &gone {
+        inner.v2.devices.retain(|d| &d.id != id);
+        crate::ws::close_device(inner, id, protocol::close::REVOKED, "device removed");
+    }
+    for id in inner
+        .v2
+        .devices
+        .iter()
+        .map(|d| d.id.clone())
+        .collect::<Vec<_>>()
+    {
+        // A device that lost its donor stops sharing; its other sockets stay.
+        crate::ws::refresh_roles(inner, &id);
+    }
+}
+
+/// `DELETE /api/devices/<id>`.
+pub fn delete_device(relay: &Relay, device_id: &str) -> Response {
+    let removed = {
+        let mut inner = relay.lock();
+        remove_device(relay, &mut inner, device_id)
+    };
+    if !removed {
+        return api_error(404, "Not found", "relay_error");
+    }
+    relay.notify_all();
+    relay.mark_dirty();
+    tracing::info!(event = "device_removed", device = device_id);
+    send_json(204, None, &[])
+}
+
+// --- Join -----------------------------------------------------------------------------
+
+/// `POST /v2/join`: an app trades a one-time invite for a device id, proving it holds the
+/// key it enrolls. Wrong invites count toward the same per-address lockout as setup keys.
+pub async fn join(relay: Arc<Relay>, mut req: Req) -> Response {
+    if !req.header("content-type").starts_with("application/json") {
+        return api_error(415, "JSON required", "relay_error");
+    }
+    let ip = req.client_ip();
+    let raw = crate::http::read_body(&mut req, 16 * 1024)
+        .await
+        .unwrap_or_default();
+    if relay.lock().attempts.blocked(&ip, crate::now()) {
+        return api_error(
+            429,
+            "Too many wrong invites from this address. Try again later.",
+            "rate_limit_error",
+        );
+    }
+    let Ok(join) = serde_json::from_slice::<JoinRequest>(&raw) else {
+        return api_error(400, "Body must be a join request", "relay_error");
+    };
+    let fail = |relay: &Relay| relay.lock().attempts.fail(&ip, crate::now());
+    let key = match join.verify() {
+        Ok(k) => k,
+        Err(_) => {
+            fail(&relay);
+            return api_error(
+                400,
+                "The join request is malformed or its proof does not check",
+                "relay_error",
+            );
+        }
+    };
+    let sha = digest(&join.invite);
+    let t = crate::now();
+    enum Outcome {
+        Unknown,
+        Used,
+        Expired,
+        Full(usize),
+        Joined(JoinResponse),
+    }
+    let outcome = {
+        let mut inner = relay.lock();
+        let inner = &mut *inner;
+        let mut found = None;
+        for (n, i) in inner.v2.invites.iter().enumerate() {
+            if policy::access::ct_eq(i.invite.sha.as_bytes(), sha.as_bytes()) && found.is_none() {
+                found = Some(n);
+            }
+        }
+        match found {
+            None => Outcome::Unknown,
+            Some(n) => {
+                let full = !inner.v2.invites[n].shares.is_empty()
+                    && inner.pool.cfg.max_donors != 0
+                    && inner.pool.donors.len() >= inner.pool.cfg.max_donors;
+                if full
+                    && !inner.v2.invites[n].invite.used
+                    && t <= inner.v2.invites[n].invite.expires_at
+                {
+                    Outcome::Full(inner.pool.cfg.max_donors)
+                } else {
+                    match inner.v2.invites[n].invite.redeem(t) {
+                        InviteCheck::Used => Outcome::Used,
+                        InviteCheck::Expired => Outcome::Expired,
+                        InviteCheck::Ok => {
+                            let invite = inner.v2.invites[n].clone();
+                            let device_id = new_id("app");
+                            inner.v2.invites[n].device_id = Some(device_id.clone());
+                            let name: String = join.name.trim().chars().take(40).collect();
+                            let donor_id = (!invite.shares.is_empty()).then(|| {
+                                let donor = Donor::new(
+                                    new_id("dnr"),
+                                    invite.name.clone(),
+                                    format!("v2:{device_id}"),
+                                    t,
+                                    invite.shares.clone(),
+                                );
+                                let id = donor.id.clone();
+                                inner.pool.add_donor(donor);
+                                id
+                            });
+                            let consumer_id = invite.uses.then(|| {
+                                let id = new_id("csm");
+                                inner.pool.add_consumer(
+                                    id.clone(),
+                                    invite.name.clone(),
+                                    format!("v2:{device_id}"),
+                                    invite.budget,
+                                    donor_id.clone(),
+                                    t,
+                                );
+                                if let Some(c) = inner.pool.consumer_mut(&id) {
+                                    c.key_expires = None;
+                                    c.last_ip = Some(ip.clone());
+                                    c.app = Some(AppLink {
+                                        id: device_id.clone(),
+                                        bound_at: provider::py_round(t, 3),
+                                    });
+                                }
+                                id
+                            });
+                            let device = AppDevice {
+                                id: device_id.clone(),
+                                name,
+                                person: invite.person.clone(),
+                                public_key: base64::engine::general_purpose::STANDARD
+                                    .encode(key.as_bytes()),
+                                consumer_id,
+                                donor_id: donor_id.clone(),
+                                created_at: provider::py_round(t, 3),
+                                last_seen: None,
+                                version: None,
+                                os: None,
+                                renew_failed: Vec::new(),
+                            };
+                            let roles = device.roles();
+                            inner.v2.devices.push(device);
+                            relay.save(inner);
+                            Outcome::Joined(JoinResponse {
+                                device_id,
+                                person: invite.person,
+                                roles,
+                                own_donor: donor_id,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    };
+    match outcome {
+        Outcome::Unknown => {
+            fail(&relay);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            api_error(401, "Unknown invite", "invalid_api_key")
+        }
+        Outcome::Used => {
+            tracing::info!(event = "invite_reused", ip = ip.as_str());
+            api_error(
+                409,
+                "This invite was already used. Ask the admin for a new one.",
+                "invalid_api_key",
+            )
+        }
+        Outcome::Expired => api_error(
+            401,
+            "This invite has expired. Ask the admin for a new one.",
+            "invalid_api_key",
+        ),
+        Outcome::Full(max) => json_ok(
+            409,
+            json!({"error": "pool_limit",
+                   "message": format!("The pool is limited to {max} donor accounts (RELAY_MAX_DONORS).")}),
+        ),
+        Outcome::Joined(resp) => {
+            relay.mark_dirty();
+            tracing::info!(event = "device_joined", device = resp.device_id.as_str());
+            json_ok(200, serde_json::to_value(&resp).unwrap_or(Value::Null))
+        }
+    }
+}

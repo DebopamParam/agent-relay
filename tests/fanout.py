@@ -8,6 +8,7 @@ that share their agent, each stays on one donor, and no request ever reaches the
 other provider or a donor that does not share its agent.
 
     python3 tests/fanout.py              # exit code 0 means every check passed
+    python3 tests/fanout.py --client rust  # or RELAY_CLIENT=rust: the `relay` app for every device
     python3 tests/fanout.py provider N   # only the stand-in provider, on port N
 """
 from __future__ import annotations
@@ -35,6 +36,12 @@ ROOT = Path(__file__).resolve().parent.parent
 # RELAY_GATEWAY_BIN=<path to relay-gateway> runs the Rust gateway in place of server.py.
 GATEWAY = ([os.environ["RELAY_GATEWAY_BIN"]] if os.environ.get("RELAY_GATEWAY_BIN")
            else [sys.executable, str(ROOT / "gateway/server.py")])
+# --client rust (or RELAY_CLIENT=rust): donors and consumers are `relay` (RELAY_BIN, default
+# target/release/relay), joined with invites, on the v2 socket.
+CLIENT = sys.argv[sys.argv.index("--client") + 1] if "--client" in sys.argv else os.environ.get("RELAY_CLIENT", "python")
+RUST = CLIENT == "rust"
+RELAY = os.environ.get("RELAY_BIN") or str(ROOT / "target/release/relay")
+CONSUMER_CMD = [RELAY] if RUST else [sys.executable, str(ROOT / "consumer/consumer.py")]
 GW, UP = 18797, 18910
 ADMIN = "test-admin-token-0123456789"
 FANOUT = 6
@@ -227,6 +234,7 @@ class Provider(BaseHTTPRequestHandler):
 # --- The check ----------------------------------------------------------------
 
 def check(name, ok, detail=""):
+    ok = bool(ok)
     results.append(ok)
     print(("PASS " if ok else "FAIL ") + name + (f"  ({detail})" if detail and not ok else ""), flush=True)
 
@@ -254,8 +262,12 @@ def wait_for(fn, seconds=20):
 
 
 def signed(device, path, body, headers):
-    """A request signed the way consumer/consumer.py's proxy signs it."""
+    """A request signed the way consumer/consumer.py's proxy signs it, or for a v2 device
+    sent through its `relay serve`."""
     raw = json.dumps(body).encode()
+    if "local_key" in device:
+        return call("POST", path, raw, {**headers, "Authorization": "Bearer " + device["local_key"]},
+                    port=device["port"])[0]
     stamp, nonce = str(int(time.time())), secrets.token_hex(16)
     base = "\n".join(("POST", path, stamp, nonce, hashlib.sha256(raw).hexdigest())).encode()
     sig = {"X-Relay-Device": device["device_id"], "X-Relay-Time": stamp, "X-Relay-Nonce": nonce,
@@ -282,7 +294,6 @@ def main():
         owner = {}  # login -> (donor name, agent)
         for name, agents in DONORS.items():
             shares = {a: {"5h": 50, "week": 50} for a in agents}
-            status, body, _ = call("POST", "/api/donors", {"name": name, "shares": shares}, admin)
             home = tmp / name
             (home / ".codex").mkdir(parents=True)
             (home / ".claude").mkdir()
@@ -294,7 +305,15 @@ def main():
                 "accessToken": LOGIN["claude"].format(name), "refreshToken": "r", "expiresAt": int(time.time() + 3600) * 1000}}))
             denv = {**env, "HOME": str(home), "CODEX_HOME": str(home / ".codex"), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
                     "AGENT_RELAY_DONOR_HOME": str(home / ".relay"), "AGENT_RELAY_CODEX_UPSTREAM": f"http://127.0.0.1:{UP}",
-                    "AGENT_RELAY_CLAUDE_UPSTREAM": f"http://127.0.0.1:{UP}"}
+                    "AGENT_RELAY_CLAUDE_UPSTREAM": f"http://127.0.0.1:{UP}", "RELAY_APP_HOME": str(home / ".relay")}
+            if RUST:
+                link = json.loads(call("POST", "/api/invites", {"name": name, "shares": shares}, admin)[1])["link"]
+                out = subprocess.run([RELAY, "join", link], env=denv, capture_output=True, text=True, timeout=30)
+                check(f"donor {name} joins with an invite", out.returncode == 0, out.stderr)
+                procs.append(subprocess.Popen([RELAY, "share", "--slots", "8", "--no-panel"], env=denv,
+                                              stdout=open(tmp / f"{name}.log", "w"), stderr=subprocess.STDOUT))
+                continue
+            status, body, _ = call("POST", "/api/donors", {"name": name, "shares": shares}, admin)
             subprocess.run([sys.executable, str(ROOT / "donor/donor.py"), "enroll", "--gateway", f"http://127.0.0.1:{GW}",
                             "--token", json.loads(body)["token"]], env=denv, check=True, stdout=subprocess.DEVNULL)
             procs.append(subprocess.Popen([sys.executable, str(ROOT / "donor/donor.py"), "--concurrency", "8"], env=denv,
@@ -309,12 +328,16 @@ def main():
         consumers = {}
         for name in ("desk", "laptop"):
             budget = {"hour": 2_000_000, "day": 10_000_000, "parallel": 20}
-            token = json.loads(call("POST", "/api/consumers", {"name": name, "budget": budget}, admin)[1])["token"]
             home = tmp / name
             (home / "work").mkdir(parents=True)
-            cenv = {**env, "HOME": str(home)}
-            out = subprocess.run([sys.executable, str(ROOT / "consumer/consumer.py"), "setup", "--gateway",
-                                  f"http://127.0.0.1:{GW}", "--token", token], env=cenv, capture_output=True, text=True)
+            cenv = {**env, "HOME": str(home), "RELAY_APP_HOME": str(home / ".agent-relay")}
+            if RUST:
+                link = json.loads(call("POST", "/api/invites", {"name": name, "uses": True, "budget": budget}, admin)[1])["link"]
+                out = subprocess.run([RELAY, "join", link], env=cenv, capture_output=True, text=True, timeout=30)
+            else:
+                token = json.loads(call("POST", "/api/consumers", {"name": name, "budget": budget}, admin)[1])["token"]
+                out = subprocess.run([sys.executable, str(ROOT / "consumer/consumer.py"), "setup", "--gateway",
+                                      f"http://127.0.0.1:{GW}", "--token", token], env=cenv, capture_output=True, text=True)
             consumers[name] = (home, cenv)
             check(f"consumer {name} set up", out.returncode == 0, out.stderr)
 
@@ -328,7 +351,7 @@ def main():
             if not shutil.which(agent):
                 return name, agent, None
             return name, agent, subprocess.run(
-                [sys.executable, str(ROOT / "consumer/consumer.py"), *cli[agent]], env=cenv, capture_output=True,
+                [*CONSUMER_CMD, *cli[agent]], env=cenv, capture_output=True,
                 text=True, timeout=300, cwd=home / "work", stdin=subprocess.DEVNULL)
         with ThreadPoolExecutor(4) as pool:
             runs = list(pool.map(lambda a: thread(*a), [(n, a) for n in consumers for a in cli]))
@@ -370,7 +393,17 @@ def main():
                   f"requests per donor {dict(sorted(Counter(owner[r['cred']][0] for r in mine).items()))}", flush=True)
 
         # A sub-agent asking for the other provider's model is refused before any donor sees it.
-        device = json.loads((consumers["desk"][0] / ".agent-relay" / "relay.json").read_text())
+        if RUST:
+            app = consumers["desk"][0] / ".agent-relay"
+            port = GW + 41
+            procs.append(subprocess.Popen([RELAY, "serve", "--port", str(port)], env=consumers["desk"][1],
+                                          stdout=open(tmp / "serve.log", "w"), stderr=subprocess.STDOUT))
+            wait_for(lambda: (app / "local.json").exists())
+            device = {"local_key": json.loads((app / "local.json").read_text())["local_key"], "port": port}
+            wait_for(lambda: call("GET", "/v1/whoami", headers={"Authorization": "Bearer " + device["local_key"]},
+                                  port=port)[0] == 200)
+        else:
+            device = json.loads((consumers["desk"][0] / ".agent-relay" / "relay.json").read_text())
         before = len(seen)
         codex_sub = {"session-id": "x", "thread-id": "x-sub", "originator": "codex_exec", "User-Agent": "codex_exec/0.164.0 (test)"}
         claude_sub = {"X-Claude-Code-Session-Id": "x", "X-Claude-Code-Agent-Id": "x-sub", "anthropic-version": "2023-06-01",

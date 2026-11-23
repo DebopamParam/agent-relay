@@ -188,6 +188,9 @@ All need an admin login, except `/login`, `POST /api/login` and `/health`. A log
 | `POST /api/consumers/<id>/limits` | Body `{"budget": {...}, "donor_id": "dnr_…" or null}`, any subset of the budget; `donor_id` left out keeps the link. Limits are positive, `hour` at most `day`, `parallel` at most 1000. 200 `{consumer}`. |
 | `POST /api/consumers/<id>/reset` | Revokes the bound device and issues a new setup key. 200 `{consumer, token, commands}`. |
 | `DELETE /api/consumers/<id>` | 204. Revokes the device. |
+| `POST /api/invites` | v2. Body `{"name": "...", "person": "...", "uses": true, "shares": {...}, "budget": {...}}`: `person` defaults to `name`; at least one role, `uses` and/or `shares` (as in `POST /api/donors`); `budget` as in `POST /api/consumers`. 201 `{invite, token, link, commands}`; `link` is `<public URL>/join#inv_…`. See Relay app (v2) below. |
+| `POST /api/min-version` | v2. Body `{"version": "2.1.0", "enforce": "now" \| "24h" \| "never"}`, or `{"version": null}` to clear it. 200 `{min_version}`. |
+| `DELETE /api/devices/<id>` | v2. 204. Removes the device with its donor and consumer, and closes its sockets with 4401. |
 
 `token` is shown once and never returned again. `commands` is a list of shell lines to paste on the device, for example:
 
@@ -213,9 +216,12 @@ Every `POST` and `DELETE` must send `Content-Type: application/json`. The gatewa
   "consumers": [ "Consumer" ],
   "sessions": [ "Session, newest first, at most 200" ],
   "recent": [ "Request event with phase done or failed, newest first, at most 30" ],
-  "totals": { "requests": 42, "failed": 1, "input_tokens": 512000, "cached_tokens": 431000, "output_tokens": 18000, "first_byte_ms_p50": 790 }
+  "totals": { "requests": 42, "failed": 1, "input_tokens": 512000, "cached_tokens": 431000, "output_tokens": 18000, "first_byte_ms_p50": 790 },
+  "v2": { "devices": [ "Device" ], "invites": [ "Invite, without its token" ], "min_version": null }
 }
 ```
+
+`relay-gateway` alone sends `v2`. A device is `{"id": "app_…", "name", "person", "roles": ["shares", "uses"], "consumer_id", "donor_id", "created_at", "last_seen", "version", "os", "online", "renew_failed": ["claude"]}`: its donor and consumer also appear in `donors` and `consumers`, with the token `v2:<device id>`. `min_version` is `{"version": "2.1.0", "enforce": "now" | "never" | <Unix time>}`.
 
 ### Event stream
 
@@ -295,3 +301,88 @@ The donor serves its owner's page on `127.0.0.1:47900` (`--panel-port`; `--no-pa
 | `POST /api/owner` | Header `X-Owner-Key`, `Content-Type: application/json`, body at most 4 KB: `{"paused": [...], "shares": {...}}` as in `X-Donor-Owner`. 200 with the state. The donor sends the new settings with its next heartbeat, at once. |
 
 The custom header means a browser must ask before sending it from another site, and the page never allows that.
+
+## Relay app (v2)
+
+`relay-gateway` also serves the `relay` app (`app/core`). An app process holds one WebSocket to the gateway and sends both its sharing and its use of the pool over it. The legacy routes above are unchanged, and v1 and v2 donors share one pool: a v2 request can go to a v1 donor and the other way round, through the same checks, budgets and routing.
+
+### Joining
+
+The admin makes an invite (`POST /api/invites`) and sends its link. `relay join <link>` makes an Ed25519 key on the device and sends:
+
+`POST /v2/join` with `{"invite": "inv_…", "public_key": "<base64, 32 bytes>", "proof": "<base64 signature>", "name": "<device name, at most 64 characters>"}`.
+
+`proof` is the new key's signature over `"relay-v2-join" ‖ sha256(invite) ‖ public key`, so the invite cannot be moved to another key in transit. Answers:
+
+| Status | Meaning |
+| --- | --- |
+| 200 | `{"device_id": "app_…", "person", "roles", "own_donor": "dnr_…" or null}`. The device holds the roles the invite carried: `shares` makes a donor with the invite's shares, `uses` a consumer with its budget, which never routes to `own_donor`. |
+| 400 | Malformed, or a proof that does not verify. |
+| 401 | An unknown invite (after a one-second pause), or one older than `RELAY_SETUP_KEY_DAYS` (7 by default). |
+| 409 | The invite was already used (`invalid_api_key`), or `{"error": "pool_limit"}` when the pool is full. |
+| 429 | Ten unknown invites from one address in 15 minutes, as for setup keys. |
+
+An invite works once. The device keeps its key in a file only it can read (mode 600, in a folder of mode 700; the macOS keychain comes in M4); the key never leaves the device.
+
+### Socket
+
+`GET /v2/ws`, upgraded to a WebSocket. Text messages are JSON objects with a `type` and at most 64 KB; binary messages are body frames. Any message over 256 KiB closes the socket.
+
+**Handshake.**
+
+1. The gateway sends `{"type": "challenge", "nonce": "<base64, 32 bytes>", "time": <Unix seconds>, "min_version": "2.1.0" or null, "deadline": <Unix seconds> or null}`.
+2. The app answers within 10 s with `{"type": "hello", "device_id", "version", "os", "time", "signature"}`. The signature is Ed25519 over `"relay-v2-hello" ‖ nonce ‖ device_id ‖ time (8 bytes, big-endian)`, and `time` must be within 300 s of the gateway's clock.
+3. The gateway answers with one of:
+   - `{"type": "welcome", "person", "roles", "shares", "policy", "warning"}`, where `warning` is set while the app is older than a minimum that applies later;
+   - `{"type": "refused", "reason"}` and close 4403, where `reason` is `unknown_device`, `bad_signature`, `clock_skew`, `bad_key` or `protocol`;
+   - `{"type": "upgrade_required", "min_version"}` and close 4426, once the minimum applies.
+
+**Messages after the welcome.** `id` is a request id, 32 lowercase hex digits.
+
+| Type | Direction | Fields and meaning |
+| --- | --- | --- |
+| `status` | app → gw | `logins` (`["codex", "claude"]`), `slots` (at most 64), `owner` (as `X-Donor-Owner`), `version`, `share`, `renew_failed`. Sent every 5 s and on change. `share` is true only on the socket that takes jobs (`relay share`); a second sharing socket of the same device replaces the first, which is closed with 4409. A donor is offline 15 s after its last `status`. `renew_failed` lists logins whose renewal did not move their expiry (see Login refresh). |
+| `donor_view` | gw → app | `view`: the donor object above, after each `status` of a sharing socket, for the owner's page. |
+| `req` | app → gw | `id`, `provider`, `path` (`/responses` for Codex; `/v1/messages` or `/v1/messages/count_tokens` for Claude), `query`, `headers` (at most 32 pairs), `body_len`; then `body_len` bytes of frames. It goes through the same checks as a signed HTTP request: allowlists, re-encoding, models, budgets, routing. At most 256 open requests and 64 MiB of half-sent bodies per socket. |
+| `job` | gw → app | `id`, `provider`, `path`, `headers`, `body_len`; then the gateway's re-encoded body as frames. The id is the gateway's, not the consumer's. |
+| `res_head` | donor → gw → consumer | `id`, `status`, `meta`: content type, rate-limit headers and `relay-reason`, as `X-Upstream-Meta`. |
+| `res_end` | donor → gw → consumer | `id`, `usage` (`{"input", "cached", "output"}`), `first_byte_ms`. |
+| `res_abort` | donor → gw → consumer | `id`, `reason`: the provider stream broke, or the donor went away after the first byte. |
+| `cancel` | either way | `id`, `reason`. From a consumer: drop the request; the gateway tells the donor. From the gateway to a donor: stop the job. From a donor: as `res_abort`. |
+| `ack` | receiver → sender of a response | `id`, `bytes`: see Flow control. |
+| `notice` | gw → app | `kind` (`update_available`, `share_changed`, `login_not_renewed`, `come_online`), `text`. The app shows `text`. `relay-gateway` sends none yet (M5, M9); an update warning comes in `welcome`. |
+| `logs_request` | gw → app | `upload_id`. Not sent yet (M6). |
+
+The gateway checks every field's bounds and closes the socket with 4400 on a message it cannot read or does not expect.
+
+**Frames.** A binary message is the 16 bytes of a request id followed by up to 256 KiB − 16 bytes of body. Request and job bodies are at most 32 MiB.
+
+**Flow control.** Each response stream has its own window of 1 MiB. A frame costs its body length plus 256. The sender stops a stream when its window is used up, and the receiver sends `ack` with the cost of what it has passed on (in batches of 64 KiB, or when it has nothing else queued). A full window pauses that request only; the socket and every other request on it keep moving. A donor that sends past its window, or data before `res_head`, loses the request.
+
+**Liveness.** The gateway pings every 10 s and closes a socket that sent nothing, not even a pong, for 35 s; with `status` every 5 s, a socket behind Cloudflare is never quiet for long. Apps reconnect after any close, waiting 1 s and then doubling up to 30 s, with jitter.
+
+**When a socket drops.**
+
+- A donor drops before the first byte of an answer: the request goes to another donor, as a failover.
+- A donor drops after the first byte: the consumer gets `res_abort`.
+- A consumer drops: its requests are cancelled, and their donors get `cancel`.
+
+**Close codes.**
+
+| Code | Meaning | The app |
+| --- | --- | --- |
+| 4400 | Protocol error. | Reconnects. |
+| 4401 | The device was removed. | Stops; joining again needs a new invite. |
+| 4403 | Refused at the handshake. | Stops. |
+| 4409 | Another process of the device took over sharing. | Keeps the socket for its own use and stops sharing. |
+| 4426 | Upgrade required. | Stops and says which version is needed. |
+
+### Local side
+
+The CLIs talk to the app's proxy on 127.0.0.1, as with `consumer.py`: `POST /v1/responses` (Codex), `POST /anthropic/<path>` (Claude Code) and `GET /v1/whoami`, with a local key as `Authorization: Bearer` or `x-api-key`. `relay serve` uses port 47800 and keeps its key in `local.json` (mode 600) in the app's home (`$RELAY_APP_HOME`, else `$XDG_CONFIG_HOME/agent-relay`, else `~/.config/agent-relay`); `relay codex` and `relay claude` start one on a random port with a new key. Requests on the socket are not signed one by one: the device key proved the device at the handshake, and TLS protects the socket after it (C2 in `docs/SECURITY.md`). `GET /v1/whoami` is 401 once the gateway refused or removed the device.
+
+`relay share` serves the owner's page on 127.0.0.1:47900 with the same API as the donor's (see Owner page), its key in `owner.json`; `view` there comes from `donor_view`.
+
+### Login refresh
+
+When a shared login expires within 5 minutes, `relay share` runs the agent's own CLI on the login where it lies: `codex mcp list` for Codex, `claude -p /status` for Claude Code, with `CODEX_HOME` or `CLAUDE_CONFIG_DIR` pointing at the login, for at most 60 s. It then reads the login again. If the expiry did not move, it says "login could not be renewed" on the device and lists the agent in `renew_failed`, which the dashboard shows on the device; it does not try that expiry again until the login changes. `relay` never refreshes a copy of a login and never writes the login files itself.

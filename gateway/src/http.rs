@@ -380,6 +380,9 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
         let id = id.to_string();
         return donor::result(relay, req, id).await;
     }
+    if path == "/v2/join" {
+        return crate::devices::join(relay, req).await;
+    }
     if path == "/api/login" {
         return admin::login(relay, req).await;
     }
@@ -403,6 +406,12 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     }
     if path.starts_with("/api/consumers/") && path.ends_with("/limits") {
         return admin::consumer_limits(relay, req).await;
+    }
+    if path == "/api/invites" {
+        return crate::devices::create_invite(relay, req).await;
+    }
+    if path == "/api/min-version" {
+        return crate::devices::set_min_version(relay, req).await;
     }
     not_found()
 }

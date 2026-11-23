@@ -28,12 +28,26 @@ fn unknown_donor() -> Response {
 /// What every donor request says about the donor: its logins, its slots, its owner's
 /// settings, that it is alive.
 fn report(relay: &Relay, donor_id: &str, req: &Req) {
-    let logins = crate::http::header_text(&req.headers, "x-donor-logins");
+    let logins = crate::http::header_text(&req.headers, "x-donor-logins").map(|l| parse_logins(&l));
     let slots = req.header("x-donor-slots");
+    let slots = (!slots.is_empty() && slots.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| slots.parse::<i64>().unwrap_or(MAX_SLOTS));
     let owner: Option<Owner> = match crate::http::header_text(&req.headers, "x-donor-owner") {
         None => Some(Owner::default()),
         Some(raw) => parse_owner(&raw),
     };
+    apply_report(relay, donor_id, logins, slots, owner);
+}
+
+/// A donor's report, from v1 headers or a v2 `status`: what it can serve, how many slots it
+/// has, its owner's settings. None leaves a value as it was.
+pub fn apply_report(
+    relay: &Relay,
+    donor_id: &str,
+    logins: Option<Vec<provider::Provider>>,
+    slots: Option<i64>,
+    owner: Option<Owner>,
+) {
     let t = crate::now();
     let mut notify = false;
     let mut dirty = false;
@@ -48,12 +62,11 @@ fn report(relay: &Relay, donor_id: &str, req: &Req) {
         let was = donor.state(cfg, t);
         donor.last_seen = t;
         if let Some(logins) = logins {
-            if donor.note_logins(parse_logins(&logins), t) {
+            if donor.note_logins(logins, t) {
                 notify = true;
             }
         }
-        if !slots.is_empty() && slots.bytes().all(|b| b.is_ascii_digit()) {
-            let n = slots.parse::<i64>().unwrap_or(MAX_SLOTS);
+        if let Some(n) = slots {
             donor.slots = n.clamp(1, MAX_SLOTS);
         }
         if let Some(owner) = owner {

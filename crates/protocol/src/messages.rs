@@ -94,12 +94,19 @@ pub enum Control {
     /// gw → app: then close code 4426.
     UpgradeRequired { min_version: String },
     /// app → gw every 5 s and on change: logins, slots, the owner's settings, version.
+    /// `share` is true only on the one socket of a device that takes jobs (`relay share`);
+    /// other sockets of the device (a `relay claude` next to it) leave the donor alone.
+    /// `renew_failed` lists logins whose expiry did not move after a renewal was tried.
     Status {
         logins: Vec<Provider>,
         slots: u32,
         #[serde(default)]
         owner: serde_json::Value,
         version: String,
+        #[serde(default)]
+        share: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        renew_failed: Vec<Provider>,
     },
     /// app (relay account) → gw, then `body_len` bytes of binary frames.
     Req {
@@ -135,6 +142,12 @@ pub enum Control {
     ResAbort { id: RequestId, reason: String },
     /// Either way: drop the request.
     Cancel { id: RequestId, reason: String },
+    /// Receiver → sender of a response stream: `bytes` more of the request's window are free
+    /// (see [`crate::frame::WINDOW`]). Sent as the receiver passes data on, never ahead of it.
+    Ack { id: RequestId, bytes: u64 },
+    /// gw → app (sharing), after each `status`: the gateway's view of the device's donor, as
+    /// the v1 heartbeat's `donor`, for the owner's page on the device.
+    DonorView { view: serde_json::Value },
     /// gw → app.
     Notice { kind: NoticeKind, text: String },
     /// gw → app: upload logs, only after a person or admin pressed "Send logs".
@@ -203,6 +216,8 @@ impl Control {
             Control::ResEnd { .. } => "res_end",
             Control::ResAbort { .. } => "res_abort",
             Control::Cancel { .. } => "cancel",
+            Control::Ack { .. } => "ack",
+            Control::DonorView { .. } => "donor_view",
             Control::Notice { .. } => "notice",
             Control::LogsRequest { .. } => "logs_request",
         }
@@ -215,7 +230,8 @@ impl Control {
             | Control::ResHead { id, .. }
             | Control::ResEnd { id, .. }
             | Control::ResAbort { id, .. }
-            | Control::Cancel { id, .. } => Some(*id),
+            | Control::Cancel { id, .. }
+            | Control::Ack { id, .. } => Some(*id),
             _ => None,
         }
     }
@@ -274,8 +290,11 @@ impl Control {
                 slots,
                 owner,
                 version,
+                renew_failed,
+                ..
             } => {
                 check(logins.len() <= Provider::ALL.len(), "logins")?;
+                check(renew_failed.len() <= Provider::ALL.len(), "renew_failed")?;
                 check((1..=MAX_SLOTS).contains(slots), "slots")?;
                 check(
                     owner.is_null() || owner.to_string().len() <= MAX_OWNER,
@@ -317,7 +336,10 @@ impl Control {
                     "meta",
                 )
             }
-            Control::ResEnd { .. } => Ok(()),
+            Control::ResEnd { .. } | Control::DonorView { .. } => Ok(()),
+            Control::Ack { bytes, .. } => {
+                check((1..=crate::frame::WINDOW).contains(bytes), "bytes")
+            }
             Control::Notice { text, .. } => check(text.len() <= MAX_NOTICE, "text"),
             Control::LogsRequest { upload_id } => check(short(upload_id, MAX_SHORT), "upload_id"),
         }

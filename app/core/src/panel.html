@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Relay donor</title>
+<style>
+:root{--bg:#f6f6f4;--card:#fff;--ink:#1b1b1a;--mute:#6b6a66;--line:#e3e2de;--acc:#2f6f4f;--warn:#a5620b;--bad:#b3261e;--fill:#2f6f4f;--track:#ecebe7}
+@media (prefers-color-scheme:dark){:root{--bg:#141413;--card:#1d1d1c;--ink:#ecebe7;--mute:#9b9a95;--line:#2e2e2c;--acc:#6fbf8f;--warn:#e0a24a;--bad:#f2867c;--fill:#6fbf8f;--track:#2a2a28}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:760px;margin:0 auto;padding:24px 16px 48px}
+header.top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px}
+h1{font-size:20px;margin:0}.sub{color:var(--mute);font-size:13px}
+.grow{flex:1}.pill{font-size:12px;padding:3px 10px;border-radius:99px;border:1px solid var(--line);white-space:nowrap}
+.pill.ok{color:var(--acc);border-color:currentColor}.pill.warn{color:var(--warn);border-color:currentColor}.pill.bad{color:var(--bad);border-color:currentColor}
+button{font:inherit;font-size:14px;padding:7px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button.main{background:var(--ink);color:var(--bg);border-color:var(--ink)}button.link{border:0;background:none;color:var(--mute);padding:4px 0;text-decoration:underline;font-size:13px}
+button:disabled{opacity:.5;cursor:default}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+.card h2{font-size:16px;margin:0}.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.win{margin-top:14px}.win .row{justify-content:space-between}.lab{font-weight:600;font-size:14px}
+.bar{position:relative;height:8px;border-radius:4px;background:var(--track);margin:8px 0 6px;overflow:hidden}
+.bar i{position:absolute;inset:0 auto 0 0;background:var(--fill)}.bar b{position:absolute;top:0;bottom:0;width:2px;background:var(--ink)}
+input[type=range]{width:100%;accent-color:var(--acc)}
+.note{color:var(--mute);font-size:13px;margin-top:4px}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:6px 4px;border-bottom:1px solid var(--line)}th{color:var(--mute);font-weight:500}
+.num{font-variant-numeric:tabular-nums}.err{color:var(--bad)}
+</style></head><body><main>
+<header class="top"><div class="grow"><h1>This device in Agent Relay</h1><div class="sub" id="gw"></div></div>
+<span class="pill" id="pill">...</span><button class="main" id="all" disabled>...</button></header>
+<div id="agents"></div>
+<section class="card"><h2>Recent requests</h2><div class="note">Ids and timings only. Prompts are never kept.</div><div id="hist"></div></section>
+<p class="note">Your limits can only lower what the relay admin set. The admin's limit is the hard cap. Pausing applies within a second, and requests already running finish.</p>
+<p class="err" id="err"></p>
+</main><script>
+const KEY = location.hash.slice(1), NAMES = {codex: 'Codex', claude: 'Claude Code'};
+const WIN = {'5h': '5-hour', week: 'Weekly'};
+let state = null, dragging = false;
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pct = (v) => v == null ? '-' : (Math.round(v * 10) / 10) + '%';
+async function call(method, path, body) {
+  const r = await fetch(path, {method, headers: {'X-Owner-Key': KEY, 'Content-Type': 'application/json'}, body: body && JSON.stringify(body)});
+  if (!r.ok) throw new Error(r.status === 401 ? 'Open the page with the link the donor printed. It carries the key.' : 'The donor answered ' + r.status);
+  return r.json();
+}
+async function save(owner) {
+  try { state = await call('POST', '/api/owner', owner); draw(); } catch (e) { document.getElementById('err').textContent = e.message; }
+}
+const owner = () => JSON.parse(JSON.stringify(state.owner));
+function agents() {
+  const v = state.view && state.view.providers || {};
+  return [...new Set([...Object.keys(v), ...state.logins])].filter((p) => NAMES[p]);
+}
+function draw() {
+  if (!state || dragging) return;
+  const v = state.view, paused = state.owner.paused, list = agents();
+  const allPaused = list.length > 0 && list.every((p) => paused.includes(p));
+  document.getElementById('gw').textContent = 'Gateway ' + state.gateway + (v ? '' : ' (no answer yet)');
+  const pill = document.getElementById('pill');
+  const [text, tone] = !v ? ['Waiting for gateway', 'warn'] : v.paused_by === 'admin' ? ['Paused by admin', 'warn']
+    : allPaused ? ['Paused by you', 'warn'] : v.state === 'offline' ? ['Offline', 'bad'] : ['Sharing', 'ok'];
+  pill.textContent = text; pill.className = 'pill ' + tone;
+  const all = document.getElementById('all');
+  all.disabled = list.length === 0; all.textContent = allPaused ? 'Resume sharing' : 'Pause sharing';
+  all.onclick = () => { const o = owner(); o.paused = allPaused ? [] : list; save(o); };
+  document.getElementById('agents').innerHTML = list.map((p) => {
+    const a = v && v.providers[p], on = paused.includes(p), signed = state.logins.includes(p);
+    const own = state.owner.shares[p] || {};
+    const rows = Object.keys(WIN).map((w) => {
+      const d = a ? a.donation[w] : null, cap = d ? d.admin_share : 100, mine = own[w];
+      const eff = d ? d.share : (mine ?? cap), used = d ? d.donated : 0;
+      return `<div class="win"><div class="row"><span class="lab">${WIN[w]}</span>
+        <span class="num">${pct(used)} used of ${pct(eff)}</span></div>
+        <div class="bar"><i style="width:${Math.min(100, cap ? used / cap * 100 : 0)}%"></i>${cap ? `<b style="left:${Math.min(100, eff / cap * 100)}%"></b>` : ''}</div>
+        <input type="range" min="0" max="${cap}" step="1" value="${mine ?? cap}" data-p="${p}" data-w="${w}" aria-label="${WIN[w]} limit for ${NAMES[p]}" ${cap ? '' : 'disabled'}>
+        <div class="note">Your limit <b class="num" id="v-${p}-${w}">${pct(mine ?? cap)}</b> of the account. The admin allows ${pct(cap)}.${d && d.account_pct != null ? ` Account use now ${pct(d.account_pct)}.` : ''}</div></div>`;
+    }).join('');
+    const st = !signed ? 'Not signed in on this device' : on ? 'Paused by you' : a ? ({ok: 'Sharing', paused: 'Paused', exhausted: 'Limit used', ceiling: 'Your own use is high', login_rejected: 'Login rejected', unreachable: 'Provider unreachable', no_login: 'Not signed in', off: 'Not shared by the admin'}[a.state] || a.state) : '';
+    return `<section class="card"><div class="row"><h2>${NAMES[p]}</h2><span class="pill ${on || !signed ? 'warn' : 'ok'}">${esc(st)}</span><span class="grow"></span>
+      <button data-toggle="${p}">${on ? 'Resume' : 'Pause'}</button></div>${rows}
+      ${Object.keys(own).length ? `<button class="link" data-reset="${p}">Use the admin's limits</button>` : ''}</section>`;
+  }).join('') || '<section class="card">No agent is signed in on this device.</section>';
+  document.querySelectorAll('[data-toggle]').forEach((b) => b.onclick = () => {
+    const o = owner(), p = b.dataset.toggle; o.paused = o.paused.includes(p) ? o.paused.filter((x) => x !== p) : [...o.paused, p]; save(o);
+  });
+  document.querySelectorAll('[data-reset]').forEach((b) => b.onclick = () => { const o = owner(); delete o.shares[b.dataset.reset]; save(o); });
+  document.querySelectorAll('input[type=range]').forEach((r) => {
+    r.onpointerdown = () => { dragging = true; };
+    r.oninput = () => { document.getElementById(`v-${r.dataset.p}-${r.dataset.w}`).textContent = pct(+r.value); };
+    r.onchange = () => { dragging = false; const o = owner(); (o.shares[r.dataset.p] ||= {})[r.dataset.w] = +r.value; save(o); };
+  });
+  const h = state.history;
+  document.getElementById('hist').innerHTML = h.length ? `<table><tr><th>Time</th><th>Agent</th><th>Status</th><th>Took</th></tr>${h.map((x) =>
+    `<tr><td class="num">${new Date(x.at * 1000).toLocaleTimeString()}</td><td>${esc(NAMES[x.provider] || x.provider)}</td><td class="num">${esc(x.status ?? '-')}</td><td class="num">${x.seconds}s</td></tr>`).join('')}</table>`
+    : '<p class="note">None yet.</p>';
+}
+async function tick() {
+  try { state = await call('GET', '/api/state'); document.getElementById('err').textContent = ''; draw(); }
+  catch (e) { document.getElementById('err').textContent = e.message; }
+}
+tick(); setInterval(tick, 2000);
+</script></body></html>

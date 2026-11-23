@@ -14,10 +14,24 @@ pub mod messages;
 pub mod v1;
 pub mod version;
 
-pub use frame::{BodyAssembler, FrameError, RequestId, MAX_CHUNK, MAX_FRAME};
+pub use frame::{BodyAssembler, FrameError, RequestId, MAX_CHUNK, MAX_FRAME, WINDOW};
 pub use handshake::{DeviceKey, HandshakeError, MAX_SKEW_SECONDS};
 pub use messages::{Control, MessageError};
 pub use version::{MinVersion, Verdict, Version, UPGRADE_CLOSE_CODE};
+
+/// WebSocket close codes the gateway uses (besides the standard ones).
+pub mod close {
+    /// `refused`: the hello did not check out (unknown device, signature, clock).
+    pub const REFUSED: u16 = 4403;
+    /// Another socket of the same device took over sharing.
+    pub const REPLACED: u16 = 4409;
+    /// A malformed or out-of-order message.
+    pub const PROTOCOL: u16 = 4400;
+    /// The app is below the minimum version ([`crate::UPGRADE_CLOSE_CODE`]).
+    pub const UPGRADE: u16 = crate::version::UPGRADE_CLOSE_CODE;
+    /// The device was removed by the admin.
+    pub const REVOKED: u16 = 4401;
+}
 
 use base64::Engine as _;
 use rand::RngCore as _;

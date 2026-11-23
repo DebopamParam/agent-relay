@@ -114,7 +114,7 @@ fn py_float_of(v: &Value) -> Option<f64> {
 }
 
 /// The shares of a new donor: `{provider: {"5h": pct, "week": pct}}`, or empty if invalid.
-fn parse_shares(raw: Option<&Value>) -> BTreeMap<Provider, BTreeMap<Window, f64>> {
+pub fn parse_shares(raw: Option<&Value>) -> BTreeMap<Provider, BTreeMap<Window, f64>> {
     let mut shares = BTreeMap::new();
     let Some(Value::Object(raw)) = raw else {
         return shares;
@@ -255,6 +255,8 @@ pub async fn reset_consumer(relay: Arc<Relay>, mut req: Req) -> axum::response::
         let mut inner = relay.lock();
         let t = crate::now();
         if inner.pool.reset_device(&id, &digest(&token), t) {
+            // A v2 device using this consumer loses that role.
+            crate::devices::unlink(&mut inner, &id);
             relay.save(&inner);
             inner.pool.consumer(&id).map(|c| c.public(t))
         } else {
@@ -384,6 +386,17 @@ pub async fn delete(relay: Arc<Relay>, req: Req) -> axum::response::Response {
                 .iter()
                 .position(|c| c.id == item)
                 .map(|i| drop(pool.consumers.remove(i))),
+            "devices" => {
+                let gone = crate::devices::remove_device(&relay, &mut inner, item);
+                drop(inner);
+                if !gone {
+                    return api_error(404, "Not found", "relay_error");
+                }
+                relay.notify_all();
+                relay.mark_dirty();
+                tracing::info!(event = "device_removed", device = item);
+                return send_json(204, None, &[]);
+            }
             _ => None,
         };
         if removed.is_some() {
@@ -394,6 +407,7 @@ pub async fn delete(relay: Arc<Relay>, req: Req) -> axum::response::Response {
                     c.donor_id = None;
                 }
             }
+            crate::devices::unlink(&mut inner, item);
             relay.save(&inner);
         }
         removed.is_some()

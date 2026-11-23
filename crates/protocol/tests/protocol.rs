@@ -307,7 +307,10 @@ fn every_message_round_trips() {
             slots: 2,
             owner: serde_json::json!({"paused": []}),
             version: "2.0.0".into(),
+            share: true,
+            renew_failed: vec![Provider::Claude],
         },
+        Control::Ack { id, bytes: 4096 },
         Control::Req {
             id,
             provider: Provider::Claude,
@@ -345,6 +348,9 @@ fn every_message_round_trips() {
             id,
             reason: "client_gone".into(),
         },
+        Control::DonorView {
+            view: serde_json::json!({"state": "ready"}),
+        },
         Control::Notice {
             kind: NoticeKind::ComeOnline,
             text: "Please come online".into(),
@@ -377,6 +383,8 @@ fn bounds_are_checked_on_decode() {
         slots,
         owner: serde_json::Value::Null,
         version: "2.0.0".into(),
+        share: false,
+        renew_failed: vec![],
     };
     assert!(Control::decode(&status(64).encode()).is_ok());
     assert_eq!(
