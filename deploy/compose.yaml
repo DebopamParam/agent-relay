@@ -63,6 +63,8 @@ services:
       dockerfile: deploy/Dockerfile
     image: agent-relay-gateway:${RELAY_IMAGE_TAG:-local}
     restart: unless-stopped
+    # .env holds the secrets: the admin token, and the Slack bot token and channel
+    # (RELAY_SLACK_BOT_TOKEN, RELAY_SLACK_CHANNEL; empty, the default, sends nothing to Slack).
     env_file:
       - path: ${RELAY_ENV_FILE:-.env}
         required: true

@@ -194,6 +194,9 @@ All need an admin login, except `/login`, `POST /api/login` and `/health`. A log
 | `GET /api/logs/<id>` | v2. The uploaded zip, as an attachment. 404 for an unknown id. |
 | `DELETE /api/logs/<id>` | v2. 204. Deletes the upload now; the gateway deletes every upload 30 days after it arrived anyway. |
 | `POST /api/test-error` | v2. Body `{}`. Sends a test error to the error tracker (`RELAY_SENTRY_DSN`) and logs `event=test_error` with its request id. 200 `{"rid": "req_…", "event_id": "<32 hex>" or null, "errors": <is a tracker set>}`. |
+| `POST /api/slack/ask` | v2. Body `{}`. The admin's **Ask donors to come online**, posted as "The relay admin"; not held to a person's 12-hour limit, but to one press a minute. 200 `{"outcome": "sent", "retry_at": null, "muted_until": null}`; 429 with `outcome` `cooldown` and `retry_at` within that minute; 409 `not_set_up`; 502 `failed`. |
+| `POST /api/slack/mute` | v2. Body `{"person": "Ana", "mute": "24h" \| "7d" \| "on" \| "off"}`: mutes the person's Slack alerts for 24 hours, 7 days, or until set `off`; a mute ends by itself at its time. The person's apps get a new `welcome`. 200 `{"person", "slack": <Slack person, below>}`; 400 for another `mute`, 404 for a person the gateway does not know. |
+| `POST /api/slack/user` | v2. Body `{"person": "Ana", "user": "ana"}`: who to mention for the person. `user` is a name as Slack shows it (user name, display name or full name, any case, with or without `@`), looked up with `users.list`, or a member id (`U0123ABCD`, `W…`) kept as it is; `""` or null clears it. 200 `{"person", "slack"}`; 400 for a value that cannot be a name, 404 for an unknown person or nobody of that name, 409 when several people have that name or when Slack is not set up and the value is not a member id, 502 when Slack refused the lookup (the message names Slack's error code). |
 | `GET /auth/admin` | v2. 204 for an admin login, else 302 to `/login`. For a reverse proxy's `forward_auth`: `deploy/Caddyfile` puts Bugsink (`/bugsink/`) and VictoriaLogs (`/logs/`) behind it. |
 | `POST /api/models` | v2. Body `{"provider": "codex" \| "claude", "models": ["claude-opus-*", "claude-sonnet-4-6"]}`: exact names, or a prefix ending in `*`; at most 50. An empty list allows the provider's whole family again. Saved in the state file and used over `RELAY_CODEX_MODELS` and `RELAY_CLAUDE_MODELS` from then on; enforced by the same model check as those. 200 `{policy}`; 400 for a name of the other provider's family (Claude Code takes `claude-*` only, Codex any other). |
 
@@ -220,13 +223,14 @@ Every `POST` and `DELETE` must send `Content-Type: application/json`. The gatewa
   "v2": { "devices": [ "Device" ], "invites": [ "Invite, without its token" ], "invite_history": [ "Used or expired invite" ],
           "min_version": null, "usage": { "<consumer or donor id>": "Usage" },
           "models": { "codex": [ { "model": "gpt-5.5", "requests": 12, "last_at": 1793500000 } ], "claude": [] },
-          "release": null, "logs": [ "Log upload" ], "errors": true }
+          "release": null, "logs": [ "Log upload" ], "errors": true,
+          "slack": { "enabled": true, "admin_next_at": null, "people": { "Ana": "Slack person" } } }
 }
 ```
 
 `relay-gateway` alone sends `v2`. A device is `{"id": "app_…", "name", "person", "roles": ["shares", "uses"], "consumer_id", "donor_id", "created_at", "last_seen", "version", "os", "online", "renew_failed": ["claude"]}`: its donor and consumer also appear in `donors` and `consumers`, with the token `v2:<device id>`. `min_version` is `{"version": "2.1.0", "enforce": "now" | "never" | <Unix time>}`.
 
-An invite is `{"id", "name", "person", "roles", "shares", "budget", "created_at", "expires_at", "used", "device_id", "opened_at"}`; `opened_at` is when the invite page first showed it, and `invite_history` adds `expired`. Usage is `{"hour", "day", "week", "month"}`: the last 60 minutes, the last 24 hours, and the last 7 and 30 calendar days (UTC), each `{"requests", "failed", "refused", "input_tokens", "cached_tokens", "output_tokens"}`, for a consumer id (what the device used) and a donor id (what it gave). Counts live in `usage.json` beside the state file. `models` lists per route the models requested in the last 7 days, most used first. `release` is what the releases folder offers (`{"version", "pub_date", "platforms", "downloads"}`, see Downloads and updates), or null. A log upload is `{"id": "logs_…", "device_id", "device", "person", "by": "admin" | "person", "at", "bytes", "url": "/api/logs/<id>"}`, newest first; `errors` says whether error reports go to a tracker.
+An invite is `{"id", "name", "person", "roles", "shares", "budget", "created_at", "expires_at", "used", "device_id", "opened_at"}`; `opened_at` is when the invite page first showed it, and `invite_history` adds `expired`. Usage is `{"hour", "day", "week", "month"}`: the last 60 minutes, the last 24 hours, and the last 7 and 30 calendar days (UTC), each `{"requests", "failed", "refused", "input_tokens", "cached_tokens", "output_tokens"}`, for a consumer id (what the device used) and a donor id (what it gave). Counts live in `usage.json` beside the state file. `models` lists per route the models requested in the last 7 days, most used first. `release` is what the releases folder offers (`{"version", "pub_date", "platforms", "downloads"}`, see Downloads and updates), or null. A log upload is `{"id": "logs_…", "device_id", "device", "person", "by": "admin" | "person", "at", "bytes", "url": "/api/logs/<id>"}`, newest first; `errors` says whether error reports go to a tracker. `slack.enabled` says whether a Slack bot is set up (the token itself never leaves the gateway's environment); `admin_next_at` is when the admin's button works again after a press, or null. A Slack person is `{"user_id": "U0123ABCD" or null, "user_name": "Ana" or null, "next_at": <Unix seconds> or null, "muted": false, "muted_until": <Unix seconds> or null}`: `next_at` is when the person may ask again, `muted_until` null while `muted` means until turned back on. People with nothing set are left out.
 
 ### Event stream
 
@@ -336,7 +340,7 @@ An invite works once. The device keeps its key in a file only it can read (mode 
 1. The gateway sends `{"type": "challenge", "nonce": "<base64, 32 bytes>", "time": <Unix seconds>, "min_version": "2.1.0" or null, "deadline": <Unix seconds> or null}`.
 2. The app answers within 10 s with `{"type": "hello", "device_id", "version", "os", "time", "signature"}`. The signature is Ed25519 over `"relay-v2-hello" ‖ nonce ‖ device_id ‖ time (8 bytes, big-endian)`, and `time` must be within 300 s of the gateway's clock.
 3. The gateway answers with one of:
-   - `{"type": "welcome", "person", "roles", "shares", "policy", "warning", "errors"}`, where `errors` is true when the gateway forwards error reports (see `error_report`), and `shares` is the admin's share for this device in the form of `POST /api/invites` (`{"codex": {"5h": 20, "week": 10}}`, or null when it shares nothing; the app caps the owner's sliders at it) and `warning` is set while the app is older than a minimum that applies later;
+   - `{"type": "welcome", "person", "roles", "shares", "policy", "warning", "errors", "alerts"}`, where `errors` is true when the gateway forwards error reports (see `error_report`), `alerts` is the person's Slack alerts (see Slack alerts; left out by a gateway without them, and the app then sends no `ask_donors`), and `shares` is the admin's share for this device in the form of `POST /api/invites` (`{"codex": {"5h": 20, "week": 10}}`, or null when it shares nothing; the app caps the owner's sliders at it) and `warning` is set while the app is older than a minimum that applies later;
    - `{"type": "refused", "reason"}` and close 4403, where `reason` is `unknown_device`, `bad_signature`, `clock_skew`, `bad_key` or `protocol`;
    - `{"type": "upgrade_required", "min_version"}` and close 4426, once the minimum applies.
 
@@ -353,7 +357,9 @@ An invite works once. The device keeps its key in a file only it can read (mode 
 | `res_abort` | donor → gw → consumer | `id`, `reason`: the provider stream broke, or the donor went away after the first byte. |
 | `cancel` | either way | `id`, `reason`. From a consumer: drop the request; the gateway tells the donor. From the gateway to a donor: stop the job. From a donor: as `res_abort`. |
 | `ack` | receiver → sender of a response | `id`, `bytes`: see Flow control. |
-| `notice` | gw → app | `kind` (`update_available`, `share_changed`, `login_not_renewed`, `come_online`), `text`. The app shows `text`. `relay-gateway` sends none yet (M9); an update warning comes in `welcome`, a share change as a new `welcome`. |
+| `notice` | gw → app | `kind` (`update_available`, `share_changed`, `login_not_renewed`, `come_online`), `text` (at most 2 KB). The app shows `text`. `relay-gateway` sends `come_online` to the sharing computers that are not sharing when someone asks donors to come online, and `login_not_renewed` to a computer whose `renew_failed` gains an agent (see Slack alerts); an update warning comes in `welcome`, a share change as a new `welcome`. |
+| `ask_donors` | app → gw | No fields. The person pressed **Ask donors to come online** (or ran `relay ask-donors`). Sent only when `welcome.alerts` is present. The gateway answers with `ask_donors_result`. |
+| `ask_donors_result` | gw → app | `outcome`: `sent`, `cooldown` (with `retry_at`, Unix seconds), `muted` (with `muted_until`, Unix seconds, left out for "until the admin turns it back on"), `not_set_up` (no Slack on this gateway), `not_allowed` (the device does not use the pool) or `failed` (Slack refused or did not answer; nothing was counted). A second `ask_donors` on the same socket within 10 s gets `cooldown` without asking Slack. |
 | `logs_request` | gw → app | `upload_id`, `token` (`lgt_…`, one use, 15 minutes). The app zips its log (`relay.log` or `app.log`, scrubbed of keys, tokens, addresses and home paths, plus a short `info.txt` of version and OS) and uploads it to `POST /v2/logs` with the token. Sent after `POST /api/devices/<id>/logs`, or as the answer to `logs_offer`. |
 | `logs_offer` | app → gw | No fields. The person pressed **Send logs** (or ran `relay send-logs`). The gateway answers with `logs_request`; at most one per device every 30 seconds, others are ignored. |
 | `error_report` | app → gw | `event`: one Sentry event, already scrubbed by the app. Sent only when `welcome.errors` is true. The gateway scrubs it again, tags it `source=app`, `device` and `app_version`, and forwards it to its tracker. At most 20 per socket in 10 minutes and 256 KiB each; more are dropped. |
@@ -395,6 +401,31 @@ The gateway checks every field's bounds and closes the socket with 4400 on a mes
 | 413 | Over 50 MiB in all, or a chunk over 8 MiB. |
 
 The gateway keeps uploads in `$RELAY_DATA/logs/` (`<id>.zip` and `<id>.json`, mode 600, in a folder of mode 700) for the admin (`GET /api/logs/<id>`), and deletes them after 30 days. A partial upload whose token expired is deleted within the hour.
+
+### Slack alerts
+
+Optional. `relay-gateway` posts to one Slack channel through a bot when `RELAY_SLACK_BOT_TOKEN` (`xox…`, a secret) and `RELAY_SLACK_CHANNEL` (a channel id, `C0123ABCD`) are both set; with either missing or malformed it logs `slack_config_invalid` and sends nothing. The bot needs the scopes `chat:write` and `users:read`, and must be in the channel. `RELAY_SLACK_API` replaces `https://slack.com/api` for tests (`https://…`, or `http://127.0.0.1:…` / `http://localhost:…` only).
+
+Calls, each with `Authorization: Bearer <token>` and a 10-second timeout, off every request path:
+
+- `POST chat.postMessage` with `{"channel", "text", "unfurl_links": false, "unfurl_media": false}`.
+- `GET users.list?limit=200&cursor=…`, page by page (at most 50 pages), only when the admin sets a person's Slack user by name. Deleted users and bots are skipped. Only `id`, `name`, `profile.display_name` and `profile.real_name` are read; no email is asked for or kept.
+
+An answer `{"ok": false, "error": "<code>"}`, an HTTP error or no answer is a failure; the gateway logs `event=slack_failed` with the code only (`not_in_channel`, `invalid_auth`, `http_500`, `transport`, …).
+
+`welcome.alerts` is `{"slack": <a bot is set up>, "allowed": <the device uses the pool>, "next_at": <Unix seconds> (only while the person's 12 hours run), "muted": <bool>, "muted_until": <Unix seconds> (only for a mute with an end)}`. The gateway sends a new `welcome` to the person's sockets when any of it changes (an ask, a mute).
+
+**Ask donors to come online.** From `ask_donors` or `POST /api/slack/ask`. Checked in this order: Slack set up, the device uses the pool, the person is not muted, and the person's last ask was more than 12 hours ago (across all their computers; kept in the state file). Then the gateway posts:
+
+> Ana asks donors to come online: no Codex or Claude donor is free right now. <@U0123ABCD> <@U0456EFGH>
+
+naming the agents (Codex, Claude) that have no donor with a free slot (just "Ana asks donors to come online." when both have one), and mentioning each person with a Slack user who has a computer that may share one of those agents and is not sharing it now, never the asker. Names are escaped (`&`, `<`, `>`); mentions are built only from stored member ids that match `^[UW][A-Z0-9]{2,}$`. When the post succeeds, every connected computer that may share and is not sharing gets a `come_online` notice ("… Turn sharing on in Agent Relay if you can."), except the asker's computers. When it fails, the ask is not counted.
+
+**Login could not be renewed.** When a device's `status` adds an agent to `renew_failed`, at most once per device and agent every 12 hours (kept in the state file), the gateway posts
+
+> Desk (Bo): the Codex login could not be renewed. Open Codex once on that computer to sign in again. <@U0BO>
+
+mentioning the device's person when they have a Slack user, and sends that device a `login_not_renewed` notice. A mute does not hold this message back.
 
 ### Local side
 

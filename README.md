@@ -74,6 +74,17 @@ On the dashboard, **Add person** asks for their name and the computer's, then wh
 
 **People** lists everyone with their computers, roles, online state, app version, logins that could not be renewed, and what they used from and gave to the pool in the last hour and day; there the admin changes a computer's shares or budgets, revokes an invite, asks a computer for its logs, or removes it. **Settings** sets the minimum app version (now, in 24 hours, or a warning only), shows the models seen per agent, and can limit each agent to a list of models.
 
+### Slack alerts (optional)
+
+The gateway can post two kinds of message to one Slack channel, through a Slack bot:
+
+- **Ask donors to come online.** A person whose computer uses the pool presses **Ask donors to come online** on the app's **Relay account** tab (or runs `relay ask-donors`) when no donor is free. The message names them and the agents with no free donor, and mentions the people who could share one of those agents but are not sharing it now; those people's apps also show a notice. The admin has the same button under **Settings → Slack alerts**.
+- **Login could not be renewed.** When a computer reports that it could not renew a login, the channel hears which computer and agent, with its owner mentioned, and the computer's app shows it too. At most once per computer and agent every 12 hours.
+
+Set it up: make a Slack app at api.slack.com/apps, give its bot the scopes `chat:write` and `users:read`, install it in the workspace, invite the bot to the channel, and set `RELAY_SLACK_BOT_TOKEN` (the bot token, `xoxb-…`) and `RELAY_SLACK_CHANNEL` (the channel id, `C0123ABCD`) in `deploy/.env`, then `deploy/relay up`. **Settings** shows whether Slack is set up. The token is a secret: it is never logged, shown or saved in the state file. Messages carry names and counts only, never prompts or logins.
+
+Limits: a person may ask at most once every 12 hours, across all their computers (the app then says when the next ask is possible). The admin's own button is not limited, except one press a minute. In a person's panel on **People**, the admin sets their Slack user (a name as Slack shows it, `@name`, or a member id such as `U0123ABCD`; the gateway looks it up and shows who it found, never an email), and mutes their alerts for 24 hours, 7 days or until turned back on. A muted person's app says that the admin paused their Slack alerts, and until when.
+
 ### 3. Join
 
 The link opens the invite page, which says who the invite is for and what it lets the computer do, offers the app for their system (Linux `.deb` and `.AppImage`, a macOS `.dmg` for Apple Silicon and Intel with the first-launch steps for an app not notarized yet; Windows later) and, once it is installed, an **Open in Agent Relay** button (a `relay://join/…` link), or the link to paste into the app. The app shows the gateway, their name and what they are invited to do, and lets them lower (never raise) each share before they press **Start**. Nothing is shared before that.
@@ -102,6 +113,7 @@ relay share --serve                                # both at once, over one sock
 relay status                                       # connected, refused or offline, and whose logins these are; --json for scripts
 relay owner pause codex                            # the owner's own controls
 relay send-logs                                    # send this computer's log to the relay admin
+relay ask-donors                                   # ask donors on the relay's Slack channel to come online
 relay account                                      # the relay account for other apps: home, environment, shell line; --json
 relay account check                                # is everything in place? no tokens spent; --json, --client-name
 relay skill path                                   # where the skill for your coding agent is (relay skill print: its text)
@@ -175,7 +187,7 @@ The end-to-end test (`tests/e2e.rs`) runs the release `relay-gateway`, `relay` a
 
 The fan-out test (`tests/fanout.rs`) runs two using computers, each with one Codex and one Claude Code thread that spawns six sub-agents, against four sharing computers: one sharing only Codex, one only Claude Code, two sharing both. It checks that sub-agents spread over every donor, that each stays on one donor, that a sub-agent can use another model of its own provider, and that no request reaches the other provider or a donor that does not share its agent. Both were last run with Codex 0.170.0 and Claude Code 2.1.327.
 
-`relay-gateway` reads its settings from the environment (`deploy/.env.example` explains each one). A few matter for development: `RELAY_WEB`, the dashboard directory, which defaults to `gateway/web` of the checkout it was built from; `RELAY_RELEASES`, the folder of app releases it serves at `/get/app` (default `releases` in `RELAY_DATA`); `RELAY_SENTRY_DSN` (and `RELAY_SENTRY_ENVIRONMENT`), where scrubbed error reports go, Bugsink or Sentry; `RELAY_LOG_URL`, a VictoriaLogs JSON-lines address that gets every log line too; and `RELAY_TRUSTED_PROXIES`, reverse proxies whose `X-Real-IP` it believes.
+`relay-gateway` reads its settings from the environment (`deploy/.env.example` explains each one). A few matter for development: `RELAY_WEB`, the dashboard directory, which defaults to `gateway/web` of the checkout it was built from; `RELAY_RELEASES`, the folder of app releases it serves at `/get/app` (default `releases` in `RELAY_DATA`); `RELAY_SENTRY_DSN` (and `RELAY_SENTRY_ENVIRONMENT`), where scrubbed error reports go, Bugsink or Sentry; `RELAY_LOG_URL`, a VictoriaLogs JSON-lines address that gets every log line too; `RELAY_TRUSTED_PROXIES`, reverse proxies whose `X-Real-IP` it believes; and `RELAY_SLACK_BOT_TOKEN` with `RELAY_SLACK_CHANNEL` for Slack alerts (`RELAY_SLACK_API` points them at a stand-in Slack API in tests, `http://127.0.0.1:…` only).
 
 Every relay request has an id, `req_…`, made by the app's proxy, returned as `X-Relay-Request-Id`, and logged as `rid` by the app and the gateway, so one search finds a request everywhere.
 
