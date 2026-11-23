@@ -161,12 +161,8 @@ impl Session {
 
         let mut served = None;
         if opts.serve {
-            let mut local: config::Local = config::read_json(&paths.local()).unwrap_or_default();
-            if opts.new_key || !local.local_key.starts_with("relay-local-") {
-                local.local_key = config::new_local_key();
-                config::write_json(&paths.local(), &local)
-                    .map_err(|e| StartError::Other(format!("Cannot save the local key: {e}")))?;
-            }
+            let local = config::local_settings(paths, opts.new_key)
+                .map_err(|e| StartError::Other(format!("Cannot save the local key: {e}")))?;
             let listener = match proxy::bind(opts.port).await {
                 Ok(l) => l,
                 Err(e) => {
@@ -176,6 +172,7 @@ impl Session {
                     return Err(StartError::Port(opts.port, e.to_string()));
                 }
             };
+            let _ = config::save_local_port(paths, opts.port);
             let url = format!("http://127.0.0.1:{}", opts.port);
             let _ = launch::ensure_profiles(paths, config::DEFAULT_MODEL);
             launch::codex_serve_profile(paths, &url)

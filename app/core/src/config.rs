@@ -377,15 +377,38 @@ pub fn save_key(path: &Path, key: &DeviceKey) -> io::Result<()> {
     private_write(path, format!("{}\n", key_text(key)).as_bytes())
 }
 
-/// `local.json`: the key apps send the local proxy of `relay serve`.
+/// `local.json`: the key apps send the local proxy of `relay serve`, and the port it last
+/// listened on (so `relay account` finds a proxy started with `--port`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Local {
     #[serde(default)]
     pub local_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 pub fn new_local_key() -> String {
     format!("relay-local-{}", protocol::token_urlsafe(24))
+}
+
+/// `local.json`, with a key made (and saved) when it has none or `renew` asks for a new one.
+pub fn local_settings(paths: &Paths, renew: bool) -> io::Result<Local> {
+    let mut local: Local = read_json(&paths.local()).unwrap_or_default();
+    if renew || !local.local_key.starts_with("relay-local-") {
+        local.local_key = new_local_key();
+        write_json(&paths.local(), &local)?;
+    }
+    Ok(local)
+}
+
+/// Records the port the local proxy listens on, in `local.json`.
+pub fn save_local_port(paths: &Paths, port: u16) -> io::Result<()> {
+    let mut local: Local = read_json(&paths.local()).unwrap_or_default();
+    if local.port != Some(port) {
+        local.port = Some(port);
+        write_json(&paths.local(), &local)?;
+    }
+    Ok(())
 }
 
 /// This device's name, for the dashboard: the host name (on macOS the computer's name from

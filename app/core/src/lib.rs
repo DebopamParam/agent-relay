@@ -1,6 +1,8 @@
 //! Agent Relay app core (v2, build plan M3): the library under the headless `relay` binary,
 //! and later under the desktop app.
 //!
+//! - [`account`]: `relay account` (the relay as a separate account in other apps), its
+//!   check, and `relay skill`.
 //! - [`config`]: the app home, the device it joined as, its key (mode 600).
 //! - [`join`]: `relay join <invite link>`.
 //! - [`link`]: the one WebSocket to the gateway, with reconnect, status and flow control.
@@ -16,6 +18,7 @@
 //! - [`logs`]: "Send logs": the zip and its upload to the gateway.
 //! - [`zip`]: the zip writer.
 
+pub mod account;
 pub mod config;
 pub mod donor;
 pub mod join;
