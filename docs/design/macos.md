@@ -33,6 +33,10 @@ After that it opens like any app, with no dialog. Or, in Terminal, `xattr -dr co
 
 ![The first launch, step by step](app-shots/mac-first-launch.png)
 
+The invite page in Safari on that Mac, serving the release staged from this build (`/get/app` and the invite both offer the universal `.dmg`):
+
+![The invite page on a Mac](app-shots/mac-invite-page.png)
+
 **Drag in Finder; do not copy in Terminal or run from the disk image.** A quarantined app that Finder did not move (copied with `cp` or `ditto`, or opened straight from the mounted `.dmg`) runs *translocated*: from a random read-only folder under `/private/var/folders/…/AppTranslocation/`. From there the updater cannot replace it, and start at login and the `relay` link would point at a folder that goes away. Finder's drag marks the copy (quarantine flags `0183` instead of `0083`) and it runs from `/Applications`. The app checks its own path and, when it runs from `/Volumes/` or a translocated folder, says at the top of the window: *Quit it, drag Agent Relay onto Applications in Finder, and open it from there.*
 
 With a Developer ID and notarization these steps go away; that needs the owner's Apple Developer account.
