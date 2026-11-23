@@ -87,6 +87,8 @@ The app reads logins where the CLIs keep them, and never copies them:
 
 When a login expires within 5 minutes, the app renews it in place with the agent's own CLI, and reports "login could not be renewed" when that does not work.
 
+The app's Logins rows and `relay status` also say whose login it is: the account's email and plan (for example `riya@example.com · Claude Max`, `ChatGPT Plus`), from Codex's login and Claude Code's `.claude.json`. Nothing shows when the files do not say. The email stays on the computer: the gateway, the admin's dashboard, logs and error reports never get it.
+
 ### In a terminal
 
 `relay` (crate `app/core`, installed with the app) does the same without a window:
@@ -97,7 +99,7 @@ relay share                                        # share this computer's login
 relay codex …   /   relay claude …                 # run an agent through the pool (arguments pass through)
 relay serve                                        # local proxy on 127.0.0.1:47800 for apps that start the CLI
 relay share --serve                                # both at once, over one socket
-relay status                                       # connected, refused or offline; --json for scripts
+relay status                                       # connected, refused or offline, and whose logins these are; --json for scripts
 relay owner pause codex                            # the owner's own controls
 relay send-logs                                    # send this computer's log to the relay admin
 relay account                                      # the relay account for other apps: home, environment, shell line; --json

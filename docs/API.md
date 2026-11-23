@@ -402,6 +402,10 @@ The CLIs talk to the app's proxy on 127.0.0.1: `POST /v1/responses` (Codex), `PO
 
 The local key is the agent's proof to the proxy, which refuses any other with a 401 and never passes it on. The proxy listens on 127.0.0.1 only; `--new-key` replaces the key of `relay serve`. `relay serve` prints the home folder and environment each app's account needs, and records its port in `local.json` as `port` (absent means 47800), so `relay account` finds a proxy started with `--port`.
 
+### relay status
+
+`relay status --json` prints `{"home", "gateway", "device_id", "person", "roles", "connected", "refused", "warning", "owner", "usage", "logins"}` and exits 0 when connected, 2 when refused and 3 when the gateway cannot be reached. `logins` says whose login each agent on this computer uses, `{"codex": {"email", "plan"}, "claude": {…}}` (either value null when unknown), only for agents whose files name an account: Codex's `auth.json` (the `id_token`'s `email` and `https://api.openai.com/auth` → `chatgpt_plan_type`, as `ChatGPT Plus`) and Claude Code's `.claude.json` (`oauthAccount.emailAddress`, `planDisplayName`) or its login's `subscriptionType` (as `Claude Max`). It reads files only, never the keychain. The desktop app shows the same in its Logins rows. None of it is sent to the gateway (C1 in `docs/SECURITY.md`).
+
 ### relay account
 
 `relay account [claude|codex] [--port N] [--json]` describes the relay account other apps add next to their own: one per agent, or the one named. It makes the agents' relay profiles if they are missing and never changes the person's own homes (`~/.claude`, `~/.codex`). It probes the proxy with `GET /v1/whoami`. `--json` prints, with `version` 1:
