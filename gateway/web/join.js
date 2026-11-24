@@ -67,7 +67,7 @@
     }
   }
 
-  const KINDS = { deb: 'Debian, Ubuntu (.deb)', appimage: 'Any Linux (.AppImage)', dmg: 'macOS (.dmg)', msi: 'Windows (.msi)', exe: 'Windows (.exe)' };
+  const KINDS = { deb: 'Debian, Ubuntu (.deb)', appimage: 'Any Linux (.AppImage)', dmg: 'macOS (.dmg)', msi: 'Windows (.msi)', exe: 'Windows (.exe)', nsis: 'Windows (.exe installer)' };
   const ARCH = { x86_64: 'Intel/AMD 64-bit', aarch64: 'ARM 64-bit', universal: 'Apple Silicon and Intel' };
   // This computer's system. Chrome's user agent says x86_64 on every Linux, so ask its
   // client hints first; other browsers name the architecture in the user agent. Every Mac
@@ -131,9 +131,14 @@
       box.append(more);
     }
     const mac = list.some((d) => d.os === 'macos');
-    $('others').textContent = me.os === 'windows' ? 'Windows: coming soon.' : mac ? 'Windows: coming soon.' : 'macOS and Windows: coming soon.';
-    // The macOS app is not notarized by Apple: its first launch needs a step (see below).
+    const win = list.some((d) => d.os === 'windows');
+    const missing = [!mac && 'macOS', !win && 'Windows'].filter(Boolean);
+    $('others').textContent = missing.length ? `${missing.join(' and ')}: coming soon.` : '';
+    $('others').hidden = !missing.length;
+    // The macOS app is not notarized by Apple and the Windows installer is not signed: the
+    // first launch needs a step (see below).
     $('macfirst').hidden = !(mac && (me.os === 'macos' || !fits.length));
+    $('winfirst').hidden = !(win && (me.os === 'windows' || !fits.length));
   }
 
   const copyButton = (button, field) => $(button).addEventListener('click', async () => {

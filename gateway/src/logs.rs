@@ -398,10 +398,13 @@ async fn append(path: &Path, offset: u64, data: &[u8]) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     if let Some(dir) = path.parent() {
         let mut b = tokio::fs::DirBuilder::new();
-        b.recursive(true).mode(0o700);
+        b.recursive(true);
+        #[cfg(unix)]
+        b.mode(0o700);
         b.create(dir).await?;
     }
     let mut opts = tokio::fs::OpenOptions::new();
+    #[cfg(unix)]
     opts.mode(0o600);
     if offset == 0 {
         opts.create(true).truncate(true).write(true);

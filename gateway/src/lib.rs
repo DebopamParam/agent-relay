@@ -89,13 +89,15 @@ impl Settings {
     }
 }
 
-/// Creates the data directory (mode 700) and loads the state file.
+/// Creates the data directory (mode 700) and loads the state file. The gateway is built for
+/// Linux servers; elsewhere (the app's tests on macOS and Windows) the folder has the
+/// system's default access.
 pub fn open(settings: &Settings, cfg: policy::Config) -> Result<Arc<Relay>, String> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&settings.data_dir)
+    let mut dir = std::fs::DirBuilder::new();
+    dir.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+    dir.create(&settings.data_dir)
         .map_err(|e| format!("Cannot create {}: {e}", settings.data_dir.display()))?;
     let state_path = settings.data_dir.join("state.json");
     let saved = store::load(&state_path)?;

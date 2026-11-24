@@ -293,11 +293,14 @@ fn the_state_file_survives_a_restart() {
     let before = gw.state(&cookie);
 
     let path = gw.data.join("state.json");
-    use std::os::unix::fs::PermissionsExt as _;
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     let saved = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
     assert!(!saved.contains(&box_invite) && !saved.contains(&desk_invite));
 

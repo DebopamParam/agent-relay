@@ -9,6 +9,10 @@
 //! `RELAY_BIN` name binaries to test. The `codex` and `claude` CLIs must be on the `PATH`
 //! (`npm install -g @openai/codex @anthropic-ai/claude-code`); without them their checks
 //! fail. `RELAY_KEEP_TMP=1` keeps the throwaway folder (logs included).
+//!
+//! Linux and macOS: the run uses Unix file modes and signals. On Windows the app is checked by
+//! `app/smoke-windows.py` instead.
+#![cfg(unix)]
 
 use base64::Engine as _;
 use relay_tests::http::{call, call_watch, open_stream, Body, Resp};

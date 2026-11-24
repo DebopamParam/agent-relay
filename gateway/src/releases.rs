@@ -418,6 +418,51 @@ mod tests {
         assert!(r.update_for(url, "linux", "x86_64", None, &v010).is_none());
     }
 
+    /// What `app/release.sh --windows` writes: the NSIS installer is both the download and the
+    /// updater's file, under `windows-x86_64-nsis` and `windows-x86_64`.
+    #[test]
+    fn windows_gets_its_installer() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = "agent-relay_0.2.0_x64-setup.exe";
+        std::fs::write(dir.path().join(exe), b"MZ new").unwrap();
+        std::fs::write(
+            dir.path().join("latest.json"),
+            json!({
+                "version": "0.2.0", "notes": "", "pub_date": "2026-11-23T10:00:00Z",
+                "platforms": {
+                    "windows-x86_64-nsis": {"url": exe, "signature": "bnNpcw=="},
+                    "windows-x86_64": {"url": exe, "signature": "bnNpcw=="}
+                },
+                "downloads": [{"os": "windows", "arch": "x86_64", "kind": "nsis", "file": exe, "size": 6}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let r = Release::load(dir.path()).unwrap();
+        assert!(r.lists(exe));
+        assert_eq!(r.downloads[0].kind, "nsis");
+        let url = "https://relay.example";
+        let v010 = Version::parse("0.1.0").unwrap();
+        for bundle in [Some("nsis"), None, Some("msi")] {
+            let up = r
+                .update_for(url, "windows", "x86_64", bundle, &v010)
+                .unwrap();
+            assert_eq!(
+                up["url"],
+                format!("https://relay.example/get/app/{exe}"),
+                "{bundle:?}"
+            );
+            assert_eq!(up["signature"], "bnNpcw==");
+        }
+        let v020 = Version::parse("0.2.0").unwrap();
+        assert!(r
+            .update_for(url, "windows", "x86_64", Some("nsis"), &v020)
+            .is_none());
+        assert!(r
+            .update_for(url, "windows", "aarch64", Some("nsis"), &v010)
+            .is_none());
+    }
+
     #[test]
     fn names_with_spaces_become_addresses() {
         assert_eq!(

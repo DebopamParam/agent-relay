@@ -1363,6 +1363,11 @@ async fn updates_and_downloads_come_from_the_releases_folder() {
     )
     .unwrap();
     std::fs::write(releases.join("agent-relay_0.2.0_arm64.deb"), b"deb bytes").unwrap();
+    std::fs::write(
+        releases.join("agent-relay_0.2.0_x64-setup.exe"),
+        b"MZ setup",
+    )
+    .unwrap();
     std::fs::write(releases.join("secret.key"), b"never served").unwrap();
     std::fs::write(
         releases.join("latest.json"),
@@ -1373,10 +1378,13 @@ async fn updates_and_downloads_come_from_the_releases_folder() {
                 "linux-aarch64-deb": {"url": "agent-relay_0.2.0_arm64.deb", "signature": "ZGVi"},
                 "linux-aarch64": {"url": "agent-relay_0.2.0_aarch64.AppImage", "signature": "c2ln"},
                 "linux-x86_64": {"url": "missing.AppImage", "signature": "eA=="},
-                "linux-aarch64-rpm": {"url": "agent-relay_0.2.0_arm64.deb", "signature": ""}
+                "linux-aarch64-rpm": {"url": "agent-relay_0.2.0_arm64.deb", "signature": ""},
+                "windows-x86_64-nsis": {"url": "agent-relay_0.2.0_x64-setup.exe", "signature": "bnNpcw=="},
+                "windows-x86_64": {"url": "agent-relay_0.2.0_x64-setup.exe", "signature": "bnNpcw=="}
             },
             "downloads": [
                 {"os": "linux", "arch": "aarch64", "kind": "deb", "file": "agent-relay_0.2.0_arm64.deb", "size": 9, "sha256": "x"},
+                {"os": "windows", "arch": "x86_64", "kind": "nsis", "file": "agent-relay_0.2.0_x64-setup.exe", "size": 8, "sha256": "x"},
                 {"os": "linux", "arch": "aarch64", "kind": "appimage", "file": "../secret.key", "size": 1, "sha256": "x"}
             ]
         })
@@ -1425,15 +1433,32 @@ async fn updates_and_downloads_come_from_the_releases_folder() {
     );
     let (status, _) = get("/v2/update/linux/aarch64/garbage");
     assert_eq!(status, 404);
+    // Windows: the NSIS installer is the update, as the Tauri updater asks for it.
+    for path in [
+        "/v2/update/windows/x86_64/0.1.0?bundle=nsis",
+        "/v2/update/windows/x86_64/0.1.0",
+    ] {
+        let (status, up) = get(path);
+        assert_eq!(status, 200, "{path}");
+        assert_eq!(up["signature"], "bnNpcw==", "{path}");
+        assert_eq!(
+            up["url"],
+            "https://relay.example/get/app/agent-relay_0.2.0_x64-setup.exe"
+        );
+    }
+    let (status, _) = get("/v2/update/windows/x86_64/0.2.0?bundle=nsis");
+    assert_eq!(status, 204, "up to date on Windows too");
 
     let (status, manifest) = get("/get/app/latest.json");
     assert_eq!(status, 200);
-    assert_eq!(manifest["platforms"].as_object().unwrap().len(), 3);
+    assert_eq!(manifest["platforms"].as_object().unwrap().len(), 5);
     assert_eq!(
         manifest["downloads"].as_array().unwrap().len(),
-        1,
+        2,
         "paths are refused"
     );
+    let (status, _, body) = gw.call("GET", "/get/app/agent-relay_0.2.0_x64-setup.exe", None, &[]);
+    assert_eq!((status, body.as_slice()), (200, b"MZ setup".as_slice()));
     let (status, head, body) = gw.call("GET", "/get/app/agent-relay_0.2.0_arm64.deb", None, &[]);
     assert_eq!(status, 200);
     assert_eq!(body, b"deb bytes");
@@ -1832,18 +1857,20 @@ async fn log_uploads_need_a_token_and_reach_the_admin() {
     );
 }
 
-/// Files in the gateway's data folder `sub`, with their modes.
+/// Files in the gateway's data folder `sub`, with their modes (0o600 where files have no
+/// mode: the gateway is built for Linux, and Windows only runs these tests).
 fn scratch_files(gw: &Gateway, sub: &str) -> Vec<(String, u32)> {
-    use std::os::unix::fs::PermissionsExt as _;
+    #[cfg(unix)]
+    let mode = |e: &std::fs::DirEntry| {
+        use std::os::unix::fs::PermissionsExt as _;
+        e.metadata().unwrap().permissions().mode() & 0o777
+    };
+    #[cfg(not(unix))]
+    let mode = |_: &std::fs::DirEntry| 0o600;
     std::fs::read_dir(gw.data.join(sub))
         .map(|d| {
             d.flatten()
-                .map(|e| {
-                    (
-                        e.file_name().to_string_lossy().to_string(),
-                        e.metadata().unwrap().permissions().mode() & 0o777,
-                    )
-                })
+                .map(|e| (e.file_name().to_string_lossy().to_string(), mode(&e)))
                 .collect()
         })
         .unwrap_or_default()
