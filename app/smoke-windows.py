@@ -331,8 +331,10 @@ def main():
         out = subprocess.run([str(BIN / "relay.exe"), "claude", "say hi", "--print"], env=term,
                              capture_output=True, text=True, timeout=60)
         check("relay claude runs claude.cmd and passes its exit code back", out.returncode == 7, (out.returncode, out.stderr))
-        check("with the local proxy and key, and without the person's own token",
-              "base=http://127.0.0.1:47800/anthropic" in out.stdout and f"token={local_key}" in out.stdout
+        # Its own proxy on a free port with a new key (docs/API.md), not the app's on 47800.
+        check("with its own local proxy and key, and without the person's own token",
+              re.search(r"base=http://127\.0\.0\.1:\d+/anthropic\b", out.stdout) is not None
+              and re.search(r"token=relay-local-\S+", out.stdout) is not None
               and "oauth=" in out.stdout and "own-token" not in out.stdout, out.stdout)
         check("and its arguments as given", 'args="say hi" --print' in out.stdout, out.stdout)
 
@@ -419,7 +421,8 @@ def main():
             pass
         shutil.rmtree(APP_HOME, ignore_errors=True)
         shutil.rmtree(Path(os.environ["LOCALAPPDATA"]) / "dev.agentrelay.app", ignore_errors=True)  # WebView2's data
-        print("cleaned up" + ("" if user_path() == path_before else " (the user PATH differs from before!)"))
+        now = user_path()
+        print("cleaned up" + ("" if now == path_before else f" (the user PATH differs from before!\n  before: {path_before!r}\n  now:    {now!r})"))
         if all(results):
             shutil.rmtree(tmp, ignore_errors=True)
         else:
