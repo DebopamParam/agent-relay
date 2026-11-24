@@ -104,8 +104,9 @@ impl Gateway {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
         head.push_str("\r\n");
-        s.write_all(head.as_bytes()).unwrap();
-        s.write_all(body).unwrap();
+        // A refusing gateway (a locked-out address) may close before the body is written;
+        // its answer is still read below.
+        let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body));
         let mut raw = Vec::new();
         let _ = s.read_to_end(&mut raw);
         let split = raw
