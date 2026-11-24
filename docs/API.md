@@ -421,11 +421,11 @@ An answer `{"ok": false, "error": "<code>"}`, an HTTP error or no answer is a fa
 
 naming the agents (Codex, Claude) that have no donor with a free slot (just "Ana asks donors to come online." when both have one), and mentioning each person with a Slack user who has a computer that may share one of those agents and is not sharing it now, never the asker. Names are escaped (`&`, `<`, `>`); mentions are built only from stored member ids that match `^[UW][A-Z0-9]{2,}$`. When the post succeeds, every connected computer that may share and is not sharing gets a `come_online` notice ("… Turn sharing on in Agent Relay if you can."), except the asker's computers. When it fails, the ask is not counted.
 
-**Login could not be renewed.** When a device's `status` adds an agent to `renew_failed`, at most once per device and agent every 12 hours (kept in the state file), the gateway posts
+**Login could not be renewed.** When a device's `status` adds an agent to `renew_failed` and the device still lists it 10 minutes later (the person's own Codex or Claude Code often renews the login in the meantime), at most once per device and agent every 12 hours (kept in the state file), the gateway posts
 
-> Desk (Bo): the Codex login could not be renewed. Open Codex once on that computer to sign in again. <@U0BO>
+> <@U0BO>, Agent Relay could not renew your Codex login on Desk, so it is not shared for now. Open Codex once on that computer to sign in again.
 
-mentioning the device's person when they have a Slack user, and sends that device a `login_not_renewed` notice. A mute does not hold this message back.
+starting with the device's person as a mention when they have a Slack user (else their name), and naming the computer, and sends that device a `login_not_renewed` notice. A mute does not hold this message back.
 
 ### Local side
 

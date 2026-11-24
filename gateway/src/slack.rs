@@ -9,8 +9,9 @@
 //!   Computers that share and are not sharing get a `come_online` notice. A person may ask once
 //!   in 12 hours (kept in the state file); the admin's own button only guards against double
 //!   clicks. The admin can mute a person for 24 hours, 7 days, or until turned back on.
-//! - "Login could not be renewed": when a device adds an agent to `renew_failed`, at most once
-//!   per device and agent in 12 hours. The device gets a `login_not_renewed` notice.
+//! - "Login could not be renewed": when a device adds an agent to `renew_failed` and still lists
+//!   it 10 minutes later, at most once per device and agent in 12 hours. The device gets a
+//!   `login_not_renewed` notice.
 //!
 //! The admin sets a person's Slack user in the People view; the gateway finds their member id
 //! with `users.list` and keeps the id and the name it found. Mentions are made from stored
@@ -39,6 +40,9 @@ pub const COOLDOWN: f64 = 12.0 * 3600.0;
 pub const ADMIN_GUARD: f64 = 60.0;
 /// "Login could not be renewed": at most once per device and agent in this long.
 pub const RENEW_EVERY: f64 = 12.0 * 3600.0;
+/// "Login could not be renewed" waits this long and is posted only if the device still
+/// reports it: the person's own Codex or Claude Code often renews the login a minute later.
+pub const RENEW_GRACE: f64 = 600.0;
 /// One socket may ask at most this often (a failed ask is not counted against the person).
 pub const SOCKET_GUARD: f64 = 10.0;
 /// Slack calls give up after this long.
@@ -506,19 +510,19 @@ pub fn ask_text(who: &str, missing: &[Provider], mention_ids: &[String]) -> Stri
     text
 }
 
-/// The Slack message of a login that could not be renewed.
-pub fn renew_text(device: &str, person: &str, p: Provider, mention_id: Option<&str>) -> String {
-    let mut text = format!(
-        "{} ({}): the {} login could not be renewed. Open {} once on that computer to sign in again.",
-        escape(device),
-        escape(person),
+/// The Slack message of a login that could not be renewed: the owner (mentioned when linked),
+/// the agent and the computer.
+pub fn renew_text(computer: &str, person: &str, p: Provider, mention_id: Option<&str>) -> String {
+    let who = match mention_id.filter(|m| valid_member(m)) {
+        Some(m) => format!("<@{m}>"),
+        None => escape(person),
+    };
+    format!(
+        "{who}, Agent Relay could not renew your {} login on {}, so it is not shared for now. Open {} once on that computer to sign in again.",
         short(p),
+        escape(computer),
         p.name()
-    );
-    if let Some(m) = mention_id.filter(|m| valid_member(m)) {
-        text.push_str(&format!(" <@{m}>"));
-    }
-    text
+    )
 }
 
 fn renew_notice(p: Provider) -> String {
@@ -767,8 +771,34 @@ pub async fn ask(relay: &Arc<Relay>, asker: Asker) -> Reply {
     }
 }
 
-/// A device's `renew_failed` gained these agents: its notice and, at most once per device and
-/// agent in 12 hours, the Slack message.
+/// A device's `renew_failed` gained these agents. After [`RENEW_GRACE`] (`RELAY_SLACK_RENEW_GRACE`
+/// seconds in tests), the ones it still lists get [`login_not_renewed`].
+pub fn login_not_renewed_later(relay: Arc<Relay>, device_id: String, gained: Vec<Provider>) {
+    let grace = std::env::var("RELAY_SLACK_RENEW_GRACE")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(RENEW_GRACE);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs_f64(grace)).await;
+        let still: Vec<Provider> = {
+            let inner = relay.lock();
+            let Some(d) = inner.v2.device(&device_id) else {
+                return;
+            };
+            gained
+                .into_iter()
+                .filter(|p| d.renew_failed.contains(p))
+                .collect()
+        };
+        if !still.is_empty() {
+            login_not_renewed(&relay, &device_id, &still);
+        }
+    });
+}
+
+/// A device still lists these agents in `renew_failed`: its notice and, at most once per
+/// device and agent in 12 hours, the Slack message.
 pub fn login_not_renewed(relay: &Arc<Relay>, device_id: &str, gained: &[Provider]) {
     let t = crate::now();
     let mut posts = Vec::new();
@@ -793,7 +823,6 @@ pub fn login_not_renewed(relay: &Arc<Relay>, device_id: &str, gained: &[Provider
             .filter(|c| c.device_id == device_id)
             .map(|c| c.out.clone())
             .collect();
-        let label = device_label(inner, &d);
         let mention = inner
             .v2
             .slack
@@ -802,7 +831,7 @@ pub fn login_not_renewed(relay: &Arc<Relay>, device_id: &str, gained: &[Provider
             .and_then(|p| p.user_id.clone());
         for p in due {
             notice(&outs, NoticeKind::LoginNotRenewed, &renew_notice(p));
-            posts.push((p, renew_text(&label, &d.person, p, mention.as_deref())));
+            posts.push((p, renew_text(&d.name, &d.person, p, mention.as_deref())));
         }
     }
     let Some(bot) = bot() else {
@@ -1322,11 +1351,11 @@ mod tests {
         assert_eq!(ask_text("Ana", &[], &[]), "Ana asks donors to come online.");
         assert_eq!(
             renew_text("Desk <b>", "Bo", Provider::Codex, Some("W0ABC")),
-            "Desk &lt;b&gt; (Bo): the Codex login could not be renewed. Open Codex once on that computer to sign in again. <@W0ABC>"
+            "<@W0ABC>, Agent Relay could not renew your Codex login on Desk &lt;b&gt;, so it is not shared for now. Open Codex once on that computer to sign in again."
         );
         assert_eq!(
-            renew_text("Mac", "Bo", Provider::Claude, Some("<!channel>")),
-            "Mac (Bo): the Claude login could not be renewed. Open Claude Code once on that computer to sign in again."
+            renew_text("Mac", "Bo <x>", Provider::Claude, Some("<!channel>")),
+            "Bo &lt;x&gt;, Agent Relay could not renew your Claude login on Mac, so it is not shared for now. Open Claude Code once on that computer to sign in again."
         );
         assert!(valid_member("U0123ABCD") && valid_member("W0AB"));
         assert!(!valid_member("U1") && !valid_member("C0123ABC") && !valid_member("U01ab"));

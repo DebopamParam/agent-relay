@@ -759,7 +759,11 @@ impl Session {
                 .filter(|p| !self.renew_failed.contains(p))
                 .collect();
             if !gained.is_empty() {
-                crate::slack::login_not_renewed(&self.relay, &self.device_id, &gained);
+                crate::slack::login_not_renewed_later(
+                    self.relay.clone(),
+                    self.device_id.clone(),
+                    gained,
+                );
             }
             self.renew_failed = renew_failed;
             self.relay.mark_dirty();

@@ -79,7 +79,7 @@ On the dashboard, **Add person** asks for their name and the computer's, then wh
 The gateway can post two kinds of message to one Slack channel, through a Slack bot:
 
 - **Ask donors to come online.** A person whose computer uses the pool presses **Ask donors to come online** on the app's **Relay account** tab (or runs `relay ask-donors`) when no donor is free. The message names them and the agents with no free donor, and mentions the people who could share one of those agents but are not sharing it now; those people's apps also show a notice. The admin has the same button under **Settings → Slack alerts**.
-- **Login could not be renewed.** When a computer reports that it could not renew a login, the channel hears which computer and agent, with its owner mentioned, and the computer's app shows it too. At most once per computer and agent every 12 hours.
+- **Login could not be renewed.** When a computer reports that it could not renew a login and it is still not renewed 10 minutes later, the channel hears which computer and agent, with its owner mentioned, and the computer's app shows it too. At most once per computer and agent every 12 hours.
 
 Set it up: make a Slack app at api.slack.com/apps, give its bot the scopes `chat:write` and `users:read`, and install it in the workspace. Then, in `deploy/.env`, either set `RELAY_SLACK_WEBHOOK` to the app's incoming webhook for the channel, with `RELAY_SLACK_BOT_TOKEN` (the bot token, `xoxb-…`) so people can be found by their Slack name, or set `RELAY_SLACK_BOT_TOKEN` and `RELAY_SLACK_CHANNEL` (the channel id, `C0123ABCD`) and invite the bot to the channel. Then `deploy/relay up`. **Settings** shows whether Slack is set up. The webhook URL and the token are secrets: never logged, shown or saved in the state file. Messages carry names and counts only, never prompts or logins.
 
@@ -98,7 +98,7 @@ The app reads logins where the CLIs keep them, and never copies them:
 - **Codex:** `$CODEX_HOME/auth.json`, or `~/.codex/auth.json` (on Windows `%USERPROFILE%\.codex\auth.json`). On macOS, a login Codex keeps in the keychain is read there too (macOS asks once; choose **Always Allow**). On Linux and Windows, if Codex stores its login in the OS keychain or Credential Manager, set `cli_auth_credentials_store = "file"` in its `config.toml` and sign in again.
 - **Claude Code:** `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR/.credentials.json`; on Windows `%USERPROFILE%\.claude\.credentials.json`); on macOS, the login keychain, where Claude Code keeps it ([docs/design/macos.md](docs/design/macos.md)).
 
-When a login expires within 5 minutes, the app renews it in place with the agent's own CLI, and reports "login could not be renewed" when that does not work.
+When a login expires within 5 minutes, the app renews it in place with the agent's own CLI, and reports "login could not be renewed" when that does not work. The app finds the CLI on the PATH of the person's login shell, so this works when it was opened from the Finder or at login.
 
 The app's Logins rows and `relay status` also say whose login it is: the account's email and plan (for example `riya@example.com · Claude Max`, `ChatGPT Plus`), from Codex's login and Claude Code's `.claude.json`. Nothing shows when the files do not say. The email stays on the computer: the gateway, the admin's dashboard, logs and error reports never get it.
 

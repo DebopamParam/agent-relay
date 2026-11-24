@@ -2183,6 +2183,7 @@ async fn slack_alerts_ask_donors_and_report_logins_once() {
             ("RELAY_SLACK_CHANNEL", "C0TEST"),
             ("RELAY_SLACK_API", &api),
             ("RELAY_LOG_URL", &logs),
+            ("RELAY_SLACK_RENEW_GRACE", "1"),
         ],
     );
     let codex = json!({"shares": {"codex": {"5h": 100, "week": 100}}});
@@ -2190,7 +2191,7 @@ async fn slack_alerts_ask_donors_and_report_logins_once() {
     let ana = gw.member("Ana", "Ana laptop", json!({"uses": true}));
     let dee = gw.member("Dee", "Dee laptop", json!({"uses": true}));
     let bo = gw.member("Bo", "Desk <!channel>", codex);
-    let _cy = gw.member("Cy", "Cy PC", claude);
+    let cy = gw.member("Cy", "Cy PC", claude);
     let only_shares = gw.member(
         "Eve",
         "Eve PC",
@@ -2387,14 +2388,20 @@ async fn slack_alerts_ask_donors_and_report_logins_once() {
         .as_i64()
         .is_some());
 
-    // Bo's Codex login could not be renewed: one message, with Bo mentioned and the device
-    // name escaped, and a notice on Bo's computer. Failing again soon after posts nothing.
+    // Cy's Claude login is renewed by Cy's own Claude Code within the grace: no message.
     let renew = renew_status;
+    let mut c1 = connect(&gw, &cy).await;
+    c1.send(&renew(vec![Provider::Claude])).await;
+    c1.send(&renew(vec![])).await;
+
+    // Bo's Codex login could not be renewed: one message after the grace, with Bo mentioned
+    // and the computer's name escaped, and a notice on Bo's computer. Failing again soon
+    // after posts nothing.
     b1.send(&renew(vec![Provider::Codex])).await;
-    let post = slack.wait_post("could not be renewed");
+    let post = slack.wait_post("could not renew");
     assert_eq!(
         post,
-        "Desk &lt;!channel&gt; (Bo): the Codex login could not be renewed. Open Codex once on that computer to sign in again. <@U0BO>"
+        "<@U0BO>, Agent Relay could not renew your Codex login on Desk &lt;!channel&gt;, so it is not shared for now. Open Codex once on that computer to sign in again."
     );
     b1.expect("login_not_renewed", 10 * SECOND, |m| {
         matches!(
@@ -2415,9 +2422,10 @@ async fn slack_alerts_ask_donors_and_report_logins_once() {
     let renewals = slack
         .posts()
         .into_iter()
-        .filter(|p| p.contains("renewed"))
+        .filter(|p| p.contains("could not renew"))
         .count();
     assert_eq!(renewals, 1, "{:?}", slack.posts());
+    drop(c1);
 
     // The dashboard sees whether Slack is on and each person's state, never the token; the
     // state file and the log hold no token either.
