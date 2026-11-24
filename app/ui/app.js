@@ -249,7 +249,7 @@ function RelayAccount({ v, act, setTab }) {
     <${AskDonors} v=${v} />
     <section class="card"><header><h2>Use it in a terminal</h2></header>
       <div class="cmds"><${Cmd} text="relay claude" /><${Cmd} text="relay codex" /></div>
-      ${cli.installed ? html`<p class="note">The relay command is at <code>${cli.path}</code>.</p>`
+      ${cli.installed ? html`<p class="note">The relay command is at <code>${cli.path}</code>.${cli.note ? ` ${cli.note}` : ''}</p>`
         : cli.bundled ? html`<p class="note">The relay command is not installed yet.</p>
           <button onClick=${() => act('install_cli')}>Install the relay command</button>`
         : html`<p class="note">The relay command is not on this computer's PATH.</p>`}
@@ -359,7 +359,7 @@ function OtherApps({ v, act }) {
       <${Cmd} id="agent-prompt" block text=${prompt} />
       <div class="row"><span class="grow note">The skill is kept in this app's folder and stays current with it. For an agent that cannot read files here, copy it instead.</span>
         <span id="copy-skill">${skillText && html`<${Copy} text=${skillText} label="Copy skill" />`}</span></div>
-      ${cli.installed ? html`<p class="note">Both use the relay command at <code>${cli.path}</code>.</p>`
+      ${cli.installed ? html`<p class="note">Both use the relay command at <code>${cli.path}</code>.${cli.note ? ` ${cli.note}` : ''}</p>`
         : cli.bundled ? html`<p class="note" id="cli-missing">Your agent runs the relay command, which is not installed yet.</p>
           <button class="main" id="install-cli" onClick=${() => act('install_cli')}>Install the relay command</button>`
         : html`<p class="note" id="cli-missing">Your agent runs the relay command, which is not on this computer's PATH. Install the Agent Relay package from ${gw}/get/app.</p>`}</section>

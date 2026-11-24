@@ -62,6 +62,12 @@ pub async fn check<R: Runtime>(
     if let Some(p) = exe {
         builder = builder.executable_path(p);
     }
+    // Windows: the plugin starts the installer (`/UPDATE`, which closes this app, installs over
+    // it for this user and starts it again) and exits the process itself.
+    if cfg!(windows) {
+        builder =
+            builder.on_before_exit(|| relay_core::say("■ updating: the installer takes over"));
+    }
     builder
         .build()
         .map_err(explain)?

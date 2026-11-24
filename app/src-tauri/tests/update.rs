@@ -4,7 +4,10 @@
 //!
 //! The signatures are minisign's, made here with throwaway keys, in the format the Tauri CLI
 //! writes (`version:` in the trusted comment). The install target is a stand-in AppImage file
-//! on Linux, and on macOS a stand-in `Agent Relay.app` that a `.app.tar.gz` replaces.
+//! on Linux, and on macOS a stand-in `Agent Relay.app` that a `.app.tar.gz` replaces. On
+//! Windows the update is an NSIS installer that the plugin runs before it exits the process,
+//! so there the test stops after the download and its signature check, and writes the file
+//! in the installer's place.
 //!
 //! - version N updates to N+1 when it is signed with the app's key;
 //! - an unsigned release is not offered, and a broken signature, another key, altered bytes
@@ -188,15 +191,46 @@ fn payload(dir: &Path, text: &str) -> Vec<u8> {
     std::fs::read(out).unwrap()
 }
 
+/// Checks, downloads and installs as `update::install` does. On Windows the install step
+/// would run the installer and exit this process: the downloaded (and so verified) bytes are
+/// written over the stand-in instead.
+async fn apply(
+    app: &tauri::AppHandle<MockRuntime>,
+    gw: &str,
+    exe: Option<&Path>,
+) -> Result<Option<String>, String> {
+    if !cfg!(windows) {
+        return update::install(app, gw, exe).await;
+    }
+    let Some(u) = update::check(app, gw, exe).await? else {
+        return Ok(None);
+    };
+    let bytes = u
+        .download(|_, _| {}, || {})
+        .await
+        .map_err(update::explain)?;
+    std::fs::write(exe.unwrap(), bytes).unwrap();
+    Ok(Some(u.version))
+}
+
 /// Writes a release into the folder: the update file, and `latest.json` with `signature`.
 fn release(dir: &Path, version: &str, bytes: &[u8], signature: &str) {
     let arch = std::env::consts::ARCH;
-    let (file, keys, os) = if cfg!(target_os = "macos") {
+    let (file, keys, os, kind) = if cfg!(target_os = "macos") {
         let file = format!("agent-relay_{version}_universal.app.tar.gz");
         (
             file,
             [format!("darwin-{arch}-app"), format!("darwin-{arch}")],
             "macos",
+            "app",
+        )
+    } else if cfg!(windows) {
+        let file = format!("agent-relay_{version}_x64-setup.exe");
+        (
+            file,
+            [format!("windows-{arch}-nsis"), format!("windows-{arch}")],
+            "windows",
+            "nsis",
         )
     } else {
         let file = format!("agent-relay_{version}_{arch}.AppImage");
@@ -204,6 +238,7 @@ fn release(dir: &Path, version: &str, bytes: &[u8], signature: &str) {
             file,
             [format!("linux-{arch}-appimage"), format!("linux-{arch}")],
             "linux",
+            "appimage",
         )
     };
     std::fs::create_dir_all(dir).unwrap();
@@ -214,7 +249,7 @@ fn release(dir: &Path, version: &str, bytes: &[u8], signature: &str) {
             keys[0].clone(): {"url": file, "signature": signature},
             keys[1].clone(): {"url": file, "signature": signature},
         },
-        "downloads": [{"os": os, "arch": arch, "kind": "appimage", "file": file, "size": bytes.len()}],
+        "downloads": [{"os": os, "arch": arch, "kind": kind, "file": file, "size": bytes.len()}],
     });
     std::fs::write(dir.join("latest.json"), manifest.to_string()).unwrap();
 }
@@ -232,7 +267,7 @@ async fn signed_updates_install_and_everything_else_is_refused() {
     let old_text = installed_text(&installed);
     let old = payload(tmp.path(), "version 0.1.0");
     let exe = Some(exe_path.as_path());
-    let install = || update::install(&handle, &gw, exe);
+    let install = || apply(&handle, &gw, exe);
 
     // No release on the gateway: nothing to do.
     assert_eq!(install().await, Ok(None));

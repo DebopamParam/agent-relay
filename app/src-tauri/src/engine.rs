@@ -29,6 +29,10 @@ pub struct AppFile {
     /// The name this computer joined as.
     #[serde(default)]
     pub name: String,
+    /// The person installed the relay command. On Windows the app puts its folder back on the
+    /// PATH at launch when an uninstall took it off (a reinstall uninstalls first).
+    #[serde(default)]
+    pub relay_command: bool,
 }
 
 fn yes() -> bool {
@@ -41,6 +45,7 @@ impl Default for AppFile {
             started: false,
             keep_fresh: true,
             name: String::new(),
+            relay_command: false,
         }
     }
 }
@@ -129,6 +134,10 @@ impl Engine {
     pub async fn boot(self: &Arc<Self>) {
         // The skill in the app's home matches this version (Other apps names its path).
         let _ = relay_core::skill::ensure(&self.paths);
+        #[cfg(windows)]
+        if self.app_file().relay_command {
+            restore_windows_cli();
+        }
         if self.joined().is_none() {
             return;
         }
@@ -759,7 +768,7 @@ pub fn host_of(url: &str) -> String {
 }
 
 fn downloads_dir() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let home = config::home_dir();
     let d = std::env::var_os("XDG_DOWNLOAD_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("Downloads"));
@@ -785,6 +794,10 @@ fn misplaced_path(exe: &std::path::Path) -> bool {
 /// The `relay` command: on the PATH (the .deb puts it in /usr/bin), or shipped next to the
 /// app (the AppImage) and not installed yet.
 pub fn cli_state() -> Value {
+    #[cfg(windows)]
+    if let Some(v) = windows_cli_state() {
+        return v;
+    }
     // macOS: apps do not see the Terminal's PATH, so look where the app puts the command.
     if let Some(to) = mac_cli_link().filter(|p| p.exists()) {
         return json!({"installed": true, "path": to});
@@ -809,25 +822,94 @@ fn mac_cli_link() -> Option<PathBuf> {
     Some(dir.join("relay"))
 }
 
+/// The `relay` shipped with the app: next to it, or on Windows in its own `bin` folder (so the
+/// PATH entry for it names no other program of the app, such as its uninstaller).
 fn bundled_cli() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let p = exe.parent()?.join("relay");
+    let dir = exe.parent()?;
+    let p = if cfg!(windows) {
+        dir.join("bin").join("relay.exe")
+    } else {
+        dir.join("relay")
+    };
     p.is_file().then_some(p)
 }
 
 fn user_bin() -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("HOME")?)
-            .join(".local")
-            .join("bin"),
-    )
+    Some(config::home_dir().join(".local").join("bin"))
+}
+
+/// Windows: the bundled `relay` is installed when its folder is on the user's PATH (in the
+/// registry; this process keeps the PATH it started with). Read at most every 10 s, since the
+/// window asks on every redraw. None when this copy has no bundled command.
+#[cfg(windows)]
+static ON_PATH: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+
+#[cfg(windows)]
+fn windows_cli_state() -> Option<Value> {
+    use std::time::Instant;
+    let from = bundled_cli()?;
+    let dir = from.parent()?;
+    let mut seen = ON_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    let on = match *seen {
+        Some((at, on)) if at.elapsed() < Duration::from_secs(10) => on,
+        _ => relay_core::windows::on_user_path(dir),
+    };
+    *seen = Some((Instant::now(), on));
+    Some(if on {
+        json!({"installed": true, "path": from,
+            "note": "Terminals and apps opened before it was installed need a restart to find it."})
+    } else {
+        json!({"installed": false, "bundled": true, "target": dir})
+    })
+}
+
+/// Windows: puts the bundled `relay`'s folder on the user's PATH (HKCU\Environment), which
+/// new terminals pick up. The uninstaller takes it off again.
+#[cfg(windows)]
+fn install_windows_cli(from: &std::path::Path) -> Result<PathBuf, String> {
+    let dir = from.parent().ok_or("No folder for the relay command.")?;
+    relay_core::windows::add_to_path(dir)
+        .map_err(|e| format!("Cannot add the relay command to your PATH: {e}"))?;
+    *ON_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), true));
+    Ok(from.to_path_buf())
+}
+
+impl Engine {
+    /// [`install_cli`], remembered in `app.json`.
+    pub fn install_cli(&self) -> Result<PathBuf, String> {
+        let to = install_cli()?;
+        let mut f = self.app_file();
+        if !f.relay_command {
+            f.relay_command = true;
+            self.save_app_file(&f)?;
+        }
+        Ok(to)
+    }
+}
+
+/// Windows: the relay command's folder back on the user's PATH, after a reinstall.
+#[cfg(windows)]
+fn restore_windows_cli() {
+    let Some(dir) = bundled_cli().and_then(|p| p.parent().map(PathBuf::from)) else {
+        return;
+    };
+    match relay_core::windows::add_to_path(&dir) {
+        Ok(true) => relay_core::say("the relay command is on the PATH again"),
+        Ok(false) => {}
+        Err(e) => relay_core::say(&format!("✗ cannot put the relay command on the PATH: {e}")),
+    }
 }
 
 /// Installs the bundled `relay`: on macOS a link to it in `/usr/local/bin` (see
-/// [`install_mac_cli`]); elsewhere a copy in `~/.local/bin` (for the AppImage, which installs
-/// nothing).
+/// [`install_mac_cli`]); on Windows its folder on the user's PATH; elsewhere a copy in
+/// `~/.local/bin` (for the AppImage, which installs nothing).
 pub fn install_cli() -> Result<PathBuf, String> {
     let from = bundled_cli().ok_or("This copy of the app has no relay command to install.")?;
+    if cfg!(windows) {
+        #[cfg(windows)]
+        return install_windows_cli(&from);
+    }
     if let Some(to) = mac_cli_link() {
         return install_mac_cli(&from, &to).map(|_| to);
     }

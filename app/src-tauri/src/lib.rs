@@ -269,8 +269,10 @@ async fn retry_proxy(engine: State<'_, Arc<Engine>>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn install_cli() -> Result<String, String> {
-    engine::install_cli().map(|p| p.to_string_lossy().into_owned())
+async fn install_cli(engine: State<'_, Arc<Engine>>) -> Result<String, String> {
+    engine
+        .install_cli()
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
