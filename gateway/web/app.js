@@ -66,14 +66,17 @@ const AGENTS = { codex: 'Codex', claude: 'Claude Code' };
 const SHORT = { codex: 'Codex', claude: 'Claude' };
 const STATE_TEXT = {
   ready: 'Ready', busy: 'Serving', exhausted: 'Share used', paused: 'Paused', offline: 'Offline', no_login: 'Not signed in',
-  login_rejected: 'Login rejected', unreachable: 'Provider unreachable', ceiling: 'At ceiling', ok: 'Ready', limited: 'Limit reached',
+  owner_off: 'Not shared by owner', login_rejected: 'Login rejected', unreachable: 'Provider unreachable', ceiling: 'At ceiling', ok: 'Ready', limited: 'Limit reached',
 };
 // How loudly a state should show: ok, live, warn, bad or off.
 const TONE = {
-  ready: 'ok', ok: 'ok', busy: 'live', exhausted: 'warn', ceiling: 'warn', limited: 'warn', paused: 'off', offline: 'off',
+  ready: 'ok', ok: 'ok', busy: 'live', exhausted: 'warn', ceiling: 'warn', limited: 'warn', paused: 'off', owner_off: 'off', offline: 'off',
   no_login: 'bad', login_rejected: 'bad', unreachable: 'bad',
 };
 const tone = (s) => TONE[s] || 'off';
+// The owner shares 0% of this agent in a window: its "Share used" is their choice, not a problem.
+const ownerOff = (a) => a.state === 'exhausted' && ['5h', 'week'].some((w) => a.donation && a.donation[w] && a.donation[w].owner_share === 0);
+const agentState = (a) => (ownerOff(a) ? 'owner_off' : a.state);
 const ROUTE_TEXT = { pinned: 'Pinned', new: 'New', switched: 'Switched', rebalanced: 'Rebalanced', queued: 'Queued' };
 const FLAG_TEXT = {
   unsigned: 'Unsigned request', unknown_device: 'Unknown device', bad_signature: 'Bad signature', stale: 'Old signature',
@@ -502,7 +505,7 @@ function DonorPanel({ d, snap, view, events, relProps, onClose }) {
           right=${html`<b>${Fmt.pct(don.donated || 0, don.donated > 0 && don.donated < 10 ? 1 : 0)}</b> of ${Fmt.pct(don.share)}${
             don.owner_share != null && don.owner_share < don.admin_share ? html`<span class="sub"> (owner's limit, you set ${Fmt.pct(don.admin_share)})</span>` : null}`} />`;
         return html`<section class="block share" key=${p}>
-          <header><${Chip} p=${p} />${a.state === 'ok' ? null : html`<${StatePill} state=${a.state} />`}<span class="sub num">${Fmt.compact(a.used_tokens)} tokens</span></header>
+          <header><${Chip} p=${p} />${a.state === 'ok' ? null : html`<${StatePill} state=${agentState(a)} />`}<span class="sub num">${Fmt.compact(a.used_tokens)} tokens</span></header>
           ${row('5-hour share', h, q ? q.primary_pct : null, q && q.primary_reset_at)}
           ${row('Weekly share', w, q ? q.secondary_pct : null, q && q.secondary_reset_at)}
         </section>`;
@@ -589,8 +592,10 @@ function Overview({ snap, view, events, onSelect }) {
   const fb = t.first_byte_ms_p50;
   const issues = [];
   for (const d of snap.donors) {
-    const bad = Object.entries(d.providers || {}).filter(([, a]) => a.state !== 'ok');
+    const agents = Object.values(d.providers || {});
+    const bad = Object.entries(d.providers || {}).filter(([, a]) => a.state !== 'ok' && !ownerOff(a));
     if (['ready', 'busy'].includes(d.state) && !bad.length) continue;
+    if (d.state === 'exhausted' && agents.length && agents.every((a) => a.state === 'ok' || ownerOff(a))) continue;
     const why = ['ready', 'busy'].includes(d.state) ? bad.map(([p, a]) => `${SHORT[p] || p}: ${STATE_TEXT[a.state] || a.state}`).join(' · ') : STATE_TEXT[d.state] || d.state;
     issues.push({ kind: 'donor', id: d.id, name: d.name, why, t: ['ready', 'busy'].includes(d.state) ? 'warn' : tone(d.state) });
   }
