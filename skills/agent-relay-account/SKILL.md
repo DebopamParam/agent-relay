@@ -7,7 +7,7 @@ description: Adds Agent Relay as a separate Claude Code or Codex account in the 
 
 ## Rules
 
-- Add a new account. Never change, replace or log out the person's own (`~/.claude*`, `~/.codex*`, the keychain, the app's existing entries).
+- Add a new account. Never change, replace or log out the person's own (`~/.claude*`, `~/.codex*`, on Windows `%USERPROFILE%\.claude*` and `\.codex*`, the keychain or Credential Manager, the app's existing entries).
 - Before editing a file, copy it to `<file>.bak-agent-relay`. Afterwards, show the diff and check the file still parses.
 - Take every value from `relay` output. Never guess an invite, address, key or path.
 - The key (`relay-local-…`) goes only into the app's settings on this computer: never into chats, commits or shared files.
@@ -16,7 +16,7 @@ description: Adds Agent Relay as a separate Claude Code or Codex account in the 
 ## Steps
 
 1. Run `relay account --json`.
-   - `relay` not found: the Agent Relay app is missing, or (macOS) its command is not installed: Relay account tab → Install the relay command. Stop and tell the person.
+   - `relay` not found: the Agent Relay app is missing, or (macOS, Windows, AppImage) its command is not installed: Relay account tab → Install the relay command (on Windows, then open a new terminal). Stop and tell the person.
    - `joined` false: follow `hint`. Joining needs the invite link from the person.
    - `proxy.running` false: follow `proxy.hint` (prefer the app over `proxy.start.background`), then run it again.
 2. Ask which app, unless the person said. Read its recipe in `references/` next to this file:

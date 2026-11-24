@@ -11,5 +11,6 @@ Tested in Agent Relay's end-to-end test.
   ```
 
 - An app that needs the proxy (it sets its own home): `exec <accounts.<agent>.command> "$@"` in the script instead, `chmod 700` since it holds the key.
+- Windows: `accounts.<agent>.command` is a PowerShell line (it puts the variables back when the agent ends). For an app that takes a binary path, a `claude-relay.cmd` next to nothing else, containing `@"<absolute path of relay.exe>" claude %*`; keep it in the person's own folders.
 
 Codex's CLI sends its own client name; only apps that run `codex app-server` need `--client-name` in the check.

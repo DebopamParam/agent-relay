@@ -2,7 +2,7 @@
 
 From Zed's docs and settings source; not run end to end. Zed runs agents through ACP adapters; `agent_servers` takes extra named agents with their own environment.
 
-Add to `~/.config/zed/settings.json` (JSON with comments: edit as text):
+Add to `~/.config/zed/settings.json` (Windows: `%APPDATA%\Zed\settings.json`; JSON with comments: edit as text):
 
 ```json
 "agent_servers": {
