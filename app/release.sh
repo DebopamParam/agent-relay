@@ -17,21 +17,33 @@
 # (the .dmg, the updater's .app.tar.gz and build.json), copied here. The updater file is
 # signed here with TAURI_SIGNING_PRIVATE_KEY, bound to the version, and listed for
 # darwin-aarch64 and darwin-x86_64 (it is one universal app).
+#
+# --windows <dir> stages a Windows build: <dir> is what app/build-windows.ps1 wrote on a
+# Windows computer (the NSIS installer and build.json), copied here. The installer is both the
+# download and the updater's file; it is signed here, bound to the version, and listed for
+# windows-x86_64-nsis and windows-x86_64. The key never goes to the Windows computer.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 build=1
 macos=""
+windows=""
 if [ "${1:-}" = "--no-build" ]; then build=0; shift; fi
 if [ "${1:-}" = "--macos" ]; then build=0; macos=$2; shift 2; fi
-[ $# -ge 1 ] || { echo "usage: app/release.sh [--no-build | --macos <dir>] <out-dir> [notes]" >&2; exit 2; }
+if [ "${1:-}" = "--windows" ]; then build=0; windows=$2; shift 2; fi
+[ $# -ge 1 ] || { echo "usage: app/release.sh [--no-build | --macos <dir> | --windows <dir>] <out-dir> [notes]" >&2; exit 2; }
 out=$1
 notes=${2:-}
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$here/../Cargo.toml")
 [ -n "$version" ] || { echo "No version in Cargo.toml [workspace.package]" >&2; exit 1; }
-if [ -n "$macos" ]; then
+if [ -n "$macos$windows" ]; then
   [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || { echo "Set TAURI_SIGNING_PRIVATE_KEY (and _PASSWORD) to the updater's private key." >&2; exit 1; }
-  updater="$macos/agent-relay_${version}_universal.app.tar.gz"
-  [ -f "$updater" ] || { echo "Missing $updater: build version $version on the Mac with app/build-macos.sh" >&2; exit 1; }
+  if [ -n "$macos" ]; then
+    updater="$macos/agent-relay_${version}_universal.app.tar.gz"
+    [ -f "$updater" ] || { echo "Missing $updater: build version $version on the Mac with app/build-macos.sh" >&2; exit 1; }
+  else
+    updater="$windows/agent-relay_${version}_x64-setup.exe"
+    [ -f "$updater" ] || { echo "Missing $updater: build version $version on Windows with app/build-windows.ps1" >&2; exit 1; }
+  fi
   [ -x "$here/node_modules/.bin/tauri" ] || (cd "$here" && npm ci --no-audit --no-fund)
   rm -f "$updater.sig"
   "$here/node_modules/.bin/tauri" signer sign --app-version "$version" "$updater" >/dev/null
@@ -42,12 +54,25 @@ if [ $build = 1 ]; then
   "$here/build-linux.sh"
 fi
 mkdir -p "$out"
-python3 - "$here/../target/release/bundle" "$out" "$version" "$notes" "$macos" <<'PY'
+python3 - "$here/../target/release/bundle" "$out" "$version" "$notes" "$macos" "$windows" <<'PY'
 import datetime, hashlib, json, os, platform, shutil, sys
 from pathlib import Path
 
-bundle, out, version, notes, macos = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
-if macos:
+bundle, out, version, notes, macos, windows = (Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4],
+                                               sys.argv[5], sys.argv[6])
+if windows:
+    # One per-user NSIS installer: the download, and the updater's file (Tauri runs it with /UPDATE).
+    system, arch = "windows", "x86_64"
+    built = json.loads((Path(windows) / "build.json").read_text())
+    if built.get("version") != version:
+        sys.exit(f"{windows} holds version {built.get('version')}, not {version}")
+    name = f"agent-relay_{version}_x64-setup.exe"
+    if built.get("files", {}).get("nsis", {}).get("sha256") != hashlib.sha256((Path(windows) / name).read_bytes()).hexdigest():
+        sys.exit(f"{name} does not match build.json: copy the build again")
+    found = {"nsis": (Path(windows) / name, name)}
+    updater_keys = {"nsis": ["windows-x86_64-nsis", "windows-x86_64"]}
+    signed = {"nsis"}
+elif macos:
     # One universal app: the .dmg to download, the .app.tar.gz for the updater on both arches.
     system, arch = "macos", "universal"
     built = json.loads((Path(macos) / "build.json").read_text())

@@ -209,8 +209,12 @@ def other_apps(js, click, text, shot, key, app_home, check=check):
     check("Copy gives the account with the real key", f"ANTHROPIC_AUTH_TOKEN={key}" in real and real.startswith("home ")
           and "ANTHROPIC_API_KEY=" in real and "CLAUDE_CONFIG_DIR=" in real, real)
     command = copied(js, "#account-command") or ""
-    check("Copy gives the shell command with the real key", command.startswith("env -u") and f"ANTHROPIC_AUTH_TOKEN={key}" in command
-          and command.endswith(" claude"), command)
+    if os.name == "nt":  # a PowerShell line that puts the variables back afterwards
+        shell = (command.startswith("& { $keep = @{}") and f"$env:ANTHROPIC_AUTH_TOKEN = '{key}'" in command
+                 and "; claude } finally {" in command)
+    else:
+        shell = command.startswith("env -u") and f"ANTHROPIC_AUTH_TOKEN={key}" in command and command.endswith(" claude")
+    check("Copy gives the shell command with the real key", shell, command)
     click("#reveal")
     check("Show key shows it", wait_for(lambda: key in (text("#account-block code") or "")))
     click('#agent-chips [data-k="codex"]')
