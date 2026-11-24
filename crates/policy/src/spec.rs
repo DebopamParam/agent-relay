@@ -114,6 +114,9 @@ pub const CLAUDE: Spec = Spec {
         "thinking",
         "context_management",
         "output_config",
+        // Claude Code 2.1.3xx: `[{"type", "classifier_context", …}]` for the API's safety
+        // classifier, on some requests.
+        "safeguards",
         "stream",
         "temperature",
         "top_p",

@@ -1751,6 +1751,20 @@ fn unknown_fields_are_refused() {
 }
 
 #[test]
+fn claude_codes_safeguards_field_is_relayed() {
+    let extra = r#""safeguards": [{"type": "cyber", "classifier_context": "session"}]"#;
+    let mut body = claude_body("1000", extra);
+    assert!(apply_policy(&cfg(), CLAUDE, "/v1/messages", &mut body).is_ok());
+    assert_eq!(
+        body.get("safeguards").unwrap().dumps(),
+        r#"[{"type":"cyber","classifier_context":"session"}]"#
+    );
+    // Codex has no such field.
+    let mut body = obj(r#"{"model": "gpt-6.1-sol", "stream": true, "safeguards": []}"#);
+    assert!(apply_policy(&cfg(), CODEX, "/responses", &mut body).is_err());
+}
+
+#[test]
 fn nothing_is_capped_by_default() {
     let mut body = claude_body("500000", r#""output_config": {"effort": "max"}"#);
     assert_eq!(
