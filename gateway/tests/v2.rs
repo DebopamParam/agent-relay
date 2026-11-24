@@ -2008,6 +2008,22 @@ impl StandInSlack {
                 auth: auth.clone(),
                 body,
             });
+            // An incoming webhook: no Authorization, plain `ok` (or Slack's 404 while failing).
+            if path.starts_with("/services/") {
+                let (status, text) = if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    ("404 Not Found", "no_service")
+                } else {
+                    ("200 OK", "ok")
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{text}",
+                    text.len()
+                );
+                if conn.write_all(reply.as_bytes()).is_err() {
+                    return;
+                }
+                continue;
+            }
             let answer = if auth != format!("Bearer {SLACK_TOKEN}") {
                 json!({"ok": false, "error": "invalid_auth"})
             } else if path.starts_with("/api/chat.postMessage") {
@@ -2044,11 +2060,13 @@ impl StandInSlack {
         self.calls.lock().unwrap().clone()
     }
 
-    /// The texts posted to the channel so far.
+    /// The texts posted to the channel so far (by the bot or through the webhook).
     fn posts(&self) -> Vec<String> {
         self.calls()
             .iter()
-            .filter(|c| c.path.starts_with("/api/chat.postMessage"))
+            .filter(|c| {
+                c.path.starts_with("/api/chat.postMessage") || c.path.starts_with("/services/")
+            })
             .filter_map(|c| c.body["text"].as_str().map(String::from))
             .collect()
     }
@@ -2408,6 +2426,112 @@ async fn slack_alerts_ask_donors_and_report_logins_once() {
     for ws in [a1, a2, a3, a4, a5, b1, b2, d1, d2, e1] {
         ws.close().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_through_a_webhook_with_or_without_the_token() {
+    use protocol::messages::AskOutcome;
+    let (slack, port) = StandInSlack::start();
+    let secret = "SlackWebhookStandInSecretPart";
+    let hook = format!("http://127.0.0.1:{port}/services/T0TEST/B0TEST/{secret}");
+    let api = format!("http://127.0.0.1:{port}/api");
+    let (store, store_port) = Collector::start();
+    let logs = format!("http://127.0.0.1:{store_port}/insert/jsonline");
+
+    // The webhook alone: posts go to it, with no Authorization; names cannot be looked up.
+    let gw = Gateway::start(
+        "slackhook",
+        &[
+            ("RELAY_SLACK_WEBHOOK", &hook),
+            ("RELAY_SLACK_API", &api),
+            ("RELAY_LOG_URL", &logs),
+        ],
+    );
+    let ana = gw.member("Ana", "Ana laptop", json!({"uses": true}));
+    let _bo = gw.member(
+        "Bo",
+        "Bo desk",
+        json!({"shares": {"codex": {"5h": 50, "week": 50}}}),
+    );
+    let (status, got) = gw.json(
+        "POST",
+        "/api/slack/user",
+        json!({"person": "Bo", "user": "bo"}),
+    );
+    assert_eq!(status, 409, "no token, no lookup: {got}");
+    let (status, _) = gw.json(
+        "POST",
+        "/api/slack/user",
+        json!({"person": "Bo", "user": "U0BO"}),
+    );
+    assert_eq!(status, 200, "a member id is kept as it is");
+    let mut a1 = connect(&gw, &ana).await;
+    assert_eq!(ask(&mut a1).await.0, AskOutcome::Sent);
+    let post = slack.wait_post("Ana asks donors");
+    assert!(post.ends_with("<@U0BO>"), "{post}");
+    let call = slack
+        .calls()
+        .into_iter()
+        .find(|c| c.path.starts_with("/services/"))
+        .expect("a webhook post");
+    assert!(call.auth.is_empty(), "no token on a webhook post");
+    assert_eq!(call.body["unfurl_links"], false);
+    assert!(!slack.calls().iter().any(|c| c.path.starts_with("/api/")));
+    // Slack refusing the webhook: a failed ask, logged by status only.
+    slack.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, got) = gw.json("POST", "/api/slack/ask", json!({}));
+    assert_eq!((status, got["outcome"].clone()), (502, json!("failed")));
+    slack.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    store.wait_for(
+        "/insert/jsonline",
+        &["\"event\":\"slack_failed\"", "\"error\":\"http_404\""],
+        10 * SECOND,
+    );
+    let state = gw.state().to_string();
+    let saved = std::fs::read_to_string(gw.data.join("state.json")).unwrap();
+    let logged = store.everything();
+    for text in [&state, &saved, &logged] {
+        assert!(
+            !text.contains(secret) && !text.contains("/services/"),
+            "the webhook leaked"
+        );
+    }
+    a1.close().await;
+    drop(gw);
+
+    // The webhook with the token: posts still go to the webhook; names are looked up.
+    let gw = Gateway::start(
+        "slackhooktoken",
+        &[
+            ("RELAY_SLACK_WEBHOOK", &hook),
+            ("RELAY_SLACK_BOT_TOKEN", SLACK_TOKEN),
+            ("RELAY_SLACK_API", &api),
+        ],
+    );
+    let _bo = gw.member(
+        "Bo",
+        "Bo desk",
+        json!({"shares": {"codex": {"5h": 50, "week": 50}}}),
+    );
+    let (status, got) = gw.json(
+        "POST",
+        "/api/slack/user",
+        json!({"person": "Bo", "user": "@bo"}),
+    );
+    assert_eq!(
+        (status, got["slack"]["user_id"].clone()),
+        (200, json!("U0BO")),
+        "{got}"
+    );
+    let before = slack.posts().len();
+    let (status, _) = gw.json("POST", "/api/slack/ask", json!({}));
+    assert_eq!(status, 200);
+    slack.wait_post("The relay admin asks donors");
+    assert_eq!(slack.posts().len(), before + 1);
+    assert!(!slack
+        .calls()
+        .iter()
+        .any(|c| c.path.starts_with("/api/chat.postMessage")));
 }
 
 #[tokio::test(flavor = "multi_thread")]

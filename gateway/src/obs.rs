@@ -34,7 +34,7 @@ pub fn init(admin_token: &str) -> Option<sentry::ClientInitGuard> {
         }
     };
     let mut known: Vec<String> = vec![admin_token.to_string()];
-    known.extend(crate::slack::token().map(String::from));
+    known.extend(crate::slack::secrets().into_iter().map(String::from));
     let environment = std::env::var("RELAY_SENTRY_ENVIRONMENT")
         .ok()
         .filter(|e| !e.trim().is_empty())

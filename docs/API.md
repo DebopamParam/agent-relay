@@ -404,7 +404,7 @@ The gateway keeps uploads in `$RELAY_DATA/logs/` (`<id>.zip` and `<id>.json`, mo
 
 ### Slack alerts
 
-Optional. `relay-gateway` posts to one Slack channel through a bot when `RELAY_SLACK_BOT_TOKEN` (`xox…`, a secret) and `RELAY_SLACK_CHANNEL` (a channel id, `C0123ABCD`) are both set; with either missing or malformed it logs `slack_config_invalid` and sends nothing. The bot needs the scopes `chat:write` and `users:read`, and must be in the channel. `RELAY_SLACK_API` replaces `https://slack.com/api` for tests (`https://…`, or `http://127.0.0.1:…` / `http://localhost:…` only).
+Optional. `relay-gateway` posts to one Slack channel through the Slack app's incoming webhook when `RELAY_SLACK_WEBHOOK` (`https://hooks.slack.com/services/…`, a secret) is set, or else as the bot with `chat.postMessage` when `RELAY_SLACK_BOT_TOKEN` (`xox…`, a secret) and `RELAY_SLACK_CHANNEL` (a channel id, `C0123ABCD`) are both set. The token, when set, is also what looks names up (`users.list`); with a webhook alone, `POST /api/slack/user` takes member ids only (409 for a name). With a malformed value, or a token without a channel and no webhook, it logs `slack_config_invalid` and sends nothing. A refused webhook post is logged as `http_<status>`. The bot needs the scopes `chat:write` and `users:read`, and must be in the channel. `RELAY_SLACK_API` replaces `https://slack.com/api` for tests (`https://…`, or `http://127.0.0.1:…` / `http://localhost:…` only).
 
 Calls, each with `Authorization: Bearer <token>` and a 10-second timeout, off every request path:
 

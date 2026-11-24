@@ -1,5 +1,7 @@
-//! Slack alerts (build plan M9): the gateway posts to one Slack channel as a bot, with
-//! `chat.postMessage`, when it has `RELAY_SLACK_BOT_TOKEN` and `RELAY_SLACK_CHANNEL`.
+//! Slack alerts (build plan M9): the gateway posts to one Slack channel, through the Slack
+//! app's incoming webhook (`RELAY_SLACK_WEBHOOK`), or as the bot with `chat.postMessage`
+//! (`RELAY_SLACK_BOT_TOKEN` and `RELAY_SLACK_CHANNEL`). The bot token, when set, also finds
+//! people's member ids by name; with a webhook alone the admin enters member ids.
 //!
 //! - "Ask donors to come online": a person presses it in the app (or runs `relay ask-donors`),
 //!   or the admin on the dashboard. The message names who asks and which agents have no free
@@ -15,8 +17,8 @@
 //! member ids only, and every name in a message is escaped, so a device or person name cannot
 //! ping a channel or carry a link. Messages hold names, agents and counts only.
 //!
-//! The token is a secret: it is never logged, saved, shown or sent anywhere but to Slack, and
-//! the error tracker drops it by value (`obs::init`). A Slack failure is logged with its error
+//! The token and the webhook URL are secrets: never logged, saved, shown or sent anywhere but
+//! to Slack, and the error tracker drops them by value (`obs::init`). A Slack failure is logged with its error
 //! code only and never holds up a request.
 
 use crate::http::{api_error, json_body, json_ok, Req};
@@ -45,16 +47,20 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PAGES: usize = 50;
 const SLACK_API: &str = "https://slack.com/api";
 
-/// The bot's settings. No Debug: the token never reaches a log line.
+/// The bot's settings. No Debug: the token and webhook never reach a log line.
 pub struct Bot {
-    token: String,
-    channel: String,
+    /// For `users.list`, and for `chat.postMessage` when there is no webhook.
+    token: Option<String>,
+    channel: Option<String>,
+    /// Posts go here when set.
+    webhook: Option<String>,
     api: String,
 }
 
 static BOT: OnceLock<Option<Bot>> = OnceLock::new();
 
-/// Reads `RELAY_SLACK_BOT_TOKEN`, `RELAY_SLACK_CHANNEL` and (tests only) `RELAY_SLACK_API`.
+/// Reads `RELAY_SLACK_WEBHOOK`, `RELAY_SLACK_BOT_TOKEN`, `RELAY_SLACK_CHANNEL` and (tests
+/// only) `RELAY_SLACK_API`.
 /// Call once at start, before `obs::init`. Logs whether Slack is on, never the values.
 pub fn init() -> bool {
     let var = |k: &str| std::env::var(k).unwrap_or_default();
@@ -62,6 +68,7 @@ pub fn init() -> bool {
         &var("RELAY_SLACK_BOT_TOKEN"),
         &var("RELAY_SLACK_CHANNEL"),
         &var("RELAY_SLACK_API"),
+        &var("RELAY_SLACK_WEBHOOK"),
     ) {
         Ok(b) => b,
         Err(why) => {
@@ -69,44 +76,72 @@ pub fn init() -> bool {
             None
         }
     };
-    if bot.is_some() {
-        tracing::info!(event = "slack_enabled");
+    if let Some(b) = &bot {
+        tracing::info!(
+            event = "slack_enabled",
+            webhook = b.webhook.is_some(),
+            lookup = b.token.is_some()
+        );
     }
     let _ = BOT.set(bot);
     enabled()
 }
 
-/// The settings from their text: Ok(None) when the token or channel is unset.
-pub fn parse(token: &str, channel: &str, api: &str) -> Result<Option<Bot>, &'static str> {
-    let (token, channel, api) = (token.trim(), channel.trim(), api.trim());
-    if token.is_empty() || channel.is_empty() {
-        return if token.is_empty() && channel.is_empty() {
-            Ok(None)
-        } else {
-            Err("set both RELAY_SLACK_BOT_TOKEN and RELAY_SLACK_CHANNEL")
-        };
+/// A test address: plain http on loopback.
+fn local(url: &str) -> bool {
+    ["http://127.0.0.1:", "http://localhost:"]
+        .iter()
+        .any(|l| url.starts_with(l))
+}
+
+/// The settings from their text: Ok(None) when nothing is set. Posting needs the webhook, or
+/// the token and the channel; the token alone also looks names up.
+pub fn parse(
+    token: &str,
+    channel: &str,
+    api: &str,
+    webhook: &str,
+) -> Result<Option<Bot>, &'static str> {
+    let (token, channel, api, webhook) = (token.trim(), channel.trim(), api.trim(), webhook.trim());
+    if token.is_empty() && channel.is_empty() && webhook.is_empty() {
+        return Ok(None);
     }
-    let token_ok = token.starts_with("xox")
-        && token.len() <= 256
-        && token.bytes().all(|b| b.is_ascii_graphic());
+    if webhook.is_empty() && (token.is_empty() || channel.is_empty()) {
+        return Err(
+            "set RELAY_SLACK_WEBHOOK, or both RELAY_SLACK_BOT_TOKEN and RELAY_SLACK_CHANNEL",
+        );
+    }
+    let token_ok = token.is_empty()
+        || (token.starts_with("xox")
+            && token.len() <= 256
+            && token.bytes().all(|b| b.is_ascii_graphic()));
     if !token_ok {
         return Err("RELAY_SLACK_BOT_TOKEN is not a Slack token");
     }
-    let channel_ok = (3..=32).contains(&channel.len())
-        && channel
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    let channel_ok = channel.is_empty()
+        || ((3..=32).contains(&channel.len())
+            && channel
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()));
     if !channel_ok {
         return Err("RELAY_SLACK_CHANNEL is not a channel id");
     }
+    let webhook_ok = webhook.is_empty()
+        || ((webhook.starts_with("https://hooks.slack.com/services/") || local(webhook))
+            && webhook.len() <= 512
+            && webhook.bytes().all(|b| b.is_ascii_graphic()));
+    if !webhook_ok {
+        return Err("RELAY_SLACK_WEBHOOK is not a Slack incoming webhook URL");
+    }
     let api = if api.is_empty() { SLACK_API } else { api };
-    let local = ["http://127.0.0.1:", "http://localhost:"];
-    if !api.starts_with("https://") && !local.iter().any(|l| api.starts_with(l)) {
+    if !api.starts_with("https://") && !local(api) {
         return Err("RELAY_SLACK_API must be https (or a local test address)");
     }
+    let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
     Ok(Some(Bot {
-        token: token.to_string(),
-        channel: channel.to_string(),
+        token: some(token),
+        channel: some(channel),
+        webhook: some(webhook),
         api: api.trim_end_matches('/').to_string(),
     }))
 }
@@ -120,9 +155,22 @@ pub fn enabled() -> bool {
     bot().is_some()
 }
 
-/// The token, for the error tracker to drop by value.
-pub fn token() -> Option<&'static str> {
-    bot().map(|b| b.token.as_str())
+/// The token and the webhook URL, for the error tracker to drop by value.
+pub fn secrets() -> Vec<&'static str> {
+    bot()
+        .map(|b| {
+            [&b.token, &b.webhook]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether names can be looked up (the bot token is set).
+fn can_look_up() -> bool {
+    bot().is_some_and(|b| b.token.is_some())
 }
 
 // --- State ------------------------------------------------------------------------------
@@ -798,7 +846,10 @@ async fn call(
             .build();
         let agent = ureq::Agent::new_with_config(config);
         let url = format!("{}/{method}{query}", bot.api);
-        let auth = format!("Bearer {}", bot.token);
+        let Some(token) = &bot.token else {
+            return Err("no_token".to_string());
+        };
+        let auth = format!("Bearer {token}");
         let sent = match body {
             Some(b) => agent
                 .post(&url)
@@ -834,8 +885,27 @@ async fn call(
     task.await.unwrap_or_else(|_| Err("transport".to_string()))
 }
 
-/// `chat.postMessage` to the channel.
+/// One message: to the webhook when there is one, else `chat.postMessage` to the channel.
 async fn post(bot: &'static Bot, text: &str) -> Result<(), String> {
+    if let Some(hook) = &bot.webhook {
+        let body = json!({"text": text, "unfurl_links": false, "unfurl_media": false}).to_string();
+        let task = tokio::task::spawn_blocking(move || {
+            let config = ureq::Agent::config_builder()
+                .timeout_global(Some(TIMEOUT))
+                .build();
+            let agent = ureq::Agent::new_with_config(config);
+            match agent
+                .post(hook.as_str())
+                .header("content-type", "application/json; charset=utf-8")
+                .send(body)
+            {
+                Ok(_) => Ok(()),
+                Err(ureq::Error::StatusCode(code)) => Err(format!("http_{code}")),
+                Err(_) => Err("transport".to_string()),
+            }
+        });
+        return task.await.unwrap_or_else(|_| Err("transport".to_string()));
+    }
     let body =
         json!({"channel": bot.channel, "text": text, "unfurl_links": false, "unfurl_media": false});
     call(bot, "chat.postMessage", String::new(), Some(body))
@@ -1049,12 +1119,12 @@ pub async fn set_user(relay: Arc<Relay>, mut req: Req) -> Response {
     } else {
         let raw = wanted.trim_start_matches('@');
         let found = match bot() {
-            Some(bot) => resolve(bot, &wanted).await,
-            None if valid_member(raw) => Ok((raw.to_string(), raw.to_string())),
-            None => {
+            Some(bot) if can_look_up() => resolve(bot, &wanted).await,
+            _ if valid_member(raw) => Ok((raw.to_string(), raw.to_string())),
+            _ => {
                 return api_error(
                     409,
-                    "Slack is not set up on this gateway, so names cannot be looked up. Enter a member id (U…) or set up Slack.",
+                    "This gateway has no Slack bot token, so names cannot be looked up. Enter a member id (U…), or set RELAY_SLACK_BOT_TOKEN.",
                     "relay_error",
                 )
             }
@@ -1100,17 +1170,38 @@ mod tests {
 
     #[test]
     fn settings_need_both_values_and_keep_to_https() {
-        assert!(parse("", "", "").unwrap().is_none());
-        assert!(parse("xoxb-1-2-abc", "", "").is_err());
-        assert!(parse("nope", "C0123ABC", "").is_err());
-        assert!(parse("xoxb-1-2-abc", "#general", "").is_err());
-        assert!(parse("xoxb-1-2-abc", "C0123ABC", "http://slack.example.com/api").is_err());
-        let b = parse("xoxb-1-2-abc", "C0123ABC", "").unwrap().unwrap();
+        assert!(parse("", "", "", "").unwrap().is_none());
+        assert!(parse("xoxb-1-2-abc", "", "", "").is_err());
+        assert!(parse("nope", "C0123ABC", "", "").is_err());
+        assert!(parse("xoxb-1-2-abc", "#general", "", "").is_err());
+        assert!(parse(
+            "xoxb-1-2-abc",
+            "C0123ABC",
+            "http://slack.example.com/api",
+            ""
+        )
+        .is_err());
+        let b = parse("xoxb-1-2-abc", "C0123ABC", "", "").unwrap().unwrap();
         assert_eq!(b.api, SLACK_API);
-        let b = parse("xoxb-1-2-abc", "C0123ABC", "http://127.0.0.1:9/api/")
+        assert!(b.webhook.is_none());
+        let b = parse("xoxb-1-2-abc", "C0123ABC", "http://127.0.0.1:9/api/", "")
             .unwrap()
             .unwrap();
         assert_eq!(b.api, "http://127.0.0.1:9/api");
+    }
+
+    #[test]
+    fn a_webhook_posts_alone_or_with_the_token_for_lookups() {
+        let hook = "https://hooks.slack.com/services/T0A/B0B/abc123";
+        let b = parse("", "", "", hook).unwrap().unwrap();
+        assert_eq!(b.webhook.as_deref(), Some(hook));
+        assert!(b.token.is_none() && b.channel.is_none());
+        let b = parse("xoxb-1-2-abc", "", "", hook).unwrap().unwrap();
+        assert!(b.token.is_some() && b.webhook.is_some());
+        assert!(parse("", "", "", "https://example.com/services/x").is_err());
+        assert!(parse("", "", "", "http://hooks.slack.com/services/x").is_err());
+        assert!(parse("", "", "", "http://127.0.0.1:9/hook").is_ok());
+        assert!(parse("bad", "", "", hook).is_err());
     }
 
     #[test]

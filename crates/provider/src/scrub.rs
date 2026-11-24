@@ -34,6 +34,9 @@ pub const SECRET_PREFIXES: &[&str] = &[
     "eyJ",
 ];
 
+/// A Slack incoming webhook URL holds its secret in the path after this.
+const SLACK_HOOK: &str = "hooks.slack.com/services/";
+
 /// Key names whose value is a secret wherever it appears as `key=value`, `key: value` or
 /// `"key": "value"` (compared lower-case, as a substring of the key).
 pub const SECRET_KEYS: &[&str] = &[
@@ -117,6 +120,10 @@ pub fn scrub_text(text: &str) -> String {
 
 /// One word: a token prefix, an email, an address, or a long opaque run inside it.
 fn scrub_word(word: &str) -> String {
+    // A Slack incoming webhook's path is its secret: everything after `/services/` goes.
+    if let Some(i) = word.find(SLACK_HOOK) {
+        return format!("{}{SLACK_HOOK}{REDACTED}", &word[..i]);
+    }
     for p in SECRET_PREFIXES {
         if let Some(i) = word.find(p) {
             let at_start = i == 0 || !word[..i].ends_with(|c: char| c.is_ascii_alphanumeric());
@@ -491,6 +498,20 @@ mod tests {
         assert!(!t.contains("xoxb-"), "{t}");
         let t = scrub_text_with(&format!("slack said {bot}."), &[bot]);
         assert!(!t.contains("AbCdEf"), "{t}");
+    }
+
+    #[test]
+    fn slack_webhooks_are_removed() {
+        let hook =
+            concat!("https://hooks.slack.com/services/", "T0AAAA1111/B0BBBB2222/Ab12Cd34Ef56Gh78Ij90Kl12");
+        let t = clean(&format!("posting to {hook} failed"));
+        assert!(!t.contains("T0AAAA1111") && !t.contains("Ab12Cd34"), "{t}");
+        assert!(
+            t.contains("posting to https://hooks.slack.com/services/[redacted] failed"),
+            "{t}"
+        );
+        let t = clean(&format!("url=\"{hook}\""));
+        assert!(!t.contains("Ab12Cd34"), "{t}");
     }
 
     #[test]
