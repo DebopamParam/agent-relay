@@ -290,6 +290,9 @@ fn hide(app: &AppHandle) {
 }
 
 pub fn run() {
+    // Before any thread: the PATH of the person's terminal, so login renewal finds the
+    // agents' commands when the app was opened from the Finder or at login.
+    relay_core::launch::adopt_login_path();
     let paths = Paths::from_env();
     // Panics and reported errors are scrubbed and queued, and reach the admin's error
     // tracker through the gateway once connected (relay_core::obs).

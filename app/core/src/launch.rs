@@ -105,6 +105,104 @@ pub fn codex_serve_profile(paths: &Paths, local: &str) -> std::io::Result<()> {
     std::fs::write(&target, set_base_url(&text, local))
 }
 
+/// Marks the PATH line in the login shell's output, which a profile may add its own lines to.
+const PATH_MARK: &str = "__relay_path__";
+/// Longest the login shell may take to print its PATH.
+const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Folders the agents' installers put their command in, after the login shell's PATH.
+const INSTALL_DIRS: &[&str] = &[
+    "~/.local/bin",
+    "~/.claude/local",
+    "~/.npm-global/bin",
+    "~/.bun/bin",
+    "~/.volta/bin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+];
+
+/// Gives a desktop app the PATH the person's terminal has. On macOS an app opened from the
+/// Finder or at login gets only `/usr/bin:/bin:/usr/sbin:/sbin`, where neither `claude` nor
+/// `codex` (nor the `node` an npm install runs on) is found, so login renewal could not run
+/// them. Takes the login shell's PATH (`$SHELL -ilc`, 5 s limit), then the PATH it had,
+/// then the installers' folders that exist. Call first thing in `main`, before any thread
+/// starts. Not on Windows, where apps get the user's PATH.
+pub fn adopt_login_path() {
+    if cfg!(windows) {
+        return;
+    }
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| s.starts_with('/'))
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/bin/zsh"
+            } else {
+                "/bin/sh"
+            }
+            .to_string()
+        });
+    let login = login_shell_path(&shell).unwrap_or_default();
+    let current = std::env::var("PATH").unwrap_or_default();
+    let home = config::home_dir();
+    let merged = merge_paths(&login, &current, &home);
+    if merged != current {
+        std::env::set_var("PATH", &merged);
+    }
+}
+
+fn login_shell_path(shell: &str) -> Option<String> {
+    let script = format!("printf '\\n{PATH_MARK}%s\\n' \"$PATH\"");
+    let mut child = std::process::Command::new(shell)
+        .args(["-ilc", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < SHELL_TIMEOUT => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
+    out.lines()
+        .rev()
+        .find_map(|l| l.strip_prefix(PATH_MARK))
+        .map(str::to_string)
+}
+
+/// `login`, then `current`, then the [`INSTALL_DIRS`] that exist: once each, empty and
+/// relative entries left out.
+fn merge_paths(login: &str, current: &str, home: &Path) -> String {
+    let extra = INSTALL_DIRS.iter().map(|d| match d.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(d),
+    });
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let all = std::env::split_paths(login)
+        .chain(std::env::split_paths(current))
+        .chain(extra.filter(|d| d.is_dir()));
+    for dir in all {
+        if dir.is_absolute() && !seen.contains(&dir) {
+            seen.push(dir);
+        }
+    }
+    std::env::join_paths(seen)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| current.to_string())
+}
+
 /// The CLI on the PATH. On Windows a name is looked up with the extensions of `PATHEXT`
 /// (`claude.exe`, or npm's `claude.cmd` shim), never as the extensionless file npm also
 /// writes for Git Bash, which Windows cannot run.
@@ -194,6 +292,56 @@ pub fn agent_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_desktop_app_gets_the_login_shells_path_and_the_install_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let merged = merge_paths(
+            "/opt/x/bin:/usr/bin::relative",
+            "/usr/bin:/bin:/usr/sbin:/sbin",
+            home,
+        );
+        let dirs: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        let local = home.join(".local/bin");
+        assert_eq!(
+            dirs[..5],
+            ["/opt/x/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from)
+        );
+        assert!(dirs.contains(&local), "{merged}");
+        assert!(
+            !dirs.contains(&home.join(".bun/bin")),
+            "only folders that exist"
+        );
+        assert_eq!(
+            dirs.iter()
+                .filter(|d| d.as_path() == Path::new("/usr/bin"))
+                .count(),
+            1
+        );
+
+        // The PATH line is found among whatever a profile prints, and a shell that hangs
+        // is given up on.
+        let shell = home.join("fake-shell");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\necho 'welcome!'\nPATH=/from/profile:$PATH; eval \"$2\"\necho bye\n",
+        )
+        .unwrap();
+        let slow = home.join("slow-shell");
+        std::fs::write(&slow, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        for f in [&shell, &slow] {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let got = login_shell_path(shell.to_str().unwrap()).unwrap();
+        assert!(got.starts_with("/from/profile:"), "{got}");
+        let t = std::time::Instant::now();
+        assert_eq!(login_shell_path(slow.to_str().unwrap()), None);
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+    }
 
     #[test]
     fn base_url_is_set_in_the_relay_table_only() {
