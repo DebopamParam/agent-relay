@@ -1,12 +1,14 @@
 //! Where the app keeps its files, and the device it joined as.
 //!
 //! The app home is `$RELAY_APP_HOME`, else on macOS `~/Library/Application Support/Agent
-//! Relay`, else `$XDG_CONFIG_HOME/agent-relay`, else `~/.config/agent-relay`. It holds:
+//! Relay`, on Windows `%APPDATA%\Agent Relay`, else `$XDG_CONFIG_HOME/agent-relay`, else
+//! `~/.config/agent-relay`. It holds:
 //!
 //! - `device.json`: the gateway, device id, person and roles (no secret);
 //! - `device.key`: the Ed25519 device key, base64, mode 600. On macOS the key is kept in the
 //!   login keychain instead (item "Agent Relay device key", account: the app home), and this
-//!   file only when the keychain refuses ([`device_key`], [`store_device_key`]);
+//!   file only when the keychain refuses ([`device_key`], [`store_device_key`]). On Windows
+//!   it is this file, with an access list for the person alone ([`crate::windows`]);
 //! - `local.json`: the local proxy key of `relay serve`, mode 600;
 //! - `owner.json`: the owner's pauses and limits and the owner page key, mode 600;
 //! - `usage.json`: this device's own requests through the pool (counts, no content);
@@ -40,8 +42,16 @@ pub fn os() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
+/// The person's home folder: `$HOME`; on Windows `%USERPROFILE%` (as Claude Code, Codex and
+/// Node find it), else `$HOME`.
+pub fn home_dir() -> PathBuf {
+    let var = |v: &str| std::env::var_os(v).filter(|h| !h.is_empty());
+    let found = if cfg!(windows) {
+        var("USERPROFILE").or_else(|| var("HOME"))
+    } else {
+        var("HOME")
+    };
+    found
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }
@@ -63,6 +73,14 @@ pub fn default_home() -> PathBuf {
         }
         return home;
     }
+    if cfg!(windows) {
+        // Roaming application data, as other apps keep their settings; the person's own.
+        let appdata = std::env::var_os("APPDATA")
+            .filter(|a| !a.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
+        return appdata.join("Agent Relay");
+    }
     if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
         return PathBuf::from(x).join("agent-relay");
     }
@@ -75,6 +93,12 @@ impl Paths {
             Some(h) => PathBuf::from(h),
             None => default_home(),
         };
+        // Windows: the home's access list for the person alone, once per process, so what
+        // is written in it later inherits that (private_write then needs no tool per file).
+        #[cfg(windows)]
+        if home.is_dir() && !crate::windows::is_private(&home) {
+            let _ = crate::windows::restrict(&home, true);
+        }
         Paths { home }
     }
 
@@ -142,7 +166,8 @@ impl Device {
 }
 
 /// Creates the directory (mode 700) and writes the file through a temporary one with mode
-/// 600, so a reader never sees half a file and nobody else can read it.
+/// 600, so a reader never sees half a file and nobody else can read it. On Windows the file
+/// gets an access list for the person alone, unless its folder has one already.
 pub fn private_write(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         make_dir(dir)?;
@@ -171,12 +196,22 @@ fn open_private(path: &Path) -> io::Result<fs::File> {
     Ok(f)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn open_private(path: &Path) -> io::Result<fs::File> {
-    // TODO: restrict the file to the user with an ACL on Windows.
+    let f = fs::File::create(path)?;
+    if !path.parent().is_some_and(crate::windows::is_private) {
+        crate::windows::restrict(path, false)?;
+    }
+    Ok(f)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_private(path: &Path) -> io::Result<fs::File> {
     fs::File::create(path)
 }
 
+/// Creates the directory and any missing parents, mode 700. On Windows the topmost folder it
+/// makes gets an access list for the person alone, which the rest inherit.
 pub fn make_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -186,7 +221,21 @@ pub fn make_dir(dir: &Path) -> io::Result<()> {
             .mode(0o700)
             .create(dir)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let mut top = None;
+        let mut d = Some(dir);
+        while let Some(p) = d.filter(|p| !p.as_os_str().is_empty() && !p.exists()) {
+            top = Some(p.to_path_buf());
+            d = p.parent();
+        }
+        fs::create_dir_all(dir)?;
+        match top {
+            Some(top) => crate::windows::restrict(&top, true),
+            None => Ok(()),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         fs::create_dir_all(dir)
     }
@@ -473,6 +522,29 @@ mod tests {
                     & 0o777,
                 0o700
             );
+        }
+        // Windows: the folder made for the key has an access list of its own (nothing
+        // inherited from the temp folder above), for the person, SYSTEM and Administrators.
+        #[cfg(windows)]
+        for p in [path.parent().unwrap(), path.as_path()] {
+            let out = std::process::Command::new("icacls")
+                .arg(p)
+                .output()
+                .unwrap();
+            let acl = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{acl}");
+            for other in [
+                "Everyone",
+                "BUILTIN\\Users",
+                "Authenticated Users",
+                "CREATOR OWNER",
+            ] {
+                assert!(!acl.contains(other), "{other} in {acl}");
+            }
+            assert!(acl.contains("NT AUTHORITY\\SYSTEM"), "{acl}");
+            if p.is_dir() {
+                assert!(!acl.contains("(I)"), "nothing inherited: {acl}");
+            }
         }
         assert_eq!(load_key(&path).unwrap().public_b64(), key.public_b64());
     }

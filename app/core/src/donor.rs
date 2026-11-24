@@ -79,9 +79,7 @@ impl std::fmt::Debug for Login {
 
 impl Logins {
     pub fn from_env() -> Logins {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let home = crate::config::home_dir();
         let codex_home = std::env::var_os("CODEX_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)

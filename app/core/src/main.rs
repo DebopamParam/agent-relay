@@ -47,7 +47,8 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
                        per 12 hours; the admin can pause it)
   relay owner [pause|resume <codex|claude>]
 
-Files live in $RELAY_APP_HOME (default ~/.config/agent-relay).";
+Files live in $RELAY_APP_HOME (default ~/.config/agent-relay; on macOS ~/Library/Application
+Support/Agent Relay; on Windows %APPDATA%\\Agent Relay).";
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("{msg}");
@@ -143,6 +144,9 @@ fn main() -> ExitCode {
             "send-logs" => cmd_send_logs(Args { rest }, &paths).await,
             "ask-donors" => cmd_ask_donors(Args { rest }, &paths).await,
             "owner" => cmd_owner(rest, &paths),
+            // Windows: the installer's uninstall step takes the command off the PATH.
+            #[cfg(windows)]
+            "windows-path" => cmd_windows_path(rest),
             "version" | "--version" | "-V" => {
                 println!("relay {}", config::version());
                 ExitCode::SUCCESS
@@ -409,8 +413,51 @@ async fn run_agent(agent: &str, extra: Vec<String>, paths: &Paths) -> ExitCode {
         });
     }
     match child.wait().await {
-        Ok(status) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
+        Ok(status) => ExitCode::from(exit_byte(status.code())),
         Err(e) => fail(e),
+    }
+}
+
+/// The agent's exit status as ours: 0 to 255 as they are; anything else (killed by a signal,
+/// or a Windows status such as 0xC000013A after Ctrl-C) is a failure, never 0.
+fn exit_byte(code: Option<i32>) -> u8 {
+    match code {
+        Some(c) if (0..=255).contains(&c) => c as u8,
+        _ => 1,
+    }
+}
+
+/// `relay windows-path add|remove` (Windows, not in the help): puts the folder of this
+/// `relay.exe` on the person's own PATH, or takes it off. The app's "Install the relay
+/// command" adds it; the uninstaller removes it.
+#[cfg(windows)]
+fn cmd_windows_path(rest: Vec<String>) -> ExitCode {
+    let dir = match std::env::current_exe() {
+        Ok(exe) => exe.parent().map(std::path::Path::to_path_buf),
+        Err(e) => return fail(e),
+    };
+    let Some(dir) = dir else {
+        return fail("no folder for relay.exe");
+    };
+    let done = match rest.first().map(String::as_str) {
+        Some("add") => relay_core::windows::add_to_path(&dir),
+        Some("remove") => relay_core::windows::remove_from_path(&dir),
+        _ => return fail("usage: relay windows-path add|remove"),
+    };
+    match done {
+        Ok(changed) => {
+            println!(
+                "{} {}",
+                dir.display(),
+                if changed {
+                    "updated on the PATH"
+                } else {
+                    "unchanged"
+                }
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(format!("Cannot change the PATH: {e}")),
     }
 }
 
@@ -731,4 +778,19 @@ fn cmd_owner(rest: Vec<String>, paths: &Paths) -> ExitCode {
     }
     println!("{}", owner.to_json());
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exit_byte;
+
+    #[test]
+    fn the_agents_exit_status_passes_through() {
+        assert_eq!(exit_byte(Some(0)), 0);
+        assert_eq!(exit_byte(Some(130)), 130);
+        assert_eq!(exit_byte(None), 1, "killed by a signal");
+        // Windows: Ctrl-C ends a console program with 0xC000013A, negative as an i32.
+        assert_eq!(exit_byte(Some(0xC000013A_u32 as i32)), 1);
+        assert_eq!(exit_byte(Some(256)), 1);
+    }
 }

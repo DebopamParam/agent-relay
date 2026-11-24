@@ -105,12 +105,48 @@ pub fn codex_serve_profile(paths: &Paths, local: &str) -> std::io::Result<()> {
     std::fs::write(&target, set_base_url(&text, local))
 }
 
-/// The CLI on the PATH.
+/// The CLI on the PATH. On Windows a name is looked up with the extensions of `PATHEXT`
+/// (`claude.exe`, or npm's `claude.cmd` shim), never as the extensionless file npm also
+/// writes for Git Bash, which Windows cannot run.
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join(name))
+    which_in(name, &path, std::env::var("PATHEXT").ok().as_deref())
+}
+
+fn which_in(name: &str, path: &std::ffi::OsStr, pathext: Option<&str>) -> Option<PathBuf> {
+    let names = candidates(name, pathext, cfg!(windows));
+    std::env::split_paths(path)
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
         .find(|p| is_executable(p))
+}
+
+/// The file names [`which`] tries in each folder, in order.
+fn candidates(name: &str, pathext: Option<&str>, windows: bool) -> Vec<String> {
+    if !windows {
+        return vec![name.to_string()];
+    }
+    let has_ext = Path::new(name).extension().is_some_and(|e| !e.is_empty());
+    if has_ext {
+        return vec![name.to_string()];
+    }
+    pathext
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .map(str::trim)
+        .filter(|e| e.starts_with('.'))
+        .map(|e| format!("{name}{}", e.to_ascii_lowercase()))
+        .collect()
+}
+
+/// The program to run for `cmd`: as it is when it names a folder, else found on the PATH
+/// ([`which`]), so a bare `claude` runs npm's `claude.cmd` on Windows.
+pub fn resolve(cmd: &Path) -> PathBuf {
+    let bare = cmd.components().count() == 1;
+    match cmd.to_str() {
+        Some(name) if bare => which(name).unwrap_or_else(|| cmd.to_path_buf()),
+        _ => cmd.to_path_buf(),
+    }
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -166,5 +202,56 @@ mod tests {
         assert!(got.contains("[other]\nbase_url = \"x\""));
         assert!(got.contains("base_url = \"http://127.0.0.1:47800/v1\""));
         assert!(!got.contains(":9/v1"));
+    }
+
+    /// Windows: `claude` is `claude.exe` or npm's `claude.cmd`, in PATHEXT's order; never
+    /// the extensionless shell script npm writes next to them.
+    #[test]
+    fn windows_names_get_pathext() {
+        assert_eq!(candidates("claude", None, false), vec!["claude"]);
+        assert_eq!(
+            candidates(
+                "claude",
+                Some(".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WSH;.MSC;.CPL"),
+                true
+            )[..4],
+            ["claude.com", "claude.exe", "claude.bat", "claude.cmd"]
+        );
+        assert_eq!(
+            candidates("codex", None, true),
+            vec!["codex.com", "codex.exe", "codex.bat", "codex.cmd"]
+        );
+        assert_eq!(
+            candidates("relay.exe", Some(".EXE"), true),
+            vec!["relay.exe"]
+        );
+    }
+
+    /// A program is found on a PATH; one with a folder is run as it is.
+    #[test]
+    fn commands_resolve_on_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) {
+            "relay-test-cli.cmd"
+        } else {
+            "relay-test-cli"
+        };
+        let file = dir.path().join(name);
+        std::fs::write(&file, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path =
+            std::env::join_paths([dir.path().join("none"), dir.path().to_path_buf()]).unwrap();
+        assert_eq!(which_in("relay-test-cli", &path, None), Some(file));
+        assert_eq!(which_in("relay-test-other", &path, None), None);
+        let full = dir.path().join("elsewhere").join("relay-test-cli");
+        assert_eq!(resolve(&full), full);
+        assert_eq!(
+            resolve(Path::new("no-such-cli-x")),
+            Path::new("no-such-cli-x")
+        );
     }
 }

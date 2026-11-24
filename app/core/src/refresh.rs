@@ -134,18 +134,20 @@ impl Renewer {
         };
         let mut cmd = match provider {
             Provider::Codex => {
-                let mut c = tokio::process::Command::new(&self.commands.codex);
+                let mut c =
+                    tokio::process::Command::new(crate::launch::resolve(&self.commands.codex));
                 c.args(["mcp", "list"])
                     .env("CODEX_HOME", &self.logins.codex_home);
                 c
             }
             Provider::Claude => {
-                let mut c = tokio::process::Command::new(&self.commands.claude);
+                let mut c =
+                    tokio::process::Command::new(crate::launch::resolve(&self.commands.claude));
                 c.args(["-p", "/status"]);
                 match claude_config_dir(
                     &self.logins.claude_dir,
                     std::env::var_os("CLAUDE_CONFIG_DIR"),
-                    std::env::var_os("HOME"),
+                    Some(crate::config::home_dir().into_os_string()),
                 ) {
                     Some(dir) => c.env("CLAUDE_CONFIG_DIR", dir),
                     None => c.env_remove("CLAUDE_CONFIG_DIR"),
@@ -158,11 +160,18 @@ impl Renewer {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(crate::windows::NO_WINDOW);
         if let Ok(mut child) = cmd.spawn() {
             if tokio::time::timeout(COMMAND_TIMEOUT, child.wait())
                 .await
                 .is_err()
             {
+                // Windows: the agent's `.cmd` shim runs node as its own child; end both.
+                #[cfg(windows)]
+                if let Some(pid) = child.id() {
+                    crate::windows::kill_tree(pid);
+                }
                 let _ = child.kill().await;
             }
         }

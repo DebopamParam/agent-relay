@@ -119,8 +119,12 @@ impl Account {
         self.env.iter().map(|(k, v)| format!("{k}={v}")).collect()
     }
 
-    /// One shell command line that starts the agent with this account.
+    /// One shell command line that starts the agent with this account: POSIX `env`, or on
+    /// Windows a PowerShell line.
     pub fn command(&self) -> String {
+        if cfg!(windows) {
+            return self.powershell_command();
+        }
         let mut parts = vec!["env".to_string()];
         for v in self.unset() {
             parts.push(format!("-u {v}"));
@@ -130,6 +134,35 @@ impl Account {
         }
         parts.push(self.agent.as_str().to_string());
         parts.join(" ")
+    }
+
+    /// The same for PowerShell: `$env:X = $null` unsets, and an empty value unsets too
+    /// (Windows has no empty variables). PowerShell has no `env`: the line keeps the
+    /// variables it touches and puts them back when the agent ends, so the window's own
+    /// `claude` and `codex` stay on the person's own account.
+    pub fn powershell_command(&self) -> String {
+        let mut names: Vec<&str> = self.unset();
+        names.extend(self.env.iter().map(|(k, _)| *k));
+        let mut set: Vec<String> = self
+            .unset()
+            .iter()
+            .map(|v| format!("$env:{v} = $null"))
+            .collect();
+        for (k, v) in &self.env {
+            if v.is_empty() {
+                set.push(format!("$env:{k} = $null"));
+            } else {
+                set.push(format!("$env:{k} = {}", ps_quote(v)));
+            }
+        }
+        set.push(self.agent.as_str().to_string());
+        let list: Vec<String> = names.iter().map(|n| ps_quote(n)).collect();
+        format!(
+            "& {{ $keep = @{{}}; foreach ($n in {}) {{ $keep[$n] = [Environment]::GetEnvironmentVariable($n) }}; \
+             try {{ {} }} finally {{ foreach ($n in $keep.Keys) {{ [Environment]::SetEnvironmentVariable($n, $keep[$n]) }} }} }}",
+            list.join(","),
+            set.join("; ")
+        )
     }
 
     pub fn caveats(&self) -> Vec<String> {
@@ -191,6 +224,11 @@ pub fn sh_quote(s: &str) -> String {
     }
 }
 
+/// Single-quotes `s` for PowerShell (a quote inside is doubled).
+pub fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 /// Where the proxy listens: `--port`, else the port it last used, else 47800.
 pub fn proxy_port(paths: &Paths, port: Option<u16>) -> u16 {
     port.or_else(|| config::read_json::<config::Local>(&paths.local()).and_then(|l| l.port))
@@ -215,9 +253,17 @@ pub fn prepare(paths: &Paths, port: u16) -> Result<(String, String), String> {
 /// Is the desktop app on this computer?
 pub fn app_installed() -> bool {
     if cfg!(target_os = "macos") {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = config::home_dir();
         return Path::new("/Applications/Agent Relay.app").exists()
-            || home.is_some_and(|h| h.join("Applications/Agent Relay.app").exists());
+            || home.join("Applications/Agent Relay.app").exists();
+    }
+    if cfg!(windows) {
+        // The installer's per-user folder, %LOCALAPPDATA%\Agent Relay.
+        let installed = std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("Agent Relay").join("agent-relay.exe"));
+        if installed.is_some_and(|p| p.is_file()) {
+            return true;
+        }
     }
     launch::which("agent-relay").is_some()
 }
@@ -233,8 +279,29 @@ pub fn start_json(port: u16) -> Value {
         "app_installed": app_installed(),
         "app": "Open the Agent Relay app and leave it running (it starts with the computer): it keeps the proxy on.",
         "command": serve,
-        "background": format!("nohup {serve} >/dev/null 2>&1 &"),
+        "background": background(port),
     })
+}
+
+/// `relay serve` started so it outlives the terminal: `nohup`, or on Windows PowerShell's
+/// `Start-Process` with no window.
+fn background(port: u16) -> String {
+    let mut args = vec!["'serve'".to_string()];
+    if port != config::SERVE_PORT {
+        args.push(format!("'--port','{port}'"));
+    }
+    if cfg!(windows) {
+        return format!(
+            "Start-Process -WindowStyle Hidden relay -ArgumentList {}",
+            args.join(",")
+        );
+    }
+    let serve = if port == config::SERVE_PORT {
+        "relay serve".to_string()
+    } else {
+        format!("relay serve --port {port}")
+    };
+    format!("nohup {serve} >/dev/null 2>&1 &")
 }
 
 /// `relay account --json`: this computer's relay, its proxy and the accounts for `agents`.
@@ -796,9 +863,33 @@ mod tests {
             .unwrap()
             .contains(&json!("CLAUDE_CODE_OAUTH_TOKEN")));
         let cmd = claude.command();
-        assert!(cmd.starts_with("env -u CLAUDE_CODE_OAUTH_TOKEN"), "{cmd}");
-        assert!(cmd.contains(" ANTHROPIC_API_KEY='' "), "{cmd}");
-        assert!(cmd.ends_with(" claude"), "{cmd}");
+        if cfg!(windows) {
+            assert_eq!(cmd, claude.powershell_command());
+        } else {
+            assert!(cmd.starts_with("env -u CLAUDE_CODE_OAUTH_TOKEN"), "{cmd}");
+            assert!(cmd.contains(" ANTHROPIC_API_KEY='' "), "{cmd}");
+            assert!(cmd.ends_with(" claude"), "{cmd}");
+        }
+        // Windows: the same account as a PowerShell line.
+        let ps = claude.powershell_command();
+        assert!(
+            ps.starts_with("& { $keep = @{}; foreach ($n in 'CLAUDE_CODE_OAUTH_TOKEN',"),
+            "{ps}"
+        );
+        assert!(
+            ps.contains("try { $env:CLAUDE_CODE_OAUTH_TOKEN = $null; "),
+            "{ps}"
+        );
+        assert!(ps.contains("; $env:ANTHROPIC_API_KEY = $null; "), "{ps}");
+        assert!(
+            ps.contains("; $env:ANTHROPIC_AUTH_TOKEN = 'relay-local-k'; "),
+            "{ps}"
+        );
+        assert!(ps.contains("'ANTHROPIC_AUTH_TOKEN'"), "{ps}");
+        assert!(
+            ps.ends_with("; claude } finally { foreach ($n in $keep.Keys) { [Environment]::SetEnvironmentVariable($n, $keep[$n]) } } }"),
+            "{ps}"
+        );
 
         let codex = account(
             &p,
@@ -830,6 +921,29 @@ mod tests {
             "'/Users/a/Library/Application Support/Agent Relay/claude'"
         );
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
+        assert_eq!(
+            ps_quote(r"C:\Users\Sam O'Neil\AppData\Roaming\Agent Relay\claude"),
+            r"'C:\Users\Sam O''Neil\AppData\Roaming\Agent Relay\claude'"
+        );
+    }
+
+    #[test]
+    fn relay_serve_in_the_background() {
+        let bg = background(config::SERVE_PORT);
+        let other = background(47811);
+        if cfg!(windows) {
+            assert_eq!(
+                bg,
+                "Start-Process -WindowStyle Hidden relay -ArgumentList 'serve'"
+            );
+            assert!(
+                other.ends_with("-ArgumentList 'serve','--port','47811'"),
+                "{other}"
+            );
+        } else {
+            assert_eq!(bg, "nohup relay serve >/dev/null 2>&1 &");
+            assert_eq!(other, "nohup relay serve --port 47811 >/dev/null 2>&1 &");
+        }
     }
 
     #[test]

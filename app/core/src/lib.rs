@@ -18,6 +18,7 @@
 //! - [`obs`]: error reports (scrubbed, queued, sent over the socket).
 //! - [`logs`]: "Send logs": the zip and its upload to the gateway.
 //! - [`zip`]: the zip writer.
+//! - [`windows`]: Windows: private files by access list, the `relay` command on the PATH.
 
 pub mod account;
 pub mod alerts;
@@ -36,6 +37,7 @@ pub mod refresh;
 pub mod session;
 pub mod skill;
 pub mod usage;
+pub mod windows;
 pub mod zip;
 
 use std::io::Write as _;
