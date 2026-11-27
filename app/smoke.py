@@ -391,7 +391,7 @@ def main():
         check("the Pool tab opens and shows the board", wait_for(lambda: wd.click("#tab-pool"))
               and wait_for(lambda: wd.text("#pool-board") is not None))
         check("the Pool tab shows both local accounts separately", wait_for(lambda: wd.js("""
-            const own = [...document.querySelectorAll('#pool-claude li')].filter(r => r.textContent.includes('(this computer)'));
+            const own = [...document.querySelectorAll('#pool-claude li')].filter(r => r.textContent.includes('(yours)'));
             return own.length === 2 && own.some(r => r.textContent.includes('85%')) && own.some(r => r.textContent.includes('15%'));
         """)))
         check("the Pool tab omits the login email", wd.js("return !document.body.textContent.includes(arguments[0]);", EMAIL))
