@@ -111,9 +111,9 @@ pub fn parse_shares(raw: Option<&Value>) -> BTreeMap<Provider, BTreeMap<Window, 
     shares
 }
 
-const ADMIN_SHARE_CAP: f64 = 90.0;
+pub(crate) const ADMIN_SHARE_CAP: f64 = 90.0;
 
-/// Validate new admin caps. State loading uses the parser alone for existing shares.
+/// Validate new admin caps.
 pub fn validated_shares(raw: Option<&Value>) -> Option<BTreeMap<Provider, BTreeMap<Window, f64>>> {
     let shares = parse_shares(raw);
     let valid = !shares.is_empty()

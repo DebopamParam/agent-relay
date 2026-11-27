@@ -300,6 +300,19 @@ pub fn load(path: &Path) -> Result<Saved, String> {
         saved.totals = t.clone();
     }
     saved.v2 = crate::devices::load(&data);
+    // Older state files allowed admin caps up to 100%.
+    for shares in saved
+        .donors
+        .iter_mut()
+        .map(|d| &mut d.shares)
+        .chain(saved.v2.invites.iter_mut().map(|i| &mut i.shares))
+    {
+        for share in shares.values_mut().flat_map(|s| s.values_mut()) {
+            if *share > crate::admin::ADMIN_SHARE_CAP {
+                *share = crate::admin::ADMIN_SHARE_CAP;
+            }
+        }
+    }
     if v1_donors + v1_consumers > 0 {
         tracing::info!(
             event = "v1_dropped",

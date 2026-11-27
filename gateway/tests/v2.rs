@@ -85,8 +85,11 @@ fn now() -> i64 {
 
 impl Gateway {
     fn start(name: &str, env: &[(&str, &str)]) -> Gateway {
+        Self::start_in(scratch(name).join("data"), env)
+    }
+
+    fn start_in(data: PathBuf, env: &[(&str, &str)]) -> Gateway {
         let port = free_port();
-        let data = scratch(name).join("data");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_relay-gateway"));
         cmd.env("RELAY_ADMIN_TOKEN", ADMIN)
             .env("RELAY_PORT", port.to_string())
@@ -1242,6 +1245,66 @@ async fn admin_share_caps_range_from_one_to_ninety() {
         let five = &view["providers"]["codex"]["donation"]["5h"];
         assert_eq!(five["owner_share"], json!(requested));
         assert_eq!(five["share"], json!(effective));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_saved_admin_shares_are_capped() {
+    let data = scratch("old-shares").join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let desk = Device {
+        id: "desk".into(),
+        key: DeviceKey::generate(),
+        joined: json!({"own_donor": "desk-donor"}),
+    };
+    let donor_id = desk.donor_id();
+    let state = json!({
+        "donors": [{
+            "id": donor_id, "name": "Desk", "token_sha": "v2:desk",
+            "shares": {"codex": {"5h": 100, "week": 80}}
+        }],
+        "devices": [{
+            "id": desk.id, "name": "Desk", "person": "Ada", "donor_id": donor_id,
+            "public_key": desk.key.public_b64()
+        }]
+    });
+    std::fs::write(data.join("state.json"), state.to_string()).unwrap();
+    let gw = Gateway::start_in(data, &[]);
+    let mut ws = connect(&gw, &desk).await;
+    for (owner, expected) in [
+        (Value::Null, (70.0, 70.0)),
+        (
+            json!({"shares": {"codex": {"5h": 100, "week": 100}}}),
+            (90.0, 80.0),
+        ),
+    ] {
+        ws.send(&Control::Status {
+            logins: vec![Provider::Codex],
+            slots: 2,
+            owner,
+            version: VERSION.into(),
+            share: true,
+            renew_failed: Vec::new(),
+            pool: false,
+            accounts: Vec::new(),
+        })
+        .await;
+        let Msg::Text(Control::DonorView { view, .. }) = ws
+            .expect("donor view", 5 * SECOND, |m| {
+                matches!(m, Msg::Text(Control::DonorView { .. }))
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        let codex = &view["providers"]["codex"]["donation"];
+        assert_eq!(
+            (
+                codex["5h"]["share"].as_f64(),
+                codex["week"]["share"].as_f64()
+            ),
+            (Some(expected.0), Some(expected.1))
+        );
     }
 }
 
