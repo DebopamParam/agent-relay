@@ -26,11 +26,11 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use policy::Donor;
 use protocol::frame::{self, BodyAssembler, MAX_FRAME};
 use protocol::handshake::{self, HandshakeError};
-use protocol::messages::{AccountStatus, Usage, MAX_ACCOUNTS};
+use protocol::messages::{AccountStatus, Usage};
 use protocol::{close, Control, RequestId, Verdict, WINDOW};
 use provider::Provider;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,7 +69,7 @@ pub struct Conn {
     /// Takes jobs for the device's donor (at most one socket per device).
     pub share: bool,
     /// Account donor IDs dispatched by this connection.
-    donors: BTreeMap<String, Option<String>>,
+    donors: BTreeMap<String, Arc<Dispatch>>,
     replaced: bool,
     pub version: String,
     /// The app takes `pool` messages (its `status` said so).
@@ -82,6 +82,11 @@ impl Conn {
     pub(crate) fn dispatches(&self, donor_id: &str) -> bool {
         self.donors.contains_key(donor_id)
     }
+}
+
+/// One dispatcher's registration for as long as its account is reported on this socket.
+struct Dispatch {
+    account: Option<String>,
 }
 
 /// A request sent to a v2 donor, by its id on the donor's socket.
@@ -424,7 +429,6 @@ async fn run(relay: Arc<Relay>, socket: WebSocket, ip: String) {
         pending_bytes: 0,
         running: Arc::new(Mutex::new(HashMap::new())),
         reports: Default::default(),
-        dispatched: HashSet::new(),
         asked: None,
     };
     let why = session.read_loop(&mut stream, &done).await;
@@ -496,7 +500,6 @@ struct Session {
     /// When this socket's recent `error_report`s arrived (at most [`ERROR_REPORTS`] per
     /// [`ERROR_WINDOW`]).
     reports: std::collections::VecDeque<Instant>,
-    dispatched: HashSet<String>,
     /// When this socket last sent `ask_donors`.
     asked: Option<Instant>,
 }
@@ -822,12 +825,8 @@ impl Session {
         let mut active = BTreeMap::from([(base.clone(), None)]);
         let mut account_views = BTreeMap::new();
         let mut accounts = Vec::new();
-        let mut existing = pool
-            .donors
-            .iter()
-            .filter(|d| d.account_of.as_ref() == Some(&base))
-            .count();
         let mut created = false;
+        // The wire decoder caps extra accounts per report. Offline records retain usage.
         for report in reports {
             let Some(cap) = shares.get(&report.provider) else {
                 continue;
@@ -844,15 +843,13 @@ impl Session {
                 let cap = BTreeMap::from([(account.provider, cap.clone())]);
                 let index = match pool.donors.iter().position(|d| d.id == id) {
                     Some(i) => i,
-                    None if existing < MAX_ACCOUNTS => {
+                    None => {
                         let mut donor = Donor::new(&id, &name, &token_sha, t, cap.clone());
                         donor.account_of = Some(base.clone());
                         pool.donors.push(donor);
-                        existing += 1;
                         created = true;
                         pool.donors.len() - 1
                     }
-                    None => continue,
                 };
                 let d = &mut pool.donors[index];
                 d.shares = cap;
@@ -885,20 +882,30 @@ impl Session {
         device.accounts = accounts;
         device.renew_failed = renew_failed;
 
-        for id in active.keys() {
-            changed |= previous.remove(id).is_none();
-            if self.dispatched.insert(id.clone()) {
-                tokio::spawn(dispatch(self.relay.clone(), self.conn, id.clone()));
-            }
+        if let Some(c) = inner.conns.get_mut(&self.conn) {
+            c.donors = active
+                .into_iter()
+                .map(|(id, account)| {
+                    let registration = previous.remove(&id).unwrap_or_else(|| {
+                        let registration = Arc::new(Dispatch { account });
+                        tokio::spawn(dispatch(
+                            self.relay.clone(),
+                            self.conn,
+                            id.clone(),
+                            registration.clone(),
+                        ));
+                        changed = true;
+                        registration
+                    });
+                    (id, registration)
+                })
+                .collect();
         }
         for id in previous.keys() {
             if let Some(d) = pool.donor_mut(id) {
                 changed |= d.note_logins(Vec::new(), t);
                 d.last_seen = 0.0;
             }
-        }
-        if let Some(c) = inner.conns.get_mut(&self.conn) {
-            c.donors = active;
         }
         if created {
             self.relay.save(inner);
@@ -1243,7 +1250,7 @@ fn send_cancel(out: Outbox, id: RequestId, reason: &str) {
 }
 
 /// Pushes jobs to a sharing socket while its donor has free slots.
-async fn dispatch(relay: Arc<Relay>, conn: u64, donor_id: String) {
+async fn dispatch(relay: Arc<Relay>, conn: u64, donor_id: String, registration: Arc<Dispatch>) {
     loop {
         let changed = relay.changed.notified();
         tokio::pin!(changed);
@@ -1255,9 +1262,13 @@ async fn dispatch(relay: Arc<Relay>, conn: u64, donor_id: String) {
                 let Some(c) = inner.conns.get(&conn).filter(|c| !c.replaced) else {
                     return;
                 };
-                let Some(account) = c.donors.get(&donor_id).cloned() else {
-                    break;
-                };
+                if !c
+                    .donors
+                    .get(&donor_id)
+                    .is_some_and(|d| Arc::ptr_eq(d, &registration))
+                {
+                    return;
+                }
                 let out = c.out.clone();
                 let Some(d) = inner.pool.donor(&donor_id) else {
                     return;
@@ -1274,7 +1285,7 @@ async fn dispatch(relay: Arc<Relay>, conn: u64, donor_id: String) {
                         live.donor_wire = Some(wid);
                         let msg = Control::Job {
                             id: wid,
-                            account,
+                            account: registration.account.clone(),
                             provider: job.provider,
                             path: job.path.clone(),
                             headers: live.headers.clone(),

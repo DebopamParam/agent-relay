@@ -3183,3 +3183,68 @@ async fn legacy_status_and_an_extra_account_share_the_original_device_socket() {
     old.close().await;
     assert_eq!(gw.donor_state(&extra)["state"], "offline");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawing_an_extra_login_makes_room_for_its_replacement() {
+    use protocol::messages::{AccountStatus, MAX_ACCOUNTS};
+
+    let gw = Gateway::start("replace-login", &[]);
+    let desk = gw.donor("Desk");
+    let mut ws = connect(&gw, &desk).await;
+    let laptop = gw.consumer("Laptop");
+    let mut user = connect(&gw, &laptop).await;
+    for first in [0, 1, 0] {
+        let selected = if first == 0 { 0 } else { MAX_ACCOUNTS };
+        ws.send(&Control::Status {
+            logins: Vec::new(),
+            slots: 2,
+            owner: Value::Null,
+            version: VERSION.into(),
+            share: true,
+            renew_failed: Vec::new(),
+            pool: false,
+            accounts: (first..first + MAX_ACCOUNTS)
+                .map(|i| AccountStatus {
+                    key: Some(format!("{i:032x}")),
+                    provider: Provider::Codex,
+                    available: i == selected,
+                    owner: Value::Null,
+                    renew_failed: false,
+                    folder: format!("codex-{i}"),
+                    email: None,
+                })
+                .collect(),
+        })
+        .await;
+        let Msg::Text(Control::DonorView { accounts, .. }) = ws
+            .expect("donor view", 5 * SECOND, |m| {
+                matches!(m, Msg::Text(Control::DonorView { .. }))
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(accounts.len(), MAX_ACCOUNTS);
+        assert!((first..first + MAX_ACCOUNTS).all(|i| accounts.contains_key(&format!("{i:032x}"))));
+        let request = user.req(&codex_body("use the selected account")).await;
+        let Msg::Text(Control::Job { id, account, .. }) = ws
+            .expect("job", 5 * SECOND, |m| {
+                matches!(m, Msg::Text(Control::Job { .. }))
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(account, Some(format!("{selected:032x}")));
+        ws.expect(
+            "job body",
+            5 * SECOND,
+            |m| matches!(m, Msg::Bin(wire, _) if *wire == id),
+        )
+        .await;
+        ws.answer(id, b"done").await;
+        assert_eq!(user.response(request, 5 * SECOND).await.0, 200);
+    }
+    let retired = format!("{}~codex~{MAX_ACCOUNTS:032x}", desk.donor_id());
+    assert_eq!(gw.donor_state(&retired)["state"], "offline");
+}
