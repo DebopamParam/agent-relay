@@ -235,6 +235,34 @@ impl Consumer {
         self.flags.truncate(MAX_FLAGS);
     }
 
+    /// Signs of misuse seen in the last [`FLAG_RECENT_SECONDS`], repeats included. Budget
+    /// refusals are expected, not misuse, and count in [`Consumer::budget_reached`] instead.
+    pub fn recent_flags(&self, t: f64) -> u32 {
+        self.flags
+            .iter()
+            .filter(|f| !f.kind.starts_with("budget_") && t - f.at < FLAG_RECENT_SECONDS)
+            .map(|f| f.n)
+            .sum()
+    }
+
+    /// The budget that is used up now (`hour` or `day`), else the one a request was refused
+    /// for in the last [`BUDGET_FLAG_SECONDS`] (also `parallel`), else None.
+    pub fn budget_reached(&self, t: f64) -> Option<&str> {
+        if let Some(w) = self.over_budget(t) {
+            return Some(w.as_str());
+        }
+        self.flags
+            .iter()
+            .find(|f| f.kind.starts_with("budget_") && t - f.at < BUDGET_FLAG_SECONDS)
+            .map(|f| &f.kind["budget_".len()..])
+    }
+
+    /// The admin's Dismiss: the flags are forgotten.
+    pub fn dismiss_flags(&mut self) {
+        self.flags.clear();
+        self.flag_count = 0;
+    }
+
     /// Has the unused setup key expired? (`enroll` checks this.)
     pub fn key_expired(&self, t: f64) -> bool {
         self.key_expires.is_some_and(|e| e != 0.0 && t > e)
@@ -262,6 +290,7 @@ impl Consumer {
             "last_seen": self.last_seen, "requests": self.requests, "device": device,
             "budget": self.budget, "used": used,
             "active": self.active, "flags": &self.flags[..self.flags.len().min(5)], "flag_count": self.flag_count,
+            "recent_flags": self.recent_flags(t), "budget_reached": self.budget_reached(t),
             "last_ip": self.last_ip, "donor_id": self.donor_id,
             "key_expires": if bound { None } else { self.key_expires },
         })
@@ -276,5 +305,32 @@ mod tests {
     fn a_new_consumer_gets_20m_an_hour_100m_a_day_and_50_at_once() {
         let b = parse_budget(None, Budget::default()).expect("no budget means the defaults");
         assert_eq!((b.hour, b.day, b.parallel), (20_000_000, 100_000_000, 50));
+    }
+
+    #[test]
+    fn flags_age_out_of_attention_and_budgets_show_while_reached() {
+        let t = 1_800_000_000.0;
+        let mut c = Consumer::new("csm_1", "Desk", "", t);
+        c.flag(t - 3.0 * DAY_SECONDS, "refused_field", "old");
+        c.flag(t - 600.0, "new_network", "");
+        c.flag(t - 500.0, "new_network", "");
+        assert_eq!(c.recent_flags(t), 2);
+        assert_eq!(c.recent_flags(t + DAY_SECONDS), 0);
+        assert_eq!(c.flags.len(), 2, "old flags are kept");
+
+        // A budget refusal is not misuse: it shows for an hour, or while the budget is used up.
+        c.flag(t - 60.0, "budget_day", "");
+        assert_eq!(c.recent_flags(t), 2);
+        assert_eq!(c.budget_reached(t), Some("day"));
+        assert_eq!(c.budget_reached(t + 3600.0), None);
+        c.budget.day = 100;
+        c.note_usage(t + 3600.0, 150.0);
+        assert_eq!(c.budget_reached(t + 3600.0), Some("day"));
+
+        c.dismiss_flags();
+        assert_eq!((c.flags.len(), c.flag_count, c.recent_flags(t)), (0, 0, 0));
+        let public = c.public(t + 3600.0);
+        assert_eq!(public["recent_flags"], 0);
+        assert_eq!(public["budget_reached"], "day");
     }
 }

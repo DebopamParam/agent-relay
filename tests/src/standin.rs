@@ -15,7 +15,8 @@
 //! A login whose token holds `expired` gets a 401.
 //!
 //! [`Fanout`] is scripted for sub-agents: a main thread whose prompt holds `FANOUT=<n>` is told
-//! to spawn n sub-agents, and a sub-agent (`SUBTASK <k>`) to run one tool, then answer.
+//! to spawn n sub-agents, and a sub-agent (`SUBTASK <k>`) to run one tool, then answer. Its
+//! Codex answers stay open [`CODEX_LINGER`] after their last event, as the real backend's do.
 
 use crate::http::{serve, Request, Responder};
 use serde_json::{json, Map, Value};
@@ -30,6 +31,8 @@ pub const SLOW_SECONDS: u64 = 21;
 pub const SLOW_STREAM_GAP: Duration = Duration::from_millis(1500);
 /// The pieces of a `slow-stream` answer.
 pub const SLOW_STREAM_PIECES: [&str; 5] = ["RE", "LAY", "_", "O", "K"];
+/// How long the [`Fanout`] Codex answer stays open after `response.completed`.
+pub const CODEX_LINGER: Duration = Duration::from_millis(300);
 /// The `retry-after` of `limit-retry`, in seconds.
 pub const RETRY_AFTER: u64 = 120;
 
@@ -688,6 +691,9 @@ impl Fanout {
                                    "output_tokens": 30, "output_tokens_details": {"reasoning_tokens": 0},
                                    "total_tokens": 1230});
         s.event("response.completed", json!({"response": response}));
+        // The real backend often ends the stream a moment after its last event; Codex hangs up
+        // as soon as `response.completed` arrives.
+        std::thread::sleep(CODEX_LINGER);
     }
 }
 

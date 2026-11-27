@@ -68,5 +68,9 @@ pub const MAX_FAILED_ATTEMPTS: usize = 10;
 pub const FAILED_WINDOW_SECONDS: f64 = 15.0 * 60.0;
 /// Flags kept per consumer.
 pub const MAX_FLAGS: usize = 20;
+/// A flag needs the admin's attention this long after it was last seen.
+pub const FLAG_RECENT_SECONDS: f64 = DAY_SECONDS;
+/// A budget refusal shows this long after the last one, unless the budget is still used up.
+pub const BUDGET_FLAG_SECONDS: f64 = 3600.0;
 /// An invite (v2 join link) expires after this long, used or not.
 pub const INVITE_SECONDS: f64 = 7.0 * 86400.0;

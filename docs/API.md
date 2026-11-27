@@ -71,6 +71,8 @@ The dashboard, the deck and the Agent Relay app (the desktop app and `relay`, sh
   "active": 1,
   "flags": [ { "at": 1793599000, "kind": "refused_model", "detail": "…", "n": 2 } ],
   "flag_count": 3,
+  "recent_flags": 2,
+  "budget_reached": null,
   "last_ip": "203.0.113.10",
   "donor_id": "dnr_7a21f0",
   "key_expires": null
@@ -87,7 +89,7 @@ The dashboard, the deck and the Agent Relay app (the desktop app and `relay`, sh
 - budgets: `budget_hour`, `budget_day`, `budget_parallel`
 - shape: `no_session`, `no_system`, for requests that do not look like an agent session
 
-Flags never block a request on their own.
+Flags never block a request on their own. `flag_count` counts every flag since the last Dismiss. `recent_flags` counts the flags (repeats included) last seen within 24 hours, leaving out budgets: the dashboard's Needs attention and the consumer's line on the map use it, and older flags stay in `flags`, labelled with when they were last seen. Budget refusals are expected, not misuse: `budget_reached` is `hour` or `day` while that budget is used up, else `hour`, `day` or `parallel` for an hour after the last refusal for it, else `null`. The admin's Dismiss (`POST /api/consumers/<id>/flags/dismiss`) forgets a consumer's flags.
 
 **Session.** One agent conversation, pinned to one donor so that the provider prompt cache keeps hitting. The key comes from Codex's session id or Claude Code's `X-Claude-Code-Session-Id`; failing those, from Codex's `prompt_cache_key` or Claude's `metadata.user_id`; failing those, it is `default`. It is hashed with the consumer and the agent.
 
@@ -153,7 +155,8 @@ If no donor is left for a request that met a login or network fault, the consume
   "first_byte_ms": 820,
   "ms": 4210,
   "status": 200,
-  "reason": null
+  "reason": null,
+  "ended": null
 }
 ```
 
@@ -163,9 +166,11 @@ Phases arrive in this order:
 2. `routed`. A donor was chosen. `route` is `pinned` (same donor as the last turn), `new` (first turn of the session), `switched` (the pinned donor ran out, failed, went offline or stayed full too long, so the session moved), `rebalanced` (the session was idle past the cache lifetime and moved to a less loaded donor), or `queued` (every eligible donor is full; `donor_id` is `null` and the request waits in the shared queue for the first free slot).
 3. `dispatched`. The donor picked the request up and is swapping in its own login.
 4. `streaming`. The provider's first bytes reached the gateway. `first_byte_ms` is set.
-5. `done` or `failed`. Token fields are set on `done`. `failed` sets `status` and a short `reason`.
+5. `done`, `failed` or `cancelled`. Token fields are set on `done`. `failed` and `cancelled` set `status` and a short `reason`.
 
-A request can emit `routed` more than once if it moved before streaming started (see Failover). Token fields are `null` until `done`. Gateway `reason`s on `failed` include `No donor capacity`, `Queue timeout` (429), `Donor failed` (503), `Client went away` (499, the consumer closed the connection while waiting) and `Provider returned <status>`.
+A request can emit `routed` more than once if it moved before streaming started (see Failover). Token fields are `null` until `done`. Gateway `reason`s on `failed` include `No donor capacity`, `Queue timeout` (429), `Donor failed` (503), `Client went away` (499, the consumer closed the connection while waiting), `Provider returned <status>` and `Stream interrupted` (the answer broke after its head).
+
+`ended` says which side ended an answer before its end, after its head: `client` (the consumer cancelled or its socket closed), `donor` (the donor sent `res_abort` or `cancel`, or broke its window), `donor_lost` (the donor's socket closed or it stopped sending `status`), `idle` (nothing for 5 minutes) or `limit` (past 15 minutes). It is `null` when the answer ended normally. A client that hangs up after the provider's last event (`response.completed` or `response.incomplete`, `message_stop`) has the whole answer: Codex does so before the stream ends. That request is `done` with `ended: "client"` and its tokens count. A client that hangs up earlier gives `cancelled` with reason `Cancelled by the client`: not a failure, and not counted in `failed`. Every other `ended` is `failed` with reason `Stream interrupted`.
 
 ## Dashboard endpoints
 
@@ -184,6 +189,7 @@ All need an admin login, except `/login`, `POST /api/login` and `/health`. A log
 | `POST /api/donors/<id>/pause` and `/resume` | 200 `{donor}`. Resume also lifts a provider limit the gateway is waiting out. |
 | `DELETE /api/donors/<id>` | 204. Consumers linked to it are unlinked. The computer loses its sharing role, and is removed when it has no other. |
 | `POST /api/consumers/<id>/limits` | Body `{"budget": {...}, "donor_id": "dnr_…" or null}`, any subset of the budget; `donor_id` left out keeps the link. Limits are positive, `hour` at most `day`, `parallel` at most 1000. 200 `{consumer}`. |
+| `POST /api/consumers/<id>/flags/dismiss` | Body `{}`. Forgets the consumer's `flags` and sets `flag_count` to 0; logs `event=flags_dismissed`. 200 `{consumer}`, 404 for an unknown id. |
 | `DELETE /api/consumers/<id>` | 204. The computer loses its using role, and is removed (its sockets closed with 4401) when it has no other. |
 | `POST /api/invites` | v2. Body `{"name": "...", "person": "...", "uses": true, "shares": {...}, "budget": {...}}`: `person` defaults to `name`; at least one role, `uses` and/or `shares` (`{"codex": {"5h": 20, "week": 10}, "claude": {"5h": 20, "week": 10}}`: at least one agent, percent above 0 and at most 100); `budget` optional, `{"hour": 20000000, "day": 100000000, "parallel": 50}` by default. 201 `{invite, token, link, commands}`; `link` is `<public URL>/join#inv_…`. See Relay app (v2) below. |
 | `POST /api/min-version` | v2. Body `{"version": "2.1.0", "enforce": "now" \| "24h" \| "never"}`, or `{"version": null}` to clear it. 200 `{min_version}`. |
@@ -218,7 +224,7 @@ Every `POST` and `DELETE` must send `Content-Type: application/json`. The gatewa
   "donors": [ "Donor" ],
   "consumers": [ "Consumer" ],
   "sessions": [ "Session, newest first, at most 200" ],
-  "recent": [ "Request event with phase done or failed, newest first, at most 30" ],
+  "recent": [ "Request event with phase done, failed or cancelled, newest first, at most 30" ],
   "totals": { "requests": 42, "failed": 1, "input_tokens": 512000, "cached_tokens": 431000, "output_tokens": 18000, "first_byte_ms_p50": 790 },
   "v2": { "devices": [ "Device" ], "invites": [ "Invite, without its token" ], "invite_history": [ "Used or expired invite" ],
           "min_version": null, "usage": { "<consumer or donor id>": "Usage" },
@@ -259,7 +265,7 @@ The gateway gives every relay request one id, `req_` and 16 lowercase hex digits
 
 - The app's proxy makes the id, logs it, sends it as `rid` in `req`, and returns it to the CLI as `X-Relay-Request-Id`. The gateway takes it unless it is malformed or already in use; then it makes its own and logs `rid_replaced` with both.
 - The donor gets it as `rid` in `job`.
-- Each request ends with one log line `event=request`: `rid`, `phase` (`done` or `failed`), `consumer`, `donor`, `provider`, `route`, `model`, `status`, `ms`, `first_byte_ms`, tokens and `reason`. No prompt or header is ever logged.
+- Each phase of a request is one log line `event=request`: `rid`, `phase` (the last is `done`, `failed` or `cancelled`), `consumer`, `donor`, `provider`, `route`, `model`, `status`, `ms`, `first_byte_ms`, tokens, `reason` and `ended`. No prompt or header is ever logged.
 
 ### What a consumer can send
 
@@ -279,7 +285,7 @@ The gateway checks every consumer request before it is queued, and the provider 
 - **Budget.** See Consumer above.
 - **Client.** Codex requests need a `codex_*` or `codex-*` `originator` matching the `User-Agent`, or an `originator` named exactly in `RELAY_CODEX_CLIENTS` (comma-separated; apps that run `codex app-server` send their own name, for example `T3 Code`), with a `User-Agent` that starts with that name and `/`; Claude Code requests need a `claude-cli/` `User-Agent` and `x-app: cli`. Otherwise a 403. These headers can be copied, so this only keeps other tools out by default. What binds each route is everything above.
 
-Refusals are logged as `request_refused` with the consumer id and the reason, never the body, and raise a flag on the consumer.
+Refusals are logged as `request_refused` with the consumer id and the reason (`why`), never the body, and raise a flag on the consumer. For `why=field`, `detail` names the refused field (a key, never its value: `safeguards`, `metadata.<key>`), as printable ASCII, scrubbed of anything that looks secret and cut to 60 characters; a flag's `detail` is the refusal message, scrubbed the same way and cut to 120. `client_unknown` logs the client's `originator` and `user-agent` name the same way.
 
 ### Owner settings and result meta
 

@@ -157,7 +157,7 @@ impl Sim {
                "requests": 0, "device": null,
                "budget": budget.unwrap_or(json!({"hour": 5_000_000, "day": 10_000_000, "parallel": 30})),
                "used": {"hour": 0, "day": 0}, "active": 0, "flags": [], "flag_count": 0,
-               "last_ip": null})
+               "recent_flags": 0, "budget_reached": null, "last_ip": null})
     }
 
     /// The app device behind a donor or a consumer, as the People view shows it.
@@ -290,8 +290,16 @@ impl Sim {
             c["flags"] = json!([
                 {"at": t - 340.0, "kind": "refused_model",
                  "detail": "Codex through Agent Relay can only use OpenAI models", "n": 2},
-                {"at": t - 1900.0, "kind": "refused_field", "detail": "mcp_servers", "n": 1}]);
-            c["flag_count"] = json!(3);
+                {"at": t - 1900.0, "kind": "refused_field", "detail": "mcp_servers", "n": 1},
+                {"at": t - 3.0 * 86400.0, "kind": "new_network", "detail": "", "n": 1}]);
+            c["flag_count"] = json!(4);
+            c["recent_flags"] = json!(3);
+        }
+        if let Some(c) = sim.consumers.get_mut(2) {
+            // And one used up its daily budget.
+            c["flags"] = json!([{"at": t - 120.0, "kind": "budget_day", "detail": "", "n": 4}]);
+            c["flag_count"] = json!(4);
+            c["budget_reached"] = json!("day");
         }
         sim
     }
@@ -443,6 +451,21 @@ impl Sim {
         }
         t += self.rng.gen_range(0.55..1.3);
         phases.push(("streaming", t, json!({"first_byte_ms": ms(t)})));
+        if self.rng.gen_bool(0.04) {
+            // The person interrupted the agent mid-answer.
+            t += self.rng.gen_range(0.5..2.0);
+            phases.push((
+                "cancelled",
+                t,
+                json!({"status": 200, "reason": "Cancelled by the client", "ended": "client",
+                       "ms": ms(t)}),
+            ));
+            return Some(Planned {
+                ev,
+                phases,
+                dispatched: false,
+            });
+        }
         t += self.rng.gen_range(1.6..4.8) * (0.6 + output as f64 / 1400.0);
         phases.push((
             "done",
@@ -486,10 +509,12 @@ impl Sim {
                 d["last_seen"] = json!(at);
             }
         }
-        if phase != "done" && phase != "failed" {
+        if phase != "done" && phase != "failed" && phase != "cancelled" {
             return ev;
         }
-        self.totals["requests"] = json!(int(&self.totals["requests"]) + 1);
+        if phase != "cancelled" {
+            self.totals["requests"] = json!(int(&self.totals["requests"]) + 1);
+        }
         if let Some(c) = consumer {
             let c = &mut self.consumers[c];
             c["requests"] = json!(int(&c["requests"]) + 1);
@@ -518,7 +543,7 @@ impl Sim {
         }
         if phase == "failed" {
             self.totals["failed"] = json!(int(&self.totals["failed"]) + 1);
-        } else {
+        } else if phase == "done" {
             for k in ["input_tokens", "cached_tokens", "output_tokens"] {
                 self.totals[k] = json!(int(&self.totals[k]) + int(&ev[k]));
             }
@@ -840,6 +865,19 @@ impl Fixture {
             return self.invite(&data, out);
         }
         let rest = |prefix: &str| path.strip_prefix(prefix).and_then(|r| r.split_once('/'));
+        if let Some((cid, "flags/dismiss")) = rest("/api/consumers/") {
+            let mut sim = self.sim.lock().unwrap();
+            let Some(c) = sim.consumers.iter_mut().find(|c| c["id"] == cid) else {
+                return error(out, 404, "Not found");
+            };
+            c["flags"] = json!([]);
+            c["flag_count"] = json!(0);
+            c["recent_flags"] = json!(0);
+            let c = c.clone();
+            drop(sim);
+            self.state_changed();
+            return send_json(out, 200, &json!({"consumer": c}), &[]);
+        }
         if let Some((cid, "limits")) = rest("/api/consumers/") {
             let mut sim = self.sim.lock().unwrap();
             let Some(c) = sim.consumers.iter_mut().find(|c| c["id"] == cid) else {
