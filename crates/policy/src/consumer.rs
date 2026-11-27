@@ -302,6 +302,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_consumer_gets_20m_an_hour_100m_a_day_and_50_at_once() {
+        let b = parse_budget(None, Budget::default()).expect("no budget means the defaults");
+        assert_eq!((b.hour, b.day, b.parallel), (20_000_000, 100_000_000, 50));
+    }
+
+    #[test]
     fn flags_age_out_of_attention_and_budgets_show_while_reached() {
         let t = 1_800_000_000.0;
         let mut c = Consumer::new("csm_1", "Desk", "", t);

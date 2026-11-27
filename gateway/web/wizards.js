@@ -19,7 +19,7 @@ export function initWizards({ api, store, Fmt }) {
   function open(c) {
     editing = c;
     const snap = store.snap;
-    const b = c.budget || { hour: 5 * M, day: 10 * M, parallel: 30 };
+    const b = c.budget || { hour: 20 * M, day: 100 * M, parallel: 50 };
     $('#cw-hour').value = +(b.hour / M).toFixed(3); $('#cw-day').value = +(b.day / M).toFixed(3); $('#cw-par').value = b.parallel;
     $('#cw-limit-err').hidden = true;
     const own = $('#cw-own');

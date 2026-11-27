@@ -66,7 +66,7 @@ The dashboard, the deck and the Agent Relay app (the desktop app and `relay`, sh
 {
   "id": "csm_81bd02", "name": "Desk PC", "created_at": 1793500000, "last_seen": 1793600000, "requests": 17,
   "device": { "id": "app_4c19e0", "bound_at": 1793500300, "ip": "203.0.113.10", "app": true },
-  "budget": { "hour": 5000000, "day": 10000000, "parallel": 30 },
+  "budget": { "hour": 20000000, "day": 100000000, "parallel": 50 },
   "used": { "hour": 184000, "day": 912000 },
   "active": 1,
   "flags": [ { "at": 1793599000, "kind": "refused_model", "detail": "…", "n": 2 } ],
@@ -191,7 +191,7 @@ All need an admin login, except `/login`, `POST /api/login` and `/health`. A log
 | `POST /api/consumers/<id>/limits` | Body `{"budget": {...}, "donor_id": "dnr_…" or null}`, any subset of the budget; `donor_id` left out keeps the link. Limits are positive, `hour` at most `day`, `parallel` at most 1000. 200 `{consumer}`. |
 | `POST /api/consumers/<id>/flags/dismiss` | Body `{}`. Forgets the consumer's `flags` and sets `flag_count` to 0; logs `event=flags_dismissed`. 200 `{consumer}`, 404 for an unknown id. |
 | `DELETE /api/consumers/<id>` | 204. The computer loses its using role, and is removed (its sockets closed with 4401) when it has no other. |
-| `POST /api/invites` | v2. Body `{"name": "...", "person": "...", "uses": true, "shares": {...}, "budget": {...}}`: `person` defaults to `name`; at least one role, `uses` and/or `shares` (`{"codex": {"5h": 20, "week": 10}, "claude": {"5h": 20, "week": 10}}`: at least one agent, caps from 1% to 90% inclusive); `budget` optional, `{"hour": 5000000, "day": 10000000, "parallel": 30}` by default. 201 `{invite, token, link, commands}`; `link` is `<public URL>/join#inv_…`. See Relay app (v2) below. |
+| `POST /api/invites` | v2. Body `{"name": "...", "person": "...", "uses": true, "shares": {...}, "budget": {...}}`: `person` defaults to `name`; at least one role, `uses` and/or `shares` (`{"codex": {"5h": 20, "week": 10}, "claude": {"5h": 20, "week": 10}}`: at least one agent, caps from 1% to 90% inclusive); `budget` optional, `{"hour": 20000000, "day": 100000000, "parallel": 50}` by default. 201 `{invite, token, link, commands}`; `link` is `<public URL>/join#inv_…`. See Relay app (v2) below. |
 | `POST /api/min-version` | v2. Body `{"version": "2.1.0", "enforce": "now" \| "24h" \| "never"}`, or `{"version": null}` to clear it. 200 `{min_version}`. |
 | `POST /api/pool-view` | v2. Body `{"on": true}` or `{"on": false}`: **Show the pool in the apps**, one switch for everyone, off by default and kept in the state file. While on, every app that asks for it gets the `pool` message (see Socket); turning it off sends each of them `{"type": "pool"}` without a view. 200 `{"pool_view": <bool>}`; 400 for any other body. |
 | `DELETE /api/devices/<id>` | v2. 204. Removes the device with its donor and consumer, and closes its sockets with 4401. |
