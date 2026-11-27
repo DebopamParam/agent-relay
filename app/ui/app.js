@@ -477,10 +477,10 @@ function PoolAgent({ a }) {
   return html`<section class="card" id=${`pool-${a.agent}`}><header class="card-head"><h2><${Agent} p=${a.agent} /></h2>
     <span class="sub">${online ? `${online} donor${online === 1 ? '' : 's'} online` : ''}</span></header>
     ${!a.donors.length ? html`<p class="note">Nobody is sharing ${name} right now.</p>` : html`
-      ${WINDOWS.map(([w, label]) => html`<div class="win-top"><b>${label} left for you</b><span class="val num">${pct(a.pool[w].left)} <em>of ${pct(a.pool[w].share)}</em></span></div>`)}
+      ${!online ? html`<p class="note">Only your own logins share ${name} right now; the pool does not send you to them.</p>` : WINDOWS.map(([w, label]) => html`<div class="win-top"><b>${label} left for you</b><span class="val num">${pct(a.pool[w].left)} <em>of ${pct(a.pool[w].share)}</em></span></div>`)}
       <ul class="list">${a.donors.map((d) => {
         const [tone, said] = POOL_STATES[d.state] || ['mute', d.state];
-        return html`<li><span class=${`dot ${tone}`}></span><span class="what"><span><b>${d.name}</b>${`${d.device ? ` · ${d.device}` : ''}${d.mine ? ' (this computer)' : ''} · `}<span class=${`t-${tone}`}>${said}${d.state === 'limited' && d.until ? ` until ${when(d.until)}` : ''}</span></span>
+        return html`<li><span class=${`dot ${tone}`}></span><span class="what"><span><b>${d.name}</b>${`${d.device ? ` · ${d.device}` : ''}${d.mine ? ' (yours)' : ''} · `}<span class=${`t-${tone}`}>${said}${d.state === 'limited' && d.until ? ` until ${when(d.until)}` : ''}</span></span>
           ${WINDOWS.map(([w, label]) => html`<span class="acct">${label}: ${left(d.windows[w])}</span>`)}</span></li>`;
       })}</ul>`}
   </section>`;

@@ -100,8 +100,12 @@ pub fn pool_text(view: Option<&PoolView>) -> String {
     for a in &view.agents {
         let name = agent_name(&a.agent);
         let others: Vec<&PoolDonor> = a.donors.iter().filter(|d| !d.mine).collect();
-        if others.is_empty() {
+        if others.is_empty() && a.donors.is_empty() {
             out.push_str(&format!("{name}: nobody is sharing it right now.\n"));
+        } else if others.is_empty() {
+            out.push_str(&format!(
+                "{name}: only your own logins share it right now; the pool does not send you to them.\n"
+            ));
         } else {
             let n = others.len();
             out.push_str(&format!(
@@ -119,7 +123,7 @@ pub fn pool_text(view: Option<&PoolView>) -> String {
             };
             out.push_str(&format!(
                 "  {who}{}: {}. {}; {}.\n",
-                if d.mine { ", this device" } else { "" },
+                if d.mine { ", yours" } else { "" },
                 state_text(d),
                 window_text("5-hour", &d.windows.five_hour),
                 window_text("weekly", &d.windows.week),
@@ -245,6 +249,25 @@ mod tests {
      "board":{"totals":{"requests":3}}}}"#;
 
     #[test]
+    fn a_pool_of_only_your_own_logins_says_so() {
+        let own = POOL.replace(
+            r#""donors":[]}"#,
+            r#""donors":[{"name":"Cy","device":"Cy desk","state":"ready","mine":true,"windows":{
+              "5h":{"share":70.0,"left":70.0},"week":{"share":70.0,"left":70.0}}}]}"#,
+        );
+        let protocol::Control::Pool { view } = protocol::Control::decode(&own).unwrap() else {
+            panic!("not a pool message");
+        };
+        let text = pool_text(view.as_ref());
+        assert!(
+            text.contains(
+                "Codex: only your own logins share it right now; the pool does not send you to them.\n  Cy (Cy desk), yours: available."
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn the_pool_summary_parses_and_reads() {
         let protocol::Control::Pool { view } = protocol::Control::decode(POOL).unwrap() else {
             panic!("not a pool message");
@@ -267,10 +290,7 @@ mod tests {
             lines[2].starts_with("  Bo (Bo laptop): limited until 2026-11-24 09:30 UTC."),
             "{text}"
         );
-        assert!(
-            lines[3].starts_with("  Cy, this device: sleeping."),
-            "{text}"
-        );
+        assert!(lines[3].starts_with("  Cy, yours: sleeping."), "{text}");
         assert_eq!(lines[4], "Codex: nobody is sharing it right now.");
         assert_eq!(
             lines[5],
