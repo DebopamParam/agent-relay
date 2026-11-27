@@ -3137,6 +3137,17 @@ async fn legacy_status_and_an_extra_account_share_the_original_device_socket() {
     assert_eq!(codex.pool.five_hour.share, 0.0);
     assert_eq!(codex.pool.week.left, 0.0);
 
+    let laptop = gw.member("Ada", "Laptop", json!({"uses": true}));
+    let mut ada_reader = connect(&gw, &laptop).await;
+    ada_reader.send(&reader_status).await;
+    let (_, view) = next_pool(&mut ada_reader).await;
+    let view = view.unwrap();
+    let codex = view.agents.iter().find(|a| a.agent == "codex").unwrap();
+    assert_eq!(codex.donors.len(), 2);
+    assert!(codex.donors.iter().all(|d| d.mine && d.device == "Desk"));
+    assert_eq!(codex.pool.five_hour.left, 0.0);
+    assert_eq!(codex.pool.week.left, 0.0);
+
     let bo = gw.member("Bo", "Laptop", json!({"uses": true}));
     let mut reader = connect(&gw, &bo).await;
     reader.send(&reader_status).await;

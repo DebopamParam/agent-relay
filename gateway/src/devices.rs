@@ -563,7 +563,7 @@ pub async fn set_pool_view(relay: Arc<Relay>, mut req: Req) -> Response {
 
 /// One donor of one agent in the `pool` summary, before it is told whose device it goes to.
 pub struct PoolEntry {
-    pub device_id: String,
+    pub base_donor_id: String,
     pub donor: PoolDonor,
 }
 
@@ -625,7 +625,7 @@ pub fn pool_donors(inner: &Inner, t: f64) -> Vec<(Provider, Vec<PoolEntry>)> {
                 };
                 let name = |s: &str| s.chars().take(protocol::messages::MAX_SHORT).collect();
                 list.push(PoolEntry {
-                    device_id: dev.id.clone(),
+                    base_donor_id: base.to_owned(),
                     donor: PoolDonor {
                         name: name(&dev.person),
                         device: name(&dev.name),
@@ -657,14 +657,15 @@ pub fn pool_donors(inner: &Inner, t: f64) -> Vec<(Provider, Vec<PoolEntry>)> {
         .collect()
 }
 
-/// The `pool` summary for one device: the donors, its own marked and left out of the sums,
-/// and its own budget if it uses the pool.
+/// The `pool` summary for one device: the donors, the person's own marked and left out of the
+/// sums, and the device's budget if it uses the pool.
 pub fn pool_view(
     donors: &[(Provider, Vec<PoolEntry>)],
     inner: &Inner,
     device: &AppDevice,
     t: f64,
 ) -> PoolView {
+    let own = crate::people::own_donors(inner, device);
     let agents = donors
         .iter()
         .map(|(p, list)| {
@@ -673,7 +674,7 @@ pub fn pool_view(
                 .iter()
                 .map(|e| {
                     let mut d = e.donor.clone();
-                    d.mine = device.id == e.device_id;
+                    d.mine = own.contains(&e.base_donor_id);
                     if !d.mine && matches!(d.state.as_str(), "ready" | "busy") {
                         for (s, w) in [
                             (&mut sum.five_hour, &d.windows.five_hour),

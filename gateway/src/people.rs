@@ -5,7 +5,7 @@
 //! A person is the `person` name their invites and devices carry. Each computer joins with
 //! its own invite; their consumers are never routed to any donor of the same person.
 
-use crate::devices::{shares_json, PendingInvite};
+use crate::devices::{shares_json, AppDevice, PendingInvite};
 use crate::http::{api_error, json_body, json_ok, send_json, Req};
 use crate::relay::{Inner, Relay};
 use axum::response::Response;
@@ -16,11 +16,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The original donor IDs of the consumer's own computer and their other computers.
-pub fn own_donors(inner: &Inner, consumer_id: &str) -> Vec<String> {
-    let Some(me) = inner.v2.device_of_consumer(consumer_id) else {
-        return Vec::new();
-    };
+/// The original donor IDs of a device and its person's other devices.
+pub fn own_donors(inner: &Inner, me: &AppDevice) -> Vec<String> {
     inner
         .v2
         .devices

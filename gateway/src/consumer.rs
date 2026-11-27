@@ -318,7 +318,9 @@ impl Flow {
             );
             job.chain = prefix_chain(provider, Some(&vetted.parsed));
             job.adjusted = vetted.adjusted;
-            job.own_donors = crate::people::own_donors(&inner, &slot.consumer_id);
+            if let Some(device) = inner.v2.device_of_consumer(&slot.consumer_id) {
+                job.own_donors = crate::people::own_donors(&inner, device);
+            }
             inner.pool.add_job(job);
             inner.live.insert(job_id.clone(), live);
         }
