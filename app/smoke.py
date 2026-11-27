@@ -394,10 +394,10 @@ def main():
         check("the admin can show the Pool tab", call("POST", "/api/pool-view", {"on": True}, admin)[0] == 200)
         check("the Pool tab opens and shows the board", wait_for(lambda: wd.click("#tab-pool"))
               and wait_for(lambda: wd.text("#pool-board") is not None))
-        check("the Pool tab shows both local accounts separately", wait_for(lambda: wd.js("""
-            const own = [...document.querySelectorAll('#pool-claude li')].filter(r => r.textContent.includes('(yours)'));
-            return own.length === 2 && own.some(r => r.textContent.includes('85%')) && own.some(r => r.textContent.includes('15%'));
-        """)))
+        check("the Pool tab leaves out this person's own logins", wait_for(lambda: wd.js("""
+            const card = document.querySelector('#pool-claude');
+            return !!card && card.textContent.includes('Nobody else is sharing') && !card.querySelector('li');
+        """)), wd.text("#pool-claude"))
         check("the Pool tab leads with the person's own tokens left", wd.js("""
             const first = document.querySelector('#pool-budget');
             return !!first && first === document.querySelector('main .card') && /left of 20\\.0M/.test(first.textContent)

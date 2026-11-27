@@ -485,16 +485,17 @@ const canServe = (d) => !d.mine && (d.state === 'ready' || d.state === 'busy');
 
 function PoolAgent({ a }) {
   const name = NAMES[a.agent] || a.agent;
-  const online = a.donors.filter((d) => !d.mine).length;
-  const ready = a.donors.filter(canServe).length;
+  // Your own logins never serve you through the pool, so they are not listed here.
+  const others = a.donors.filter((d) => !d.mine);
+  const online = others.length;
+  const ready = others.filter(canServe).length;
   return html`<section class="card" id=${`pool-${a.agent}`}><header class="card-head"><h2><${Agent} p=${a.agent} /></h2>
     <span class="sub">${online ? `${online} donor${online === 1 ? '' : 's'} online` : ''}</span></header>
-    ${!a.donors.length ? html`<p class="note">Nobody is sharing ${name} right now.</p>` : html`
-      ${!online ? html`<p class="note">Only your own logins share ${name} right now; the pool does not send you to them.</p>`
-        : html`<p class="note pool-ready">${ready ? `${ready} of ${online} can take your ${name} requests now.` : `None of the ${online} can take your ${name} requests right now.`}</p>`}
-      <ul class="list">${a.donors.map((d) => {
+    ${!online ? html`<p class="note">Nobody else is sharing ${name} right now.</p>` : html`
+      <p class="note pool-ready">${ready ? `${ready} of ${online} can take your ${name} requests now.` : `None of the ${online} can take your ${name} requests right now.`}</p>
+      <ul class="list">${others.map((d) => {
         const [tone, said] = POOL_STATES[d.state] || ['mute', d.state];
-        return html`<li><span class=${`dot ${tone}`}></span><span class="what"><span><b>${d.name}</b>${`${d.device ? ` · ${d.device}` : ''}${d.mine ? ' (yours)' : ''} · `}<span class=${`t-${tone}`}>${said}${d.state === 'limited' && d.until ? ` until ${when(d.until)}` : ''}</span></span>
+        return html`<li><span class=${`dot ${tone}`}></span><span class="what"><span><b>${d.name}</b>${`${d.device ? ` · ${d.device}` : ''} · `}<span class=${`t-${tone}`}>${said}${d.state === 'limited' && d.until ? ` until ${when(d.until)}` : ''}</span></span>
           ${WINDOWS.map(([w, label]) => html`<span class="acct">${label}: ${left(d.windows[w])}</span>`)}</span></li>`;
       })}</ul>`}
   </section>`;

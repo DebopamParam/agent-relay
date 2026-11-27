@@ -104,13 +104,10 @@ pub fn pool_text(view: Option<&PoolView>) -> String {
     let mut out = String::new();
     for a in &view.agents {
         let name = agent_name(&a.agent);
+        // Your own logins never serve you through the pool, so they are left out.
         let others: Vec<&PoolDonor> = a.donors.iter().filter(|d| !d.mine).collect();
-        if others.is_empty() && a.donors.is_empty() {
-            out.push_str(&format!("{name}: nobody is sharing it right now.\n"));
-        } else if others.is_empty() {
-            out.push_str(&format!(
-                "{name}: only your own logins share it right now; the pool does not send you to them.\n"
-            ));
+        if others.is_empty() {
+            out.push_str(&format!("{name}: nobody else is sharing it right now.\n"));
         } else {
             let n = others.len();
             let ready = others
@@ -122,15 +119,14 @@ pub fn pool_text(view: Option<&PoolView>) -> String {
                 if n == 1 { "" } else { "s" },
             ));
         }
-        for d in &a.donors {
+        for d in others {
             let who = if d.device.is_empty() {
                 d.name.clone()
             } else {
                 format!("{} ({})", d.name, d.device)
             };
             out.push_str(&format!(
-                "  {who}{}: {}. {}; {}.\n",
-                if d.mine { ", yours" } else { "" },
+                "  {who}: {}. {}; {}.\n",
                 state_text(d),
                 window_text("5-hour", &d.windows.five_hour),
                 window_text("weekly", &d.windows.week),
@@ -256,7 +252,7 @@ mod tests {
      "board":{"totals":{"requests":3}}}}"#;
 
     #[test]
-    fn a_pool_of_only_your_own_logins_says_so() {
+    fn your_own_logins_are_not_part_of_your_pool() {
         let own = POOL.replace(
             r#""donors":[]}"#,
             r#""donors":[{"name":"Cy","device":"Cy desk","state":"ready","mine":true,"windows":{
@@ -267,9 +263,8 @@ mod tests {
         };
         let text = pool_text(view.as_ref());
         assert!(
-            text.contains(
-                "Codex: only your own logins share it right now; the pool does not send you to them.\n  Cy (Cy desk), yours: available."
-            ),
+            text.contains("Codex: nobody else is sharing it right now.")
+                && !text.contains("Cy desk"),
             "{text}"
         );
     }
@@ -297,10 +292,10 @@ mod tests {
             lines[2].starts_with("  Bo (Bo laptop): limited until 2026-11-24 09:30 UTC."),
             "{text}"
         );
-        assert!(lines[3].starts_with("  Cy, yours: sleeping."), "{text}");
-        assert_eq!(lines[4], "Codex: nobody is sharing it right now.");
+        assert!(!text.contains("Cy"), "your own login is left out: {text}");
+        assert_eq!(lines[3], "Codex: nobody else is sharing it right now.");
         assert_eq!(
-            lines[5],
+            lines[4],
             "Your tokens: 3.8M left of 5.0M in the last hour, 7.0M left of 10.0M in the last 24 hours, 2 of 30 requests at once."
         );
         // Off: the app hides the view.
