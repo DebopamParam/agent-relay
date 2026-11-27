@@ -33,6 +33,8 @@ pub const MAX_OWNER: usize = 2048;
 pub const MAX_LOG_UPLOAD: u64 = 50 * 1024 * 1024;
 /// Largest chunk of a log upload: well under Cloudflare's 100 MB body limit.
 pub const MAX_LOG_CHUNK: u64 = 8 * 1024 * 1024;
+/// Most donors per agent in a `pool` view.
+pub const MAX_POOL_DONORS: usize = 100;
 
 /// What a person may do in the pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +102,109 @@ pub enum AskOutcome {
     Failed,
 }
 
+/// One window of a donor, or of the pool, in a `pool` view. Percent of an account: a donor's
+/// whole account is 100. For the pool the numbers are summed over the donors that can take
+/// requests now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PoolWindow {
+    /// The share (the lower of the admin's and the owner's).
+    pub share: f64,
+    /// What is left of the share in this window.
+    pub left: f64,
+    /// When the window resets (Unix time); None when not known yet, and for the pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+}
+
+/// The 5-hour and the weekly window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PoolWindows {
+    #[serde(rename = "5h")]
+    pub five_hour: PoolWindow,
+    pub week: PoolWindow,
+}
+
+/// One donor online, in a `pool` view: names, a state and percentages only.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PoolDonor {
+    /// The person's name.
+    pub name: String,
+    /// The device's name.
+    #[serde(default)]
+    pub device: String,
+    /// `ready`, `busy`, `exhausted` (its share is used), `ceiling` (its account is nearly used
+    /// up), `limited` (until `until`), `paused`, `owner_off` (its owner shares 0%),
+    /// `unavailable` (a login problem); an app shows an unknown one as it is.
+    pub state: String,
+    /// With `limited`: until when (Unix time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+    /// This device's own donor, which its own requests never use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mine: bool,
+    pub windows: PoolWindows,
+}
+
+/// One agent in a `pool` view.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PoolAgent {
+    /// `claude` or `codex` (a string, so a newer agent does not break an older app).
+    pub agent: String,
+    /// What is left for this device: the sum over the donors that can take requests now,
+    /// less its own donor.
+    pub pool: PoolWindows,
+    /// The donors online that share this agent, by name.
+    pub donors: Vec<PoolDonor>,
+}
+
+/// One of the person's budget limits: weighted tokens (hour, day) or requests (parallel).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolLimit {
+    pub limit: i64,
+    pub used: i64,
+}
+
+/// This device's own consumer budget, when it uses the pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolBudget {
+    pub hour: PoolLimit,
+    pub day: PoolLimit,
+    pub parallel: PoolLimit,
+}
+
+/// The read-only pool summary of `pool` (see docs/API.md).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PoolView {
+    pub agents: Vec<PoolAgent>,
+    /// This device's budget; None when it does not use the pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<PoolBudget>,
+    /// The dashboard's main view: an allowlisted subset of `/api/state` in its shape, with
+    /// aliases for ids (see docs/API.md). An app shows what it knows of it.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub board: serde_json::Value,
+}
+
+impl PoolView {
+    fn validate(&self) -> Result<(), MessageError> {
+        let name = |s: &str| s.chars().count() <= MAX_SHORT && !s.chars().any(char::is_control);
+        let pct = |w: &PoolWindow| w.share.is_finite() && w.left.is_finite();
+        check(self.agents.len() <= Provider::ALL.len() + 2, "agents")?;
+        check(self.board.is_null() || self.board.is_object(), "board")?;
+        for a in &self.agents {
+            check(short(&a.agent, MAX_SHORT), "agent")?;
+            check(a.donors.len() <= MAX_POOL_DONORS, "donors")?;
+            check(pct(&a.pool.five_hour) && pct(&a.pool.week), "pool")?;
+            for d in &a.donors {
+                check(name(&d.name) && name(&d.device), "name")?;
+                check(short(&d.state, MAX_SHORT), "state")?;
+                check(pct(&d.windows.five_hour) && pct(&d.windows.week), "windows")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One control message.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -147,6 +252,7 @@ pub enum Control {
     /// `share` is true only on the one socket of a device that takes jobs (`relay share`);
     /// other sockets of the device (a `relay claude` next to it) leave the donor alone.
     /// `renew_failed` lists logins whose expiry did not move after a renewal was tried.
+    /// `pool` says the app takes `pool` messages (older apps close on an unknown type).
     Status {
         logins: Vec<Provider>,
         slots: u32,
@@ -157,6 +263,8 @@ pub enum Control {
         share: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         renew_failed: Vec<Provider>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pool: bool,
     },
     /// app (relay account) → gw, then `body_len` bytes of binary frames.
     Req {
@@ -231,6 +339,13 @@ pub enum Control {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         muted_until: Option<i64>,
     },
+    /// gw → app, only to apps whose `status` carried `pool`: the read-only pool summary when
+    /// the admin shows the pool in the apps, sent on change (checked every few seconds);
+    /// without `view` when the admin turned it off.
+    Pool {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<PoolView>,
+    },
 }
 
 /// Debug shows the type and request id only: headers, meta and signatures stay out of logs.
@@ -303,6 +418,7 @@ impl Control {
             Control::ErrorReport { .. } => "error_report",
             Control::AskDonors {} => "ask_donors",
             Control::AskDonorsResult { .. } => "ask_donors_result",
+            Control::Pool { .. } => "pool",
         }
     }
 
@@ -435,6 +551,7 @@ impl Control {
             Control::LogsOffer {} | Control::AskDonors {} | Control::AskDonorsResult { .. } => {
                 Ok(())
             }
+            Control::Pool { view } => view.as_ref().map_or(Ok(()), PoolView::validate),
             // The whole message is capped at MAX_CONTROL; the event must be an object.
             Control::ErrorReport { event } => check(event.is_object(), "event"),
         }

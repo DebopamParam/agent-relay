@@ -600,6 +600,8 @@ impl Engine {
         v["offline_for"] = json!(status.offline_for.as_secs());
         v["fatal"] = json!(link.as_ref().and_then(|l| l.fatal()).map(|f| f.message()));
         v["warning"] = json!(welcome.as_ref().and_then(|w| w.warning.clone()));
+        // The read-only pool view while the admin shows the pool in the apps; null otherwise.
+        v["pool"] = json!(link.as_ref().and_then(|l| l.pool()).flatten());
         // Slack alerts for this person (null from a gateway without them), and the notices
         // that ask the person to do something.
         v["alerts"] = json!(welcome.as_ref().and_then(|w| w.alerts.clone()));

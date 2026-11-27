@@ -1424,6 +1424,7 @@ mod tests {
             version: "0.0.0".into(),
             share: true,
             renew_failed,
+            pool: true,
         }
         .encode();
         let page = d.page_state().to_string();

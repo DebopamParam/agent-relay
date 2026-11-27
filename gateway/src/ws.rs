@@ -68,6 +68,10 @@ pub struct Conn {
     /// Takes jobs for the device's donor (at most one socket per device).
     pub share: bool,
     pub version: String,
+    /// The app takes `pool` messages (its `status` said so).
+    pub pool: bool,
+    /// The last `pool` message sent, to send only changes.
+    pub pool_sent: Option<String>,
 }
 
 /// A request sent to a v2 donor, by its id on the donor's socket.
@@ -377,6 +381,8 @@ async fn run(relay: Arc<Relay>, socket: WebSocket, ip: String) {
                 out: out.clone(),
                 share: false,
                 version: version.clone(),
+                pool: false,
+                pool_sent: None,
             },
         );
         if let Some(d) = inner.v2.device_mut(&device.id) {
@@ -616,8 +622,20 @@ impl Session {
                 version,
                 share,
                 renew_failed,
+                pool,
             } => {
                 self.version = version;
+                if pool {
+                    let mut inner = self.relay.lock();
+                    let new = inner.conns.get_mut(&self.conn).is_some_and(|c| {
+                        let new = !c.pool;
+                        c.pool = true;
+                        new
+                    });
+                    if new {
+                        push_pool(&mut inner);
+                    }
+                }
                 self.status(logins, slots, owner, share, renew_failed);
                 Ok(())
             }
@@ -1190,6 +1208,86 @@ pub fn close_device(inner: &mut Inner, device_id: &str, code: u16, reason: &str)
     {
         c.share = false;
         let _ = c.out.try_send(Out::Close(code, reason.into()));
+    }
+}
+
+/// How often the `pool` summary is rebuilt; apps get it only when it changed.
+const POOL_EVERY: Duration = Duration::from_secs(5);
+
+/// Sends the `pool` summary to every app that takes it, where it changed since the last one
+/// (with the lock held). With the admin's setting off, apps get one `pool` without a view.
+pub fn push_pool(inner: &mut Inner) {
+    let t = crate::now();
+    let shared = inner.v2.pool_view.then(|| {
+        (
+            crate::devices::pool_donors(inner, t),
+            crate::devices::pool_board(inner, t),
+        )
+    });
+    let mut sends = Vec::new();
+    for (id, c) in inner.conns.iter().filter(|(_, c)| c.pool) {
+        let view = shared.as_ref().and_then(|(donors, board)| {
+            let device = inner.v2.device(&c.device_id)?;
+            let mut view = crate::devices::pool_view(donors, inner, device, t);
+            view.board = board.clone();
+            Some(view)
+        });
+        let mut msg = Control::Pool { view };
+        let mut text = msg.encode();
+        // An app closes on a message over the cap: first fewer board rows, then no board,
+        // then fewer donor names; the sums stay whole.
+        while text.len() > protocol::messages::MAX_CONTROL {
+            let Control::Pool { view: Some(v) } = &mut msg else {
+                break;
+            };
+            const ROWS: [&str; 6] = [
+                "sessions",
+                "recent",
+                "inflight",
+                "people",
+                "consumers",
+                "donors",
+            ];
+            let rows: usize = ROWS
+                .iter()
+                .filter_map(|k| v.board[*k].as_array().map(Vec::len))
+                .sum();
+            if rows > 0 {
+                for key in ROWS {
+                    if let Some(list) = v.board[key].as_array_mut() {
+                        list.truncate(list.len() / 2);
+                    }
+                }
+            } else if !v.board.is_null() {
+                v.board = serde_json::Value::Null;
+            } else if v.agents.iter().any(|a| !a.donors.is_empty()) {
+                for a in &mut v.agents {
+                    a.donors.truncate(a.donors.len() / 2);
+                }
+            } else {
+                break;
+            }
+            text = msg.encode();
+        }
+        if c.pool_sent.as_deref() != Some(text.as_str()) {
+            sends.push((*id, text));
+        }
+    }
+    for (id, text) in sends {
+        if let Some(c) = inner.conns.get_mut(&id) {
+            if c.out.try_send(Out::Text(text.clone())).is_ok() {
+                c.pool_sent = Some(text);
+            }
+        }
+    }
+}
+
+/// Keeps the apps' pool summaries current.
+pub async fn pool_pusher(relay: Arc<Relay>) {
+    let mut tick = tokio::time::interval(POOL_EVERY);
+    loop {
+        tick.tick().await;
+        push_pool(&mut relay.lock());
     }
 }
 

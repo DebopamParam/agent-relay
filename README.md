@@ -74,6 +74,8 @@ On the dashboard, **Add person** asks for their name and the computer's, then wh
 
 **People** lists everyone with their computers, roles, online state, app version, logins that could not be renewed, and what they used from and gave to the pool in the last hour and day; there the admin changes a computer's share caps or budgets, revokes an invite, asks a computer for its logs, or removes it. **Settings** sets the minimum app version (now, in 24 hours, or a warning only), shows the models seen per agent, and can limit each agent to a list of models.
 
+**Settings → Show the pool in the apps** (off by default) gives every app a read-only **Pool** tab: who is sharing each agent and in what state, what is left of each share and when it resets ("Nobody is sharing Codex right now" when nobody is), the person's own budget, and below that the dashboard's main view (the map of people's computers, totals, needs attention, recent requests, people's use, and the models in use). Nothing in it can change anything; each person's own controls stay where they were. It never shows keys, logins, invites, addresses or prompts. `relay pool` prints the same summary in a terminal (`--json` for scripts). Turning it off hides the tab at once.
+
 ### Slack alerts (optional)
 
 The gateway can post two kinds of message to one Slack channel, through a Slack bot:
@@ -116,6 +118,7 @@ relay status                                       # connected, refused or offli
 relay owner pause codex                            # the owner's own controls
 relay send-logs                                    # send this computer's log to the relay admin
 relay ask-donors                                   # ask donors on the relay's Slack channel to come online
+relay pool                                         # who shares what is left, when the admin shows the pool in the apps; --json
 relay account                                      # the relay account for other apps: home, environment, shell line; --json
 relay account check                                # is everything in place? no tokens spent; --json, --client-name
 relay skill path                                   # where the skill for your coding agent is (relay skill print: its text)

@@ -21,7 +21,7 @@ use crate::net::{self, Target};
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use protocol::frame::{self, MAX_FRAME};
-use protocol::messages::{Alerts, AskOutcome, NoticeKind, Role, Usage};
+use protocol::messages::{Alerts, AskOutcome, NoticeKind, PoolView, Role, Usage};
 use protocol::{close, handshake, Control, DeviceKey, RequestId};
 use provider::{Meta, Provider};
 use std::collections::HashMap;
@@ -149,6 +149,9 @@ struct State {
     ask_waiter: Option<tokio::sync::oneshot::Sender<AskReply>>,
     /// The latest notices worth showing in the window, oldest first.
     notices: std::collections::VecDeque<Notice>,
+    /// The gateway's last `pool`: None before one came on this socket (or from a gateway
+    /// without it), Some(None) while the admin does not show the pool.
+    pool: Option<Option<PoolView>>,
 }
 
 pub struct Link {
@@ -368,6 +371,12 @@ impl Link {
         self.lock().welcome.clone()
     }
 
+    /// The read-only pool summary, while the admin shows the pool in the apps (see
+    /// [`State::pool`]).
+    pub fn pool(&self) -> Option<Option<PoolView>> {
+        self.lock().pool.clone()
+    }
+
     pub fn connected(&self) -> bool {
         let s = self.lock();
         s.out.is_some() && s.welcome.is_some()
@@ -492,6 +501,7 @@ impl Link {
         let (requests, welcomed) = {
             let mut s = self.lock();
             s.out = None;
+            s.pool = None;
             let welcomed = s.welcome.take().is_some();
             if welcomed || s.since.is_none() {
                 s.since = Some(Instant::now());
@@ -708,6 +718,7 @@ impl Link {
             version: self.version.clone(),
             share,
             renew_failed,
+            pool: true,
         }
     }
 
@@ -770,6 +781,7 @@ impl Link {
                 }
             }
             Control::Notice { kind, text } => self.notice(kind, text),
+            Control::Pool { view } => self.lock().pool = Some(view),
             Control::UpgradeRequired { min_version } => {
                 self.stop(Fatal::Upgrade(min_version));
                 return false;
