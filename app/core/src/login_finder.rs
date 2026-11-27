@@ -68,6 +68,7 @@ pub struct Candidate {
     pub primary: bool,
     pub found: bool,
     pub duplicates: usize,
+    has_credentials: bool,
 }
 
 impl Candidate {
@@ -225,7 +226,8 @@ fn discover_in(
     for (i, mut folder) in folders.into_iter().enumerate() {
         folder.normalize();
         let paths = Logins::for_folder(&folder, keychain);
-        let found = paths.has_marker(provider);
+        let has_credentials = paths.has_credential_source(provider);
+        let found = has_credentials || paths.has_identity_marker(provider);
         let primary = i == 0;
         let manual = manual.contains(&folder);
         if !found && !primary && !manual {
@@ -241,7 +243,7 @@ fn discover_in(
         let identity = paths.finder_identity(provider);
         if let Some(other) = candidates
             .iter_mut()
-            .find(|c| identity.same_account(&c.identity))
+            .find(|c| c.has_credentials == has_credentials && identity.same_account(&c.identity))
         {
             other.duplicates += 1;
             continue;
@@ -252,6 +254,7 @@ fn discover_in(
             primary,
             found,
             duplicates: 0,
+            has_credentials,
         });
     }
     candidates
@@ -316,6 +319,27 @@ mod tests {
         assert_eq!(found[0].duplicates, 1);
         assert_eq!(found[0].identity.plan.as_deref(), Some("Claude Pro"));
         assert!(!home.join("should-not-run").exists());
+    }
+
+    #[test]
+    fn signed_out_defaults_do_not_hide_other_login_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let work = home.join(".claude-work");
+        claude_marker(home, "ada@fixture");
+        claude_marker(&work, "ada@fixture");
+        std::fs::write(
+            work.join(".credentials.json"),
+            json!({"claudeAiOauth": {"accessToken": "fixture-login"}}).to_string(),
+        )
+        .unwrap();
+        let primary = Folder {
+            provider: Provider::Claude,
+            path: home.join(".claude"),
+            implicit_claude: true,
+        };
+        let found = discover_in(home, primary, None, &[], false);
+        assert!(found.iter().any(|c| !c.primary && c.folder.path == work));
     }
 
     #[test]

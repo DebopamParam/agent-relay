@@ -140,12 +140,15 @@ impl Session {
                 .retain(|p| !opts.disabled_defaults.contains(p));
             let donor = Arc::new(donor);
             let mut seen_paths = HashSet::new();
-            let mut identities = Vec::new();
             for &p in &donor.providers {
                 let folder = primary_folder(&donor.logins, p);
                 seen_paths.insert((p, canonical(&folder)));
-                identities.push((p, donor.logins.identity(p)));
             }
+            let mut identities: Vec<_> = donor
+                .current_logins()
+                .into_iter()
+                .map(|p| (p, donor.logins.identity(p)))
+                .collect();
             for folder in &opts.folders {
                 if !seen_paths.insert((folder.provider, canonical(folder))) {
                     continue;
@@ -157,14 +160,16 @@ impl Session {
                     settings.clone(),
                 )
                 .map_err(StartError::Other)?;
-                let identity = account.logins.identity(folder.provider);
-                if identities
-                    .iter()
-                    .any(|(p, id)| *p == folder.provider && id.same_account(&identity))
-                {
-                    continue;
+                if !account.current_logins().is_empty() {
+                    let identity = account.logins.identity(folder.provider);
+                    if identities
+                        .iter()
+                        .any(|(p, id)| *p == folder.provider && id.same_account(&identity))
+                    {
+                        continue;
+                    }
+                    identities.push((folder.provider, identity));
                 }
-                identities.push((folder.provider, identity));
                 if accounts.len() == protocol::messages::MAX_ACCOUNTS {
                     return Err(StartError::Other(
                         "Too many extra login folders for this device.".into(),

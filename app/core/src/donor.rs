@@ -138,9 +138,17 @@ impl Logins {
     }
 
     pub fn has_marker(&self, provider: Provider) -> bool {
+        self.has_identity_marker(provider) || self.has_credential_source(provider)
+    }
+
+    pub(crate) fn has_identity_marker(&self, provider: Provider) -> bool {
+        provider == Provider::Claude
+            && (self.claude_json.is_file() || self.claude_dir.join(".claude.json").is_file())
+    }
+
+    /// Checks for a login file or item without reading the login.
+    pub(crate) fn has_credential_source(&self, provider: Provider) -> bool {
         self.file(provider).is_file()
-            || (provider == Provider::Claude
-                && (self.claude_json.is_file() || self.claude_dir.join(".claude.json").is_file()))
             || self.items.as_ref().is_some_and(|items| match provider {
                 Provider::Codex => items
                     .keychain

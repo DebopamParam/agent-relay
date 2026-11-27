@@ -1,0 +1,66 @@
+use protocol::DeviceKey;
+use relay_core::config::{self, Paths};
+use serde_json::json;
+use std::fs;
+use std::net::TcpListener;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[test]
+fn shares_an_active_claude_home_when_the_default_is_signed_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let work = home.join(".claude-work");
+    fs::create_dir(&work).unwrap();
+    let identity = json!({"oauthAccount": {"emailAddress": "ada@fixture"}}).to_string();
+    fs::write(home.join(".claude.json"), &identity).unwrap();
+    fs::write(work.join(".claude.json"), &identity).unwrap();
+    fs::write(
+        work.join(".credentials.json"),
+        json!({"claudeAiOauth": {"accessToken": "fixture-login"}}).to_string(),
+    )
+    .unwrap();
+
+    let paths = Paths {
+        home: home.join("relay"),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let device = json!({
+        "gateway": format!("http://{}", listener.local_addr().unwrap()),
+        "device_id": "desk", "person": "Ada", "roles": ["shares"]
+    });
+    config::private_write(&paths.device(), device.to_string().as_bytes()).unwrap();
+    config::save_key(&paths.key(), &DeviceKey::generate()).unwrap();
+
+    let log_path = home.join("output");
+    let output = fs::File::create(&log_path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_relay"))
+        .args(["share", "--no-panel", "--claude-home"])
+        .arg(&work)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("RELAY_APP_HOME", &paths.home)
+        .env("RELAY_KEY_STORE", "file")
+        .env("RELAY_KEYCHAIN_FILE", home.join("keychain"))
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .stdout(output.try_clone().unwrap())
+        .stderr(output)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        if fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("sharing Claude Code")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    child.wait().unwrap();
+    let log = fs::read_to_string(log_path).unwrap();
+    assert!(log.contains("sharing Claude Code"), "{log}");
+}
