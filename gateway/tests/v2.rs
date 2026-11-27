@@ -1048,6 +1048,166 @@ async fn cancel_and_a_consumer_drop_reach_the_donor() {
     assert_eq!((status, end), (200, End::Done));
 }
 
+/// The request event in `recent` with this id, once the request has ended.
+fn ended_event(gw: &Gateway, rid: &str) -> Value {
+    let until = Instant::now() + 10 * SECOND;
+    loop {
+        let state = gw.state();
+        if let Some(e) = state["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == rid)
+        {
+            return e.clone();
+        }
+        assert!(
+            Instant::now() < until,
+            "no end of {rid}: {}",
+            state["recent"]
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_request_event_says_which_side_ended_a_stream() {
+    let gw = Gateway::start("ended", &[]);
+    let c = gw.consumer("Ann");
+    let a = gw.donor("A");
+    let mut da = sharing(&gw, &a, 4).await;
+    let mut cc = connect(&gw, &c).await;
+    let completed = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":9}}}\n\n";
+
+    // A head and some data from the donor, seen by the consumer.
+    async fn begin(cc: &mut Ws, da: &mut Ws, rid: &str, data: &[u8]) -> (RequestId, RequestId) {
+        let id = cc.req_with(&codex_body(rid), rid.into()).await;
+        let (wid, _) = da.job(10 * SECOND).await;
+        da.send(&Control::ResHead {
+            id: wid,
+            status: 200,
+            meta: sse_meta(),
+        })
+        .await;
+        da.send_data(wid, data).await;
+        let want = data.len();
+        let mut got = 0;
+        while got < want {
+            if let Msg::Bin(_, chunk) = cc
+                .expect(
+                    "data",
+                    10 * SECOND,
+                    |m| matches!(m, Msg::Bin(i, _) if *i == id),
+                )
+                .await
+            {
+                got += chunk.len();
+            }
+        }
+        (id, wid)
+    }
+
+    // Codex hangs up once `response.completed` arrives, before the donor's end: done, with
+    // its tokens.
+    let rid = protocol::new_request_id();
+    let (id, wid) = begin(&mut cc, &mut da, &rid, completed).await;
+    cc.send(&Control::Cancel {
+        id,
+        reason: "client_gone".into(),
+    })
+    .await;
+    da.expect(
+        "cancel",
+        5 * SECOND,
+        |m| matches!(m, Msg::Text(Control::Cancel { id: i, .. }) if *i == wid),
+    )
+    .await;
+    let e = ended_event(&gw, &rid);
+    assert_eq!(
+        (&e["phase"], &e["ended"], &e["input_tokens"]),
+        (&json!("done"), &json!("client"), &json!(120)),
+        "{e}"
+    );
+
+    // The client stops an answer midway: cancelled, not failed.
+    let rid = protocol::new_request_id();
+    let (id, _) = begin(&mut cc, &mut da, &rid, b"data: {\"type\":\"x\"}\n\n").await;
+    cc.send(&Control::Cancel {
+        id,
+        reason: "client_gone".into(),
+    })
+    .await;
+    let e = ended_event(&gw, &rid);
+    assert_eq!(
+        (&e["phase"], &e["ended"], &e["reason"]),
+        (
+            &json!("cancelled"),
+            &json!("client"),
+            &json!("Cancelled by the client")
+        ),
+        "{e}"
+    );
+    assert!(e["first_byte_ms"].as_i64().is_some(), "{e}");
+
+    // The donor ends the answer broken: a failure, the donor's.
+    let rid = protocol::new_request_id();
+    let (id, wid) = begin(&mut cc, &mut da, &rid, b"data: {\"type\":\"x\"}\n\n").await;
+    da.send(&Control::ResAbort {
+        id: wid,
+        reason: "provider stream broke".into(),
+    })
+    .await;
+    let (_, _, end) = cc.response(id, 10 * SECOND).await;
+    assert!(matches!(end, End::Abort(_)), "{end:?}");
+    let e = ended_event(&gw, &rid);
+    assert_eq!(
+        (&e["phase"], &e["ended"], &e["reason"]),
+        (
+            &json!("failed"),
+            &json!("donor"),
+            &json!("Stream interrupted")
+        ),
+        "{e}"
+    );
+
+    // An end after the last event from the donor's side is still the donor's failure.
+    let rid = protocol::new_request_id();
+    let (id, wid) = begin(&mut cc, &mut da, &rid, completed).await;
+    da.send(&Control::ResAbort {
+        id: wid,
+        reason: "provider stream broke".into(),
+    })
+    .await;
+    let _ = cc.response(id, 10 * SECOND).await;
+    let e = ended_event(&gw, &rid);
+    assert_eq!(
+        (&e["phase"], &e["ended"]),
+        (&json!("failed"), &json!("donor")),
+        "{e}"
+    );
+
+    // The donor's socket closes mid-answer: a failure, the donor lost.
+    let rid = protocol::new_request_id();
+    let (id, _) = begin(&mut cc, &mut da, &rid, b"data: {\"type\":\"x\"}\n\n").await;
+    da.close().await;
+    let (_, _, end) = cc.response(id, 10 * SECOND).await;
+    assert!(matches!(end, End::Abort(_)), "{end:?}");
+    let e = ended_event(&gw, &rid);
+    assert_eq!(
+        (&e["phase"], &e["ended"]),
+        (&json!("failed"), &json!("donor_lost")),
+        "{e}"
+    );
+
+    // Only the donor's failures count as failed.
+    let totals = gw.state()["totals"].clone();
+    assert_eq!(
+        (&totals["requests"], &totals["failed"]),
+        (&json!(1), &json!(3)),
+        "{totals}"
+    );
+}
+
 /// What the donor task saw of the slow request.
 struct DonorReport {
     /// Bytes of the slow answer sent when its window ran out with no ack for a second.

@@ -263,10 +263,37 @@ enum Next {
     Data(Bytes),
     /// The donor's last part arrived.
     End,
-    /// The provider stream broke: end the answer cleanly, count the request as failed.
-    Abort,
-    /// The donor went silent or the stream ran too long: cut the answer short.
-    Empty,
+    /// The provider stream broke or the donor's socket closed: end the answer cleanly.
+    Abort(Cut),
+    /// The consumer left, the donor went silent or the stream ran too long: cut it short.
+    Empty(Cut),
+}
+
+/// Which side ended an answer before its end (`ended` in the request event and log).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cut {
+    /// The consumer cancelled the request or its socket closed.
+    Client,
+    /// The donor ended the answer broken (`res_abort`, a `cancel`, or a window breach).
+    Donor,
+    /// The donor's socket closed, or it stopped sending its status.
+    DonorLost,
+    /// Nothing arrived for `STREAM_IDLE_SECONDS`.
+    Idle,
+    /// The answer ran past `STREAM_LIMIT_SECONDS`.
+    Limit,
+}
+
+impl Cut {
+    fn as_str(self) -> &'static str {
+        match self {
+            Cut::Client => "client",
+            Cut::Donor => "donor",
+            Cut::DonorLost => "donor_lost",
+            Cut::Idle => "idle",
+            Cut::Limit => "limit",
+        }
+    }
 }
 
 /// One relayed request from routing to the last byte (`relay_job` and `stream_back`).
@@ -371,7 +398,8 @@ impl Flow {
                 "route": self.route.map(How::as_str), "model": Value::Null,
                 "input_tokens": Value::Null, "cached_tokens": Value::Null,
                 "output_tokens": Value::Null, "first_byte_ms": Value::Null, "ms": Value::Null,
-                "status": Value::Null, "reason": Value::Null, "adjusted": job.adjusted,
+                "status": Value::Null, "reason": Value::Null, "ended": Value::Null,
+                "adjusted": job.adjusted,
             });
             if let (Value::Object(e), Value::Object(x)) = (&mut event, extra) {
                 e.extend(x);
@@ -380,7 +408,7 @@ impl Flow {
         };
         self.relay.publish("request", &event);
         log_request(&event);
-        if phase == "done" || phase == "failed" {
+        if matches!(phase, "done" | "failed" | "cancelled") {
             let mut inner = self.relay.lock();
             inner.recent.push_front(event);
             inner.recent.truncate(30);
@@ -712,15 +740,19 @@ impl Flow {
             .is_some_and(|d| d.alive(t))
     }
 
-    /// The next piece of the donor's answer (`next_chunk`). `Empty` when the donor went silent
-    /// (no heartbeat), sent nothing until `idle_until`, or the stream ran past `deadline`.
+    /// The next piece of the donor's answer (`next_chunk`). `Empty` when the consumer left,
+    /// the donor went silent (no heartbeat), sent nothing until `idle_until`, or the stream ran
+    /// past `deadline`.
     async fn next_chunk(&mut self, idle_until: Instant, deadline: Instant) -> Next {
         loop {
             let now = Instant::now();
-            let end = idle_until.min(deadline);
-            if now >= end {
-                return Next::Empty;
+            if now >= deadline {
+                return Next::Empty(Cut::Limit);
             }
+            if now >= idle_until {
+                return Next::Empty(Cut::Idle);
+            }
+            let end = idle_until.min(deadline);
             let wait = (end - now).min(Duration::from_secs(5));
             if self.unacked > 0 && (self.unacked >= crate::ws::ACK_BATCH || self.wrx.is_empty()) {
                 self.ack_donor().await;
@@ -732,24 +764,28 @@ impl Flow {
                     None => std::future::pending().await,
                 }
             };
+            // What the donor already sent comes first: an end that arrived with the consumer's
+            // cancel still ends the answer.
             let piece = tokio::select! {
+                biased;
                 p = self.wrx.recv() => {
                     if let Some(Piece::Data(b)) = &p {
                         self.unacked += protocol::frame::cost(b.len());
                     }
                     Ok(p)
                 }
-                _ = gone => return Next::Empty,
+                _ = gone => return Next::Empty(Cut::Client),
                 _ = tokio::time::sleep(wait) => Err(()),
             };
             match piece {
                 Ok(Some(Piece::Data(b))) => return Next::Data(b),
                 Ok(Some(Piece::End)) => return Next::End,
-                Ok(Some(Piece::Abort)) => return Next::Abort,
-                Ok(None) => return Next::Empty,
+                Ok(Some(Piece::Abort)) => return Next::Abort(Cut::Donor),
+                Ok(Some(Piece::Lost)) => return Next::Abort(Cut::DonorLost),
+                Ok(None) => return Next::Empty(Cut::DonorLost),
                 Err(()) => {
                     if !self.donor_alive() {
-                        return Next::Empty;
+                        return Next::Empty(Cut::DonorLost);
                     }
                 }
             }
@@ -810,6 +846,7 @@ impl Flow {
         let deadline = Instant::now() + Duration::from_secs_f64(STREAM_LIMIT_SECONDS);
         let idle = Duration::from_secs_f64(STREAM_IDLE_SECONDS);
         let mut idle_until = Instant::now() + idle;
+        let mut cut = (!sent).then_some(Cut::Client);
         // The socket has its own pings, so a quiet answer needs no keep-alive comments.
         while sent {
             match self.next_chunk(idle_until, deadline).await {
@@ -824,14 +861,21 @@ impl Flow {
                     }
                     idle_until = Instant::now() + idle;
                     sent = sink.data(chunk).await;
+                    if !sent {
+                        cut = Some(Cut::Client);
+                    }
                 }
                 Next::End => {
                     complete = true;
                     break;
                 }
-                Next::Abort => break,
-                Next::Empty => {
+                Next::Abort(c) => {
+                    cut = Some(c);
+                    break;
+                }
+                Next::Empty(c) => {
                     // Cut the answer short: no last chunk, so the consumer sees a broken stream.
+                    cut = Some(c);
                     sink.broken().await;
                     sent = false;
                 }
@@ -848,12 +892,26 @@ impl Flow {
         let usage = scanner.tokens();
         sink.finish(sent, complete, usage, first_byte_ms).await;
         let ms = (self.began.elapsed().as_secs_f64() * 1000.0).round() as i64;
-        if ok && complete {
+        let ended = cut.map(Cut::as_str);
+        // Codex hangs up as soon as `response.completed` arrives, often before the donor's
+        // end: the client has the whole answer, so the request is done and its tokens count.
+        let client = cut == Some(Cut::Client);
+        if ok && (complete || (client && scanner.finished())) {
             self.finish(usage, first_byte_ms);
             self.emit_with(
                 "done",
                 json!({"status": 200, "ms": ms, "first_byte_ms": first_byte_ms,
-                       "input_tokens": usage.0, "cached_tokens": usage.1, "output_tokens": usage.2}),
+                       "input_tokens": usage.0, "cached_tokens": usage.1, "output_tokens": usage.2,
+                       "ended": ended}),
+            );
+        } else if ok && client {
+            // The client stopped the answer itself (an interrupt, a timeout of its own): not
+            // a failure of the relay or the donor.
+            self.relay.lock().pool.failed(&self.job_id, crate::now());
+            self.emit_with(
+                "cancelled",
+                json!({"status": status, "ms": ms, "first_byte_ms": first_byte_ms,
+                       "reason": "Cancelled by the client", "ended": ended}),
             );
         } else {
             self.failed();
@@ -864,7 +922,8 @@ impl Flow {
             };
             self.emit_with(
                 "failed",
-                json!({"status": status, "ms": ms, "reason": reason}),
+                json!({"status": status, "ms": ms, "first_byte_ms": first_byte_ms,
+                       "reason": reason, "ended": ended}),
             );
         }
     }
@@ -918,7 +977,8 @@ fn log_request(e: &Value) {
         first_byte_ms = n("first_byte_ms"),
         input_tokens = n("input_tokens"),
         output_tokens = n("output_tokens"),
-        reason = s("reason")
+        reason = s("reason"),
+        ended = s("ended")
     );
 }
 

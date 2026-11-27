@@ -443,6 +443,21 @@ impl Sim {
         }
         t += self.rng.gen_range(0.55..1.3);
         phases.push(("streaming", t, json!({"first_byte_ms": ms(t)})));
+        if self.rng.gen_bool(0.04) {
+            // The person interrupted the agent mid-answer.
+            t += self.rng.gen_range(0.5..2.0);
+            phases.push((
+                "cancelled",
+                t,
+                json!({"status": 200, "reason": "Cancelled by the client", "ended": "client",
+                       "ms": ms(t)}),
+            ));
+            return Some(Planned {
+                ev,
+                phases,
+                dispatched: false,
+            });
+        }
         t += self.rng.gen_range(1.6..4.8) * (0.6 + output as f64 / 1400.0);
         phases.push((
             "done",
@@ -486,10 +501,12 @@ impl Sim {
                 d["last_seen"] = json!(at);
             }
         }
-        if phase != "done" && phase != "failed" {
+        if phase != "done" && phase != "failed" && phase != "cancelled" {
             return ev;
         }
-        self.totals["requests"] = json!(int(&self.totals["requests"]) + 1);
+        if phase != "cancelled" {
+            self.totals["requests"] = json!(int(&self.totals["requests"]) + 1);
+        }
         if let Some(c) = consumer {
             let c = &mut self.consumers[c];
             c["requests"] = json!(int(&c["requests"]) + 1);
@@ -518,7 +535,7 @@ impl Sim {
         }
         if phase == "failed" {
             self.totals["failed"] = json!(int(&self.totals["failed"]) + 1);
-        } else {
+        } else if phase == "done" {
             for k in ["input_tokens", "cached_tokens", "output_tokens"] {
                 self.totals[k] = json!(int(&self.totals[k]) + int(&ev[k]));
             }

@@ -54,7 +54,7 @@
 
   /* ---------------- flow diagram ---------------- */
   const Flow = (() => {
-    const RANK = { received: 0, routed: 1, dispatched: 2, streaming: 3, done: 4, failed: 4 };
+    const RANK = { received: 0, routed: 1, dispatched: 2, streaming: 3, done: 4, failed: 4, cancelled: 4 };
     const S = { TO_G: 0, AT_G: 1, TO_D: 2, SWAP: 3, TO_O: 4, AT_O: 5, STREAM: 6, DRAIN: 7 };
     const STEP_RANK = [0, 1, 1, 2, 2, 3, 3, 4];
     const ROUTE_TEXT = { pinned: 'Pinned', new: 'New session', switched: 'Switched', rebalanced: 'Rebalanced', queued: 'Waiting for a slot' };
@@ -303,7 +303,7 @@
         if (!ev || !ev.id) return;
         let r = reqs.get(ev.id);
         if (!r) {
-          if (ev.phase === 'done' || ev.phase === 'failed') return;
+          if (ev.phase === 'done' || ev.phase === 'failed' || ev.phase === 'cancelled') return;
           if (reqs.size >= o.maxLive) return;
           r = newReq(ev);
           if (!r.cKey) { r.tag.remove(); reqs.delete(r.id); return; }
@@ -315,7 +315,7 @@
           r.failed = true;
           const before = Math.max(r.rank, 0);
           r.failStep = before <= 0 ? S.AT_G : before === 1 ? S.SWAP : before === 2 ? S.AT_O : S.STREAM;
-        } else if (ev.phase === 'done') {
+        } else if (ev.phase === 'done' || ev.phase === 'cancelled') {
           r.done = true;
         }
         r.prevRank = r.rank;

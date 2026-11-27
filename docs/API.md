@@ -153,7 +153,8 @@ If no donor is left for a request that met a login or network fault, the consume
   "first_byte_ms": 820,
   "ms": 4210,
   "status": 200,
-  "reason": null
+  "reason": null,
+  "ended": null
 }
 ```
 
@@ -163,9 +164,11 @@ Phases arrive in this order:
 2. `routed`. A donor was chosen. `route` is `pinned` (same donor as the last turn), `new` (first turn of the session), `switched` (the pinned donor ran out, failed, went offline or stayed full too long, so the session moved), `rebalanced` (the session was idle past the cache lifetime and moved to a less loaded donor), or `queued` (every eligible donor is full; `donor_id` is `null` and the request waits in the shared queue for the first free slot).
 3. `dispatched`. The donor picked the request up and is swapping in its own login.
 4. `streaming`. The provider's first bytes reached the gateway. `first_byte_ms` is set.
-5. `done` or `failed`. Token fields are set on `done`. `failed` sets `status` and a short `reason`.
+5. `done`, `failed` or `cancelled`. Token fields are set on `done`. `failed` and `cancelled` set `status` and a short `reason`.
 
-A request can emit `routed` more than once if it moved before streaming started (see Failover). Token fields are `null` until `done`. Gateway `reason`s on `failed` include `No donor capacity`, `Queue timeout` (429), `Donor failed` (503), `Client went away` (499, the consumer closed the connection while waiting) and `Provider returned <status>`.
+A request can emit `routed` more than once if it moved before streaming started (see Failover). Token fields are `null` until `done`. Gateway `reason`s on `failed` include `No donor capacity`, `Queue timeout` (429), `Donor failed` (503), `Client went away` (499, the consumer closed the connection while waiting), `Provider returned <status>` and `Stream interrupted` (the answer broke after its head).
+
+`ended` says which side ended an answer before its end, after its head: `client` (the consumer cancelled or its socket closed), `donor` (the donor sent `res_abort` or `cancel`, or broke its window), `donor_lost` (the donor's socket closed or it stopped sending `status`), `idle` (nothing for 5 minutes) or `limit` (past 15 minutes). It is `null` when the answer ended normally. A client that hangs up after the provider's last event (`response.completed` or `response.incomplete`, `message_stop`) has the whole answer: Codex does so before the stream ends. That request is `done` with `ended: "client"` and its tokens count. A client that hangs up earlier gives `cancelled` with reason `Cancelled by the client`: not a failure, and not counted in `failed`. Every other `ended` is `failed` with reason `Stream interrupted`.
 
 ## Dashboard endpoints
 
@@ -218,7 +221,7 @@ Every `POST` and `DELETE` must send `Content-Type: application/json`. The gatewa
   "donors": [ "Donor" ],
   "consumers": [ "Consumer" ],
   "sessions": [ "Session, newest first, at most 200" ],
-  "recent": [ "Request event with phase done or failed, newest first, at most 30" ],
+  "recent": [ "Request event with phase done, failed or cancelled, newest first, at most 30" ],
   "totals": { "requests": 42, "failed": 1, "input_tokens": 512000, "cached_tokens": 431000, "output_tokens": 18000, "first_byte_ms_p50": 790 },
   "v2": { "devices": [ "Device" ], "invites": [ "Invite, without its token" ], "invite_history": [ "Used or expired invite" ],
           "min_version": null, "usage": { "<consumer or donor id>": "Usage" },
@@ -259,7 +262,7 @@ The gateway gives every relay request one id, `req_` and 16 lowercase hex digits
 
 - The app's proxy makes the id, logs it, sends it as `rid` in `req`, and returns it to the CLI as `X-Relay-Request-Id`. The gateway takes it unless it is malformed or already in use; then it makes its own and logs `rid_replaced` with both.
 - The donor gets it as `rid` in `job`.
-- Each request ends with one log line `event=request`: `rid`, `phase` (`done` or `failed`), `consumer`, `donor`, `provider`, `route`, `model`, `status`, `ms`, `first_byte_ms`, tokens and `reason`. No prompt or header is ever logged.
+- Each phase of a request is one log line `event=request`: `rid`, `phase` (the last is `done`, `failed` or `cancelled`), `consumer`, `donor`, `provider`, `route`, `model`, `status`, `ms`, `first_byte_ms`, tokens, `reason` and `ended`. No prompt or header is ever logged.
 
 ### What a consumer can send
 

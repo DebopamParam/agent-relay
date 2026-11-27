@@ -130,7 +130,7 @@ const store = {
     this.pulses.set(key, (this.pulses.get(key) || 0) + 1);
   },
   onRequest(ev) {
-    if (ev.phase === 'done' || ev.phase === 'failed') {
+    if (ev.phase === 'done' || ev.phase === 'failed' || ev.phase === 'cancelled') {
       this.inflight.delete(ev.id);
       this.remember(ev);
       this.trim();
@@ -212,14 +212,14 @@ const relState = (p, warmFor) => (p.live ? 'live' : nowS() - p.last < warmFor ? 
 function groupEvents(list) {
   const out = [];
   for (const e of list) {
-    const failed = e.phase === 'failed';
-    const k = [e.consumer_id, e.donor_id, e.provider, failed ? 'f' + e.status : e.route].join('|');
+    const failed = e.phase === 'failed', cancelled = e.phase === 'cancelled';
+    const k = [e.consumer_id, e.donor_id, e.provider, failed ? 'f' + e.status : cancelled ? 'c' : e.route].join('|');
     const g = out[out.length - 1];
     const tok = failed ? 0 : (e.input_tokens || 0) + (e.output_tokens || 0);
     if (g && g.k === k && g.first - e.at < 30) {
       g.n++; g.id = e.id; g.tokens += tok; g.input += e.input_tokens || 0; g.cached += e.cached_tokens || 0; g.first = e.at; g.ms = Math.max(g.ms || 0, e.ms || 0);
     } else {
-      out.push({ k, id: e.id, n: 1, at: e.at, first: e.at, failed, status: e.status, reason: e.reason, route: e.route, provider: e.provider,
+      out.push({ k, id: e.id, n: 1, at: e.at, first: e.at, failed, cancelled, status: e.status, reason: e.reason, route: e.route, provider: e.provider,
         consumer_id: e.consumer_id, donor_id: e.donor_id, tokens: tok, input: e.input_tokens || 0, cached: e.cached_tokens || 0, ms: e.ms });
     }
   }
@@ -425,8 +425,8 @@ function Activity({ events, snap, hide, limit = 40 }) {
           ${hide === 'donor' ? null : html`<span>${g.donor_id ? name(snap.donors, g.donor_id) : 'No donor'}</span>`}
           ${g.n > 1 ? html`<span class="times num">×${g.n}</span>` : null}
         </span>
-        ${g.failed ? html`<${Pill} t="bad" title=${g.reason || ''}>${g.status || 'Failed'}<//>` : html`<${Pill} t=${g.route === 'pinned' ? 'quiet' : 'note'}>${ROUTE_TEXT[g.route] || DASH}<//>`}
-        <span class="tok num">${g.failed ? '' : Fmt.compact(g.tokens)}</span>
+        ${g.failed ? html`<${Pill} t="bad" title=${g.reason || ''}>${g.status || 'Failed'}<//>` : g.cancelled ? html`<${Pill} t="quiet" title=${g.reason || ''}>Cancelled<//>` : html`<${Pill} t=${g.route === 'pinned' ? 'quiet' : 'note'}>${ROUTE_TEXT[g.route] || DASH}<//>`}
+        <span class="tok num">${g.failed || g.cancelled ? '' : Fmt.compact(g.tokens)}</span>
         <span class="hit num ${hit != null && hit >= 50 ? 'good' : ''}">${hit == null ? '' : Fmt.pct(hit)}</span>
       </li>`;
     })}

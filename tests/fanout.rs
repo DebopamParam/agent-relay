@@ -372,6 +372,21 @@ fn fan_out() {
         println!("     {agent}: sessions per donor {per:?}, requests per donor {requests:?}");
     }
 
+    // Codex hangs up on an answer once its last event arrives, before the stream ends: that
+    // is a done request, not a failed or cancelled one.
+    let st = state();
+    let ended: BTreeSet<String> = st["recent"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| field(e, "phase"))
+        .collect();
+    c.check(
+        "every relayed request is done, none failed or cancelled",
+        st["totals"]["failed"] == 0 && ended.iter().all(|p| p == "done"),
+        (&st["totals"], &ended),
+    );
+
     // A sub-agent asking for the other provider's model is refused before any donor sees it.
     let (home, cenv) = &consumers["desk"];
     let app = home.join(".agent-relay");
