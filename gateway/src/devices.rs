@@ -386,21 +386,10 @@ pub async fn create_invite(relay: Arc<Relay>, mut req: Req) -> Response {
     let uses = data.get("uses").and_then(Value::as_bool).unwrap_or(false);
     let shares = match data.get("shares") {
         None | Some(Value::Null) => BTreeMap::new(),
-        raw => {
-            let shares = crate::admin::parse_shares(raw);
-            let in_range = shares
-                .values()
-                .flat_map(|s| s.values())
-                .all(|x| *x > 0.0 && *x <= 100.0);
-            if shares.is_empty() || !in_range {
-                return api_error(
-                    400,
-                    "Shares must name an agent and be between 1 and 100 percent",
-                    "relay_error",
-                );
-            }
-            shares
-        }
+        raw => match crate::admin::validated_shares(raw) {
+            Some(shares) => shares,
+            None => return crate::admin::invalid_shares(),
+        },
     };
     let budget = policy::parse_budget(
         data.get("budget").filter(|v| !v.is_null()),

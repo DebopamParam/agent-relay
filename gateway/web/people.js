@@ -11,6 +11,8 @@ export function initPeople(ctx) {
   const { api, errText, Fmt, AGENTS, SHORT, patchSnap, Pill, Chip, Confirm, Seg, Icon } = ctx;
   const DASH = '—';
   const M = 1e6;
+  const MAX_SHARE = 90;
+  const validShare = (value) => value >= 1 && value <= MAX_SHARE;
 
   /* ---------------- model of people ---------------- */
   const ver = (s) => {
@@ -120,7 +122,7 @@ export function initPeople(ctx) {
   const fresh = (o) => ({
     step: 0, person: o.person || '', name: '', err: '', busy: false, result: null,
     shares: !!o.shares, uses: o.uses !== false,
-    agents: { codex: { on: true, h: '20', w: '10' }, claude: { on: true, h: '20', w: '10' } },
+    agents: { codex: { on: true, h: String(MAX_SHARE), w: String(MAX_SHARE) }, claude: { on: true, h: String(MAX_SHARE), w: String(MAX_SHARE) } },
     hour: '5', day: '10', par: '30',
   });
 
@@ -141,7 +143,7 @@ export function initPeople(ctx) {
       for (const [p, a] of Object.entries(s.agents)) {
         if (!a.on) continue;
         const h = Number(a.h), w = Number(a.w);
-        if (!(h > 0 && h <= 100 && w > 0 && w <= 100)) return null;
+        if (!validShare(h) || !validShare(w)) return null;
         out[p] = { '5h': h, week: w };
       }
       return Object.keys(out).length ? out : null;
@@ -158,7 +160,7 @@ export function initPeople(ctx) {
       if (s.step === 1) {
         if (!s.shares && !s.uses) return set({ err: 'Pick at least one: shares or uses.' });
         const sh = s.shares ? shares() : null;
-        if (s.shares && !sh) return set({ err: 'Share at least one agent, with shares between 1 and 100%.' });
+        if (s.shares && !sh) return set({ err: `Share at least one agent, with caps between 1 and ${MAX_SHARE}%.` });
         const b = s.uses ? budget() : null;
         if (s.uses && !b) return set({ err: 'Use positive limits, with the hourly limit no more than the daily one.' });
         set({ busy: true });
@@ -200,14 +202,14 @@ export function initPeople(ctx) {
       </div>`;
       if (s.step === 1) return html`<div class="wz-body">
         <div class="role">
-          <div class="role-head"><${Switch} on=${s.shares} label="Shares" onChange=${(v) => set({ shares: v })} /><b>Shares</b><span class="hint">Lends part of their plan to the group.</span></div>
+          <div class="role-head"><${Switch} on=${s.shares} label="Shares" onChange=${(v) => set({ shares: v })} /><b>Shares</b><span class="hint">Set the most this computer may share in each window.</span></div>
           ${s.shares ? html`<div class="agents">
             ${Object.entries(s.agents).map(([p, a]) => html`<div class="agent-row ${a.on ? '' : 'off'}" key=${p}>
               <${Switch} on=${a.on} label=${`Share ${AGENTS[p]}`} onChange=${(v) => set({ agents: { ...s.agents, [p]: { ...a, on: v } } })} />
               <span class="a-name">${AGENTS[p]}</span>
-              <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share of the 5-hour limit`} value=${a.h} disabled=${!a.on}
+              <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share cap for the 5-hour limit`} value=${a.h} disabled=${!a.on}
                 onInput=${(e) => set({ agents: { ...s.agents, [p]: { ...a, h: e.target.value } } })} /><span>% of 5h</span>
-              <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share of the weekly limit`} value=${a.w} disabled=${!a.on}
+              <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share cap for the weekly limit`} value=${a.w} disabled=${!a.on}
                 onInput=${(e) => set({ agents: { ...s.agents, [p]: { ...a, w: e.target.value } } })} /><span>% weekly</span>
             </div>`)}
           </div>` : null}
@@ -294,7 +296,7 @@ export function initPeople(ctx) {
       const out = {};
       for (const p of ['codex', 'claude']) {
         const a = donor && donor.providers && donor.providers[p];
-        out[p] = a ? { on: true, h: String(a.donation['5h'].admin_share), w: String(a.donation.week.admin_share) } : { on: false, h: '20', w: '10' };
+        out[p] = a ? { on: true, h: String(a.donation['5h'].admin_share), w: String(a.donation.week.admin_share) } : { on: false, h: String(MAX_SHARE), w: String(MAX_SHARE) };
       }
       return out;
     };
@@ -303,8 +305,8 @@ export function initPeople(ctx) {
     if (!donor) return null;
     if (!edit) {
       return html`<div class="shares-now">
-        ${Object.entries(donor.providers || {}).map(([p, a]) => html`<span key=${p}><${Chip} p=${p} />${a.donation['5h'].admin_share}% of 5h · ${a.donation.week.admin_share}% weekly</span>`)}
-        <button class="btn btn-sm" type="button" onClick=${() => { setEdit(current()); setMsg(''); }}>Change shares</button>
+        ${Object.entries(donor.providers || {}).map(([p, a]) => html`<span key=${p}><${Chip} p=${p} />up to ${a.donation['5h'].admin_share}% of 5h · ${a.donation.week.admin_share}% weekly</span>`)}
+        <button class="btn btn-sm" type="button" onClick=${() => { setEdit(current()); setMsg(''); }}>Change share caps</button>
       </div>`;
     }
     const save = async () => {
@@ -312,7 +314,7 @@ export function initPeople(ctx) {
       for (const [p, a] of Object.entries(edit)) {
         if (!a.on) continue;
         const h = Number(a.h), w = Number(a.w);
-        if (!(h > 0 && h <= 100 && w > 0 && w <= 100)) return setMsg('Shares are between 1 and 100%.');
+        if (!validShare(h) || !validShare(w)) return setMsg(`Share caps are between 1 and ${MAX_SHARE}%.`);
         shares[p] = { '5h': h, week: w };
       }
       if (!Object.keys(shares).length) return setMsg('Share at least one agent, or remove the computer.');
@@ -325,8 +327,8 @@ export function initPeople(ctx) {
       ${Object.entries(edit).map(([p, a]) => html`<div class="agent-row ${a.on ? '' : 'off'}" key=${p}>
         <${Switch} on=${a.on} label=${`Share ${AGENTS[p]}`} onChange=${(v) => setEdit({ ...edit, [p]: { ...a, on: v } })} />
         <span class="a-name">${SHORT[p]}</span>
-        <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share of the 5-hour limit`} value=${a.h} disabled=${!a.on} onInput=${(e) => setEdit({ ...edit, [p]: { ...a, h: e.target.value } })} /><span>% 5h</span>
-        <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share of the weekly limit`} value=${a.w} disabled=${!a.on} onInput=${(e) => setEdit({ ...edit, [p]: { ...a, w: e.target.value } })} /><span>% week</span>
+        <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share cap for the 5-hour limit`} value=${a.h} disabled=${!a.on} onInput=${(e) => setEdit({ ...edit, [p]: { ...a, h: e.target.value } })} /><span>% 5h</span>
+        <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share cap for the weekly limit`} value=${a.w} disabled=${!a.on} onInput=${(e) => setEdit({ ...edit, [p]: { ...a, w: e.target.value } })} /><span>% week</span>
       </div>`)}
       <div class="row-acts">${msg ? html`<span class="hint err">${msg}</span>` : null}
         <button class="btn btn-sm btn-quiet" type="button" onClick=${() => setEdit(null)}>Cancel</button>

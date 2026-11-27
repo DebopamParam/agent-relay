@@ -676,6 +676,7 @@ impl Donor {
             "gateway": self.gateway,
             "logins": logins,
             "owner": st.owner.to_json(),
+            "default_share": policy::consts::DEFAULT_OWNER_SHARE,
             "view": st.view,
             "view_age": if st.view_at > 0.0 { json!(provider::py_round(config::now() - st.view_at, 1)) } else { Value::Null },
             "history": history,

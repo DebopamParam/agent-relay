@@ -281,7 +281,7 @@ impl Engine {
         config::write_json(&self.paths.owner(), &saved).map_err(|e| e.to_string())
     }
 
-    /// Start on first run: the person's shares (lowered or as the admin set), then sharing
+    /// Start on first run: save the person's chosen shares, then start sharing
     /// and the relay account.
     pub async fn start(self: &Arc<Self>, shares: Value, keep_fresh: bool) -> Result<(), String> {
         let admin = self.admin();
@@ -397,13 +397,13 @@ impl Engine {
         !agents.is_empty() && agents.iter().all(|p| owner.paused.contains(p))
     }
 
-    /// Lowers (or gives back up to the admin's mark) one share.
+    /// Sets a share within the admin's cap.
     pub fn set_share(&self, provider: &str, window: &str, value: f64) -> Result<(), String> {
         let (Some(p), Some(w)) = (Provider::parse(provider), Window::parse(window)) else {
             return Err("Unknown agent or window.".into());
         };
-        let next = logic::lower_share(&self.owner(), &self.admin(), p, w, value)
-            .ok_or("The admin does not share that, so there is nothing to lower.")?;
+        let next = logic::set_share(&self.owner(), &self.admin(), p, w, value)
+            .ok_or("Choose a share within the admin's limit for that agent and window.")?;
         self.save_owner(&next)
     }
 
@@ -1021,7 +1021,7 @@ mod tests {
     }
 
     /// Pause and share changes before Start land in owner.json, keep the page key, and a
-    /// share is never saved above the admin's (no admin shares known: nothing to lower).
+    /// share is never saved above the admin's (no admin caps known: nothing to set).
     #[tokio::test]
     async fn owner_changes_before_start_go_to_owner_json() {
         let dir = tempfile::tempdir().unwrap();

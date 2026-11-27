@@ -1,5 +1,5 @@
-//! The owner's page on the device, as donor.py's: pause an agent or set limits below the
-//! admin's. Loopback only. Its API needs the key from the page's link, sent in a custom
+//! The owner's page on the device, as donor.py's: pause an agent or set shares up to
+//! the admin's caps. Loopback only. Its API needs the key from the page's link, sent in a custom
 //! header, so another web page open in the owner's browser cannot drive it; the Host check
 //! stops a site that points its own name at 127.0.0.1 (DNS rebinding).
 

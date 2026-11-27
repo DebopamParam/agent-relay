@@ -19,6 +19,8 @@
   - `parse_budget`
   - `UsageScanner`
 
+  In routing and estimate replays, an unset window with an admin cap above today's default gets an explicit owner choice at that cap. This preserves the effective limits in the recorded cases. The new default is tested in `tests/routing.rs`.
+
   The v1 code is frozen in `deprecated/` and never run, so the cases are fixed: the recorder is kept for reference only. Its output was deterministic. Cases that differ on purpose are listed by name in `KNOWN` in `golden.rs`. Rules that cover a whole category are written next to the comparison they relax.
 - **`tests/canonical.rs`** holds property-style tests: thousands of bodies generated from a fixed seed. They check the round trip, whitespace handling, duplicate keys at any depth, non-finite numbers, the depth cap, the integer digit cap, the size cap, and that error messages never quote the body.
 

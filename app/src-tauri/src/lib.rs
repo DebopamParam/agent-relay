@@ -2,7 +2,7 @@
 //! icon with four states, and relay-core's sharing and local proxy running in-process.
 //!
 //! - [`engine`]: the work (join, first-run preview, one relay-core session).
-//! - [`logic`]: share lowering and the tray state, with no UI in them.
+//! - [`logic`]: owner shares and the tray state, with no UI in them.
 //! - [`zip`]: the archive "Send logs" saves.
 //!
 //! - [`update`]: updates from the gateway the app joined, checked against the built-in key.

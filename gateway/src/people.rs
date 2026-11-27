@@ -69,25 +69,16 @@ pub fn revoke_invite(relay: &Relay, id: &str) -> Response {
 }
 
 /// `POST /api/devices/<id>/shares`: `{"shares": {"claude": {"5h": 20, "week": 10}}}`, the
-/// admin's share for a computer that shares. Takes effect on the next request; the app hears
+/// admin's share cap for a computer that shares. Takes effect on the next request; the app hears
 /// it in a new `welcome`, so its sliders stop at the new mark.
 pub async fn set_shares(relay: Arc<Relay>, mut req: Req, device_id: &str) -> Response {
     let data = match json_body(&mut req).await {
         Ok(d) => d,
         Err(r) => return r,
     };
-    let shares = crate::admin::parse_shares(data.get("shares"));
-    let in_range = shares
-        .values()
-        .flat_map(|s| s.values())
-        .all(|x| *x > 0.0 && *x <= 100.0);
-    if shares.is_empty() || !in_range {
-        return api_error(
-            400,
-            "Shares must name an agent and be between 1 and 100 percent",
-            "relay_error",
-        );
-    }
+    let Some(shares) = crate::admin::validated_shares(data.get("shares")) else {
+        return crate::admin::invalid_shares();
+    };
     enum Outcome {
         Missing,
         NotSharing,

@@ -4,6 +4,7 @@
 
 use crate::http::{api_error, json_body, json_ok, py_str, send_json, Req};
 use crate::relay::Relay;
+use axum::response::Response;
 use policy::Budget;
 use provider::{Provider, Window};
 use serde_json::{json, Map, Value};
@@ -108,6 +109,27 @@ pub fn parse_shares(raw: Option<&Value>) -> BTreeMap<Provider, BTreeMap<Window, 
         shares.insert(provider, windows);
     }
     shares
+}
+
+const ADMIN_SHARE_CAP: f64 = 90.0;
+
+/// Validate new admin caps. State loading uses the parser alone for existing shares.
+pub fn validated_shares(raw: Option<&Value>) -> Option<BTreeMap<Provider, BTreeMap<Window, f64>>> {
+    let shares = parse_shares(raw);
+    let valid = !shares.is_empty()
+        && shares
+            .values()
+            .flat_map(|s| s.values())
+            .all(|x| (1.0..=ADMIN_SHARE_CAP).contains(x));
+    valid.then_some(shares)
+}
+
+pub fn invalid_shares() -> Response {
+    api_error(
+        400,
+        &format!("Shares must name an agent and be between 1 and {ADMIN_SHARE_CAP} percent"),
+        "relay_error",
+    )
 }
 
 /// `parse_budget` with Python's `data.get("budget")`: null counts as left out.

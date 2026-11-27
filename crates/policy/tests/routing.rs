@@ -983,7 +983,20 @@ fn a_donor_that_cannot_reach_its_provider_rests_briefly() {
 }
 
 // --- Owner -----------------------------------------------------------------------------
-// The device owner pauses agents and lowers limits. The admin's share stays the hard cap.
+// The device owner pauses agents and sets shares. The admin's share stays the hard cap.
+
+#[test]
+fn unset_shares_default_to_seventy_capped_by_the_admin() {
+    let mut a = donor("a");
+    assert_eq!(a.share(CODEX, H5), 20.0);
+    a.shares.get_mut(&CODEX).unwrap().insert(H5, 70.0);
+    assert_eq!(a.share(CODEX, H5), 70.0);
+    a.shares.get_mut(&CODEX).unwrap().insert(H5, 90.0);
+    assert_eq!(a.share(CODEX, H5), 70.0);
+    assert_eq!(a.share(CLAUDE, H5), 0.0);
+    a.owner = parse_owner(r#"{"shares": {"codex": {"5h": 90}}}"#).unwrap();
+    assert_eq!(a.share(CODEX, H5), 90.0);
+}
 
 #[test]
 fn the_lower_limit_wins() {

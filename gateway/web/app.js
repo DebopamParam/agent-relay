@@ -503,7 +503,7 @@ function DonorPanel({ d, snap, view, events, relProps, onClose }) {
         const q = a.quota, h = a.donation['5h'], w = a.donation.week;
         const row = (label, don, pct, reset) => html`<${Meter} label=${label} reset=${reset} base=${don.base ?? pct ?? 0} used=${don.donated || 0} cap=${don.share}
           right=${html`<b>${Fmt.pct(don.donated || 0, don.donated > 0 && don.donated < 10 ? 1 : 0)}</b> of ${Fmt.pct(don.share)}${
-            don.owner_share != null && don.owner_share < don.admin_share ? html`<span class="sub"> (owner's limit, you set ${Fmt.pct(don.admin_share)})</span>` : null}`} />`;
+            don.share < don.admin_share ? html`<span class="sub"> (${don.owner_share == null ? 'default share' : "owner's limit"}, cap ${Fmt.pct(don.admin_share)})</span>` : null}`} />`;
         return html`<section class="block share" key=${p}>
           <header><${Chip} p=${p} />${a.state === 'ok' ? null : html`<${StatePill} state=${agentState(a)} />`}<span class="sub num">${Fmt.compact(a.used_tokens)} tokens</span></header>
           ${row('5-hour share', h, q ? q.primary_pct : null, q && q.primary_reset_at)}

@@ -432,9 +432,9 @@ impl E2e {
                 == 400
         };
         self.check(
-            "share outside 1-100% refused",
+            "share outside 1–90% refused",
             bad(json!({"codex": {"5h": 0, "week": 10}}))
-                && bad(json!({"claude": {"5h": 20, "week": 150}})),
+                && bad(json!({"claude": {"5h": 20, "week": 91}})),
             (),
         );
         self.check(

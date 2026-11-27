@@ -239,8 +239,7 @@ impl Gateway {
 
     /// A device that shares Codex.
     fn donor(&self, name: &str) -> Device {
-        let token =
-            self.invite(json!({"name": name, "shares": {"codex": {"5h": 100, "week": 100}}}));
+        let token = self.invite(json!({"name": name, "shares": {"codex": {"5h": 90, "week": 90}}}));
         self.join(&token, name).expect("joins")
     }
 
@@ -763,7 +762,7 @@ async fn the_handshake_refuses_strangers() {
     let Control::Welcome { shares, .. } = welcome else {
         unreachable!()
     };
-    assert_eq!(shares, json!({"codex": {"5h": 100.0, "week": 100.0}}));
+    assert_eq!(shares, json!({"codex": {"5h": 90.0, "week": 90.0}}));
     ws.close().await;
 
     // A removed device is closed with 4401 and cannot come back.
@@ -1195,6 +1194,53 @@ async fn a_slow_request_pauses_alone_while_others_on_the_socket_flow() {
 
 // --- People, the invite page and updates (M5) --------------------------------------------
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_share_caps_range_from_one_to_ninety() {
+    let gw = Gateway::start("share-caps", &[]);
+    let desk = gw.donor("Desk");
+    let path = format!("/api/devices/{}/shares", desk.id);
+    for (cap, invite_status, edit_status) in [(0.9, 400, 400), (91.0, 400, 400), (90.0, 201, 200)] {
+        let shares = json!({"codex": {"5h": cap, "week": 1}});
+        let (status, out) = gw.json(
+            "POST",
+            "/api/invites",
+            json!({"name": "Laptop", "shares": shares}),
+        );
+        assert_eq!(status, invite_status, "{out}");
+        let (status, out) = gw.json("POST", &path, json!({"shares": shares}));
+        assert_eq!(status, edit_status, "{out}");
+    }
+    let codex = &gw.donor_state(&desk.donor_id())["providers"]["codex"]["donation"];
+    assert_eq!(codex["5h"]["admin_share"], json!(90.0));
+    assert_eq!(codex["5h"]["owner_share"], Value::Null);
+    assert_eq!(codex["5h"]["share"], json!(70.0));
+    assert_eq!(codex["week"]["share"], json!(1.0));
+
+    let mut ws = sharing(&gw, &desk, 2).await;
+    for (requested, effective) in [(80.0, 80.0), (100.0, 90.0)] {
+        ws.send(&Control::Status {
+            logins: vec![Provider::Codex],
+            slots: 2,
+            owner: json!({"shares": {"codex": {"5h": requested}}}),
+            version: VERSION.into(),
+            share: true,
+            renew_failed: vec![],
+        })
+        .await;
+        let msg = ws
+            .expect("donor_view", 5 * SECOND, |m| {
+                matches!(m, Msg::Text(Control::DonorView { .. }))
+            })
+            .await;
+        let Msg::Text(Control::DonorView { view }) = msg else {
+            unreachable!()
+        };
+        let five = &view["providers"]["codex"]["donation"]["5h"];
+        assert_eq!(five["owner_share"], json!(requested));
+        assert_eq!(five["share"], json!(effective));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_invite_page_and_the_admins_people_calls() {
     let gw = Gateway::start("people", &[]);
@@ -1276,7 +1322,7 @@ async fn the_invite_page_and_the_admins_people_calls() {
     for bad in [
         json!({}),
         json!({"shares": {"codex": {"5h": 0}}}),
-        json!({"shares": {"codex": {"5h": 101}}}),
+        json!({"shares": {"codex": {"5h": 91, "week": 12}}}),
     ] {
         let (status, _) = gw.json("POST", &format!("/api/devices/{}/shares", desk.id), bad);
         assert_eq!(status, 400);
@@ -2186,8 +2232,8 @@ async fn slack_alerts_ask_donors_and_report_logins_once() {
             ("RELAY_SLACK_RENEW_GRACE", "1"),
         ],
     );
-    let codex = json!({"shares": {"codex": {"5h": 100, "week": 100}}});
-    let claude = json!({"shares": {"claude": {"5h": 100, "week": 100}}});
+    let codex = json!({"shares": {"codex": {"5h": 90, "week": 90}}});
+    let claude = json!({"shares": {"claude": {"5h": 90, "week": 90}}});
     let ana = gw.member("Ana", "Ana laptop", json!({"uses": true}));
     let dee = gw.member("Dee", "Dee laptop", json!({"uses": true}));
     let bo = gw.member("Bo", "Desk <!channel>", codex);

@@ -105,7 +105,7 @@ function Join({ v }) {
   </main>`;
 }
 
-// --- First run: welcome, lower the share, Start ----------------------------------------
+// --- First run: welcome, set the share, Start ----------------------------------------
 
 function Logins({ v, compact }) {
   return html`<ul class="list">${v.logins.map((l) => {
@@ -123,9 +123,9 @@ function Logins({ v, compact }) {
 
 function ShareSliders({ provider, admin, values, onChange, disabled }) {
   return WINDOWS.filter(([w]) => admin[w] != null).map(([w, label]) => {
-    const cap = admin[w], val = Math.min(values[w] ?? cap, cap);
+    const cap = admin[w], val = Math.min(values[w], cap);
     return html`<div class="win"><div class="win-top"><b>${label} share</b><span class="val num" id=${`share-${provider}-${w}`}>${pct(val)}</span></div>
-      <input type="range" min="0" max=${cap} step="1" value=${val} disabled=${disabled || !cap} style=${fill(val, cap)}
+      <input type="range" min="0" max=${cap} step=${Number.isInteger(cap) && Number.isInteger(val) ? 1 : 'any'} value=${val} disabled=${disabled || !cap} style=${fill(val, cap)}
         aria-label=${`${label} share for ${NAMES[provider]}`} data-p=${provider} data-w=${w}
         onInput=${(e) => onChange(w, Math.min(+e.target.value, cap), false)}
         onChange=${(e) => onChange(w, Math.min(+e.target.value, cap), true)} /></div>`;
@@ -153,13 +153,13 @@ function Welcome({ v }) {
       ${!v.welcomed && html`<section class="card"><header class="card-head"><span class="dot live"></span><p class="note">Connecting to ${d.gateway_host} for your share…</p></header></section>`}
       ${providers.map((p) => html`<section class="card"><header class="card-head"><h2><${Agent} p=${p} /></h2>
         <span class="sub">the admin allows up to ${WINDOWS.filter(([w]) => v.admin[p][w] != null).map(([w]) => pct(v.admin[p][w])).join(' · ')}</span></header>
-        <${ShareSliders} provider=${p} admin=${v.admin[p]} values=${own[p] || {}}
+        <${ShareSliders} provider=${p} admin=${v.admin[p]} values=${{ ...v.effective[p], ...own[p] }}
           onChange=${(w, x) => setShares((cur) => {
             // From the latest state: two changes before a redraw must not undo each other.
             const o = cur ?? (v.owner.shares || {});
             return { ...o, [p]: { ...(o[p] || {}), [w]: x } };
           })} />
-        <p class="note">You can lower your share or pause any time. It never goes above the admin's.</p></section>`)}`}
+        <p class="note">You can adjust your share up to the admin's limit or pause any time.</p></section>`)}`}
     ${d.uses && html`<section class="card"><header><h2>Relay account</h2></header>
       <p class="note">A second account from the pool for when your own limit runs out. Start it in a terminal with:</p>
       <div class="cmds"><${Cmd} text="relay claude" /><${Cmd} text="relay codex" /></div>
@@ -213,7 +213,7 @@ function ThisComputer({ v, act }) {
           const dn = a?.donation?.[w], eff = v.effective[p]?.[w];
           return html`<div class="win"><div class="win-top"><b>${label}</b><span class="val num">${pct(dn?.donated ?? 0)} used of ${pct(eff)}</span></div>
             <${Bar} d=${dn} cap=${eff} />
-            <${Lower} p=${p} w=${w} cap=${v.admin[p][w]} value=${eff} act=${act} label=${label} /></div>`;
+            <${ShareSetting} p=${p} w=${w} cap=${v.admin[p][w]} value=${eff} act=${act} label=${label} /></div>`;
         })}</section>`;
     })}
     <section class="card"><header><h2>Logins</h2></header><${Logins} v=${v} compact=${true} />
@@ -225,11 +225,11 @@ function ThisComputer({ v, act }) {
         <div><span>Tokens</span><b class="num">${tokens(served.input + served.output)}</b></div></div></section>`;
 }
 
-function Lower({ p, w, cap, value, act, label }) {
+function ShareSetting({ p, w, cap, value, act, label }) {
   const [draft, setDraft] = useState(null);
   const shown = draft ?? value;
   return html`<details><summary>Your ${label.toLowerCase()} share: ${pct(shown)} (admin allows ${pct(cap)})</summary>
-    <input type="range" min="0" max=${cap} step="1" value=${shown} style=${fill(shown ?? 0, cap)} aria-label=${`${label} share for ${NAMES[p]}`}
+    <input type="range" min="0" max=${cap} step=${Number.isInteger(cap) && Number.isInteger(value) ? 1 : 'any'} value=${shown} style=${fill(shown ?? 0, cap)} aria-label=${`${label} share for ${NAMES[p]}`}
       onInput=${(e) => setDraft(Math.min(+e.target.value, cap))}
       onChange=${async (e) => { await act('set_share', { provider: p, window: w, value: Math.min(+e.target.value, cap) }); setDraft(null); }} /></details>`;
 }
