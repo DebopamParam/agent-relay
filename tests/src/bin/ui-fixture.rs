@@ -930,7 +930,7 @@ impl Fixture {
                 );
             }
         }
-        let default = json!({"hour": 5_000_000, "day": 10_000_000, "parallel": 30});
+        let default = json!({"hour": 20_000_000, "day": 100_000_000, "parallel": 50});
         let budget = if data["budget"].is_null() {
             Some(default.clone())
         } else {

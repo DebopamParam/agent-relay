@@ -267,3 +267,14 @@ impl Consumer {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_consumer_gets_20m_an_hour_100m_a_day_and_50_at_once() {
+        let b = parse_budget(None, Budget::default()).expect("no budget means the defaults");
+        assert_eq!((b.hour, b.day, b.parallel), (20_000_000, 100_000_000, 50));
+    }
+}

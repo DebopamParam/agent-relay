@@ -53,9 +53,9 @@ pub const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "ma
 /// Cache reads cost a tenth of fresh input, so they count a tenth.
 pub const CACHE_WEIGHT: f64 = 0.1;
 /// Per-consumer budget defaults: tokens per hour, per day, requests at once.
-pub const DEFAULT_BUDGET_HOUR: i64 = 5_000_000;
-pub const DEFAULT_BUDGET_DAY: i64 = 10_000_000;
-pub const DEFAULT_BUDGET_PARALLEL: i64 = 30;
+pub const DEFAULT_BUDGET_HOUR: i64 = 20_000_000;
+pub const DEFAULT_BUDGET_DAY: i64 = 100_000_000;
+pub const DEFAULT_BUDGET_PARALLEL: i64 = 50;
 pub const HOUR_SECONDS: f64 = 3600.0;
 pub const DAY_SECONDS: f64 = 86400.0;
 /// Seconds a signed request (or a v2 hello) may be early or late.
