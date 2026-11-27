@@ -396,7 +396,9 @@ def main():
               and wait_for(lambda: wd.text("#pool-board") is not None))
         check("the Pool tab leaves out this person's own logins", wait_for(lambda: wd.js("""
             const card = document.querySelector('#pool-claude');
-            return !!card && card.textContent.includes('Nobody else is sharing') && !card.querySelector('li');
+            const rows = card ? [...card.querySelectorAll('li b')].map(b => b.textContent) : [];
+            return !!card && !rows.includes('Riya') && !card.textContent.includes('(yours)')
+              && (rows.length > 0 || card.textContent.includes('Nobody else is sharing'));
         """)), wd.text("#pool-claude"))
         check("the Pool tab leads with the person's own tokens left", wd.js("""
             const first = document.querySelector('#pool-budget');
