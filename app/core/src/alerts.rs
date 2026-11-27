@@ -73,8 +73,13 @@ fn pct(x: f64) -> String {
     }
 }
 
+/// A donor's window, in percent of their own account (which they also use themselves).
 fn window_text(label: &str, w: &PoolWindow) -> String {
-    let mut s = format!("{label} {} of {} left", pct(w.left), pct(w.share));
+    let mut s = format!(
+        "{label} can give {} more of their account (share {})",
+        pct(w.left),
+        pct(w.share)
+    );
     if let Some(r) = w.resets_at {
         s.push_str(&format!(", resets {}", utc(r)));
     }
@@ -108,11 +113,13 @@ pub fn pool_text(view: Option<&PoolView>) -> String {
             ));
         } else {
             let n = others.len();
+            let ready = others
+                .iter()
+                .filter(|d| d.state == "ready" || d.state == "busy")
+                .count();
             out.push_str(&format!(
-                "{name}: {n} donor{} online. Left for you: {}, {}.\n",
+                "{name}: {n} donor{} online, {ready} can take your requests now.\n",
                 if n == 1 { "" } else { "s" },
-                window_text("5-hour", &a.pool.five_hour),
-                window_text("weekly", &a.pool.week),
             ));
         }
         for d in &a.donors {
@@ -132,10 +139,10 @@ pub fn pool_text(view: Option<&PoolView>) -> String {
     }
     if let Some(b) = &view.budget {
         out.push_str(&format!(
-            "Your budget: {} of {} tokens used this hour, {} of {} today, {} of {} requests at once.\n",
-            tokens(b.hour.used),
+            "Your tokens: {} left of {} in the last hour, {} left of {} in the last 24 hours, {} of {} requests at once.\n",
+            tokens((b.hour.limit - b.hour.used).max(0)),
             tokens(b.hour.limit),
-            tokens(b.day.used),
+            tokens((b.day.limit - b.day.used).max(0)),
             tokens(b.day.limit),
             b.parallel.used,
             b.parallel.limit,
@@ -280,11 +287,11 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
-            "Claude Code: 2 donors online. Left for you: 5-hour 32.5% of 40% left, weekly 11% of 20% left."
+            "Claude Code: 2 donors online, 1 can take your requests now."
         );
         assert_eq!(
             lines[1],
-            "  Ada (Ada desk): available. 5-hour 32.5% of 40% left, resets 2026-11-24 09:30 UTC; weekly 11% of 20% left."
+            "  Ada (Ada desk): available. 5-hour can give 32.5% more of their account (share 40%), resets 2026-11-24 09:30 UTC; weekly can give 11% more of their account (share 20%)."
         );
         assert!(
             lines[2].starts_with("  Bo (Bo laptop): limited until 2026-11-24 09:30 UTC."),
@@ -294,7 +301,7 @@ mod tests {
         assert_eq!(lines[4], "Codex: nobody is sharing it right now.");
         assert_eq!(
             lines[5],
-            "Your budget: 1.2M of 5.0M tokens used this hour, 3.0M of 10.0M today, 2 of 30 requests at once."
+            "Your tokens: 3.8M left of 5.0M in the last hour, 7.0M left of 10.0M in the last 24 hours, 2 of 30 requests at once."
         );
         // Off: the app hides the view.
         let protocol::Control::Pool { view } =

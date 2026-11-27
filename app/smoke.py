@@ -398,6 +398,11 @@ def main():
             const own = [...document.querySelectorAll('#pool-claude li')].filter(r => r.textContent.includes('(yours)'));
             return own.length === 2 && own.some(r => r.textContent.includes('85%')) && own.some(r => r.textContent.includes('15%'));
         """)))
+        check("the Pool tab leads with the person's own tokens left", wd.js("""
+            const first = document.querySelector('#pool-budget');
+            return !!first && first === document.querySelector('main .card') && /left of 20\\.0M/.test(first.textContent)
+              && /left of 100\\.0M/.test(first.textContent) && !document.body.textContent.includes('left for you');
+        """), wd.text("#pool-budget"))
         check("the Pool tab omits the login email", wd.js("return !document.body.textContent.includes(arguments[0]);", EMAIL))
         wd.click("#tab-computer")
         check("the Logins list still blurs the email", wd.js(
