@@ -572,7 +572,13 @@ fn parse_budget_matches_server_py() {
     let mut r = Report::default();
     for case in load("parse_budget") {
         let raw = (!case["raw"].is_null()).then_some(&case["raw"]);
-        let got = json!(parse_budget(raw, Budget::default()));
+        // server.py's defaults; the gateway's own defaults are higher now.
+        let v1 = Budget {
+            hour: 5_000_000,
+            day: 10_000_000,
+            parallel: 30,
+        };
+        let got = json!(parse_budget(raw, v1));
         r.check(&case["raw"].to_string(), got == case["budget"], || {
             format!("want {}, got {got}", case["budget"])
         });
