@@ -1880,6 +1880,87 @@ async fn request_ids_errors_and_logs_reach_the_trackers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_refused_field_is_named_scrubbed_and_its_flag_can_be_dismissed() {
+    let (store, port) = Collector::start();
+    let logs = format!("http://127.0.0.1:{port}/insert/jsonline");
+    let gw = Gateway::start("refused", &[("RELAY_LOG_URL", &logs)]);
+    let c = gw.consumer("Ada");
+    let mut cc = connect(&gw, &c).await;
+
+    // A key name that holds a secret, escape codes, non-ASCII and far too many characters.
+    let secret = "sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789";
+    let key = format!("{secret}\u{1b}[2J\u{e9}{}", "x".repeat(200));
+    let mut body = json!({"model": "gpt-5", "instructions": "hi", "input": [], "stream": true});
+    body[&key] = json!("the value is never logged");
+    let rid = protocol::new_request_id();
+    let id = cc.req_with(body.to_string().as_bytes(), rid.clone()).await;
+    let (status, _, _) = cc.response(id, 10 * SECOND).await;
+    assert_eq!(status, 400);
+
+    let rid_field = format!("\"rid\":\"{rid}\"");
+    let lines = store.wait_for(
+        "/insert/jsonline",
+        &[&rid_field, "\"event\":\"request_refused\""],
+        10 * SECOND,
+    );
+    let line: Value = lines
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|l| l["event"] == "request_refused" && l["rid"] == rid.as_str())
+        .unwrap();
+    assert_eq!(line["why"], "field", "{line}");
+    let detail = line["detail"].as_str().unwrap();
+    assert!(
+        !detail.is_empty()
+            && detail.chars().count() <= 60
+            && detail.chars().all(|c| c.is_ascii_graphic() || c == ' '),
+        "{detail:?}"
+    );
+    assert!(
+        !lines.contains(secret) && !lines.contains("never logged"),
+        "{lines}"
+    );
+
+    // A plain unknown field is named as it is.
+    let mut body = json!({"model": "gpt-5", "instructions": "hi", "input": [], "stream": true});
+    body["safeguards"] = json!({"x": 1});
+    let rid = protocol::new_request_id();
+    let id = cc.req_with(body.to_string().as_bytes(), rid.clone()).await;
+    let _ = cc.response(id, 10 * SECOND).await;
+    store.wait_for(
+        "/insert/jsonline",
+        &[&format!("\"rid\":\"{rid}\""), "\"detail\":\"safeguards\""],
+        10 * SECOND,
+    );
+
+    // The flags: recent, scrubbed, and gone once dismissed.
+    let state = gw.state();
+    let me = state["consumers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "Ada")
+        .unwrap()
+        .clone();
+    assert_eq!(me["recent_flags"], 2, "{me}");
+    assert_eq!(me["budget_reached"], Value::Null, "{me}");
+    assert!(!me.to_string().contains(secret), "{me}");
+    let consumer_id = me["id"].as_str().unwrap();
+    let path = format!("/api/consumers/{consumer_id}/flags/dismiss");
+    let (status, _, _) = gw.call("POST", &path, Some(b"{}"), &[("Cookie", gw.cookie.clone())]);
+    assert_eq!(status, 415, "a dismiss needs JSON");
+    let (status, got) = gw.json("POST", &path, json!({}));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(
+        (&got["consumer"]["flags"], &got["consumer"]["recent_flags"]),
+        (&json!([]), &json!(0)),
+        "{got}"
+    );
+    let (status, _) = gw.json("POST", "/api/consumers/csm_000000/flags/dismiss", json!({}));
+    assert_eq!(status, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn log_uploads_need_a_token_and_reach_the_admin() {
     let gw = Gateway::start("logs", &[]);
     let c = gw.consumer("Ada");

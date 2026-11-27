@@ -114,14 +114,8 @@ pub async fn admit(
         Err(r) => {
             if r.why == "client" {
                 // Name the client (not secret) so a new CLI release that changes it is easy to spot.
-                let originator: String = header("originator").chars().take(40).collect();
-                let agent: String = header("user-agent")
-                    .split(' ')
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(60)
-                    .collect();
+                let originator = client_text(header("originator"), 40);
+                let agent = client_text(header("user-agent").split(' ').next().unwrap_or(""), 60);
                 tracing::info!(
                     event = "client_unknown",
                     rid = rid.as_str(),
@@ -135,9 +129,14 @@ pub async fn admit(
                 rid = rid.as_str(),
                 consumer = consumer_id.as_str(),
                 provider = provider.as_str(),
-                why = r.why
+                why = r.why,
+                detail = client_text(&r.field, 60).as_str()
             );
-            relay.flag(&consumer_id, &format!("refused_{}", r.why), &r.message);
+            relay.flag(
+                &consumer_id,
+                &format!("refused_{}", r.why),
+                &client_text(&r.message, 120),
+            );
             refused(&relay, &consumer_id);
             reply
                 .error(r.code, &r.message, "invalid_request_error")
@@ -960,6 +959,23 @@ impl Flow {
 
 /// One log line per request event, with the request id as `rid`: the line VictoriaLogs
 /// finds by id. Ids, counts and timings only, as every log line.
+/// Text the consumer sent (a field name, a client name), made fit for a log line or a flag:
+/// printable ASCII only, scrubbed of anything that looks secret, at most `cap` characters.
+fn client_text(text: &str, cap: usize) -> String {
+    let ascii: String = text
+        .chars()
+        .take(4 * cap)
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    provider::scrub_text(&ascii).chars().take(cap).collect()
+}
+
 fn log_request(e: &Value) {
     let s = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("");
     let n = |k: &str| e.get(k).and_then(Value::as_i64).unwrap_or(-1);
@@ -1072,5 +1088,27 @@ impl Sink {
             };
             w.send(msg).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_text_is_ascii_scrubbed_and_capped() {
+        let secret = "sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789";
+        let got = client_text(&format!("x\u{1b}[31m\u{e9}\n{secret} ada@example.com"), 60);
+        assert!(
+            got.is_ascii() && got.chars().all(|c| !c.is_ascii_control()),
+            "{got}"
+        );
+        assert!(
+            !got.contains(secret) && !got.contains("ada@example.com"),
+            "{got}"
+        );
+        assert!(got.starts_with("x?[31m??"), "{got}");
+        assert_eq!(client_text(&"a".repeat(500), 60).len(), 60);
+        assert_eq!(client_text("safeguards", 60), "safeguards");
     }
 }

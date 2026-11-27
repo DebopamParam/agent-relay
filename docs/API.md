@@ -71,6 +71,8 @@ The dashboard, the deck and the Agent Relay app (the desktop app and `relay`, sh
   "active": 1,
   "flags": [ { "at": 1793599000, "kind": "refused_model", "detail": "…", "n": 2 } ],
   "flag_count": 3,
+  "recent_flags": 2,
+  "budget_reached": null,
   "last_ip": "203.0.113.10",
   "donor_id": "dnr_7a21f0",
   "key_expires": null
@@ -87,7 +89,7 @@ The dashboard, the deck and the Agent Relay app (the desktop app and `relay`, sh
 - budgets: `budget_hour`, `budget_day`, `budget_parallel`
 - shape: `no_session`, `no_system`, for requests that do not look like an agent session
 
-Flags never block a request on their own.
+Flags never block a request on their own. `flag_count` counts every flag since the last Dismiss. `recent_flags` counts the flags (repeats included) last seen within 24 hours, leaving out budgets: the dashboard's Needs attention and the consumer's line on the map use it, and older flags stay in `flags`, labelled with when they were last seen. Budget refusals are expected, not misuse: `budget_reached` is `hour` or `day` while that budget is used up, else `hour`, `day` or `parallel` for an hour after the last refusal for it, else `null`. The admin's Dismiss (`POST /api/consumers/<id>/flags/dismiss`) forgets a consumer's flags.
 
 **Session.** One agent conversation, pinned to one donor so that the provider prompt cache keeps hitting. The key comes from Codex's session id or Claude Code's `X-Claude-Code-Session-Id`; failing those, from Codex's `prompt_cache_key` or Claude's `metadata.user_id`; failing those, it is `default`. It is hashed with the consumer and the agent.
 
@@ -187,6 +189,7 @@ All need an admin login, except `/login`, `POST /api/login` and `/health`. A log
 | `POST /api/donors/<id>/pause` and `/resume` | 200 `{donor}`. Resume also lifts a provider limit the gateway is waiting out. |
 | `DELETE /api/donors/<id>` | 204. Consumers linked to it are unlinked. The computer loses its sharing role, and is removed when it has no other. |
 | `POST /api/consumers/<id>/limits` | Body `{"budget": {...}, "donor_id": "dnr_…" or null}`, any subset of the budget; `donor_id` left out keeps the link. Limits are positive, `hour` at most `day`, `parallel` at most 1000. 200 `{consumer}`. |
+| `POST /api/consumers/<id>/flags/dismiss` | Body `{}`. Forgets the consumer's `flags` and sets `flag_count` to 0; logs `event=flags_dismissed`. 200 `{consumer}`, 404 for an unknown id. |
 | `DELETE /api/consumers/<id>` | 204. The computer loses its using role, and is removed (its sockets closed with 4401) when it has no other. |
 | `POST /api/invites` | v2. Body `{"name": "...", "person": "...", "uses": true, "shares": {...}, "budget": {...}}`: `person` defaults to `name`; at least one role, `uses` and/or `shares` (`{"codex": {"5h": 20, "week": 10}, "claude": {"5h": 20, "week": 10}}`: at least one agent, percent above 0 and at most 100); `budget` optional, `{"hour": 5000000, "day": 10000000, "parallel": 30}` by default. 201 `{invite, token, link, commands}`; `link` is `<public URL>/join#inv_…`. See Relay app (v2) below. |
 | `POST /api/min-version` | v2. Body `{"version": "2.1.0", "enforce": "now" \| "24h" \| "never"}`, or `{"version": null}` to clear it. 200 `{min_version}`. |
@@ -282,7 +285,7 @@ The gateway checks every consumer request before it is queued, and the provider 
 - **Budget.** See Consumer above.
 - **Client.** Codex requests need a `codex_*` or `codex-*` `originator` matching the `User-Agent`, or an `originator` named exactly in `RELAY_CODEX_CLIENTS` (comma-separated; apps that run `codex app-server` send their own name, for example `T3 Code`), with a `User-Agent` that starts with that name and `/`; Claude Code requests need a `claude-cli/` `User-Agent` and `x-app: cli`. Otherwise a 403. These headers can be copied, so this only keeps other tools out by default. What binds each route is everything above.
 
-Refusals are logged as `request_refused` with the consumer id and the reason, never the body, and raise a flag on the consumer.
+Refusals are logged as `request_refused` with the consumer id and the reason (`why`), never the body, and raise a flag on the consumer. For `why=field`, `detail` names the refused field (a key, never its value: `safeguards`, `metadata.<key>`), as printable ASCII, scrubbed of anything that looks secret and cut to 60 characters; a flag's `detail` is the refusal message, scrubbed the same way and cut to 120. `client_unknown` logs the client's `originator` and `user-agent` name the same way.
 
 ### Owner settings and result meta
 

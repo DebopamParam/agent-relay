@@ -35,7 +35,7 @@ Each computer runs the **Agent Relay** app (or its terminal twin, `relay`) and k
   - It refuses provider-hosted tools other than search.
   - It holds each computer to hourly, daily and parallel budgets.
   - Each computer joins once with an invite link, which then stops working, and signs in with a device key that never leaves it.
-  - The dashboard flags anything unusual.
+  - The dashboard flags anything unusual, for a day after it was last seen; the admin can dismiss a computer's flags. A request the agent cancels itself shows as cancelled, not failed.
 - **Sub-agents fan out.** When a thread spawns sub-agents, each one is routed as a session of its own, so one thread's sub-agents spread over the pool and each still stays on its donor. A sub-agent that inherits its parent's history leans toward the parent's donor, where that history is already cached; set `RELAY_CACHE_AFFINITY=0` to spread regardless. A sub-agent can run on another model of the same provider, never on the other provider's.
 - **A person's own computers never serve them.** All of a person's computers are under one name, and the gateway never sends their requests to their own account.
 
