@@ -74,7 +74,7 @@ On the dashboard, **Add person** asks for their name and the computer's, then wh
 
 **People** lists everyone with their computers, roles, online state, app version, logins that could not be renewed, and what they used from and gave to the pool in the last hour and day; there the admin changes a computer's share caps or budgets, revokes an invite, asks a computer for its logs, or removes it. **Settings** sets the minimum app version (now, in 24 hours, or a warning only), shows the models seen per agent, and can limit each agent to a list of models.
 
-**Settings → Show the pool in the apps** (off by default) gives every app a read-only **Pool** tab: who is sharing each agent and in what state, what is left of each share and when it resets, the person's own budget, and below that the dashboard's main view. Each shared account has its own row under its agent, labeled with the person's and computer's names. **Left for you** leaves out all the accounts on your computer. The view omits account emails, login folders, keys, invites, addresses and prompts. `relay pool` prints the same summary in a terminal (`--json` for scripts). Turning it off hides the tab at once.
+**Settings → Show the pool in the apps** (off by default) gives every app a read-only **Pool** tab: who is sharing each agent and in what state, what is left of each share and when it resets, the person's own budget, and below that the dashboard's main view. Each shared account has its own row under its agent, labeled with the person's and computer's names. **Left for you** leaves out all the accounts on your computers. The view omits account emails, login folders, keys, invites, addresses and prompts. `relay pool` prints the same summary in a terminal (`--json` for scripts). Turning it off hides the tab at once.
 
 ### Slack alerts (optional)
 
@@ -93,7 +93,7 @@ The link opens the invite page, which says who the invite is for and what it let
 
 On Windows the installer is for the person only: it needs no administrator and installs into `%LOCALAPPDATA%\Agent Relay`. It is not code-signed yet, so the first time Windows says *Windows protected your PC*: click **More info**, then **Run anyway** (and **Keep** if the browser warns about the download). Updates install without asking. Uninstall it under **Settings → Apps**; its box *Delete the application data* also removes the app's home (`%APPDATA%\Agent Relay`, with the device key). Windows' Smart App Control, when it is on, blocks unsigned programs outright and has no Run anyway; such a computer waits for a signed build. Details: [docs/design/windows.md](docs/design/windows.md).
 
-From then on the app starts with the computer, sits in the tray (sharing, paused, needs attention, offline) and keeps logins fresh (on by default; **Settings → Keep logins fresh**). The owner can pause an agent or change its 5-hour and weekly shares under **This computer**. The gateway caps every share at the admin's limit. Closing the window keeps it running; Quit in the tray menu stops it.
+From then on the app starts with the computer, sits in the tray (sharing, paused, needs attention, offline) and keeps logins fresh (on by default; **Settings → Keep logins fresh**). The owner can pause an agent or change its 5-hour and weekly shares under **This computer**. If the owner has never chosen a share, the device shares 70%, even when an admin's saved cap is higher. A lower cap reduces the default, and the gateway reduces any saved cap above 90% to 90%. Closing the window keeps it running; Quit in the tray menu stops it.
 
 The app reads logins where the CLIs keep them, and never copies them:
 
@@ -112,7 +112,8 @@ window, whichever is lower. You can raise or lower each account's share within t
 The app checks the normal CLI homes, environment settings, shell
 configuration and nearby login folders. If a login is missing, choose **Add a folder…** and
 enter its CLI home. **Copy prompt** gives a coding agent instructions for finding the path.
-When the same account is found in multiple folders, it appears once if its identity is known.
+When multiple folders identify the same account, the app groups folders with a login
+file or Keychain item separately from folders with only old account details.
 
 In a terminal, use `relay share --codex-home ~/.codex-work --claude-home ~/.claude-work`.
 Repeat either flag for more folders. The flags add to the logins the command normally

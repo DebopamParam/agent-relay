@@ -56,7 +56,7 @@ Both sides are one app (the desktop app, or `relay` in a terminal), joined once 
 
 ### Share limits decision
 
-**2026-11-27.** New admin caps must be from 1% to 90% per window. The gateway caps the owner's chosen share, or 70% when unset, at the admin's value. Existing caps stay in the state file. The account usage ceiling still applies separately.
+**2026-11-27.** New admin caps must be from 1% to 90% per window. The gateway reduces any saved admin cap above 90% to 90% on load. The gateway caps the owner's chosen share, or 70% when unset, at the admin's value. The account usage ceiling still applies separately.
 
 ## Routing integrity
 
@@ -85,11 +85,12 @@ Both sides are one app (the desktop app, or `relay` in a terminal), joined once 
 ### 2026-11-27 · Several logins on one device
 
 The finder checks directories, login markers, the two CLI home environment variables and
-literal assignments in shell startup files. It reads Codex's ID token claims and Claude
-Code's email and plan fields for display and deduplication. It checks Keychain item
-existence without fetching its secret. It skips access and refresh token fields, never
-prints credential data and never writes or copies a login. Sharing and renewal use only
-the selected homes. The agent's CLI renews each one in place.
+literal assignments in shell startup files. It follows symlinks in the home folder, which
+dotfile managers use for login folders. To show which account a folder holds, it parses the
+agent's login file in memory for the email and plan, as the app already does for the default
+login. It checks whether a Keychain item exists without fetching its secret. During
+discovery, it never logs, sends or stores tokens. Sharing and renewal use only the selected
+homes. The agent's CLI renews each one in place.
 
 Extra logins have their own donor rows, windows, token counts, owner shares, benches and
 session pins. The same device key authorizes the socket and its admin grant applies to
@@ -104,7 +105,8 @@ them to authenticated admins, and may include them in a configured Slack renewal
 The account key and quota counters persist. Neither app records the email reveal state.
 The read-only Pool view labels account rows with the agent, person and computer and omits
 account emails and folder names. Its board uses salted donor aliases to group accounts
-on the same computer. The share remaining for the viewing device excludes all its accounts.
+on the same computer. The share remaining excludes accounts on every computer of the
+person viewing the pool.
 
 ## Retired with v1
 

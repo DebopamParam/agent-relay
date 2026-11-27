@@ -284,7 +284,7 @@ Refusals are logged as `request_refused` with the consumer id and the reason, ne
 
 ### Owner settings and result meta
 
-The owner's own settings travel in `status` as `owner`: `{"paused": ["codex"], "shares": {"claude": {"5h": 10, "week": 5}}}`, at most 2048 bytes as compact JSON. The gateway keeps known agents and windows and values from 0 to 100, and ignores a malformed value. The owner can set each share from 0% up to the admin's cap. The gateway applies that cap to every reported value and uses 70% for an omitted choice. `logins` lists the logins the app can read and has not had rejected; the gateway routes only those agents to it. `slots` is how many jobs it takes at once; the gateway counts at most 64.
+The owner's own settings travel in `status` as `owner`: `{"paused": ["codex"], "shares": {"claude": {"5h": 10, "week": 5}}}`, at most 2048 bytes as compact JSON. The gateway keeps known agents and windows and values from 0 to 100, and ignores a malformed value. The owner can set each share from 0% up to the admin's cap. The gateway applies that cap to every reported value and reduces any saved admin cap above 90% to 90% on load. If the owner has never chosen a share for a window, the gateway uses 70% or the admin's cap, whichever is lower. `logins` lists the logins the app can read and has not had rejected; the gateway routes only those agents to it. `slots` is how many jobs it takes at once; the gateway counts at most 64.
 
 A donor's `res_head` carries `status` and `meta`: the provider's rate-limit headers (`x-codex-*`, or `anthropic-ratelimit-unified-*` and `retry-after`) plus `content-type`. When the app itself, not the provider, explains the status, meta has `relay-reason`: `upstream_limit` (provider 429), `donor_limit` (`--stop-at`), `login_rejected` (provider 401; the app then leaves that login out of `logins` until the login on the device changes), `login_unavailable` (503, the app could not read its login), `unreachable` (502, it could not reach the provider) or `donor_paused` (503, the owner paused the agent after the gateway sent the request; the gateway sends it to another donor and marks nothing).
 
@@ -370,10 +370,10 @@ Each item in `status.accounts` carries `key`, `provider`, `available`, `owner`, 
 `folder` (basename only) and `email` (null if unknown). A null `key` labels the default login
 for its provider. Its routing and settings still come from the top-level fields. An extra
 login has a stable 32-digit lowercase hex key. The gateway accepts up to 16 extra accounts
-for an authenticated sharing device. Each uses its own `owner` settings, with the same
-70% default and the admin's cap for that provider and window. Omitting an extra account takes it offline
-and retains its accumulated usage. Old apps omit `accounts` and share with their existing
-donor ID.
+in each `status` from an authenticated sharing device. Each uses its own `owner` settings,
+with the same 70% default and the admin's cap for that provider and window. Omitting an
+extra account takes it offline and retains its accumulated usage. Old apps omit
+`accounts` and share with their existing donor ID.
 
 The admin snapshot lists reported logins under `v2.devices[].accounts` with `provider`,
 `donor_id`, `folder`, `email` and `renew_failed`. An extra donor includes `account_of` with
@@ -417,7 +417,7 @@ What every app sees while the admin turns on **Show the pool in the apps** (`POS
   "board": { } } }
 ```
 
-- `agents`: one entry per agent. `donors` lists online donor accounts (at most 100), available first, with the person's and computer's names and a `state` of `ready`, `busy`, `exhausted` (its share is used), `ceiling` (its account is nearly used up), `limited` (the provider limited it, with `until` when known), `paused` (by its owner or the admin), `owner_off` (its owner shares 0%) or `unavailable` (no login, login rejected, provider unreachable). `mine` marks every account on the viewing device. `windows` gives the share and what is left of it, in percent of the account, with the provider's reset time when known. `pool` sums `share` and `left` over every `ready` and `busy` account on other devices.
+- `agents`: one entry per agent. `donors` lists online donor accounts (at most 100), available first, with the person's and computer's names and a `state` of `ready`, `busy`, `exhausted` (its share is used), `ceiling` (its account is nearly used up), `limited` (the provider limited it, with `until` when known), `paused` (by its owner or the admin), `owner_off` (its owner shares 0%) or `unavailable` (no login, login rejected, provider unreachable). `mine` marks every account on the viewing device and the same person's other devices. `windows` gives the share and what is left of it, in percent of the account, with the provider's reset time when known. `pool` sums `share` and `left` over every `ready` and `busy` account outside that person's devices.
 - `budget`: this device's own consumer budget and use (tokens this hour and today, requests at once), or null for a computer that only shares.
 - `board`: the dashboard's main view, in the snapshot's shapes but with fewer fields. Ids are aliases (`d…`, `c…`, `r…` and 12 hex digits) that stay the same while the gateway runs and match across the lists, never the gateway's own ids:
   - `gateway`: `queued`, `providers`, `policy.cache_seconds`.
