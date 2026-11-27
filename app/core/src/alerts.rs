@@ -73,8 +73,13 @@ fn pct(x: f64) -> String {
     }
 }
 
+/// A donor's window, in percent of their own account (which they also use themselves).
 fn window_text(label: &str, w: &PoolWindow) -> String {
-    let mut s = format!("{label} {} of {} left", pct(w.left), pct(w.share));
+    let mut s = format!(
+        "{label} can give {} more of their account (share {})",
+        pct(w.left),
+        pct(w.share)
+    );
     if let Some(r) = w.resets_at {
         s.push_str(&format!(", resets {}", utc(r)));
     }
@@ -99,31 +104,29 @@ pub fn pool_text(view: Option<&PoolView>) -> String {
     let mut out = String::new();
     for a in &view.agents {
         let name = agent_name(&a.agent);
+        // Your own logins never serve you through the pool, so they are left out.
         let others: Vec<&PoolDonor> = a.donors.iter().filter(|d| !d.mine).collect();
-        if others.is_empty() && a.donors.is_empty() {
-            out.push_str(&format!("{name}: nobody is sharing it right now.\n"));
-        } else if others.is_empty() {
-            out.push_str(&format!(
-                "{name}: only your own logins share it right now; the pool does not send you to them.\n"
-            ));
+        if others.is_empty() {
+            out.push_str(&format!("{name}: nobody else is sharing it right now.\n"));
         } else {
             let n = others.len();
+            let ready = others
+                .iter()
+                .filter(|d| d.state == "ready" || d.state == "busy")
+                .count();
             out.push_str(&format!(
-                "{name}: {n} donor{} online. Left for you: {}, {}.\n",
+                "{name}: {n} donor{} online, {ready} can take your requests now.\n",
                 if n == 1 { "" } else { "s" },
-                window_text("5-hour", &a.pool.five_hour),
-                window_text("weekly", &a.pool.week),
             ));
         }
-        for d in &a.donors {
+        for d in others {
             let who = if d.device.is_empty() {
                 d.name.clone()
             } else {
                 format!("{} ({})", d.name, d.device)
             };
             out.push_str(&format!(
-                "  {who}{}: {}. {}; {}.\n",
-                if d.mine { ", yours" } else { "" },
+                "  {who}: {}. {}; {}.\n",
                 state_text(d),
                 window_text("5-hour", &d.windows.five_hour),
                 window_text("weekly", &d.windows.week),
@@ -132,10 +135,10 @@ pub fn pool_text(view: Option<&PoolView>) -> String {
     }
     if let Some(b) = &view.budget {
         out.push_str(&format!(
-            "Your budget: {} of {} tokens used this hour, {} of {} today, {} of {} requests at once.\n",
-            tokens(b.hour.used),
+            "Your tokens: {} left of {} in the last hour, {} left of {} in the last 24 hours, {} of {} requests at once.\n",
+            tokens((b.hour.limit - b.hour.used).max(0)),
             tokens(b.hour.limit),
-            tokens(b.day.used),
+            tokens((b.day.limit - b.day.used).max(0)),
             tokens(b.day.limit),
             b.parallel.used,
             b.parallel.limit,
@@ -249,7 +252,7 @@ mod tests {
      "board":{"totals":{"requests":3}}}}"#;
 
     #[test]
-    fn a_pool_of_only_your_own_logins_says_so() {
+    fn your_own_logins_are_not_part_of_your_pool() {
         let own = POOL.replace(
             r#""donors":[]}"#,
             r#""donors":[{"name":"Cy","device":"Cy desk","state":"ready","mine":true,"windows":{
@@ -260,9 +263,8 @@ mod tests {
         };
         let text = pool_text(view.as_ref());
         assert!(
-            text.contains(
-                "Codex: only your own logins share it right now; the pool does not send you to them.\n  Cy (Cy desk), yours: available."
-            ),
+            text.contains("Codex: nobody else is sharing it right now.")
+                && !text.contains("Cy desk"),
             "{text}"
         );
     }
@@ -280,21 +282,21 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
-            "Claude Code: 2 donors online. Left for you: 5-hour 32.5% of 40% left, weekly 11% of 20% left."
+            "Claude Code: 2 donors online, 1 can take your requests now."
         );
         assert_eq!(
             lines[1],
-            "  Ada (Ada desk): available. 5-hour 32.5% of 40% left, resets 2026-11-24 09:30 UTC; weekly 11% of 20% left."
+            "  Ada (Ada desk): available. 5-hour can give 32.5% more of their account (share 40%), resets 2026-11-24 09:30 UTC; weekly can give 11% more of their account (share 20%)."
         );
         assert!(
             lines[2].starts_with("  Bo (Bo laptop): limited until 2026-11-24 09:30 UTC."),
             "{text}"
         );
-        assert!(lines[3].starts_with("  Cy, yours: sleeping."), "{text}");
-        assert_eq!(lines[4], "Codex: nobody is sharing it right now.");
+        assert!(!text.contains("Cy"), "your own login is left out: {text}");
+        assert_eq!(lines[3], "Codex: nobody else is sharing it right now.");
         assert_eq!(
-            lines[5],
-            "Your budget: 1.2M of 5.0M tokens used this hour, 3.0M of 10.0M today, 2 of 30 requests at once."
+            lines[4],
+            "Your tokens: 3.8M left of 5.0M in the last hour, 7.0M left of 10.0M in the last 24 hours, 2 of 30 requests at once."
         );
         // Off: the app hides the view.
         let protocol::Control::Pool { view } =

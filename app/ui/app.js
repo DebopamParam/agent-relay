@@ -478,27 +478,38 @@ const POOL_STATES = {
   ready: ['ok', 'available'], busy: ['live', 'busy'], exhausted: ['warn', 'at its share'], ceiling: ['warn', 'its account is nearly used up'],
   limited: ['warn', 'limited'], paused: ['mute', 'paused'], owner_off: ['mute', 'not shared by owner'], unavailable: ['bad', 'unavailable'],
 };
-const left = (w) => (w ? `${pct(w.left)} of ${pct(w.share)} left${w.resets_at ? `, resets ${when(w.resets_at)}` : ''}` : '-');
+// A donor's share and what it can still give are percent of their own account: the owner's
+// own use counts too, so nobody's tokens can be promised from them. The budget card says that.
+const left = (w) => (w ? `can give ${pct(w.left)} more of their account (share ${pct(w.share)})${w.resets_at ? `, resets ${when(w.resets_at)}` : ''}` : '-');
+const canServe = (d) => !d.mine && (d.state === 'ready' || d.state === 'busy');
 
 function PoolAgent({ a }) {
   const name = NAMES[a.agent] || a.agent;
-  const online = a.donors.filter((d) => !d.mine).length;
+  // Your own logins never serve you through the pool, so they are not listed here.
+  const others = a.donors.filter((d) => !d.mine);
+  const online = others.length;
+  const ready = others.filter(canServe).length;
   return html`<section class="card" id=${`pool-${a.agent}`}><header class="card-head"><h2><${Agent} p=${a.agent} /></h2>
     <span class="sub">${online ? `${online} donor${online === 1 ? '' : 's'} online` : ''}</span></header>
-    ${!a.donors.length ? html`<p class="note">Nobody is sharing ${name} right now.</p>` : html`
-      ${!online ? html`<p class="note">Only your own logins share ${name} right now; the pool does not send you to them.</p>` : WINDOWS.map(([w, label]) => html`<div class="win-top"><b>${label} left for you</b><span class="val num">${pct(a.pool[w].left)} <em>of ${pct(a.pool[w].share)}</em></span></div>`)}
-      <ul class="list">${a.donors.map((d) => {
+    ${!online ? html`<p class="note">Nobody else is sharing ${name} right now.</p>` : html`
+      <p class="note pool-ready">${ready ? `${ready} of ${online} can take your ${name} requests now.` : `None of the ${online} can take your ${name} requests right now.`}</p>
+      <ul class="list">${others.map((d) => {
         const [tone, said] = POOL_STATES[d.state] || ['mute', d.state];
-        return html`<li><span class=${`dot ${tone}`}></span><span class="what"><span><b>${d.name}</b>${`${d.device ? ` · ${d.device}` : ''}${d.mine ? ' (yours)' : ''} · `}<span class=${`t-${tone}`}>${said}${d.state === 'limited' && d.until ? ` until ${when(d.until)}` : ''}</span></span>
+        return html`<li><span class=${`dot ${tone}`}></span><span class="what"><span><b>${d.name}</b>${`${d.device ? ` · ${d.device}` : ''} · `}<span class=${`t-${tone}`}>${said}${d.state === 'limited' && d.until ? ` until ${when(d.until)}` : ''}</span></span>
           ${WINDOWS.map(([w, label]) => html`<span class="acct">${label}: ${left(d.windows[w])}</span>`)}</span></li>`;
       })}</ul>`}
   </section>`;
 }
 
+// The tokens the admin allows this person, over all agents and donors: what is left of them is
+// the one figure the pool can promise.
 function PoolBudget({ b }) {
-  const row = (label, x, fmt) => html`<div><span>${label}</span><b class="num">${fmt(x.used)}</b><em class="sub">of ${fmt(x.limit)}</em></div>`;
-  return html`<section class="card" id="pool-budget"><header><h2>Your budget</h2></header>
-    <div class="figures three">${row('This hour', b.hour, tokens)}${row('Today', b.day, tokens)}${row('At once', b.parallel, String)}</div></section>`;
+  const free = (x) => Math.max(0, x.limit - x.used);
+  const row = (label, x) => html`<div><span>${label}</span><b class="num">${tokens(free(x))}</b><em class="sub">left of ${tokens(x.limit)}</em></div>`;
+  return html`<section class="card" id="pool-budget"><header class="card-head"><h2>Your tokens</h2><span class="sub">set by your admin, for every agent</span></header>
+    <div class="figures three">${row('Last hour', b.hour)}${row('Last 24 hours', b.day)}
+      <div><span>At once</span><b class="num">${b.parallel.used}</b><em class="sub">running of ${b.parallel.limit}</em></div></div>
+    <p class="note">Donors' percentages are of their own accounts, which they also use themselves, so they are not tokens set aside for you.</p></section>`;
 }
 
 // The dashboard's map, overview and activity on the gateway's read-only board. A click only
@@ -564,8 +575,8 @@ function PoolModels({ models }) {
 function Pool({ v }) {
   const pool = v.pool;
   return html`
-    ${pool.agents.map((a) => html`<${PoolAgent} a=${a} />`)}
     ${pool.budget && html`<${PoolBudget} b=${pool.budget} />`}
+    ${pool.agents.map((a) => html`<${PoolAgent} a=${a} />`)}
     ${pool.board && html`<${PoolBoard} board=${pool.board} gateway=${v.device.gateway} />`}`;
 }
 
