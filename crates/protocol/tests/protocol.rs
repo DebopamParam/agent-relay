@@ -316,6 +316,7 @@ fn every_message_round_trips() {
             version: "2.0.0".into(),
             share: true,
             renew_failed: vec![Provider::Claude],
+            pool: true,
         },
         Control::Ack { id, bytes: 4096 },
         Control::Req {
@@ -453,6 +454,7 @@ fn bounds_are_checked_on_decode() {
         version: "2.0.0".into(),
         share: false,
         renew_failed: vec![],
+        pool: false,
     };
     assert!(Control::decode(&status(64).encode()).is_ok());
     assert_eq!(

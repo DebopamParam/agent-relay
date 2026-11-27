@@ -461,6 +461,7 @@ impl Ws {
             version: VERSION.into(),
             share: self.share.is_some(),
             renew_failed: vec![],
+            pool: false,
         };
         self.send(&msg).await;
         self.last_status = Instant::now();
@@ -2135,6 +2136,7 @@ fn renew_status(failed: Vec<Provider>) -> Control {
         version: VERSION.into(),
         share: false,
         renew_failed: failed,
+        pool: false,
     }
 }
 
@@ -2608,4 +2610,175 @@ async fn without_slack_nothing_is_sent_and_apps_are_told() {
         Value::Null
     );
     a1.close().await;
+}
+
+/// The next `pool` message on the socket, as the gateway sent it (text) and decoded.
+async fn next_pool(ws: &mut Ws) -> (String, Option<protocol::messages::PoolView>) {
+    let until = Instant::now() + 15 * SECOND;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "no pool message");
+        match tokio::time::timeout(left, ws.sock.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                if let Control::Pool { view } = Control::decode(t.as_str()).unwrap() {
+                    return (t.to_string(), view);
+                }
+            }
+            Ok(Some(Ok(_))) => continue,
+            other => panic!("socket ended waiting for pool: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pool_shows_in_apps_only_when_the_admin_turns_it_on() {
+    let gw = Gateway::start("pool", &[]);
+    let ada = gw.member(
+        "Ada",
+        "Ada desk",
+        json!({"shares": {"codex": {"5h": 40, "week": 20}}}),
+    );
+    let bo = gw.member("Bo", "Bo laptop", json!({"uses": true}));
+    // Ada's app is an older one: its status does not ask for `pool`.
+    let mut a = sharing(&gw, &ada, 2).await;
+    let mut b = connect(&gw, &bo).await;
+    b.send(&Control::Status {
+        logins: vec![],
+        slots: 1,
+        owner: Value::Null,
+        version: VERSION.into(),
+        share: false,
+        renew_failed: vec![],
+        pool: true,
+    })
+    .await;
+    // Off by default: one `pool` without a view.
+    assert_eq!(next_pool(&mut b).await.1, None);
+    assert_eq!(gw.state()["v2"]["pool_view"], false);
+
+    // The admin API: JSON only, a boolean, then on.
+    let (status, _, _) = gw.call(
+        "POST",
+        "/api/pool-view",
+        Some(b"{\"on\": true}"),
+        &[("Cookie", gw.cookie.clone())],
+    );
+    assert_eq!(status, 415);
+    assert_eq!(
+        gw.json("POST", "/api/pool-view", json!({"on": "yes"})).0,
+        400
+    );
+    let (status, got) = gw.json("POST", "/api/pool-view", json!({"on": true}));
+    assert_eq!((status, got), (200, json!({"pool_view": true})));
+    assert_eq!(gw.state()["v2"]["pool_view"], true);
+    let saved = std::fs::read_to_string(gw.data.join("state.json")).unwrap();
+    assert!(saved.contains("\"pool_view\": true"), "{saved}");
+
+    let (_, view) = next_pool(&mut b).await;
+    let view = view.expect("a view once on");
+    let codex = view.agents.iter().find(|x| x.agent == "codex").unwrap();
+    assert_eq!(codex.donors.len(), 1, "{view:?}");
+    let d = &codex.donors[0];
+    assert_eq!((d.name.as_str(), d.device.as_str()), ("Ada", "Ada desk"));
+    assert_eq!(d.state, "ready");
+    assert!(!d.mine);
+    assert_eq!(
+        (d.windows.five_hour.share, d.windows.five_hour.left),
+        (40.0, 40.0)
+    );
+    assert_eq!((d.windows.week.share, d.windows.week.left), (20.0, 20.0));
+    assert_eq!(
+        (codex.pool.five_hour.left, codex.pool.week.left),
+        (40.0, 20.0)
+    );
+    let claude = view.agents.iter().find(|x| x.agent == "claude").unwrap();
+    assert!(claude.donors.is_empty());
+    let budget = view.budget.expect("Bo uses the pool");
+    assert!(budget.hour.limit > 0 && budget.parallel.limit > 0);
+    assert_eq!((budget.hour.used, budget.parallel.used), (0, 0));
+    let people: Vec<&str> = view.board["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["person"].as_str().unwrap())
+        .collect();
+    assert_eq!(people, ["Ada", "Bo"]);
+    assert_eq!(view.board["donors"][0]["name"], "Ada desk");
+    assert_eq!(view.board["consumers"][0]["person"], "Bo");
+
+    // A request, so the board has a session and a recent event.
+    let id = b.req(&codex_body("hello")).await;
+    let (job, _) = a.job(10 * SECOND).await;
+    a.answer(job, b"data: {}\n\n").await;
+    assert_eq!(b.response(id, 10 * SECOND).await.0, 200);
+    let (text, view) = loop {
+        let (text, view) = next_pool(&mut b).await;
+        let v = view.expect("still on");
+        if v.board["recent"].as_array().is_some_and(|r| !r.is_empty()) {
+            break (text, v);
+        }
+    };
+    let board = &view.board;
+    let event = &board["recent"][0];
+    assert_eq!(event["phase"], "done");
+    assert_eq!(event["consumer_id"], board["consumers"][0]["id"]);
+    assert_eq!(event["donor_id"], board["donors"][0]["id"]);
+    assert_eq!(board["sessions"][0]["donor_id"], board["donors"][0]["id"]);
+    assert!(event.get("model").is_none() && event.get("session").is_none());
+    assert_eq!(board["totals"]["requests"], 1);
+    assert_eq!(board["models"]["codex"][0]["model"], "gpt-5");
+
+    // Names, states, counts and times only: no ids, keys, addresses or secrets.
+    let state = gw.state();
+    let mut forbidden: Vec<String> = vec![
+        ada.id.clone(),
+        bo.id.clone(),
+        ada.donor_id(),
+        ada.key.public_b64(),
+        bo.key.public_b64(),
+        ADMIN.into(),
+        "127.0.0.1".into(),
+        "hello".into(),
+    ];
+    for c in state["consumers"].as_array().unwrap() {
+        forbidden.push(c["id"].as_str().unwrap().into());
+    }
+    for e in state["recent"].as_array().unwrap() {
+        forbidden.push(e["id"].as_str().unwrap().into());
+        forbidden.push(e["session"].as_str().unwrap().into());
+    }
+    for f in &forbidden {
+        assert!(!text.contains(f.as_str()), "{f} in {text}");
+    }
+    for key in [
+        "\"ip\"",
+        "last_ip",
+        "token\"",
+        "secret",
+        "public_key",
+        "invite",
+        "slack",
+        "detail",
+        "\"key\"",
+        "\"session\"",
+        "\"rid\"",
+        "logins",
+        "renew_failed",
+        "version",
+    ] {
+        assert!(!text.contains(key), "{key} in {text}");
+    }
+
+    // The older app got none of it.
+    while let Some(m) = a.next(2 * SECOND).await {
+        assert!(!matches!(m, Msg::Text(Control::Pool { .. })), "{m:?}");
+        assert!(!matches!(m, Msg::Closed(_)), "{m:?}");
+    }
+
+    // Off again: the app is told, and hides the view.
+    let (status, _) = gw.json("POST", "/api/pool-view", json!({"on": false}));
+    assert_eq!(status, 200);
+    assert_eq!(next_pool(&mut b).await.1, None);
+    a.close().await;
+    b.close().await;
 }

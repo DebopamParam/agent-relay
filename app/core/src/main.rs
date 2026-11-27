@@ -6,6 +6,7 @@
 //! relay serve [--port P] [--new-key] [--share ...]
 //! relay codex [codex arguments]      relay claude [claude arguments]
 //! relay status [--json]
+//! relay pool [--json]
 //! relay account [claude|codex] [--json] [--port P]
 //! relay account check [claude|codex] [--client-name NAME] [--json] [--port P]
 //! relay skill path | print
@@ -36,6 +37,8 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
   relay codex [args]   start Codex through the relay (arguments pass through)
   relay claude [args]  start Claude Code through the relay
   relay status [--json]
+  relay pool [--json]  who shares each agent right now and what is left, if the admin shows
+                       the pool in the apps
   relay account [claude|codex] [--json] [--port P]
                        the relay as a separate account for other apps: home, env, proxy state
   relay account check [claude|codex] [--client-name NAME] [--json] [--port P]
@@ -143,6 +146,7 @@ fn main() -> ExitCode {
             "skill" => cmd_skill(Args { rest }, &paths),
             "send-logs" => cmd_send_logs(Args { rest }, &paths).await,
             "ask-donors" => cmd_ask_donors(Args { rest }, &paths).await,
+            "pool" => cmd_pool(Args { rest }, &paths).await,
             "owner" => cmd_owner(rest, &paths),
             // Windows: the installer's uninstall step takes the command off the PATH.
             #[cfg(windows)]
@@ -519,6 +523,53 @@ async fn cmd_ask_donors(args: Args, paths: &Paths) -> ExitCode {
             }
         }
         Err(e) => fail(e),
+    }
+}
+
+/// `relay pool`: the read-only pool summary the gateway sends while the admin shows the pool
+/// in the apps.
+async fn cmd_pool(mut args: Args, paths: &Paths) -> ExitCode {
+    let as_json = args.flag("--json");
+    if let Err(e) = args.done() {
+        return fail(e);
+    }
+    let (device, key) = match config::load(paths) {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    std::env::set_var("RELAY_QUIET", "1");
+    let link = match Link::new(device, key, None) {
+        Ok(l) => Arc::new(l),
+        Err(e) => return fail(e),
+    };
+    let runner = tokio::spawn(link.clone().run());
+    let mut pool = None;
+    if link.wait_up(Duration::from_secs(10)).await {
+        // The gateway answers the first status; one without the pool never does.
+        for _ in 0..50 {
+            pool = link.pool();
+            if pool.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let fatal = link.fatal();
+    link.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), runner).await;
+    match (pool, fatal) {
+        (Some(view), _) if as_json => {
+            println!("{}", serde_json::json!({ "pool": view }));
+            ExitCode::SUCCESS
+        }
+        (Some(view), _) => {
+            println!("{}", relay_core::alerts::pool_text(view.as_ref()));
+            ExitCode::SUCCESS
+        }
+        (None, Some(f)) => fail(f.message()),
+        (None, None) => {
+            fail("No pool summary from the gateway: it is unreachable, or older than this app.")
+        }
     }
 }
 

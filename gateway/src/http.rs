@@ -441,6 +441,9 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     if path == "/api/min-version" {
         return crate::devices::set_min_version(relay, req).await;
     }
+    if path == "/api/pool-view" {
+        return crate::devices::set_pool_view(relay, req).await;
+    }
     if path == "/api/models" {
         return crate::people::set_models(relay, req).await;
     }
