@@ -459,6 +459,24 @@ def main():
               and all(EMAIL not in f.read_text(errors="replace") for f in (tmp / "data").rglob("*.json")))
         wd.shot("6-settings")
 
+        # Two colleagues' Codex seats in one ChatGPT workspace share its account_id but are two
+        # logins; a copy of one seat is still one. (Stand-in tokens, never real ones.)
+        def seat(name, user, email):
+            b64 = lambda v: base64.urlsafe_b64encode(json.dumps(v).encode()).decode().rstrip("=")
+            claims = {"email": email, "https://api.openai.com/auth": {
+                "chatgpt_plan_type": "team", "chatgpt_account_id": "ws-smoke", "chatgpt_user_id": user}}
+            (home / name).mkdir()
+            (home / name / "auth.json").write_text(json.dumps({"tokens": {
+                "id_token": f"{b64({})}.{b64(claims)}.smoke", "access_token": "smoke-codex-seat", "account_id": "ws-smoke"}}))
+        seat(".codex-seat-a", "user-a", "seat.a@example.com")
+        seat(".codex-seat-b", "user-b", "seat.b@example.com")
+        seat(".codex-seat-copy", "user-a", "seat.a@example.com")
+        wd.click("#tab-computer")
+        seats = lambda: [n for n in (".codex-seat-a", ".codex-seat-b", ".codex-seat-copy")
+                         if wd.js("return [...document.querySelectorAll('.login-list li .sub')].some(e => e.textContent.split(' · ')[0].trim().endsWith(arguments[0]))", n)]
+        check("two seats of one ChatGPT workspace show as two logins", wait_for(
+            lambda: seats() == [".codex-seat-a", ".codex-seat-b"], 40, 2), seats())
+
         # The gateway goes away: after a minute the app says offline.
         gw.terminate()
         gw.wait(10)
