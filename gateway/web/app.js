@@ -4,11 +4,11 @@
    at most a few times a second, so heavy traffic costs the same to draw as light traffic. */
 import { html, render, useState, useEffect, useMemo, useReducer } from './preact.js';
 import {
-  DASH, clamp, nowS, Fmt, AGENTS, SHORT, STATE_TEXT, tone, agentState, flagText, derive, relState,
+  DASH, clamp, nowS, Fmt, AGENTS, SHORT, STATE_TEXT, tone, agentState, flagText, derive, mapRelations, relState,
   Chip, Pill, StatePill, Icon, Confirm, Seg, MapView, Activity, Overview,
 } from './board.js';
 import { initWizards } from './wizards.js';
-import { initPeople } from './people.js';
+import { Email, initPeople } from './people.js';
 
 
 async function api(method, path, body) {
@@ -73,7 +73,7 @@ const store = {
       this.inflight.delete(ev.id);
       this.remember(ev);
       this.trim();
-      if (ev.phase === 'done') { this.pulse('c:' + ev.consumer_id); if (ev.donor_id) this.pulse('d:' + ev.donor_id); }
+      if (ev.phase === 'done') { this.pulse('c:' + ev.consumer_id); if (ev.donor_id) this.pulse('d:' + ev.donor_id.split('~', 1)[0]); }
     } else {
       this.inflight.set(ev.id, ev);
     }
@@ -157,12 +157,15 @@ function patchSnap(fn) { if (store.snap) { fn(store.snap); store.touch(); } }
 function DonorPanel({ d, snap, view, events, relProps, onClose }) {
   const [busy, setBusy] = useState(false);
   // The owner's pause is theirs to lift, from their own device. The admin can still pause on top.
+  const account = snap.v2?.devices?.flatMap((device) => device.accounts || [])
+    .find((a) => a.donor_id === d.id && d.account_of);
+  const identity = account && (account.email || account.folder);
   const paused = d.paused_by === 'admin';
   const toggle = async () => {
     setBusy(true);
     try {
       const r = await api('POST', `/api/donors/${encodeURIComponent(d.id)}/${paused ? 'resume' : 'pause'}`, {});
-      if (r.ok && r.data && r.data.donor) patchSnap((s) => { s.donors = s.donors.map((x) => (x.id === d.id ? r.data.donor : x)); });
+      if (r.ok && r.data && r.data.donor) patchSnap((s) => { s.donors = s.donors.map((x) => (x.id === d.id ? { ...x, ...r.data.donor } : x)); });
     } catch { /* the next state push shows the truth */ }
     setBusy(false);
   };
@@ -176,11 +179,12 @@ function DonorPanel({ d, snap, view, events, relProps, onClose }) {
   const rels = [...view.pairs.values()].filter((p) => p.donor_id === d.id);
   return html`<div class="pane">
     <header class="pane-head">
-      <div class="title"><span class="kind">Donor</span><h2>${d.name}</h2></div>
+      <div class="title"><span class="kind">${account ? AGENTS[account.provider] : 'Donor'}</span><h2>${d.name}</h2>
+        ${identity && (identity.includes('@') ? html`<${Email} key=${identity} text=${identity} />` : identity)}</div>
       <${StatePill} state=${d.state} />${d.paused_by === 'owner' ? html`<span class="sub">by its owner</span>` : null}
       <span class="acts">
         <button class="btn btn-sm" type="button" disabled=${busy} onClick=${toggle}>${paused ? Icon.play() : Icon.pause()}${paused ? 'Resume' : 'Pause'}</button>
-        <${Confirm} label="Remove donor" ask="Remove?" icon=${Icon.trash()} onConfirm=${remove} />
+        ${!d.account_of && html`<${Confirm} label="Remove donor" ask="Remove?" icon=${Icon.trash()} onConfirm=${remove} />`}
         <button class="btn btn-sm btn-icon" type="button" aria-label="Close" title="Close (Esc)" onClick=${onClose}>${Icon.close()}</button>
       </span>
     </header>
@@ -323,11 +327,7 @@ function App() {
   let sel = nav && nav.kind ? nav : null;
   const picked = sel && (sel.kind === 'donor' ? view.donors.get(sel.id) : view.consumers.get(sel.id));
   if (sel && !picked) sel = null;
-  const related = new Map();
-  if (sel) for (const p of view.pairs.values()) {
-    if (sel.kind === 'donor' && p.donor_id === sel.id) related.set(p.consumer_id, p);
-    if (sel.kind === 'consumer' && p.consumer_id === sel.id) related.set(p.donor_id, p);
-  }
+  const related = mapRelations(view, sel);
   const events = store.recent.filter((e) => (!pf || e.provider === pf) && (!sel || (sel.kind === 'donor' ? e.donor_id === sel.id : e.consumer_id === sel.id)));
   const relProps = { filter: relFilter, setFilter: setRelFilter, onSelect: select, warmFor };
   const offered = new Set(snap.donors.flatMap((d) => Object.keys(d.providers || {})));

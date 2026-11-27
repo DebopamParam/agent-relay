@@ -166,7 +166,11 @@ pub async fn consumer_limits(relay: Arc<Relay>, mut req: Req) -> axum::response:
                 let donor_id = match data.get("donor_id") {
                     None => Ok(c.donor_id.clone()),
                     Some(Value::Null) => Ok(None),
-                    Some(Value::String(d)) if inner.pool.donor(d).is_some() => Ok(Some(d.clone())),
+                    Some(Value::String(d)) => inner
+                        .pool
+                        .donor(d)
+                        .map(|account| Some(account.account_of.as_ref().unwrap_or(d).clone()))
+                        .ok_or(()),
                     Some(_) => Err(()),
                 };
                 match (donor_id, budget) {
@@ -242,6 +246,19 @@ pub async fn delete(relay: Arc<Relay>, req: Req) -> axum::response::Response {
     let (kind, item) = rest.split_once('/').unwrap_or((rest, ""));
     let removed = {
         let mut inner = relay.lock();
+        if kind == "donors"
+            && inner
+                .pool
+                .donor(item)
+                .is_some_and(|d| d.account_of.is_some())
+            && inner.conns.values().any(|c| c.dispatches(item))
+        {
+            return api_error(
+                409,
+                "This login is still shared by its device",
+                "relay_error",
+            );
+        }
         let pool = &mut inner.pool;
         let removed = match kind {
             "donors" => pool

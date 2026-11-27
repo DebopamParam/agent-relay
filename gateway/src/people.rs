@@ -16,20 +16,16 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The donors of every other computer of the person this consumer belongs to (v2), which
-/// its requests must never reach, as its own.
+/// The original donor IDs of the consumer's own computer and their other computers.
 pub fn own_donors(inner: &Inner, consumer_id: &str) -> Vec<String> {
     let Some(me) = inner.v2.device_of_consumer(consumer_id) else {
         return Vec::new();
     };
-    if me.person.is_empty() {
-        return Vec::new();
-    }
     inner
         .v2
         .devices
         .iter()
-        .filter(|d| d.id != me.id && d.person == me.person)
+        .filter(|d| d.id == me.id || (!me.person.is_empty() && d.person == me.person))
         .filter_map(|d| d.donor_id.clone())
         .collect()
 }
@@ -96,6 +92,17 @@ pub async fn set_shares(relay: Arc<Relay>, mut req: Req, device_id: &str) -> Res
                     None => Outcome::Missing,
                     Some(d) => {
                         d.shares = shares.clone();
+                        for account in pool
+                            .donors
+                            .iter_mut()
+                            .filter(|d| d.account_of.as_ref() == Some(&donor_id))
+                        {
+                            let agent = account.id.split('~').nth(1).and_then(Provider::parse);
+                            account.shares = agent
+                                .and_then(|p| Some((p, shares.get(&p)?.clone())))
+                                .into_iter()
+                                .collect();
+                        }
                         let public = pool
                             .donor(&donor_id)
                             .map(|d| d.public(&pool.cfg, crate::now()))

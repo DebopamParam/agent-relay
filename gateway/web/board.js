@@ -73,9 +73,16 @@ export const flagText = (f) => FLAG_TEXT[f.kind] || String(f.kind).replace(/_/g,
 
 /* ---------------- derived view ---------------- */
 const inc = (m, k, n = 1) => m.set(k, (m.get(k) || 0) + n);
+export const donorDevice = (donors, id) => {
+  const base = donors.get(id)?.account_of;
+  return donors.has(base) ? base : id;
+};
+
 export function derive(snap, inflight, recent, pf) {
   const want = (p) => !pf || p === pf;
-  const cLive = new Map(), dLive = new Map(), pairs = new Map();
+  const cLive = new Map(), dLive = new Map(), deviceLive = new Map(), pairs = new Map();
+  const consumers = new Map(snap.consumers.map((c) => [c.id, c]));
+  const donors = new Map(snap.donors.map((d) => [d.id, d]));
   const pair = (c, d) => {
     const k = c + '|' + d;
     let p = pairs.get(k);
@@ -89,6 +96,7 @@ export function derive(snap, inflight, recent, pf) {
     inc(cLive, e.consumer_id);
     if (!e.donor_id) { waiting++; continue; }
     inc(dLive, e.donor_id);
+    inc(deviceLive, donorDevice(donors, e.donor_id));
     const p = pair(e.consumer_id, e.donor_id);
     p.live++; p.last = Math.max(p.last, e.at); p.providers.add(e.provider);
   }
@@ -103,10 +111,30 @@ export function derive(snap, inflight, recent, pf) {
     const p = pair(e.consumer_id, e.donor_id);
     p.last = Math.max(p.last, e.at); p.providers.add(e.provider);
   }
-  const consumers = new Map(snap.consumers.map((c) => [c.id, c]));
-  const donors = new Map(snap.donors.map((d) => [d.id, d]));
   for (const [k, p] of pairs) if (!consumers.has(p.consumer_id) || !donors.has(p.donor_id)) pairs.delete(k);
-  return { cLive, dLive, pairs, flying, waiting, consumers, donors };
+  // The board keeps the account records, while the map draws traffic per device.
+  const devices = new Map(snap.donors.filter((d) => donorDevice(donors, d.id) === d.id).map((d) => [d.id, d]));
+  for (const account of snap.donors) {
+    const base = devices.get(account.account_of);
+    if (!base) continue;
+    const ready = ['ready', 'busy'].includes(account.state);
+    devices.set(base.id, { ...base, state: ready ? (deviceLive.get(base.id) ? 'busy' : 'ready') : base.state,
+      providers: { ...account.providers, ...base.providers } });
+  }
+  return { cLive, dLive, deviceLive, pairs, flying, waiting, consumers, donors, devices: [...devices.values()] };
+}
+
+export function mapRelations(view, sel) {
+  const related = new Map();
+  if (!sel) return related;
+  for (const p of view.pairs.values()) {
+    if (sel.kind === 'donor' && p.donor_id === sel.id) related.set(p.consumer_id, p);
+    if (sel.kind === 'consumer' && p.consumer_id === sel.id) {
+      const device = donorDevice(view.donors, p.donor_id), prev = related.get(device);
+      related.set(device, { live: p.live + (prev?.live || 0), last: Math.max(p.last, prev?.last || 0) });
+    }
+  }
+  return related;
 }
 // live: a request is in flight. warm: used within the cache window, so the session is still pinned.
 export const relState = (p, warmFor) => (p.live ? 'live' : nowS() - p.last < warmFor ? 'warm' : 'expired');
@@ -187,7 +215,7 @@ export function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onL
   const [geo, setGeo] = useState({});
   const [cap, setCap] = useState(8);
   const [size, bump] = useReducer((x) => x + 1, 0);
-  const consumers = snap.consumers, donors = snap.donors;
+  const consumers = snap.consumers, donors = view.devices;
   const cGrid = consumers.length > cap, dGrid = donors.length > cap;
 
   useEffect(() => {
@@ -212,7 +240,9 @@ export function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onL
   // What each device shows: on (related to the selection, or nothing selected), and how its wire is drawn.
   const look = (kind, id, liveN) => {
     if (!sel) return { on: true, wire: liveN ? 'live' : 'idle' };
-    if (sel.kind === kind && sel.id === id) return { on: true, wire: liveN ? 'live' : 'warm', picked: true };
+    if (sel.kind === kind && (kind === 'donor' ? donorDevice(view.donors, sel.id) : sel.id) === id) {
+      return { on: true, wire: liveN ? 'live' : 'warm', picked: true };
+    }
     if (sel.kind === kind) return { on: false, wire: 'idle' };
     const p = related.get(id);
     if (!p) return { on: false, wire: 'idle' };
@@ -234,7 +264,7 @@ export function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onL
   if (cGrid) wire('c:*', geo['c:*'], true, { on: true, wire: view.flying ? 'live' : 'idle' }, view.flying);
   else for (const c of consumers) wire('c:' + c.id, geo['c:' + c.id], true, look('consumer', c.id, view.cLive.get(c.id)), view.cLive.get(c.id));
   if (dGrid) wire('d:*', geo['d:*'], false, { on: true, wire: view.flying - view.waiting > 0 ? 'live' : 'idle' }, view.flying - view.waiting);
-  else for (const d of donors) wire('d:' + d.id, geo['d:' + d.id], false, look('donor', d.id, view.dLive.get(d.id)), view.dLive.get(d.id));
+  else for (const d of donors) wire('d:' + d.id, geo['d:' + d.id], false, look('donor', d.id, view.deviceLive.get(d.id)), view.deviceLive.get(d.id));
 
   const column = (kind, list, grid, liveMap) => {
     const isC = kind === 'consumer', prefix = isC ? 'c:' : 'd:';
@@ -295,7 +325,7 @@ export function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onL
         </span>
       </button>
     </div>
-    ${column('donor', donors, dGrid, view.dLive)}
+    ${column('donor', donors, dGrid, view.deviceLive)}
   </section>`;
 }
 

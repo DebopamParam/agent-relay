@@ -239,7 +239,13 @@ impl Relay {
                         "max_donors": pool.cfg.max_donors, "public_url": self.public_url,
                         "providers": providers, "policy": pool.cfg.policy_view(),
                         "queued": pool.waiting.len()},
-            "donors": pool.donors.iter().map(|d| d.public(&pool.cfg, t)).collect::<Vec<_>>(),
+            "donors": pool.donors.iter().map(|d| {
+                let mut view = d.public(&pool.cfg, t);
+                if let Some(base) = &d.account_of {
+                    view["account_of"] = json!(base);
+                }
+                view
+            }).collect::<Vec<_>>(),
             "consumers": pool.consumers.iter().map(|c| c.public(t)).collect::<Vec<_>>(),
             "sessions": sessions.iter().take(200).map(|s| s.public()).collect::<Vec<_>>(),
             "recent": inner.recent.iter().collect::<Vec<_>>(),

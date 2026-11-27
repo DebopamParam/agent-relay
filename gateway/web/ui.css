@@ -444,3 +444,14 @@ div.rel:hover { background: none; }
 .progress li.on { color: var(--text); }
 .progress li.on .dot { background: var(--ok); }
 .wz-body .cmd code { white-space: nowrap; }
+
+button.email {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+button.email > .blurred { filter: blur(5px); }

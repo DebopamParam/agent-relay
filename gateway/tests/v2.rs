@@ -461,6 +461,7 @@ impl Ws {
             share: self.share.is_some(),
             renew_failed: vec![],
             pool: false,
+            accounts: Vec::new(),
         };
         self.send(&msg).await;
         self.last_status = Instant::now();
@@ -850,7 +851,7 @@ async fn sockets_are_pinged_capped_and_donors_go_offline() {
     // One status, then silence: offline 15 s after it, while the socket stays open.
     let mut donor = connect(&gw, &d).await;
     donor.set_share(vec![Provider::Codex], 2).await;
-    let Msg::Text(Control::DonorView { view }) = donor
+    let Msg::Text(Control::DonorView { view, .. }) = donor
         .expect("donor_view", 5 * SECOND, |m| {
             matches!(m, Msg::Text(Control::DonorView { .. }))
         })
@@ -1226,6 +1227,8 @@ async fn admin_share_caps_range_from_one_to_ninety() {
             version: VERSION.into(),
             share: true,
             renew_failed: vec![],
+            pool: false,
+            accounts: Vec::new(),
         })
         .await;
         let msg = ws
@@ -1233,7 +1236,7 @@ async fn admin_share_caps_range_from_one_to_ninety() {
                 matches!(m, Msg::Text(Control::DonorView { .. }))
             })
             .await;
-        let Msg::Text(Control::DonorView { view }) = msg else {
+        let Msg::Text(Control::DonorView { view, .. }) = msg else {
             unreachable!()
         };
         let five = &view["providers"]["codex"]["donation"]["5h"];
@@ -2183,6 +2186,7 @@ fn renew_status(failed: Vec<Provider>) -> Control {
         share: false,
         renew_failed: failed,
         pool: false,
+        accounts: Vec::new(),
     }
 }
 
@@ -2696,6 +2700,7 @@ async fn the_pool_shows_in_apps_only_when_the_admin_turns_it_on() {
         share: false,
         renew_failed: vec![],
         pool: true,
+        accounts: Vec::new(),
     })
     .await;
     // Off by default: one `pool` without a view.
@@ -2958,4 +2963,149 @@ async fn a_device_cannot_use_any_admin_write_route() {
         .await;
     assert!(matches!(closed, Msg::Closed(Some(4400))), "{closed:?}");
     assert_eq!(gw.state()["v2"]["pool_view"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_status_and_an_extra_account_share_the_original_device_socket() {
+    let gw = Gateway::start("accounts", &[]);
+    let d = gw.member(
+        "Ada",
+        "Desk",
+        json!({
+            "uses": true, "shares": {"codex": {"5h": 90, "week": 10}}
+        }),
+    );
+    let (_, mut donor) = hello(gw.port, &d.id, &d.key, "0.1.2", 0).await.welcomed();
+    // Old apps omit accounts and pool and keep their original donor ID.
+    let legacy = Control::Status {
+        logins: vec![Provider::Codex],
+        slots: 2,
+        owner: Value::Null,
+        version: "0.1.2".into(),
+        share: true,
+        renew_failed: Vec::new(),
+        pool: false,
+        accounts: Vec::new(),
+    };
+    assert!(!legacy.encode().contains("accounts"));
+    assert!(!legacy.encode().contains("pool"));
+    donor.send(&legacy).await;
+    let Msg::Text(Control::DonorView { view, accounts }) = donor
+        .expect("legacy view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    let base = d.donor_id();
+    assert_eq!(view["id"], base);
+    assert_eq!(view["state"], "ready");
+    assert!(accounts.is_empty());
+
+    let key = "0123456789abcdef0123456789abcdef".to_owned();
+    let email = "login@fixture";
+    let status = |owner| Control::Status {
+        logins: vec![Provider::Codex],
+        slots: 2,
+        owner: Value::Null,
+        version: VERSION.into(),
+        share: true,
+        renew_failed: Vec::new(),
+        pool: false,
+        accounts: vec![protocol::messages::AccountStatus {
+            key: Some(key.clone()),
+            provider: Provider::Codex,
+            available: true,
+            owner,
+            renew_failed: false,
+            folder: "private-work-folder".into(),
+            email: Some(email.into()),
+        }],
+    };
+    let extra = format!("{base}~codex~{key}");
+    let shares = |v: &Value| {
+        let win = &v["providers"]["codex"]["donation"];
+        (win["5h"]["share"].as_f64(), win["week"]["share"].as_f64())
+    };
+    for (owner, expected) in [
+        (Value::Null, (70.0, 10.0)),
+        (
+            json!({"shares": {"codex": {"5h": 85, "week": 12}}}),
+            (85.0, 10.0),
+        ),
+    ] {
+        donor.send(&status(owner)).await;
+        let Msg::Text(Control::DonorView { view, accounts }) = donor
+            .expect("account view", 5 * SECOND, |m| {
+                matches!(m, Msg::Text(Control::DonorView { .. }))
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(shares(&view), (Some(70.0), Some(10.0)));
+        assert_eq!(
+            shares(&accounts[&key]),
+            (Some(expected.0), Some(expected.1))
+        );
+        assert_eq!(accounts[&key]["id"], extra);
+    }
+
+    let (code, _) = gw.json("POST", "/api/pool-view", json!({"on": true}));
+    assert_eq!(code, 200);
+    let reader_status = Control::Status {
+        logins: Vec::new(),
+        slots: 1,
+        owner: Value::Null,
+        version: VERSION.into(),
+        share: false,
+        renew_failed: Vec::new(),
+        accounts: Vec::new(),
+        pool: true,
+    };
+    let mut own_client = connect(&gw, &d).await;
+    own_client.send(&reader_status).await;
+    let (_, own) = next_pool(&mut own_client).await;
+    let own = own.unwrap();
+    let codex = own.agents.iter().find(|a| a.agent == "codex").unwrap();
+    assert_eq!(codex.donors.len(), 2);
+    assert!(codex.donors.iter().all(|d| d.mine));
+    assert_eq!(codex.pool.five_hour.share, 0.0);
+    assert_eq!(codex.pool.week.left, 0.0);
+
+    let bo = gw.member("Bo", "Laptop", json!({"uses": true}));
+    let mut reader = connect(&gw, &bo).await;
+    reader.send(&reader_status).await;
+    let (text, view) = next_pool(&mut reader).await;
+    let view = view.unwrap();
+    let codex = view.agents.iter().find(|a| a.agent == "codex").unwrap();
+    assert_eq!(codex.donors.len(), 2);
+    assert_eq!(codex.pool.five_hour.left, 155.0);
+    assert_eq!(codex.pool.week.left, 20.0);
+    assert!(codex
+        .donors
+        .iter()
+        .all(|d| !d.mine && d.name == "Ada" && d.device == "Desk"));
+    let rows = view.board["donors"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|d| d["name"] == "Desk" && d["person"] == "Ada"));
+    assert_ne!(rows[0]["id"], rows[1]["id"]);
+    assert_eq!(rows[1]["account_of"], rows[0]["id"]);
+    assert!(gw.state().to_string().contains(email));
+    for private in [email, "private-work-folder", &extra, &base] {
+        assert!(!text.contains(private), "{private} in {text}");
+    }
+
+    let id = own_client
+        .req(&codex_body("own device may not use either account"))
+        .await;
+    assert_eq!(own_client.response(id, 5 * SECOND).await.0, 429);
+
+    // Switching back to an old app withdraws the extra login without losing its record.
+    let old = sharing(&gw, &d, 2).await;
+    old.close().await;
+    assert_eq!(gw.donor_state(&extra)["state"], "offline");
 }

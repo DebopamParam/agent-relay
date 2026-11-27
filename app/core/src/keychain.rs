@@ -75,6 +75,19 @@ impl Keychain {
         }
     }
 
+    /// Whether an item exists. Omitting `-w` and `-g` keeps its password out of the output.
+    pub fn contains(&self, service: &str, account: Option<&str>) -> bool {
+        let Ok(file) = self.file_arg() else {
+            return false;
+        };
+        let mut args = vec!["find-generic-password".into(), "-s".into(), service.into()];
+        if let Some(a) = account {
+            args.extend(["-a".into(), a.into()]);
+        }
+        args.extend(file);
+        run(&args, None).is_ok()
+    }
+
     /// The secret of the generic password `service` (and `account`, when given).
     pub fn find(&self, service: &str, account: Option<&str>) -> Result<Vec<u8>, Error> {
         let mut args = vec![

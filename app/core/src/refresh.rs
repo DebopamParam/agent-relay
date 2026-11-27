@@ -70,6 +70,7 @@ pub struct Renewer {
     pub commands: Commands,
     /// provider → the expiry a renewal failed at.
     failed: HashMap<Provider, f64>,
+    claude_implicit: Option<bool>,
 }
 
 impl Renewer {
@@ -78,6 +79,7 @@ impl Renewer {
             logins,
             commands,
             failed: HashMap::new(),
+            claude_implicit: None,
         }
     }
 
@@ -144,11 +146,15 @@ impl Renewer {
                 let mut c =
                     tokio::process::Command::new(crate::launch::resolve(&self.commands.claude));
                 c.args(["-p", "/status"]);
-                match claude_config_dir(
-                    &self.logins.claude_dir,
-                    std::env::var_os("CLAUDE_CONFIG_DIR"),
-                    Some(crate::config::home_dir().into_os_string()),
-                ) {
+                let config = match self.claude_implicit {
+                    Some(implicit) => (!implicit).then(|| self.logins.claude_dir.clone()),
+                    None => claude_config_dir(
+                        &self.logins.claude_dir,
+                        std::env::var_os("CLAUDE_CONFIG_DIR"),
+                        Some(crate::config::home_dir().into_os_string()),
+                    ),
+                };
+                match config {
                     Some(dir) => c.env("CLAUDE_CONFIG_DIR", dir),
                     None => c.env_remove("CLAUDE_CONFIG_DIR"),
                 };
@@ -203,8 +209,9 @@ fn tempdir() -> std::io::Result<PathBuf> {
 /// The sharing process's renewal loop.
 pub async fn watch(donor: Arc<Donor>) {
     let mut renewer = Renewer::new(donor.logins.clone(), Commands::from_env());
+    renewer.claude_implicit = donor.folder.as_ref().map(|f| f.implicit_claude);
     loop {
-        for p in Provider::ALL {
+        for &p in &donor.providers {
             renewer.check(p, crate::config::now()).await;
         }
         donor.set_renew_failed(renewer.failed());

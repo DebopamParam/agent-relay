@@ -28,6 +28,7 @@ pub mod join;
 pub mod keychain;
 pub mod launch;
 pub mod link;
+pub mod login_finder;
 pub mod logs;
 pub mod net;
 pub mod obs;

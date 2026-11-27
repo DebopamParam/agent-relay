@@ -352,9 +352,15 @@ impl Book {
 
     /// Whether "login could not be renewed" may go out for this device and agent now; if so,
     /// it is counted.
-    pub fn renew_due(&mut self, device_id: &str, provider: Provider, now: f64) -> bool {
+    pub fn renew_due(
+        &mut self,
+        device_id: &str,
+        account: Option<&str>,
+        provider: Provider,
+        now: f64,
+    ) -> bool {
         self.renewed.retain(|_, t| now - *t < RENEW_EVERY);
-        let key = format!("{device_id}/{}", provider.as_str());
+        let key = format!("{}/{}", account.unwrap_or(device_id), provider.as_str());
         if self.renewed.contains_key(&key) {
             return false;
         }
@@ -512,13 +518,22 @@ pub fn ask_text(who: &str, missing: &[Provider], mention_ids: &[String]) -> Stri
 
 /// The Slack message of a login that could not be renewed: the owner (mentioned when linked),
 /// the agent and the computer.
-pub fn renew_text(computer: &str, person: &str, p: Provider, mention_id: Option<&str>) -> String {
+pub fn renew_text(
+    computer: &str,
+    person: &str,
+    p: Provider,
+    mention_id: Option<&str>,
+    account: Option<&str>,
+) -> String {
     let who = match mention_id.filter(|m| valid_member(m)) {
         Some(m) => format!("<@{m}>"),
         None => escape(person),
     };
+    let account = account
+        .filter(|label| !label.is_empty())
+        .map_or_else(String::new, |label| format!(" ({})", escape(label)));
     format!(
-        "{who}, Agent Relay could not renew your {} login on {}, so it is not shared for now. Open {} once on that computer to sign in again.",
+        "{who}, Agent Relay could not renew your {} login{account} on {}, so it is not shared for now. Open {} once on that computer to sign in again.",
         short(p),
         escape(computer),
         p.name()
@@ -552,17 +567,21 @@ fn missing(inner: &Inner, t: f64) -> Vec<Provider> {
 /// Whether a device is sharing this agent right now: its app takes jobs, and neither the
 /// admin nor the owner paused it.
 fn sharing_now(inner: &Inner, device: &crate::devices::AppDevice, p: Provider, t: f64) -> bool {
-    let Some(d) = device.donor_id.as_deref().and_then(|d| inner.pool.donor(d)) else {
+    let Some(base) = device.donor_id.as_deref() else {
         return false;
     };
-    d.shares.contains_key(&p)
-        && !d.paused
-        && !d.owner_paused(p)
-        && d.alive(t)
-        && inner
-            .conns
-            .values()
-            .any(|c| c.device_id == device.id && c.share)
+    inner
+        .conns
+        .values()
+        .any(|c| c.device_id == device.id && c.share)
+        && inner.pool.donors.iter().any(|d| {
+            (d.id == base || d.account_of.as_deref() == Some(base))
+                && d.shares.contains_key(&p)
+                && !d.paused
+                && !d.owner_paused(p)
+                && d.alive(t)
+                && d.logins.as_ref().is_some_and(|l| l.contains(&p))
+        })
 }
 
 /// The Slack ids to mention: people (not the asker) with a computer that may share one of
@@ -773,7 +792,11 @@ pub async fn ask(relay: &Arc<Relay>, asker: Asker) -> Reply {
 
 /// A device's `renew_failed` gained these agents. After [`RENEW_GRACE`] (`RELAY_SLACK_RENEW_GRACE`
 /// seconds in tests), the ones it still lists get [`login_not_renewed`].
-pub fn login_not_renewed_later(relay: Arc<Relay>, device_id: String, gained: Vec<Provider>) {
+pub fn login_not_renewed_later(
+    relay: Arc<Relay>,
+    device_id: String,
+    gained: Vec<(Option<String>, Provider)>,
+) {
     let grace = std::env::var("RELAY_SLACK_RENEW_GRACE")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
@@ -781,25 +804,12 @@ pub fn login_not_renewed_later(relay: Arc<Relay>, device_id: String, gained: Vec
         .unwrap_or(RENEW_GRACE);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs_f64(grace)).await;
-        let still: Vec<Provider> = {
-            let inner = relay.lock();
-            let Some(d) = inner.v2.device(&device_id) else {
-                return;
-            };
-            gained
-                .into_iter()
-                .filter(|p| d.renew_failed.contains(p))
-                .collect()
-        };
-        if !still.is_empty() {
-            login_not_renewed(&relay, &device_id, &still);
-        }
+        login_not_renewed(&relay, &device_id, gained);
     });
 }
 
-/// A device still lists these agents in `renew_failed`: its notice and, at most once per
-/// device and agent in 12 hours, the Slack message.
-pub fn login_not_renewed(relay: &Arc<Relay>, device_id: &str, gained: &[Provider]) {
+/// For each account still reporting the failure, send a notice and a rate-limited Slack message.
+fn login_not_renewed(relay: &Arc<Relay>, device_id: &str, gained: Vec<(Option<String>, Provider)>) {
     let t = crate::now();
     let mut posts = Vec::new();
     {
@@ -808,15 +818,13 @@ pub fn login_not_renewed(relay: &Arc<Relay>, device_id: &str, gained: &[Provider
         let Some(d) = inner.v2.device(device_id).cloned() else {
             return;
         };
-        let due: Vec<Provider> = gained
-            .iter()
-            .copied()
-            .filter(|p| inner.v2.slack.renew_due(device_id, *p, t))
-            .collect();
-        if due.is_empty() {
+        let Some(base) = &d.donor_id else {
             return;
-        }
-        relay.save(inner);
+        };
+        let sharing = inner
+            .conns
+            .values()
+            .any(|c| c.device_id == device_id && c.share);
         let outs: Vec<Outbox> = inner
             .conns
             .values()
@@ -828,11 +836,36 @@ pub fn login_not_renewed(relay: &Arc<Relay>, device_id: &str, gained: &[Provider
             .slack
             .people
             .get(&d.person)
-            .and_then(|p| p.user_id.clone());
-        for p in due {
+            .and_then(|p| p.user_id.as_deref());
+        let mention = mention.map(str::to_owned);
+        for (key, p) in gained {
+            let account = d.accounts.iter().find(|a| a.key == key && a.provider == p);
+            let failed = match key {
+                None => d.renew_failed.contains(&p),
+                Some(_) => sharing && account.is_some_and(|a| a.renew_failed),
+            };
+            let donor_id = account
+                .filter(|a| a.key.is_some())
+                .map(|a| a.donor_id(base));
+            if !failed
+                || !inner
+                    .v2
+                    .slack
+                    .renew_due(device_id, donor_id.as_deref(), p, t)
+            {
+                continue;
+            }
+            let label = account.map(|a| a.email.as_deref().unwrap_or(&a.folder));
             notice(&outs, NoticeKind::LoginNotRenewed, &renew_notice(p));
-            posts.push((p, renew_text(&d.name, &d.person, p, mention.as_deref())));
+            posts.push((
+                p,
+                renew_text(&d.name, &d.person, p, mention.as_deref(), label),
+            ));
         }
+        if posts.is_empty() {
+            return;
+        }
+        relay.save(inner);
     }
     let Some(bot) = bot() else {
         return;
@@ -1299,12 +1332,14 @@ mod tests {
     #[test]
     fn login_messages_go_once_per_device_and_agent_in_twelve_hours() {
         let mut b = Book::default();
-        assert!(b.renew_due("app_1", Provider::Claude, T));
-        assert!(!b.renew_due("app_1", Provider::Claude, T + 3600.0));
-        assert!(b.renew_due("app_1", Provider::Codex, T + 3600.0));
-        assert!(b.renew_due("app_2", Provider::Claude, T + 3600.0));
-        assert!(!b.renew_due("app_1", Provider::Claude, T + RENEW_EVERY - 1.0));
-        assert!(b.renew_due("app_1", Provider::Claude, T + RENEW_EVERY));
+        assert!(b.renew_due("app_1", None, Provider::Claude, T));
+        assert!(!b.renew_due("app_1", None, Provider::Claude, T + 3600.0));
+        assert!(b.renew_due("app_1", None, Provider::Codex, T + 3600.0));
+        assert!(b.renew_due("app_1", Some("work"), Provider::Claude, T));
+        assert!(!b.renew_due("app_1", Some("work"), Provider::Claude, T + 1.0));
+        assert!(b.renew_due("app_2", None, Provider::Claude, T + 3600.0));
+        assert!(!b.renew_due("app_1", None, Provider::Claude, T + RENEW_EVERY - 1.0));
+        assert!(b.renew_due("app_1", None, Provider::Claude, T + RENEW_EVERY));
     }
 
     #[test]
@@ -1314,7 +1349,7 @@ mod tests {
         b.set_mute("Ana", Mute::UntilOn, T);
         b.set_mute("Bo", Mute::Hours(24.0), T);
         b.set_user("Bo", Some(("U0123ABCD".into(), "bo".into())));
-        b.renew_due("app_1", Provider::Claude, T);
+        b.renew_due("app_1", None, Provider::Claude, T);
         let text = saved(&b).to_string();
         let again = load(Some(&serde_json::from_str(&text).unwrap()));
         assert_eq!(again, b);
@@ -1350,12 +1385,16 @@ mod tests {
         );
         assert_eq!(ask_text("Ana", &[], &[]), "Ana asks donors to come online.");
         assert_eq!(
-            renew_text("Desk <b>", "Bo", Provider::Codex, Some("W0ABC")),
+            renew_text("Desk <b>", "Bo", Provider::Codex, Some("W0ABC"), None),
             "<@W0ABC>, Agent Relay could not renew your Codex login on Desk &lt;b&gt;, so it is not shared for now. Open Codex once on that computer to sign in again."
         );
         assert_eq!(
-            renew_text("Mac", "Bo <x>", Provider::Claude, Some("<!channel>")),
+            renew_text("Mac", "Bo <x>", Provider::Claude, Some("<!channel>"), None),
             "Bo &lt;x&gt;, Agent Relay could not renew your Claude login on Mac, so it is not shared for now. Open Claude Code once on that computer to sign in again."
+        );
+        assert!(
+            renew_text("Desk", "Ada", Provider::Codex, None, Some("work <folder>"))
+                .contains("Codex login (work &lt;folder&gt;)")
         );
         assert!(valid_member("U0123ABCD") && valid_member("W0AB"));
         assert!(!valid_member("U1") && !valid_member("C0123ABC") && !valid_member("U01ab"));
