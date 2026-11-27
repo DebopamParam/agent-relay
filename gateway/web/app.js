@@ -4,7 +4,7 @@
    at most a few times a second, so heavy traffic costs the same to draw as light traffic. */
 import { html, render, useState, useEffect, useMemo, useReducer } from './preact.js';
 import {
-  DASH, clamp, nowS, Fmt, AGENTS, SHORT, STATE_TEXT, tone, agentState, flagText, derive, mapRelations, relState,
+  DASH, clamp, nowS, Fmt, AGENTS, SHORT, STATE_TEXT, tone, agentState, flagText, isRecentFlag, derive, mapRelations, relState,
   Chip, Pill, StatePill, Icon, Confirm, Seg, MapView, Activity, Overview,
 } from './board.js';
 import { initWizards } from './wizards.js';
@@ -69,7 +69,7 @@ const store = {
     this.pulses.set(key, (this.pulses.get(key) || 0) + 1);
   },
   onRequest(ev) {
-    if (ev.phase === 'done' || ev.phase === 'failed') {
+    if (ev.phase === 'done' || ev.phase === 'failed' || ev.phase === 'cancelled') {
       this.inflight.delete(ev.id);
       this.remember(ev);
       this.trim();
@@ -221,6 +221,10 @@ function ConsumerPanel({ c, snap, view, events, relProps, onClose }) {
       onClose();
     }
   };
+  const dismiss = async () => {
+    const r = await api('POST', `/api/consumers/${encodeURIComponent(c.id)}/flags/dismiss`, {});
+    if (r.ok && r.data && r.data.consumer) patchSnap((s) => { s.consumers = s.consumers.map((x) => (x.id === c.id ? r.data.consumer : x)); });
+  };
   const rels = [...view.pairs.values()].filter((p) => p.consumer_id === c.id);
   return html`<div class="pane">
     <header class="pane-head">
@@ -236,7 +240,7 @@ function ConsumerPanel({ c, snap, view, events, relProps, onClose }) {
       <dl class="facts">
         <div><dt>At once</dt><dd class="num">${view.cLive.get(c.id) || c.active || 0}<span> of ${b.parallel ?? DASH}</span></dd></div>
         <div><dt>Requests</dt><dd class="num">${Fmt.compact(c.requests)}</dd></div>
-        <div><dt>Flags</dt><dd class="num ${c.flag_count ? 'warn' : ''}">${Fmt.int(c.flag_count || 0)}</dd></div>
+        <div><dt>Flags</dt><dd class="num ${c.recent_flags ? 'warn' : ''}">${Fmt.int(c.flag_count || 0)}</dd></div>
         <div><dt>Seen</dt><dd>${Fmt.ago(c.last_seen)}</dd></div>
       </dl>
       <section class="block share">
@@ -244,8 +248,8 @@ function ConsumerPanel({ c, snap, view, events, relProps, onClose }) {
         <${Meter} label="This hour" used=${b.hour ? ((u.hour || 0) / b.hour) * 100 : 0} cap=${100} right=${html`<b>${Fmt.compact(u.hour || 0)}</b> of ${Fmt.compact(b.hour)}`} />
         <${Meter} label="Today" used=${b.day ? ((u.day || 0) / b.day) * 100 : 0} cap=${100} right=${html`<b>${Fmt.compact(u.day || 0)}</b> of ${Fmt.compact(b.day)}`} />
       </section>
-      ${c.flags && c.flags.length ? html`<section class="block"><header><h3>Flags</h3></header><ul class="flags">
-        ${c.flags.map((f) => html`<li title=${f.detail || ''}><i class="dot"></i><span>${flagText(f)}${f.n > 1 ? html` <em class="num">×${f.n}</em>` : null}</span><time>${Fmt.ago(f.at)}</time></li>`)}
+      ${c.flags && c.flags.length ? html`<section class="block"><header><h3>Flags</h3><button class="btn btn-sm" type="button" title="Forget these flags" onClick=${dismiss}>Dismiss</button></header><ul class="flags">
+        ${c.flags.map((f) => html`<li class=${isRecentFlag(f) ? '' : 'old'} title=${f.detail || ''}><i class="dot"></i><span>${flagText(f)}${f.n > 1 ? html` <em class="num">×${f.n}</em>` : null}</span><time>Last seen ${Fmt.ago(f.at)}</time></li>`)}
       </ul></section>` : null}
       <${Relations} kind="consumer" list=${rels} snap=${snap} ...${relProps} />
       <section class="block"><header><h3>Activity</h3></header><${Activity} events=${events} snap=${snap} hide="consumer" limit=${20} /></section>

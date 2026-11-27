@@ -10,6 +10,7 @@ pub struct UsageScanner {
     provider: Provider,
     buffer: Vec<u8>,
     usage: Map<String, Value>,
+    finished: bool,
 }
 
 impl UsageScanner {
@@ -21,13 +22,14 @@ impl UsageScanner {
             provider,
             buffer: Vec::new(),
             usage: Map::new(),
+            finished: false,
         }
     }
 
     fn markers(&self) -> &'static [&'static [u8]] {
         match self.provider {
             Provider::Codex => &[b"response.completed", b"response.incomplete"],
-            Provider::Claude => &[b"message_start", b"message_delta"],
+            Provider::Claude => &[b"message_start", b"message_delta", b"message_stop"],
         }
     }
 
@@ -65,6 +67,16 @@ impl UsageScanner {
         let Ok(Value::Object(event)) = serde_json::from_slice::<Value>(&data) else {
             return;
         };
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(
+            (self.provider, kind),
+            (
+                Provider::Codex,
+                "response.completed" | "response.incomplete"
+            ) | (Provider::Claude, "message_stop")
+        ) {
+            self.finished = true;
+        }
         let usage = match self.provider {
             Provider::Codex => match event.get("response") {
                 Some(Value::Object(response)) => response.get("usage"),
@@ -86,6 +98,13 @@ impl UsageScanner {
                 self.usage.insert(k.clone(), v.clone());
             }
         }
+    }
+
+    /// Whether the provider's last event of an answer passed (`response.completed` or
+    /// `response.incomplete`, `message_stop`): the client has the whole answer, even if the
+    /// stream itself did not end yet.
+    pub fn finished(&self) -> bool {
+        self.finished
     }
 
     /// (input tokens including cached, cached input tokens, output tokens)
@@ -189,8 +208,28 @@ mod tests {
         s.feed(
             b"event: response.completed\r\ndata: {\"type\":\"response.completed\",\"response\":",
         );
+        assert!(!s.finished());
         s.feed(b"{\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40},\"output_tokens\":7}}}\r\n\r\n");
         assert_eq!(s.tokens(), (100, 40, 7));
+        assert!(s.finished());
+    }
+
+    #[test]
+    fn only_the_last_event_finishes_an_answer() {
+        // A text that names the event is not the event.
+        let mut s = UsageScanner::new(Provider::Codex);
+        s.feed(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"response.completed\"}\n\n",
+        );
+        assert!(!s.finished());
+        s.feed(b"data: {\"type\":\"response.incomplete\",\"response\":{}}\n\n");
+        assert!(s.finished());
+        let mut s = UsageScanner::new(Provider::Claude);
+        s.feed(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n");
+        assert!(!s.finished());
+        s.feed(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+        assert!(s.finished());
+        assert_eq!(s.tokens(), (0, 0, 4));
     }
 
     #[test]

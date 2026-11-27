@@ -1215,7 +1215,7 @@ impl Session {
             let w = inner.wire.remove(&id).expect("listed above");
             if w.started {
                 // After the first byte nothing can be retried: the stream ends broken.
-                let _ = w.data.send(Piece::Abort);
+                let _ = w.data.send(Piece::Lost);
             } else if let Some(live) = inner.live.get_mut(&w.job_id) {
                 // Before it: the request goes to another donor (consumer::Flow counts it).
                 live.lost = true;

@@ -432,6 +432,9 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     if path.starts_with("/api/donors/") && (path.ends_with("/pause") || path.ends_with("/resume")) {
         return admin::toggle_donor(relay, req).await;
     }
+    if path.starts_with("/api/consumers/") && path.ends_with("/flags/dismiss") {
+        return admin::dismiss_flags(relay, req).await;
+    }
     if path.starts_with("/api/consumers/") && path.ends_with("/limits") {
         return admin::consumer_limits(relay, req).await;
     }

@@ -815,6 +815,7 @@ pub fn pool_board(inner: &Inner, t: f64) -> Value {
                 "device": !public["device"].is_null(), "requests": public["requests"],
                 "budget": public["budget"], "used": public["used"], "active": public["active"],
                 "flag_count": public["flag_count"], "flags": flags, "last_seen": public["last_seen"],
+                "recent_flags": public["recent_flags"], "budget_reached": public["budget_reached"],
             })
         })
         .collect();

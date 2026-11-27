@@ -22,6 +22,8 @@ pub enum Piece {
     End,
     /// The provider stream broke (server.py puts `False`).
     Abort,
+    /// The donor's socket closed mid-answer.
+    Lost,
 }
 
 /// What the gateway keeps for a request beside the pool's `Job`: the checked headers and body

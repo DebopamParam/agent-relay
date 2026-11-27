@@ -19,6 +19,9 @@ pub struct Refused {
     pub code: u16,
     pub message: String,
     pub why: &'static str,
+    /// For `why` `field`: the name of the field refused, as the client sent it (a key, never
+    /// a value). Client text: scrub and cap it before it goes to a log.
+    pub field: String,
 }
 
 impl Refused {
@@ -27,7 +30,14 @@ impl Refused {
             code,
             message: message.into(),
             why,
+            field: String::new(),
         }
+    }
+
+    /// The same, naming the field refused.
+    fn on(mut self, field: &str) -> Refused {
+        self.field = field.to_string();
+        self
     }
 }
 
@@ -139,7 +149,7 @@ fn input_items(v: Option<&Json>) -> Result<&[Json], Refused> {
         Some(Json::Array(items)) => Ok(items),
         Some(x) if !x.truthy() => Ok(&[]),
         None | Some(Json::Str(_)) | Some(Json::Object(_)) => Ok(&[]),
-        Some(_) => Err(Refused::new(400, "input must be a list", "field")),
+        Some(_) => Err(Refused::new(400, "input must be a list", "field").on("input")),
     }
 }
 
@@ -161,7 +171,8 @@ pub fn apply_policy(
             400,
             format!("Field {} is not relayed", py_repr_str(py_prefix(first, 40))),
             "field",
-        ));
+        )
+        .on(first));
     }
     if let Some(list) = cfg.allowlist(provider) {
         let model = body.get("model");
@@ -218,12 +229,15 @@ pub fn apply_policy(
             match body.get("metadata") {
                 None | Some(Json::Null) => {}
                 Some(Json::Object(m)) if m.keys().all(|k| k == "user_id") => {}
-                Some(_) => {
-                    return Err(Refused::new(
-                        400,
-                        "Only metadata.user_id is relayed",
-                        "field",
-                    ))
+                Some(m) => {
+                    let other = match m {
+                        Json::Object(m) => m.keys().find(|k| *k != "user_id"),
+                        _ => None,
+                    };
+                    let field = other.map_or("metadata".into(), |k| format!("metadata.{k}"));
+                    return Err(
+                        Refused::new(400, "Only metadata.user_id is relayed", "field").on(&field),
+                    );
                 }
             }
             if path.starts_with("/v1/messages/count_tokens") {
@@ -242,7 +256,11 @@ pub fn apply_policy(
                             body.insert("max_tokens", Json::Int(cap));
                         }
                     }
-                    _ => return Err(Refused::new(400, "max_tokens is required", "field")),
+                    _ => {
+                        return Err(
+                            Refused::new(400, "max_tokens is required", "field").on("max_tokens")
+                        )
+                    }
                 }
             }
             let max_tokens = body.get("max_tokens").and_then(Json::py_int);
@@ -272,7 +290,9 @@ pub fn apply_policy(
             ) {
                 let truthy = body.get("messages").is_some_and(Json::truthy);
                 if truthy {
-                    return Err(Refused::new(400, "messages must be a list", "field"));
+                    return Err(
+                        Refused::new(400, "messages must be a list", "field").on("messages")
+                    );
                 }
             }
         }

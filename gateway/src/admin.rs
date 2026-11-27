@@ -143,6 +143,34 @@ fn item<'a>(path: &'a str, prefix: &str, suffix: &str) -> &'a str {
     rest.strip_suffix(suffix).unwrap_or(rest)
 }
 
+/// The admin's Dismiss: forgets a consumer's flags.
+pub async fn dismiss_flags(relay: Arc<Relay>, mut req: Req) -> axum::response::Response {
+    if let Err(r) = json_body(&mut req).await {
+        return r;
+    }
+    let id = item(&req.path, "/api/consumers/", "/flags/dismiss").to_string();
+    let public = {
+        let mut inner = relay.lock();
+        let t = crate::now();
+        let public = inner.pool.consumer_mut(&id).map(|c| {
+            c.dismiss_flags();
+            c.public(t)
+        });
+        if public.is_some() {
+            relay.save(&inner);
+        }
+        public
+    };
+    match public {
+        None => api_error(404, "Not found", "relay_error"),
+        Some(public) => {
+            tracing::info!(event = "flags_dismissed", consumer = id.as_str());
+            relay.mark_dirty();
+            json_ok(200, json!({"consumer": public}))
+        }
+    }
+}
+
 pub async fn consumer_limits(relay: Arc<Relay>, mut req: Req) -> axum::response::Response {
     let data = match json_body(&mut req).await {
         Ok(d) => d,

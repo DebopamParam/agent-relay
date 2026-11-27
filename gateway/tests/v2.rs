@@ -1052,6 +1052,166 @@ async fn cancel_and_a_consumer_drop_reach_the_donor() {
     assert_eq!((status, end), (200, End::Done));
 }
 
+/// The request event in `recent` with this id, once the request has ended.
+fn ended_event(gw: &Gateway, rid: &str) -> Value {
+    let until = Instant::now() + 10 * SECOND;
+    loop {
+        let state = gw.state();
+        if let Some(e) = state["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == rid)
+        {
+            return e.clone();
+        }
+        assert!(
+            Instant::now() < until,
+            "no end of {rid}: {}",
+            state["recent"]
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_request_event_says_which_side_ended_a_stream() {
+    let gw = Gateway::start("ended", &[]);
+    let c = gw.consumer("Ann");
+    let a = gw.donor("A");
+    let mut da = sharing(&gw, &a, 4).await;
+    let mut cc = connect(&gw, &c).await;
+    let completed = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":9}}}\n\n";
+
+    // A head and some data from the donor, seen by the consumer.
+    async fn begin(cc: &mut Ws, da: &mut Ws, rid: &str, data: &[u8]) -> (RequestId, RequestId) {
+        let id = cc.req_with(&codex_body(rid), rid.into()).await;
+        let (wid, _) = da.job(10 * SECOND).await;
+        da.send(&Control::ResHead {
+            id: wid,
+            status: 200,
+            meta: sse_meta(),
+        })
+        .await;
+        da.send_data(wid, data).await;
+        let want = data.len();
+        let mut got = 0;
+        while got < want {
+            if let Msg::Bin(_, chunk) = cc
+                .expect(
+                    "data",
+                    10 * SECOND,
+                    |m| matches!(m, Msg::Bin(i, _) if *i == id),
+                )
+                .await
+            {
+                got += chunk.len();
+            }
+        }
+        (id, wid)
+    }
+
+    // Codex hangs up once `response.completed` arrives, before the donor's end: done, with
+    // its tokens.
+    let rid = protocol::new_request_id();
+    let (id, wid) = begin(&mut cc, &mut da, &rid, completed).await;
+    cc.send(&Control::Cancel {
+        id,
+        reason: "client_gone".into(),
+    })
+    .await;
+    da.expect(
+        "cancel",
+        5 * SECOND,
+        |m| matches!(m, Msg::Text(Control::Cancel { id: i, .. }) if *i == wid),
+    )
+    .await;
+    let e = ended_event(&gw, &rid);
+    assert_eq!(
+        (&e["phase"], &e["ended"], &e["input_tokens"]),
+        (&json!("done"), &json!("client"), &json!(120)),
+        "{e}"
+    );
+
+    // The client stops an answer midway: cancelled, not failed.
+    let rid = protocol::new_request_id();
+    let (id, _) = begin(&mut cc, &mut da, &rid, b"data: {\"type\":\"x\"}\n\n").await;
+    cc.send(&Control::Cancel {
+        id,
+        reason: "client_gone".into(),
+    })
+    .await;
+    let e = ended_event(&gw, &rid);
+    assert_eq!(
+        (&e["phase"], &e["ended"], &e["reason"]),
+        (
+            &json!("cancelled"),
+            &json!("client"),
+            &json!("Cancelled by the client")
+        ),
+        "{e}"
+    );
+    assert!(e["first_byte_ms"].as_i64().is_some(), "{e}");
+
+    // The donor ends the answer broken: a failure, the donor's.
+    let rid = protocol::new_request_id();
+    let (id, wid) = begin(&mut cc, &mut da, &rid, b"data: {\"type\":\"x\"}\n\n").await;
+    da.send(&Control::ResAbort {
+        id: wid,
+        reason: "provider stream broke".into(),
+    })
+    .await;
+    let (_, _, end) = cc.response(id, 10 * SECOND).await;
+    assert!(matches!(end, End::Abort(_)), "{end:?}");
+    let e = ended_event(&gw, &rid);
+    assert_eq!(
+        (&e["phase"], &e["ended"], &e["reason"]),
+        (
+            &json!("failed"),
+            &json!("donor"),
+            &json!("Stream interrupted")
+        ),
+        "{e}"
+    );
+
+    // An end after the last event from the donor's side is still the donor's failure.
+    let rid = protocol::new_request_id();
+    let (id, wid) = begin(&mut cc, &mut da, &rid, completed).await;
+    da.send(&Control::ResAbort {
+        id: wid,
+        reason: "provider stream broke".into(),
+    })
+    .await;
+    let _ = cc.response(id, 10 * SECOND).await;
+    let e = ended_event(&gw, &rid);
+    assert_eq!(
+        (&e["phase"], &e["ended"]),
+        (&json!("failed"), &json!("donor")),
+        "{e}"
+    );
+
+    // The donor's socket closes mid-answer: a failure, the donor lost.
+    let rid = protocol::new_request_id();
+    let (id, _) = begin(&mut cc, &mut da, &rid, b"data: {\"type\":\"x\"}\n\n").await;
+    da.close().await;
+    let (_, _, end) = cc.response(id, 10 * SECOND).await;
+    assert!(matches!(end, End::Abort(_)), "{end:?}");
+    let e = ended_event(&gw, &rid);
+    assert_eq!(
+        (&e["phase"], &e["ended"]),
+        (&json!("failed"), &json!("donor_lost")),
+        "{e}"
+    );
+
+    // Only the donor's failures count as failed.
+    let totals = gw.state()["totals"].clone();
+    assert_eq!(
+        (&totals["requests"], &totals["failed"]),
+        (&json!(1), &json!(3)),
+        "{totals}"
+    );
+}
+
 /// What the donor task saw of the slow request.
 struct DonorReport {
     /// Bytes of the slow answer sent when its window ran out with no ack for a second.
@@ -1830,6 +1990,87 @@ async fn request_ids_errors_and_logs_reach_the_trackers() {
     assert!(!all.contains(ADMIN));
     assert!(!all.contains(secret));
     assert!(!all.contains(&c.key.public_b64()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_field_is_named_scrubbed_and_its_flag_can_be_dismissed() {
+    let (store, port) = Collector::start();
+    let logs = format!("http://127.0.0.1:{port}/insert/jsonline");
+    let gw = Gateway::start("refused", &[("RELAY_LOG_URL", &logs)]);
+    let c = gw.consumer("Ada");
+    let mut cc = connect(&gw, &c).await;
+
+    // A key name that holds a secret, escape codes, non-ASCII and far too many characters.
+    let secret = "sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789";
+    let key = format!("{secret}\u{1b}[2J\u{e9}{}", "x".repeat(200));
+    let mut body = json!({"model": "gpt-5", "instructions": "hi", "input": [], "stream": true});
+    body[&key] = json!("the value is never logged");
+    let rid = protocol::new_request_id();
+    let id = cc.req_with(body.to_string().as_bytes(), rid.clone()).await;
+    let (status, _, _) = cc.response(id, 10 * SECOND).await;
+    assert_eq!(status, 400);
+
+    let rid_field = format!("\"rid\":\"{rid}\"");
+    let lines = store.wait_for(
+        "/insert/jsonline",
+        &[&rid_field, "\"event\":\"request_refused\""],
+        10 * SECOND,
+    );
+    let line: Value = lines
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|l| l["event"] == "request_refused" && l["rid"] == rid.as_str())
+        .unwrap();
+    assert_eq!(line["why"], "field", "{line}");
+    let detail = line["detail"].as_str().unwrap();
+    assert!(
+        !detail.is_empty()
+            && detail.chars().count() <= 60
+            && detail.chars().all(|c| c.is_ascii_graphic() || c == ' '),
+        "{detail:?}"
+    );
+    assert!(
+        !lines.contains(secret) && !lines.contains("never logged"),
+        "{lines}"
+    );
+
+    // A plain unknown field is named as it is.
+    let mut body = json!({"model": "gpt-5", "instructions": "hi", "input": [], "stream": true});
+    body["safeguards"] = json!({"x": 1});
+    let rid = protocol::new_request_id();
+    let id = cc.req_with(body.to_string().as_bytes(), rid.clone()).await;
+    let _ = cc.response(id, 10 * SECOND).await;
+    store.wait_for(
+        "/insert/jsonline",
+        &[&format!("\"rid\":\"{rid}\""), "\"detail\":\"safeguards\""],
+        10 * SECOND,
+    );
+
+    // The flags: recent, scrubbed, and gone once dismissed.
+    let state = gw.state();
+    let me = state["consumers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "Ada")
+        .unwrap()
+        .clone();
+    assert_eq!(me["recent_flags"], 2, "{me}");
+    assert_eq!(me["budget_reached"], Value::Null, "{me}");
+    assert!(!me.to_string().contains(secret), "{me}");
+    let consumer_id = me["id"].as_str().unwrap();
+    let path = format!("/api/consumers/{consumer_id}/flags/dismiss");
+    let (status, _, _) = gw.call("POST", &path, Some(b"{}"), &[("Cookie", gw.cookie.clone())]);
+    assert_eq!(status, 415, "a dismiss needs JSON");
+    let (status, got) = gw.json("POST", &path, json!({}));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(
+        (&got["consumer"]["flags"], &got["consumer"]["recent_flags"]),
+        (&json!([]), &json!(0)),
+        "{got}"
+    );
+    let (status, _) = gw.json("POST", "/api/consumers/csm_000000/flags/dismiss", json!({}));
+    assert_eq!(status, 404);
 }
 
 #[tokio::test(flavor = "multi_thread")]

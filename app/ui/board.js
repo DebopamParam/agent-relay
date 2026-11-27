@@ -70,6 +70,10 @@ export const FLAG_TEXT = {
   refused_body: 'Ambiguous body', refused_encoding: 'Compressed body', refused_stream: 'Not streaming', refused_header: 'Bad header',
 };
 export const flagText = (f) => FLAG_TEXT[f.kind] || String(f.kind).replace(/_/g, ' ');
+// Flags need attention for a day after they were last seen; budgets only while reached (`budget_reached`).
+const FLAG_RECENT_S = 86400;
+export const isRecentFlag = (f) => !String(f.kind).startsWith('budget_') && nowS() - f.at < FLAG_RECENT_S;
+export const flagsText = (n) => `${n} flag${n === 1 ? '' : 's'}`;
 
 /* ---------------- derived view ---------------- */
 const inc = (m, k, n = 1) => m.set(k, (m.get(k) || 0) + n);
@@ -142,14 +146,14 @@ export const relState = (p, warmFor) => (p.live ? 'live' : nowS() - p.last < war
 export function groupEvents(list) {
   const out = [];
   for (const e of list) {
-    const failed = e.phase === 'failed';
-    const k = [e.consumer_id, e.donor_id, e.provider, failed ? 'f' + e.status : e.route].join('|');
+    const failed = e.phase === 'failed', cancelled = e.phase === 'cancelled';
+    const k = [e.consumer_id, e.donor_id, e.provider, failed ? 'f' + e.status : cancelled ? 'c' : e.route].join('|');
     const g = out[out.length - 1];
     const tok = failed ? 0 : (e.input_tokens || 0) + (e.output_tokens || 0);
     if (g && g.k === k && g.first - e.at < 30) {
       g.n++; g.id = e.id; g.tokens += tok; g.input += e.input_tokens || 0; g.cached += e.cached_tokens || 0; g.first = e.at; g.ms = Math.max(g.ms || 0, e.ms || 0);
     } else {
-      out.push({ k, id: e.id, n: 1, at: e.at, first: e.at, failed, status: e.status, reason: e.reason, route: e.route, provider: e.provider,
+      out.push({ k, id: e.id, n: 1, at: e.at, first: e.at, failed, cancelled, status: e.status, reason: e.reason, route: e.route, provider: e.provider,
         consumer_id: e.consumer_id, donor_id: e.donor_id, tokens: tok, input: e.input_tokens || 0, cached: e.cached_tokens || 0, ms: e.ms });
     }
   }
@@ -289,12 +293,12 @@ export function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onL
           const n = liveMap.get(x.id) || 0, lk = look(kind, x.id, n);
           const dim = !lk.on || (!isC && !offers(x));
           const st = isC ? (x.device ? (n ? 'live' : 'ok') : 'off') : (n && tone(x.state) === 'ok' ? 'live' : tone(x.state));
-          const sub = isC ? (x.device ? (x.flag_count ? `${x.flag_count} flag${x.flag_count === 1 ? '' : 's'}` : `${Fmt.compact(x.requests)} requests`) : 'No device')
+          const sub = isC ? (x.device ? (x.recent_flags ? flagsText(x.recent_flags) : `${Fmt.compact(x.requests)} requests`) : 'No device')
             : (STATE_TEXT[x.state] || x.state);
           return html`<button key=${x.id} type="button" class="node t-${st} ${dim ? 'dim' : ''} ${lk.picked ? 'picked' : ''}" data-anchor=${prefix + x.id}
             aria-pressed=${String(!!lk.picked)} onClick=${() => onSelect(kind, x.id)}>
             <i class="dot"></i>
-            <span class="who"><b>${x.name}</b><em class=${isC && x.flag_count ? 'flagged' : ''}>${sub}</em></span>
+            <span class="who"><b>${x.name}</b><em class=${isC && x.recent_flags ? 'flagged' : ''}>${sub}</em></span>
             ${n ? html`<span class="count num" key="n">${n}</span>` : null}
             ${isC ? html`<${Ring} v=${x.budget && x.budget.hour ? (x.used && x.used.hour || 0) / x.budget.hour : 0} />`
               : html`<span class="agents">${Object.keys(x.providers || {}).map((p) => html`<i class="a ${p}" title=${AGENTS[p] || p}></i>`)}</span><${Ring} v=${donorShare(x)} />`}
@@ -344,8 +348,8 @@ export function Activity({ events, snap, hide, limit = 40 }) {
           ${hide === 'donor' ? null : html`<span>${g.donor_id ? name(snap.donors, g.donor_id) : 'No donor'}</span>`}
           ${g.n > 1 ? html`<span class="times num">×${g.n}</span>` : null}
         </span>
-        ${g.failed ? html`<${Pill} t="bad" title=${g.reason || ''}>${g.status || 'Failed'}<//>` : html`<${Pill} t=${g.route === 'pinned' ? 'quiet' : 'note'}>${ROUTE_TEXT[g.route] || DASH}<//>`}
-        <span class="tok num">${g.failed ? '' : Fmt.compact(g.tokens)}</span>
+        ${g.failed ? html`<${Pill} t="bad" title=${g.reason || ''}>${g.status || 'Failed'}<//>` : g.cancelled ? html`<${Pill} t="quiet" title=${g.reason || ''}>Cancelled<//>` : html`<${Pill} t=${g.route === 'pinned' ? 'quiet' : 'note'}>${ROUTE_TEXT[g.route] || DASH}<//>`}
+        <span class="tok num">${g.failed || g.cancelled ? '' : Fmt.compact(g.tokens)}</span>
         <span class="hit num ${hit != null && hit >= 50 ? 'good' : ''}">${hit == null ? '' : Fmt.pct(hit)}</span>
       </li>`;
     })}
@@ -368,7 +372,11 @@ export function Overview({ snap, view, events, onSelect, extra }) {
     issues.push({ kind: 'donor', id: d.id, name: d.name, why, t: ['ready', 'busy'].includes(d.state) ? 'warn' : tone(d.state) });
   }
   if (extra) issues.push(...extra);
-  for (const c of snap.consumers) if (c.flag_count) issues.push({ kind: 'consumer', id: c.id, name: c.name, why: `${c.flag_count} flag${c.flag_count === 1 ? '' : 's'} · ${c.flags && c.flags[0] ? flagText(c.flags[0]) : ''}`, t: 'warn' });
+  for (const c of snap.consumers) {
+    const latest = (c.flags || []).find(isRecentFlag);
+    if (c.recent_flags) issues.push({ kind: 'consumer', id: c.id, name: c.name, why: `${flagsText(c.recent_flags)} · ${latest ? flagText(latest) : ''}`, t: 'warn' });
+    else if (c.budget_reached) issues.push({ kind: 'consumer', id: c.id, name: c.name, why: flagText({ kind: 'budget_' + c.budget_reached }), t: 'note' });
+  }
   issues.sort((a, b) => (a.t === 'bad' ? 0 : a.t === 'warn' ? 1 : 2) - (b.t === 'bad' ? 0 : b.t === 'warn' ? 1 : 2));
   return html`<div class="pane">
     <header class="pane-head"><div class="title"><span class="kind">Gateway</span><h2>Overview</h2></div></header>
