@@ -404,7 +404,11 @@ fn jwt_claims(token: &str) -> Option<Value> {
 pub struct Identity {
     pub email: Option<String>,
     pub plan: Option<String>,
+    /// Codex: the ChatGPT workspace (`tokens.account_id`), which every seat of a Team or
+    /// Business workspace shares. Claude Code: the account itself (`accountUuid`).
     account_id: Option<String>,
+    /// Codex: the person within the workspace (`chatgpt_user_id` in the `id_token`).
+    user_id: Option<String>,
 }
 
 impl std::fmt::Debug for Identity {
@@ -414,14 +418,18 @@ impl std::fmt::Debug for Identity {
 }
 
 impl Identity {
+    /// The same login, so one of the two folders is left out. Two seats of one ChatGPT
+    /// workspace share its `account_id` but are different people with their own limits: the
+    /// user id, or else the email, tells them apart.
     pub fn same_account(&self, other: &Self) -> bool {
+        let emails = self.email.as_ref().zip(other.email.as_ref());
+        let same_email = emails.map(|(a, b)| a.eq_ignore_ascii_case(b));
+        if let (Some(a), Some(b)) = (&self.user_id, &other.user_id) {
+            return a == b && self.account_id == other.account_id;
+        }
         match (&self.account_id, &other.account_id) {
-            (Some(a), Some(b)) => a == b,
-            _ => self
-                .email
-                .as_ref()
-                .zip(other.email.as_ref())
-                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)),
+            (Some(a), Some(b)) => a == b && same_email != Some(false),
+            _ => same_email == Some(true),
         }
     }
 
@@ -495,8 +503,8 @@ fn codex_token_identity(token: Option<&Value>) -> Identity {
         return Identity::default();
     };
     let profile = claims.get("https://api.openai.com/profile");
-    let plan = claims
-        .get("https://api.openai.com/auth")
+    let auth = claims.get("https://api.openai.com/auth");
+    let plan = auth
         .and_then(|a| a.get("chatgpt_plan_type"))
         .and_then(Value::as_str)
         .and_then(|p| match p {
@@ -508,6 +516,7 @@ fn codex_token_identity(token: Option<&Value>) -> Identity {
         email: email(claims.get("email")).or_else(|| email(profile?.get("email"))),
         plan,
         account_id: None,
+        user_id: shown(auth.and_then(|a| a.get("chatgpt_user_id")), 128),
     }
 }
 
@@ -551,6 +560,7 @@ fn claude_config_identity(path: &std::path::Path) -> Identity {
             Identity {
                 email: email(account.and_then(|a| a.get("emailAddress"))),
                 account_id: shown(account.and_then(|a| a.get("accountUuid")), 128),
+                user_id: None,
                 plan: shown(account.and_then(|a| a.get("planDisplayName")), 40).map(|p| {
                     if p.starts_with("Claude") {
                         p

@@ -349,6 +349,10 @@ def main():
                  } return true;""")
         check("the slider shows the lowered share", wait_for(lambda: wd.text("#share-claude-5h") == "15%"), wd.text("#share-claude-5h"))
         check("a slider cannot go past the admin's share", wd.text("#share-codex-week") == "20%", wd.text("#share-codex-week"))
+        check("logins not in use fold away", wd.js(
+            "const d = document.querySelector('details.idle-logins'); return !!d && !d.open && d.textContent.includes('Codex')"))
+        wd.click("details.idle-logins summary")
+        check("the fold opens on a click", wait_for(lambda: wd.js("return document.querySelector('details.idle-logins').open")))
         check("Codex shows as not signed in", "Codex · not signed in" in (wd.text("main") or ""))
         check("first run shows whose Claude login it is", wd.text("#account-claude") == f"{EMAIL} · Claude Max 5x",
               wd.text("#account-claude"))

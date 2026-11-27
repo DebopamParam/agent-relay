@@ -363,4 +363,73 @@ mod tests {
         assert_eq!(found[2].folder.path, extra);
         assert!(found[2].identity.is_empty());
     }
+
+    /// A Codex login as `codex login` writes it, for a seat of the ChatGPT workspace `workspace`.
+    fn codex_login(dir: &Path, workspace: &str, user: Option<&str>, email: &str) {
+        use base64::Engine as _;
+        let b64 = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
+        let mut auth = json!({"chatgpt_plan_type": "team", "chatgpt_account_id": workspace});
+        if let Some(user) = user {
+            auth["chatgpt_user_id"] = json!(user);
+        }
+        let claims = json!({"email": email, "https://api.openai.com/auth": auth});
+        let id_token = format!(
+            "{}.{}.fixture",
+            b64(b"{}"),
+            b64(claims.to_string().as_bytes())
+        );
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            json!({"tokens": {"id_token": id_token, "access_token": "fixture", "account_id": workspace}})
+                .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn two_seats_of_one_chatgpt_workspace_are_two_logins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let primary = Folder {
+            provider: Provider::Codex,
+            path: home.join(".codex"),
+            implicit_claude: false,
+        };
+        codex_login(&primary.path, "ws-team", Some("user-ada"), "ada@fixture");
+        // A colleague's seat in the same workspace, with and without a user id in the token.
+        codex_login(
+            &home.join(".codex-colleague"),
+            "ws-team",
+            Some("user-bo"),
+            "bo@fixture",
+        );
+        codex_login(&home.join(".codex-old"), "ws-team", None, "cy@fixture");
+        // The same seat again, as a copy or a second home of one person.
+        codex_login(
+            &home.join(".codex-copy"),
+            "ws-team",
+            Some("user-ada"),
+            "ada@fixture",
+        );
+        let found = discover_in(home, primary, None, &[], false);
+        let names: Vec<_> = found.iter().map(|c| c.folder.label()).collect();
+        assert_eq!(names, [".codex", ".codex-colleague", ".codex-old"]);
+        assert_eq!(found[0].duplicates, 1);
+
+        // Adding the colleague's folder by hand lists it rather than "already listed".
+        let manual = Folder::manual(
+            Provider::Codex,
+            &home.join(".codex-colleague").to_string_lossy(),
+        )
+        .unwrap();
+        let found = discover_in(
+            home,
+            found[0].folder.clone(),
+            None,
+            std::slice::from_ref(&manual),
+            false,
+        );
+        assert!(found.iter().any(|c| c.folder == manual && !c.primary));
+    }
 }
