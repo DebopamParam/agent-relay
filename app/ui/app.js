@@ -144,12 +144,13 @@ function Logins({ v, act, preview }) {
   const [path, setPath] = useState('');
   const [message, setMessage] = useState('');
   const [pending, setPending] = useState(null);
+  const [idleOpen, setIdleOpen] = useState(false);
   const add = async (e) => {
     e.preventDefault();
     const answer = await act('add_login', { provider, path });
     if (answer) { setMessage(answer); setPath(''); setAdding(false); }
   };
-  return html`<ul class="list login-list">${v.logins.map((l) => {
+  const row = (l) => {
     const tone = l.renew_failed ? 'bad' : l.found ? 'ok' : 'warn';
     const text = l.renew_failed ? 'could not be renewed. Sign in again in this folder.'
       : l.found ? (l.expires ? `signed in · fresh until ${clock(l.expires)}` : 'login found')
@@ -171,7 +172,15 @@ function Logins({ v, act, preview }) {
         ${l.duplicates ? ' · This account was found in more than one folder.' : ''}</span>
       ${l.shared && html`<${LoginShares} login=${l} admin=${v.admin[l.provider]} act=${act} preview=${preview} />`}
     </div></li>`;
-  })}</ul>
+  };
+  // Logins that are signed in and shared, or need a new sign-in, stay in view; the rest fold away.
+  const running = (l) => l.renew_failed || (l.found && l.shared && l.enabled);
+  const shown = v.logins.filter(running);
+  const folded = v.logins.filter((l) => !running(l));
+  return html`${shown.length ? html`<ul class="list login-list">${shown.map(row)}</ul>` : null}
+  ${folded.length ? (shown.length
+    ? html`<details class="idle-logins" open=${idleOpen} onToggle=${(e) => setIdleOpen(e.currentTarget.open)}><summary>${folded.length} not in use</summary><ul class="list login-list">${folded.map(row)}</ul></details>`
+    : html`<ul class="list login-list">${folded.map(row)}</ul>`) : null}
   <div class="row">
     <button type="button" class="small" onClick=${() => { setAdding(!adding); setMessage(''); }} aria-expanded=${adding}>Add a folder…</button>
     <${Copy} label="Copy prompt" text=${`Read the Find login folders section of the Agent Relay skill at "${v.skill}". Find the folders where my Claude Code and Codex logins live, including custom homes in environment variables, shell setup and CLI wrappers. Report the agent and absolute path for each folder so I can add it in Agent Relay. Do not open, print, copy or refresh any credentials.`} />
