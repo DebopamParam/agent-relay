@@ -2782,3 +2782,134 @@ async fn the_pool_shows_in_apps_only_when_the_admin_turns_it_on() {
     a.close().await;
     b.close().await;
 }
+
+/// What a member's device holds (its id, its key, a signature, a socket) opens no admin write
+/// route: the pool view is read-only, and every change stays the admin's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_cannot_use_any_admin_write_route() {
+    let gw = Gateway::start("device-not-admin", &[]);
+    let ada = gw.member(
+        "Ada",
+        "Ada desk",
+        json!({"shares": {"codex": {"5h": 40, "week": 20}}, "uses": true}),
+    );
+    let (_, invite) = gw.json("POST", "/api/invites", json!({"name": "Cy", "uses": true}));
+    let invite_id = invite["invite"]["id"].as_str().unwrap().to_string();
+    let state = gw.state();
+    let donor = ada.donor_id();
+    let consumer = state["v2"]["devices"][0]["consumer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut ws = connect(&gw, &ada).await;
+
+    let device = &ada.id;
+    let sig = ada.key.sign_join("relay-admin");
+    let creds = [
+        ("Content-Type", "application/json".to_string()),
+        ("Authorization", format!("Bearer v2:{device}")),
+        (
+            "Cookie",
+            format!("relay_admin={device}; relay_device={device}"),
+        ),
+        ("X-Relay-Device", device.clone()),
+        ("X-Relay-Signature", sig),
+    ];
+    let writes = [
+        ("POST", "/api/logout".to_string(), json!({})),
+        ("POST", format!("/api/donors/{donor}/pause"), json!({})),
+        ("POST", format!("/api/donors/{donor}/resume"), json!({})),
+        (
+            "POST",
+            format!("/api/consumers/{consumer}/limits"),
+            json!({"budget": {"hour": 9e9, "day": 9e9, "parallel": 999}}),
+        ),
+        (
+            "POST",
+            "/api/invites".into(),
+            json!({"name": "Eve", "uses": true}),
+        ),
+        (
+            "POST",
+            "/api/min-version".into(),
+            json!({"version": "9.0.0", "enforce": "now"}),
+        ),
+        ("POST", "/api/pool-view".into(), json!({"on": true})),
+        (
+            "POST",
+            "/api/models".into(),
+            json!({"provider": "codex", "models": ["gpt-x"]}),
+        ),
+        ("POST", "/api/slack/ask".into(), json!({})),
+        (
+            "POST",
+            "/api/slack/mute".into(),
+            json!({"person": "Ada", "mute": "on"}),
+        ),
+        (
+            "POST",
+            "/api/slack/user".into(),
+            json!({"person": "Ada", "user": "U0123ABCD"}),
+        ),
+        ("POST", "/api/test-error".into(), json!({})),
+        ("POST", format!("/api/devices/{device}/logs"), json!({})),
+        (
+            "POST",
+            format!("/api/devices/{device}/shares"),
+            json!({"shares": {"codex": {"5h": 100, "week": 100}}}),
+        ),
+        ("DELETE", format!("/api/donors/{donor}"), json!({})),
+        ("DELETE", format!("/api/consumers/{consumer}"), json!({})),
+        ("DELETE", format!("/api/devices/{device}"), json!({})),
+        ("DELETE", format!("/api/invites/{invite_id}"), json!({})),
+        (
+            "DELETE",
+            "/api/logs/logs_0123456789abcdef".into(),
+            json!({}),
+        ),
+    ];
+    for (method, path, body) in &writes {
+        let body = body.to_string();
+        let (status, _, _) = gw.call(method, path, Some(body.as_bytes()), &creds);
+        assert_eq!(status, 401, "{method} {path}");
+    }
+    // Nor the reads that only the admin has.
+    for path in ["/api/state", "/api/events"] {
+        assert_eq!(gw.call("GET", path, None, &creds[1..]).0, 401, "{path}");
+    }
+
+    // Nothing changed.
+    let after = gw.state();
+    for key in ["invites", "min_version", "pool_view"] {
+        assert_eq!(after["v2"][key], state["v2"][key], "{key}");
+    }
+    let devices = |s: &Value| -> Vec<Value> {
+        s["v2"]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| json!([d["id"], d["roles"], d["donor_id"], d["consumer_id"]]))
+            .collect()
+    };
+    assert_eq!(devices(&after), devices(&state));
+    assert_eq!(
+        after["consumers"][0]["budget"],
+        state["consumers"][0]["budget"]
+    );
+    assert_eq!(
+        after["donors"][0]["paused_by"],
+        state["donors"][0]["paused_by"]
+    );
+    assert_eq!(after["gateway"]["policy"], state["gateway"]["policy"]);
+
+    // On its socket, a message the app does not send closes it, and changes nothing.
+    ws.sock
+        .send(Message::Text(r#"{"type":"pool_view","on":true}"#.into()))
+        .await
+        .unwrap();
+    let closed = ws
+        .expect("close", 5 * SECOND, |m| matches!(m, Msg::Closed(_)))
+        .await;
+    assert!(matches!(closed, Msg::Closed(Some(4400))), "{closed:?}");
+    assert_eq!(gw.state()["v2"]["pool_view"], false);
+}

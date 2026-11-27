@@ -187,6 +187,7 @@ All need an admin login, except `/login`, `POST /api/login` and `/health`. A log
 | `DELETE /api/consumers/<id>` | 204. The computer loses its using role, and is removed (its sockets closed with 4401) when it has no other. |
 | `POST /api/invites` | v2. Body `{"name": "...", "person": "...", "uses": true, "shares": {...}, "budget": {...}}`: `person` defaults to `name`; at least one role, `uses` and/or `shares` (`{"codex": {"5h": 20, "week": 10}, "claude": {"5h": 20, "week": 10}}`: at least one agent, percent above 0 and at most 100); `budget` optional, `{"hour": 5000000, "day": 10000000, "parallel": 30}` by default. 201 `{invite, token, link, commands}`; `link` is `<public URL>/join#inv_…`. See Relay app (v2) below. |
 | `POST /api/min-version` | v2. Body `{"version": "2.1.0", "enforce": "now" \| "24h" \| "never"}`, or `{"version": null}` to clear it. 200 `{min_version}`. |
+| `POST /api/pool-view` | v2. Body `{"on": true}` or `{"on": false}`: **Show the pool in the apps**, one switch for everyone, off by default and kept in the state file. While on, every app that asks for it gets the `pool` message (see Socket); turning it off sends each of them `{"type": "pool"}` without a view. 200 `{"pool_view": <bool>}`; 400 for any other body. |
 | `DELETE /api/devices/<id>` | v2. 204. Removes the device with its donor and consumer, and closes its sockets with 4401. |
 | `DELETE /api/invites/<id>` | v2. 204: the unused invite stops working at once. 404 for an unknown id, 409 for an invite already used (remove the device instead). |
 | `POST /api/devices/<id>/shares` | v2. Body `{"shares": {"claude": {"5h": 20, "week": 10}}}`, as in `POST /api/invites`. The admin's share for a computer that shares; the next request uses it, and the app gets a new `welcome` so the owner's sliders stop at it. 200 `{donor, shares}`; 400 for bad shares or a computer that does not share, 404 for an unknown device. |
@@ -221,14 +222,14 @@ Every `POST` and `DELETE` must send `Content-Type: application/json`. The gatewa
   "recent": [ "Request event with phase done or failed, newest first, at most 30" ],
   "totals": { "requests": 42, "failed": 1, "input_tokens": 512000, "cached_tokens": 431000, "output_tokens": 18000, "first_byte_ms_p50": 790 },
   "v2": { "devices": [ "Device" ], "invites": [ "Invite, without its token" ], "invite_history": [ "Used or expired invite" ],
-          "min_version": null, "usage": { "<consumer or donor id>": "Usage" },
+          "min_version": null, "pool_view": false, "usage": { "<consumer or donor id>": "Usage" },
           "models": { "codex": [ { "model": "gpt-5.5", "requests": 12, "last_at": 1793500000 } ], "claude": [] },
           "release": null, "logs": [ "Log upload" ], "errors": true,
           "slack": { "enabled": true, "admin_next_at": null, "people": { "Ana": "Slack person" } } }
 }
 ```
 
-`relay-gateway` alone sends `v2`. A device is `{"id": "app_…", "name", "person", "roles": ["shares", "uses"], "consumer_id", "donor_id", "created_at", "last_seen", "version", "os", "online", "renew_failed": ["claude"]}`: its donor and consumer also appear in `donors` and `consumers`, with the token `v2:<device id>`. `min_version` is `{"version": "2.1.0", "enforce": "now" | "never" | <Unix time>}`.
+`relay-gateway` alone sends `v2`. A device is `{"id": "app_…", "name", "person", "roles": ["shares", "uses"], "consumer_id", "donor_id", "created_at", "last_seen", "version", "os", "online", "renew_failed": ["claude"]}`: its donor and consumer also appear in `donors` and `consumers`, with the token `v2:<device id>`. `min_version` is `{"version": "2.1.0", "enforce": "now" | "never" | <Unix time>}`. `pool_view` is whether the apps show the pool (`POST /api/pool-view`).
 
 An invite is `{"id", "name", "person", "roles", "shares", "budget", "created_at", "expires_at", "used", "device_id", "opened_at"}`; `opened_at` is when the invite page first showed it, and `invite_history` adds `expired`. Usage is `{"hour", "day", "week", "month"}`: the last 60 minutes, the last 24 hours, and the last 7 and 30 calendar days (UTC), each `{"requests", "failed", "refused", "input_tokens", "cached_tokens", "output_tokens"}`, for a consumer id (what the device used) and a donor id (what it gave). Counts live in `usage.json` beside the state file. `models` lists per route the models requested in the last 7 days, most used first. `release` is what the releases folder offers (`{"version", "pub_date", "platforms", "downloads"}`, see Downloads and updates), or null. A log upload is `{"id": "logs_…", "device_id", "device", "person", "by": "admin" | "person", "at", "bytes", "url": "/api/logs/<id>"}`, newest first; `errors` says whether error reports go to a tracker. `slack.enabled` says whether a Slack bot is set up (the token itself never leaves the gateway's environment); `admin_next_at` is when the admin's button works again after a press, or null. A Slack person is `{"user_id": "U0123ABCD" or null, "user_name": "Ana" or null, "next_at": <Unix seconds> or null, "muted": false, "muted_until": <Unix seconds> or null}`: `next_at` is when the person may ask again, `muted_until` null while `muted` means until turned back on. People with nothing set are left out.
 
@@ -348,7 +349,8 @@ An invite works once. The device keeps its key in a file only it can read (mode 
 
 | Type | Direction | Fields and meaning |
 | --- | --- | --- |
-| `status` | app → gw | `logins` (`["codex", "claude"]`), `slots` (at most 64), `owner` (see Owner settings and result meta), `version`, `share`, `renew_failed`. Sent every 5 s and on change. `share` is true only on the socket that takes jobs (`relay share`); a second sharing socket of the same device replaces the first, which is closed with 4409. A donor is offline 15 s after its last `status`. `renew_failed` lists logins whose renewal did not move their expiry (see Login refresh). |
+| `status` | app → gw | `logins` (`["codex", "claude"]`), `slots` (at most 64), `owner` (see Owner settings and result meta), `version`, `share`, `renew_failed`. Sent every 5 s and on change. `share` is true only on the socket that takes jobs (`relay share`); a second sharing socket of the same device replaces the first, which is closed with 4409. A donor is offline 15 s after its last `status`. `renew_failed` lists logins whose renewal did not move their expiry (see Login refresh). `pool` is true when the app can show the pool (see Pool view); older apps leave it out and never get a `pool` message. |
+| `pool` | gw → app | `view`: the read-only Pool view below, or left out while the admin does not show the pool in the apps. Sent only to a socket whose `status` had `pool: true`: once after that status, then whenever the view changes, checked every 5 s and right after the admin's switch. |
 | `donor_view` | gw → app | `view`: the donor object above, after each `status` of a sharing socket, for the owner's page. |
 | `req` | app → gw | `id`, `provider`, `path` (`/responses` for Codex; `/v1/messages` or `/v1/messages/count_tokens` for Claude), `query`, `headers` (at most 32 pairs), `body_len`, and optionally `rid`, the request id the app's proxy made (see Request ids); then `body_len` bytes of frames. It goes through every check in What a consumer can send: allowlists, re-encoding, models, budgets, routing. At most 256 open requests and 64 MiB of half-sent bodies per socket. |
 | `job` | gw → app | `id`, `provider`, `path`, `headers`, `body_len`, `rid` (the request id, for the donor's log lines); then the gateway's re-encoded body as frames. The id is the gateway's, not the consumer's. |
@@ -387,6 +389,37 @@ The gateway checks every field's bounds and closes the socket with 4400 on a mes
 | 4403 | Refused at the handshake. | Stops. |
 | 4409 | Another process of the device took over sharing. | Keeps the socket for its own use and stops sharing. |
 | 4426 | Upgrade required. | Stops and says which version is needed. |
+
+### Pool view
+
+What every app sees while the admin turns on **Show the pool in the apps** (`POST /api/pool-view`). Read-only: it rides the device's own socket, and nothing in it lets the app change anything. The gateway builds it from an explicit list of fields, never by copying the dashboard's snapshot, and the whole `pool` message stays under 64 KB: until it fits, the gateway halves the board's lists, then leaves `board` out, then halves the donor lists; the sums stay whole.
+
+```json
+{ "type": "pool", "view": {
+  "agents": [ { "agent": "codex",
+                "pool": { "5h": { "share": 40, "left": 32.5, "resets_at": null }, "week": { "share": 20, "left": 11, "resets_at": null } },
+                "donors": [ { "name": "Ada", "device": "Ada desk", "state": "ready", "until": null, "mine": true,
+                              "windows": { "5h": { "share": 40, "left": 32.5, "resets_at": 1793510000 }, "week": { "share": 20, "left": 11, "resets_at": 1793900000 } } } ] } ],
+  "budget": { "hour": { "limit": 5000000, "used": 120000 }, "day": { "limit": 10000000, "used": 400000 }, "parallel": { "limit": 30, "used": 1 } },
+  "board": { } } }
+```
+
+- `agents`: one entry per agent. `donors` are the sharing computers online that share it (at most 100), available first: the person's and the computer's names, and `state`, one of `ready`, `busy`, `exhausted` (its share is used), `ceiling` (its account is nearly used up), `limited` (the provider limited it; `until` is when that ends), `paused` (by its owner or the admin), `owner_off` (its owner shares 0%) or `unavailable` (no login, login rejected, provider unreachable). `mine` marks this computer's own donor. `windows` gives the share and what is left of it, in percent of the account, with the provider's reset time when known. `pool` sums `share` and `left` over the `ready` and `busy` donors, without this computer's own: what this person can still use.
+- `budget`: this device's own consumer budget and use (tokens this hour and today, requests at once), or null for a computer that only shares.
+- `board`: the dashboard's main view, in the snapshot's shapes but with fewer fields. Ids are aliases (`d…`, `c…`, `r…` and 12 hex digits) that stay the same while the gateway runs and match across the lists, never the gateway's own ids:
+  - `gateway`: `queued`, `providers`, `policy.cache_seconds`.
+  - `donors`: `id`, `name`, `person`, `state`, `paused_by`, `used_tokens`, `last_seen`, `active_jobs`, `slots`, `requests`, and `providers` per agent: `state`, `used_tokens`, `donation` (`5h` and `week`: `share`, `admin_share`, `owner_share`, `donated`, `base`) and `quota` (`primary_pct`, `secondary_pct`, `primary_reset_at`, `secondary_reset_at`) or null.
+  - `consumers`: `id`, `name`, `person`, `device` (a bool), `requests`, `budget`, `used`, `active`, `flag_count`, `flags` (the newest one only, `{"kind", "n", "at"}`, no detail), `last_seen`.
+  - `sessions`: `consumer_id`, `donor_id`, `provider`, `sub`, `turns`, `input_tokens`, `cached_tokens`, `output_tokens`, `last_at`; no session key.
+  - `recent`: `id`, `phase`, `at`, `consumer_id`, `donor_id`, `provider`, `route`, `status`, `input_tokens`, `cached_tokens`, `output_tokens`, `ms`; no model, session or reason.
+  - `inflight`: the requests now running, `id`, `consumer_id`, `donor_id` (null while waiting), `provider`, `at`.
+  - `totals`: as in the snapshot.
+  - `models`: per agent, the models requested in the last 7 days (`model`, `requests`, at most 20), not who asked for them.
+  - `people`: one row per device, `person`, `name`, `online`, `roles`, `last_seen`, and `used` and `gave` (or null) with `hour` and `day` each `{"requests", "failed", "tokens"}`.
+
+Never in it: keys, tokens, logins, invites, addresses, Slack settings, versions, prompts or bodies, and no other device's id.
+
+`relay pool` prints the same view as text (`--json` as JSON).
 
 ### Log uploads
 

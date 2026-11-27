@@ -572,6 +572,24 @@ export function initPeople(ctx) {
     </section>`;
   }
 
+  /* Show the pool in the apps: one switch for everyone. Read-only for members. */
+  function PoolInApps({ snap }) {
+    const on = !!snap.v2.pool_view;
+    const [msg, setMsg] = useState('');
+    const set = async (v) => {
+      const r = await api('POST', '/api/pool-view', { on: v === 'on' });
+      if (!r.ok) return setMsg(errText(r.data, `The gateway answered ${r.status}.`));
+      setMsg('');
+      patchSnap((sn) => { sn.v2.pool_view = !!(r.data && r.data.pool_view); });
+    };
+    return html`<section class="block share">
+      <header><h3>Show the pool in the apps</h3><${Seg} label="Show the pool in the apps" value=${on ? 'on' : 'off'} onChange=${set} options=${[['on', 'On'], ['off', 'Off']]} /></header>
+      <p class="hint">${on ? 'Every app shows a Pool tab: who is sharing, what is left, its own budget, and this main view (people, devices, totals, models in use). Read-only. Never keys, logins, invites, addresses or prompts.'
+        : 'Apps show only their own computer and account.'}</p>
+      ${msg ? html`<p class="hint err">${msg}</p>` : null}
+    </section>`;
+  }
+
   /* Error reports and logs (M6): where they are, and a test error to check the path. */
   function Observability({ snap }) {
     const [msg, setMsg] = useState('');
@@ -598,6 +616,7 @@ export function initPeople(ctx) {
       </header>
       <div class="pane-body">
         <${Updates} snap=${snap} />
+        <${PoolInApps} snap=${snap} />
         <${Observability} snap=${snap} />
         <${SlackSettings} snap=${snap} />
         <h3 class="pane-sub">Models seen in the last 7 days</h3>

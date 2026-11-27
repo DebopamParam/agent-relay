@@ -1234,21 +1234,38 @@ pub fn push_pool(inner: &mut Inner) {
         });
         let mut msg = Control::Pool { view };
         let mut text = msg.encode();
-        // An app closes on a message over the cap: fewer names, the same sums.
+        // An app closes on a message over the cap: first fewer board rows, then no board,
+        // then fewer donor names; the sums stay whole.
         while text.len() > protocol::messages::MAX_CONTROL {
             let Control::Pool { view: Some(v) } = &mut msg else {
                 break;
             };
-            for a in &mut v.agents {
-                a.donors.truncate(a.donors.len() / 2);
-            }
-            for key in ["sessions", "recent", "people", "consumers", "donors"] {
-                if let Some(list) = v.board[key].as_array_mut() {
-                    list.truncate(list.len() / 2);
+            const ROWS: [&str; 6] = [
+                "sessions",
+                "recent",
+                "inflight",
+                "people",
+                "consumers",
+                "donors",
+            ];
+            let rows: usize = ROWS
+                .iter()
+                .filter_map(|k| v.board[*k].as_array().map(Vec::len))
+                .sum();
+            if rows > 0 {
+                for key in ROWS {
+                    if let Some(list) = v.board[key].as_array_mut() {
+                        list.truncate(list.len() / 2);
+                    }
                 }
-            }
-            if v.agents.iter().all(|a| a.donors.is_empty()) {
+            } else if !v.board.is_null() {
                 v.board = serde_json::Value::Null;
+            } else if v.agents.iter().any(|a| !a.donors.is_empty()) {
+                for a in &mut v.agents {
+                    a.donors.truncate(a.donors.len() / 2);
+                }
+            } else {
+                break;
             }
             text = msg.encode();
         }

@@ -5,7 +5,7 @@ The v2 desktop app (build plan M4, updates in M5). A Tauri 2 window and tray ico
 | Path | What it is |
 | --- | --- |
 | `src-tauri/` | The app crate `agent-relay`: `engine.rs` (join, first-run preview, one relay-core session), `logic.rs` (lowering a share, tray state), `zip.rs` (Send logs), `update.rs` (updates from the gateway), `lib.rs` (window, tray, plugins, commands). |
-| `ui/` | The window: plain HTML, CSS and ES modules with the same vendored `preact.js` as the dashboard. Dark only, on the dashboard's colours, type and parts (`gateway/web/ui.css`), with its ring mark. No build step, no npm packages. |
+| `ui/` | The window: plain HTML, CSS and ES modules with the same vendored `preact.js` as the dashboard, and a byte-identical copy of its `board.js` for the Pool tab. Dark only, on the dashboard's colours, type and parts (`gateway/web/ui.css`), with its ring mark. No build step, no npm packages. |
 | `package.json` | The Tauri CLI, a build tool only. Nothing from npm ships in the app. |
 | `build-linux.sh` | Builds the `.deb` and `.AppImage`, with signed updater files when a key is given. |
 | `build-macos.sh` | On a Mac: builds the universal `.app`, `.dmg` and the updater's `.app.tar.gz` (signed later, by `release.sh --macos` on the build machine). |

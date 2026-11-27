@@ -1,7 +1,9 @@
 // Agent Relay app window. No build step: an ES module on the vendored preact.js, the same
 // file the dashboard uses. Everything comes from the app's `view` command, polled each
 // second; every change goes through one command and the next poll shows it.
-import { html, render, useState, useEffect, useRef } from './preact.js';
+import { html, render, useState, useEffect, useRef, useMemo } from './preact.js';
+// The dashboard's main view (gateway/web/board.js, copied byte for byte): the Pool tab draws it.
+import * as Board from './board.js';
 
 const NAMES = { claude: 'Claude Code', codex: 'Codex' };
 const WINDOWS = [['5h', '5-hour'], ['week', 'Weekly']];
@@ -433,6 +435,104 @@ function Settings({ v, act }) {
       ${logs && html`<p class="note" id="logs-result">${logs}</p>`}</section>`;
 }
 
+// --- Pool: what the gateway shows every app while the admin turns it on. Read-only -------
+
+const POOL_STATES = {
+  ready: ['ok', 'available'], busy: ['live', 'busy'], exhausted: ['warn', 'at its share'], ceiling: ['warn', 'its account is nearly used up'],
+  limited: ['warn', 'limited'], paused: ['mute', 'paused'], owner_off: ['mute', 'not shared by owner'], unavailable: ['bad', 'unavailable'],
+};
+const left = (w) => (w ? `${pct(w.left)} of ${pct(w.share)} left${w.resets_at ? `, resets ${when(w.resets_at)}` : ''}` : '-');
+
+function PoolAgent({ a }) {
+  const name = NAMES[a.agent] || a.agent;
+  const online = a.donors.filter((d) => !d.mine).length;
+  return html`<section class="card" id=${`pool-${a.agent}`}><header class="card-head"><h2><${Agent} p=${a.agent} /></h2>
+    <span class="sub">${online ? `${online} donor${online === 1 ? '' : 's'} online` : ''}</span></header>
+    ${!a.donors.length ? html`<p class="note">Nobody is sharing ${name} right now.</p>` : html`
+      ${WINDOWS.map(([w, label]) => html`<div class="win-top"><b>${label} left for you</b><span class="val num">${pct(a.pool[w].left)} <em>of ${pct(a.pool[w].share)}</em></span></div>`)}
+      <ul class="list">${a.donors.map((d) => {
+        const [tone, said] = POOL_STATES[d.state] || ['mute', d.state];
+        return html`<li><span class=${`dot ${tone}`}></span><span class="what"><span><b>${d.name}</b>${`${d.device ? ` · ${d.device}` : ''}${d.mine ? ' (this computer)' : ''} · `}<span class=${`t-${tone}`}>${said}${d.state === 'limited' && d.until ? ` until ${when(d.until)}` : ''}</span></span>
+          ${WINDOWS.map(([w, label]) => html`<span class="acct">${label}: ${left(d.windows[w])}</span>`)}</span></li>`;
+      })}</ul>`}
+  </section>`;
+}
+
+function PoolBudget({ b }) {
+  const row = (label, x, fmt) => html`<div><span>${label}</span><b class="num">${fmt(x.used)}</b><em class="sub">of ${fmt(x.limit)}</em></div>`;
+  return html`<section class="card" id="pool-budget"><header><h2>Your budget</h2></header>
+    <div class="figures three">${row('This hour', b.hour, tokens)}${row('Today', b.day, tokens)}${row('At once', b.parallel, String)}</div></section>`;
+}
+
+// The dashboard's map, overview and activity on the gateway's read-only board. A click only
+// highlights; nothing here opens an editor or changes anything.
+function PoolBoard({ board, gateway }) {
+  const [pf, setPf] = useState('');
+  const [sel, setSel] = useState(null);
+  // A pulse per device when one of its requests finishes, as on the dashboard.
+  const seen = useRef(null), pulses = useRef(new Map());
+  const recent = useMemo(() => [...board.recent].sort((a, b) => b.at - a.at), [board]);
+  useMemo(() => {
+    const fresh = seen.current;
+    seen.current = new Set(recent.map((e) => e.id));
+    if (!fresh) return;
+    const bump = new Set();
+    for (const e of recent) if (e.phase === 'done' && !fresh.has(e.id)) { bump.add('c:' + e.consumer_id); if (e.donor_id) bump.add('d:' + e.donor_id); }
+    for (const k of bump) pulses.current.set(k, (pulses.current.get(k) || 0) + 1);
+  }, [recent]);
+  const snap = useMemo(() => ({ ...board, gateway: { ...board.gateway, public_url: gateway } }), [board, gateway]);
+  const inflight = useMemo(() => new Map(board.inflight.map((e) => [e.id, e])), [board]);
+  const view = useMemo(() => Board.derive(snap, inflight, recent, pf), [snap, inflight, recent, pf]);
+  const picked = sel && (sel.kind === 'donor' ? view.donors.has(sel.id) : view.consumers.has(sel.id)) ? sel : null;
+  const related = new Map();
+  if (picked) for (const p of view.pairs.values()) {
+    if (picked.kind === 'donor' && p.donor_id === picked.id) related.set(p.consumer_id, p);
+    if (picked.kind === 'consumer' && p.consumer_id === picked.id) related.set(p.donor_id, p);
+  }
+  const select = (kind, id) => setSel(kind === 'donor' || kind === 'consumer' ? { kind, id } : null);
+  const events = recent.filter((e) => (!pf || e.provider === pf) && (!picked || (picked.kind === 'donor' ? e.donor_id === picked.id : e.consumer_id === picked.id)));
+  const offered = [...new Set(board.donors.flatMap((d) => Object.keys(d.providers || {})))];
+  const warmFor = board.gateway.policy?.cache_seconds || 300;
+  return html`<div class="board" id="pool-board">
+    <div class="board-top"><h3>The whole pool</h3><span class="grow"></span>
+      ${offered.length > 1 ? html`<${Board.Seg} label="Agent" value=${pf} onChange=${setPf} options=${[['', 'All'], ...offered.map((p) => [p, Board.SHORT[p] || p])]} />` : null}</div>
+    <${Board.MapView} snap=${snap} view=${view} sel=${picked} related=${related} relFilter="all" pf=${pf} warmFor=${warmFor}
+      onSelect=${select} pulses=${pulses.current} />
+    <div class="side"><${Board.Overview} snap=${snap} view=${view} events=${events} onSelect=${select} /></div>
+  </div>
+  <${PoolPeople} board=${board} />
+  <${PoolModels} models=${board.models} />`;
+}
+
+function PoolPeople({ board }) {
+  const people = new Map();
+  for (const d of board.people) {
+    const p = people.get(d.person) || { name: d.person, online: false, last: 0, used: 0, gave: 0, requests: 0 };
+    p.online ||= d.online; p.last = Math.max(p.last, d.last_seen || 0);
+    p.used += d.used?.day.tokens || 0; p.gave += d.gave?.day.tokens || 0; p.requests += d.used?.day.requests || 0;
+    people.set(d.person, p);
+  }
+  const list = [...people.values()].sort((a, b) => b.online - a.online || b.used + b.gave - a.used - a.gave);
+  return html`<section class="card" id="pool-people"><header class="card-head"><h2>People</h2><span class="sub">last 24 hours</span></header>
+    <ul class="list">${list.map((p) => html`<li><span class=${`dot ${p.online ? 'live' : ''}`}></span><span class="what"><span><b>${p.name}</b>${` · ${p.online ? 'online' : p.last ? `seen ${ago(p.last)}` : 'not seen yet'}`}</span>
+      <span class="acct">used ${tokens(p.used)} tokens in ${p.requests} requests · gave ${tokens(p.gave)}</span></span></li>`)}</ul></section>`;
+}
+
+function PoolModels({ models }) {
+  const rows = Object.entries(models || {}).flatMap(([p, l]) => l.map((m) => ({ p, ...m })));
+  if (!rows.length) return null;
+  return html`<section class="card" id="pool-models"><header class="card-head"><h2>Models in use</h2><span class="sub">last 7 days</span></header>
+    <ul class="list">${rows.map((m) => html`<li><${Agent} p=${m.p} name="" /><span class="what"><span><code>${m.model}</code> · ${m.requests} requests</span></span></li>`)}</ul></section>`;
+}
+
+function Pool({ v }) {
+  const pool = v.pool;
+  return html`
+    ${pool.agents.map((a) => html`<${PoolAgent} a=${a} />`)}
+    ${pool.budget && html`<${PoolBudget} b=${pool.budget} />`}
+    ${pool.board && html`<${PoolBoard} board=${pool.board} gateway=${v.device.gateway} />`}`;
+}
+
 function Main({ v }) {
   const [tab, setTab] = useState(v.device.shares ? 'computer' : 'account');
   const [err, setErr] = useState('');
@@ -443,7 +543,9 @@ function Main({ v }) {
   };
   useEffect(() => window.scrollTo(0, 0), [tab]);
   const [tone, label] = TRAY[v.tray] || TRAY.offline;
-  const tabs = [['computer', 'This computer'], ['account', 'Relay account'], ...(v.device.uses ? [['apps', 'Other apps']] : []), ['settings', 'Settings']];
+  const tabs = [['computer', 'This computer'], ['account', 'Relay account'], ...(v.pool ? [['pool', 'Pool']] : []), ...(v.device.uses ? [['apps', 'Other apps']] : []), ['settings', 'Settings']];
+  // The admin can turn the Pool tab off while it is open.
+  useEffect(() => { if (tab === 'pool' && !v.pool) setTab(v.device.shares ? 'computer' : 'account'); }, [tab, !v.pool]);
   return html`<main>
     <header class="head"><div class="row"><div class="brand grow"><${Mark} /><h1 class="name">Agent Relay</h1></div>
       <${Pill} tone=${tone} id="tray-state" state=${v.tray}>${label}<//></div>
@@ -455,6 +557,7 @@ function Main({ v }) {
     <nav class="tabs" role="tablist">${tabs.map(([k, t]) => html`<button class=${tab === k ? 'on' : ''} id=${`tab-${k}`} role="tab" aria-selected=${tab === k} onClick=${() => setTab(k)}>${t}</button>`)}</nav>
     ${tab === 'computer' && html`<${ThisComputer} v=${v} act=${act} />`}
     ${tab === 'account' && html`<${RelayAccount} v=${v} act=${act} setTab=${setTab} />`}
+    ${tab === 'pool' && v.pool && html`<${Pool} v=${v} />`}
     ${tab === 'apps' && v.device.uses && html`<${OtherApps} v=${v} act=${act} />`}
     ${tab === 'settings' && html`<${Settings} v=${v} act=${act} />`}
     ${err && err !== v.update?.error && html`<p class="err">${err}</p>`}
