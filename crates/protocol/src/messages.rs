@@ -100,6 +100,21 @@ pub enum AskOutcome {
     Failed,
 }
 
+/// Maximum number of additional logins a device can register.
+pub const MAX_ACCOUNTS: usize = 16;
+
+/// One login advertised by a sharing app. A missing key describes a legacy default login.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountStatus {
+    pub key: Option<String>,
+    pub provider: Provider,
+    pub available: bool,
+    pub owner: serde_json::Value,
+    pub renew_failed: bool,
+    pub folder: String,
+    pub email: Option<String>,
+}
+
 /// One control message.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -157,6 +172,8 @@ pub enum Control {
         share: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         renew_failed: Vec<Provider>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        accounts: Vec<AccountStatus>,
     },
     /// app (relay account) → gw, then `body_len` bytes of binary frames.
     Req {
@@ -175,6 +192,8 @@ pub enum Control {
     /// gw → app (sharing), then the re-encoded body as binary frames.
     Job {
         id: RequestId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         provider: Provider,
         path: String,
         headers: Vec<(String, String)>,
@@ -204,7 +223,11 @@ pub enum Control {
     Ack { id: RequestId, bytes: u64 },
     /// gw → app (sharing), after each `status`: the gateway's view of the device's donor, as
     /// the v1 heartbeat's `donor`, for the owner's page on the device.
-    DonorView { view: serde_json::Value },
+    DonorView {
+        view: serde_json::Value,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        accounts: std::collections::BTreeMap<String, serde_json::Value>,
+    },
     /// gw → app.
     Notice { kind: NoticeKind, text: String },
     /// gw → app: upload logs to `POST /v2/logs` with `token` (good for one upload, 15
@@ -256,6 +279,12 @@ pub enum MessageError {
 
 fn short(s: &str, max: usize) -> bool {
     s.len() <= max && s.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+fn account_key(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn check(ok: bool, field: &'static str) -> Result<(), MessageError> {
@@ -374,11 +403,36 @@ impl Control {
                 owner,
                 version,
                 renew_failed,
+                accounts,
                 ..
             } => {
                 check(logins.len() <= Provider::ALL.len(), "logins")?;
                 check(renew_failed.len() <= Provider::ALL.len(), "renew_failed")?;
                 check((1..=MAX_SLOTS).contains(slots), "slots")?;
+                let mut keys = std::collections::HashSet::new();
+                let mut defaults = std::collections::HashSet::new();
+                check(
+                    accounts.len() <= MAX_ACCOUNTS + Provider::ALL.len(),
+                    "accounts",
+                )?;
+                for a in accounts {
+                    check(
+                        match a.key.as_deref() {
+                            Some(key) => account_key(key) && keys.insert(key),
+                            None => defaults.insert(a.provider),
+                        } && a.folder.len() <= MAX_SHORT
+                            && !a.folder.contains(['/', '\\'])
+                            && !a.folder.chars().any(char::is_control)
+                            && a.email.as_deref().is_none_or(|e| {
+                                e.len() <= 254
+                                    && e.contains('@')
+                                    && !e.chars().any(|c| c.is_control() || c.is_whitespace())
+                            })
+                            && (a.owner.is_null() || a.owner.to_string().len() <= MAX_OWNER),
+                        "accounts",
+                    )?;
+                }
+                check(keys.len() <= MAX_ACCOUNTS, "accounts")?;
                 check(
                     owner.is_null() || owner.to_string().len() <= MAX_OWNER,
                     "owner",
@@ -407,8 +461,10 @@ impl Control {
                 headers,
                 body_len,
                 rid,
+                account,
                 ..
             } => {
+                check(account.as_deref().is_none_or(account_key), "account")?;
                 check(rid.as_deref().is_none_or(crate::valid_request_id), "rid")?;
                 check(short(path, MAX_PATH) && path.starts_with('/'), "path")?;
                 check(*body_len <= MAX_BODY as u64, "body_len")?;

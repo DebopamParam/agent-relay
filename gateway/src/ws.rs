@@ -14,6 +14,7 @@
 //!   and own-donor exclusion.
 
 use crate::consumer;
+use crate::devices::SharedAccount;
 use crate::relay::{Inner, Piece, Relay};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
@@ -22,14 +23,14 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt as _, StreamExt as _};
-use policy::{parse_owner, Owner};
+use policy::Donor;
 use protocol::frame::{self, BodyAssembler, MAX_FRAME};
 use protocol::handshake::{self, HandshakeError};
-use protocol::messages::Usage;
+use protocol::messages::{AccountStatus, Usage, MAX_ACCOUNTS};
 use protocol::{close, Control, RequestId, Verdict, WINDOW};
 use provider::Provider;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -67,7 +68,16 @@ pub struct Conn {
     pub out: Outbox,
     /// Takes jobs for the device's donor (at most one socket per device).
     pub share: bool,
+    /// Account donor IDs dispatched by this connection.
+    donors: BTreeMap<String, Option<String>>,
+    replaced: bool,
     pub version: String,
+}
+
+impl Conn {
+    pub(crate) fn dispatches(&self, donor_id: &str) -> bool {
+        self.donors.contains_key(donor_id)
+    }
 }
 
 /// A request sent to a v2 donor, by its id on the donor's socket.
@@ -376,6 +386,8 @@ async fn run(relay: Arc<Relay>, socket: WebSocket, ip: String) {
                 device_id: device.id.clone(),
                 out: out.clone(),
                 share: false,
+                donors: BTreeMap::new(),
+                replaced: false,
                 version: version.clone(),
             },
         );
@@ -405,8 +417,8 @@ async fn run(relay: Arc<Relay>, socket: WebSocket, ip: String) {
         pending: HashMap::new(),
         pending_bytes: 0,
         running: Arc::new(Mutex::new(HashMap::new())),
-        renew_failed: device.renew_failed.clone(),
         reports: Default::default(),
+        dispatched: HashSet::new(),
         asked: None,
     };
     let why = session.read_loop(&mut stream, &done).await;
@@ -475,10 +487,10 @@ struct Session {
     pending: HashMap<RequestId, Pending>,
     pending_bytes: u64,
     running: Running,
-    renew_failed: Vec<Provider>,
     /// When this socket's recent `error_report`s arrived (at most [`ERROR_REPORTS`] per
     /// [`ERROR_WINDOW`]).
     reports: std::collections::VecDeque<Instant>,
+    dispatched: HashSet<String>,
     /// When this socket last sent `ask_donors`.
     asked: Option<Instant>,
 }
@@ -616,9 +628,10 @@ impl Session {
                 version,
                 share,
                 renew_failed,
+                accounts,
             } => {
                 self.version = version;
-                self.status(logins, slots, owner, share, renew_failed);
+                self.status(logins, slots, owner, share, renew_failed, accounts);
                 Ok(())
             }
             Control::Req {
@@ -699,108 +712,206 @@ impl Session {
         owner: serde_json::Value,
         share: bool,
         renew_failed: Vec<Provider>,
+        reports: Vec<AccountStatus>,
     ) {
         let t = crate::now();
-        let mut start = false;
-        let donor_id = {
-            let mut inner = self.relay.lock();
-            let inner = &mut *inner;
-            let Some(device) = inner.v2.device_mut(&self.device_id) else {
-                return;
-            };
-            device.last_seen = Some(provider::py_round(t, 3));
-            device.version = Some(self.version.clone());
-            device.renew_failed = renew_failed.clone();
-            let donor_id = device.donor_id.clone().filter(|_| share);
-            if let Some(c) = inner.conns.get_mut(&self.conn) {
-                c.version = self.version.clone();
-            }
-            match &donor_id {
-                Some(_) => {
-                    let mine = inner.conns.get(&self.conn).is_some_and(|c| c.share);
-                    if !mine {
-                        // One sharing socket per device: a newer one replaces the older.
-                        for (id, c) in inner.conns.iter_mut() {
-                            if *id != self.conn && c.device_id == self.device_id && c.share {
-                                c.share = false;
-                                let _ = c.out.try_send(Out::Close(
-                                    close::REPLACED,
-                                    "another app took over sharing".into(),
-                                ));
-                            }
-                        }
-                        if let Some(c) = inner.conns.get_mut(&self.conn) {
-                            c.share = true;
-                        }
-                        start = true;
-                    }
-                }
-                None => {
-                    if let Some(c) = inner.conns.get_mut(&self.conn) {
-                        c.share = false;
-                    }
-                }
-            }
-            if let Some(d) = donor_id.as_deref().and_then(|d| inner.pool.donor_mut(d)) {
-                d.beats = true;
-            }
-            donor_id
+        let mut guard = self.relay.lock();
+        let inner = &mut *guard;
+        let Some(device) = inner.v2.device_mut(&self.device_id) else {
+            return;
         };
-        if renew_failed != self.renew_failed {
-            let names: Vec<&str> = renew_failed.iter().map(|p| p.as_str()).collect();
+        device.last_seen = Some(provider::py_round(t, 3));
+        device.version = Some(self.version.clone());
+        let base = device.donor_id.clone().filter(|_| share);
+        let Some(conn) = inner.conns.get_mut(&self.conn) else {
+            return;
+        };
+        if conn.replaced {
+            return;
+        }
+        conn.version = self.version.clone();
+        let was_sharing = conn.share;
+        let mut previous = std::mem::take(&mut conn.donors);
+        conn.share = base.is_some();
+        let Some(base) = base else {
+            for id in previous.keys() {
+                if let Some(d) = inner.pool.donor_mut(id) {
+                    d.last_seen = 0.0;
+                }
+            }
+            // Legacy clients could report renewal without taking jobs. A consumer-only
+            // socket must not erase the renewal report of a sharing socket beside it.
+            let standalone = !inner
+                .conns
+                .values()
+                .any(|c| c.device_id == self.device_id && c.share);
+            let renew_changed =
+                standalone && device.donor_id.is_some() && device.renew_failed != renew_failed;
+            let gained = if renew_changed {
+                let gained = new_default_failures(&device.renew_failed, &renew_failed);
+                device.renew_failed = renew_failed;
+                gained
+            } else {
+                Vec::new()
+            };
+            if was_sharing {
+                device.accounts.clear();
+                self.relay.notify_all();
+            }
+            drop(guard);
+            self.report_renewal_failures(gained);
+            if was_sharing || renew_changed {
+                self.relay.mark_dirty();
+            }
+            return;
+        };
+
+        if !was_sharing {
+            // The most recent sharing socket takes over the device and all its accounts.
+            for (id, c) in &mut inner.conns {
+                if *id != self.conn && c.device_id == self.device_id && c.share {
+                    c.share = false;
+                    c.replaced = true;
+                    let _ = c.out.try_send(Out::Close(
+                        close::REPLACED,
+                        "another app took over sharing".into(),
+                    ));
+                    for id in std::mem::take(&mut c.donors).keys() {
+                        if let Some(d) = inner.pool.donor_mut(id) {
+                            d.last_seen = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        let pool = &mut inner.pool;
+        let Some(main) = pool.donor(&base) else {
+            return;
+        };
+        let (shares, name, token_sha) = (
+            main.shares.clone(),
+            main.name.clone(),
+            main.token_sha.clone(),
+        );
+        let cfg = &pool.cfg;
+        let main = pool
+            .donors
+            .iter_mut()
+            .find(|d| d.id == base)
+            .expect("just found");
+        let mut changed = crate::donor::apply_report(main, cfg, t, logins, slots, owner);
+        let view = main.public(cfg, t);
+        let mut active = BTreeMap::from([(base.clone(), None)]);
+        let mut account_views = BTreeMap::new();
+        let mut accounts = Vec::new();
+        let mut existing = pool
+            .donors
+            .iter()
+            .filter(|d| d.account_of.as_ref() == Some(&base))
+            .count();
+        let mut created = false;
+        for report in reports {
+            let Some(cap) = shares.get(&report.provider) else {
+                continue;
+            };
+            let account = SharedAccount {
+                key: report.key,
+                provider: report.provider,
+                folder: report.folder,
+                email: report.email,
+                renew_failed: report.renew_failed,
+            };
+            if let Some(key) = &account.key {
+                let id = account.donor_id(&base);
+                let cap = BTreeMap::from([(account.provider, cap.clone())]);
+                let index = match pool.donors.iter().position(|d| d.id == id) {
+                    Some(i) => i,
+                    None if existing < MAX_ACCOUNTS => {
+                        let mut donor = Donor::new(&id, &name, &token_sha, t, cap.clone());
+                        donor.account_of = Some(base.clone());
+                        pool.donors.push(donor);
+                        existing += 1;
+                        created = true;
+                        pool.donors.len() - 1
+                    }
+                    None => continue,
+                };
+                let d = &mut pool.donors[index];
+                d.shares = cap;
+                let logins = report
+                    .available
+                    .then_some(account.provider)
+                    .into_iter()
+                    .collect();
+                changed |= crate::donor::apply_report(d, cfg, t, logins, slots, report.owner);
+                active.insert(id, Some(key.clone()));
+                account_views.insert(key.clone(), d.public(cfg, t));
+            }
+            accounts.push(account);
+        }
+
+        let mut gained = new_default_failures(&device.renew_failed, &renew_failed);
+        gained.extend(
+            accounts
+                .iter()
+                .filter(|a| {
+                    a.key.is_some()
+                        && a.renew_failed
+                        && !device.accounts.iter().any(|old| {
+                            old.key == a.key && old.provider == a.provider && old.renew_failed
+                        })
+                })
+                .map(|a| (a.key.clone(), a.provider)),
+        );
+        changed |= device.accounts != accounts || device.renew_failed != renew_failed;
+        device.accounts = accounts;
+        device.renew_failed = renew_failed;
+
+        for id in active.keys() {
+            changed |= previous.remove(id).is_none();
+            if self.dispatched.insert(id.clone()) {
+                tokio::spawn(dispatch(self.relay.clone(), self.conn, id.clone()));
+            }
+        }
+        for id in previous.keys() {
+            if let Some(d) = pool.donor_mut(id) {
+                changed |= d.note_logins(Vec::new(), t);
+                d.last_seen = 0.0;
+            }
+        }
+        if let Some(c) = inner.conns.get_mut(&self.conn) {
+            c.donors = active;
+        }
+        if created {
+            self.relay.save(inner);
+        }
+        drop(guard);
+        self.report_renewal_failures(gained);
+        if changed {
+            self.relay.notify_all();
+            self.relay.mark_dirty();
+        }
+        let _ = self.out.try_send(Out::Text(
+            Control::DonorView {
+                view,
+                accounts: account_views,
+            }
+            .encode(),
+        ));
+    }
+
+    fn report_renewal_failures(&self, gained: Vec<(Option<String>, Provider)>) {
+        if !gained.is_empty() {
             tracing::info!(
                 event = "login_not_renewed",
                 device = self.device_id.as_str(),
-                x_json = %json!(names)
+                accounts = gained.len(),
             );
-            let gained: Vec<Provider> = renew_failed
-                .iter()
-                .copied()
-                .filter(|p| !self.renew_failed.contains(p))
-                .collect();
-            if !gained.is_empty() {
-                crate::slack::login_not_renewed_later(
-                    self.relay.clone(),
-                    self.device_id.clone(),
-                    gained,
-                );
-            }
-            self.renew_failed = renew_failed;
-            self.relay.mark_dirty();
-        }
-        let Some(donor_id) = donor_id else {
-            return;
-        };
-        let owner: Option<Owner> = if owner.is_null() {
-            Some(Owner::default())
-        } else {
-            parse_owner(&owner.to_string())
-        };
-        // As `parse_logins` of the v1 header: sorted, once each.
-        let mut logins = logins;
-        logins.sort_by_key(|p| p.as_str());
-        logins.dedup();
-        crate::donor::apply_report(
-            &self.relay,
-            &donor_id,
-            Some(logins),
-            Some(i64::from(slots)),
-            owner,
-        );
-        // The owner's page on the device shows what the gateway makes of the donor.
-        let view = {
-            let inner = self.relay.lock();
-            inner
-                .pool
-                .donor(&donor_id)
-                .map(|d| d.public(&inner.pool.cfg, crate::now()))
-                .unwrap_or(serde_json::Value::Null)
-        };
-        let _ = self
-            .out
-            .try_send(Out::Text(Control::DonorView { view }.encode()));
-        if start {
-            tokio::spawn(dispatch(self.relay.clone(), self.conn, donor_id));
+            crate::slack::login_not_renewed_later(
+                self.relay.clone(),
+                self.device_id.clone(),
+                gained,
+            );
         }
     }
 
@@ -818,7 +929,13 @@ impl Session {
             return;
         }
         let (donor_id, job_id) = (w.donor_id.clone(), w.job_id.clone());
-        inner.pool.seen(&donor_id, crate::now());
+        if inner
+            .conns
+            .get(&self.conn)
+            .is_some_and(|c| c.dispatches(&donor_id))
+        {
+            inner.pool.seen(&donor_id, crate::now());
+        }
         if inner.pool.start(&donor_id, &job_id, status, meta) {
             w.started = true;
             if let Some(live) = inner.live.get(&job_id) {
@@ -839,7 +956,13 @@ impl Session {
             return;
         }
         let w = inner.wire.remove(&id).expect("checked above");
-        inner.pool.seen(&w.donor_id, crate::now());
+        if inner
+            .conns
+            .get(&self.conn)
+            .is_some_and(|c| c.dispatches(&w.donor_id))
+        {
+            inner.pool.seen(&w.donor_id, crate::now());
+        }
         if w.started {
             let _ = w
                 .data
@@ -1050,7 +1173,13 @@ impl Session {
         self.pending.clear();
         let mut guard = self.relay.lock();
         let inner = &mut *guard;
-        inner.conns.remove(&self.conn);
+        if let Some(c) = inner.conns.remove(&self.conn) {
+            for id in c.donors.keys() {
+                if let Some(d) = inner.pool.donor_mut(id) {
+                    d.last_seen = 0.0;
+                }
+            }
+        }
         let mine: Vec<RequestId> = inner
             .wire
             .iter()
@@ -1074,6 +1203,17 @@ impl Session {
     }
 }
 
+fn new_default_failures(
+    old: &[Provider],
+    reported: &[Provider],
+) -> Vec<(Option<String>, Provider)> {
+    reported
+        .iter()
+        .filter(|p| !old.contains(p))
+        .map(|p| (None, *p))
+        .collect()
+}
+
 fn send_cancel(out: Outbox, id: RequestId, reason: &str) {
     let msg = Control::Cancel {
         id,
@@ -1094,8 +1234,11 @@ async fn dispatch(relay: Arc<Relay>, conn: u64, donor_id: String) {
             let next = {
                 let mut inner = relay.lock();
                 let inner = &mut *inner;
-                let Some(c) = inner.conns.get(&conn).filter(|c| c.share) else {
+                let Some(c) = inner.conns.get(&conn).filter(|c| !c.replaced) else {
                     return;
+                };
+                let Some(account) = c.donors.get(&donor_id).cloned() else {
+                    break;
                 };
                 let out = c.out.clone();
                 let Some(d) = inner.pool.donor(&donor_id) else {
@@ -1113,6 +1256,7 @@ async fn dispatch(relay: Arc<Relay>, conn: u64, donor_id: String) {
                         live.donor_wire = Some(wid);
                         let msg = Control::Job {
                             id: wid,
+                            account,
                             provider: job.provider,
                             path: job.path.clone(),
                             headers: live.headers.clone(),
@@ -1189,6 +1333,8 @@ pub fn close_device(inner: &mut Inner, device_id: &str, code: u16, reason: &str)
         .filter(|c| c.device_id == device_id)
     {
         c.share = false;
+        c.replaced = true;
+        c.donors.clear();
         let _ = c.out.try_send(Out::Close(code, reason.into()));
     }
 }
@@ -1257,6 +1403,7 @@ pub fn refresh_roles(inner: &mut Inner, device_id: &str) {
             .filter(|c| c.device_id == device_id)
         {
             c.share = false;
+            c.donors.clear();
         }
     }
 }

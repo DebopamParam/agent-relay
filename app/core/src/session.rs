@@ -5,9 +5,12 @@
 use crate::config::{self, Device, Paths};
 use crate::donor::{Donor, Logins, Settings};
 use crate::link::{Fatal, Link};
+use crate::login_finder::{primary_folder, Folder};
 use crate::proxy::{self, Proxy};
 use crate::{launch, panel, refresh};
 use protocol::DeviceKey;
+use provider::Provider;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -31,6 +34,8 @@ pub struct Options {
     /// Refuse to share with no login on the device. The app leaves it off: sharing then
     /// starts by itself once the person signs in.
     pub require_login: bool,
+    pub disabled_defaults: Vec<Provider>,
+    pub folders: Vec<Folder>,
 }
 
 impl Default for Options {
@@ -45,6 +50,8 @@ impl Default for Options {
             new_key: false,
             refresh: true,
             require_login: true,
+            disabled_defaults: Vec::new(),
+            folders: Vec::new(),
         }
     }
 }
@@ -114,40 +121,75 @@ impl Session {
             return Err(StartError::NotInvitedToUse);
         }
         let mut tasks = Vec::new();
+        let settings = Settings {
+            slots: opts.slots.clamp(1, protocol::messages::MAX_SLOTS),
+            stop_at: opts.stop_at,
+        };
+        let mut accounts = BTreeMap::new();
         let donor = if opts.share {
             let logins = Logins::from_env();
-            if opts.require_login && logins.available().is_empty() {
-                return Err(StartError::NoLogins);
-            }
-            let donor = Donor::new(
+            let mut donor = Donor::new(
                 paths.clone(),
                 device.gateway.clone(),
                 logins,
-                Settings {
-                    slots: opts.slots.clamp(1, protocol::messages::MAX_SLOTS),
-                    stop_at: opts.stop_at,
-                },
+                settings.clone(),
             )
             .map_err(StartError::Other)?;
-            Some(Arc::new(donor))
+            donor
+                .providers
+                .retain(|p| !opts.disabled_defaults.contains(p));
+            let donor = Arc::new(donor);
+            let mut seen_paths = HashSet::new();
+            let mut identities = Vec::new();
+            for &p in &donor.providers {
+                let folder = primary_folder(&donor.logins, p);
+                seen_paths.insert((p, canonical(&folder)));
+                identities.push((p, donor.logins.identity(p)));
+            }
+            for folder in &opts.folders {
+                if !seen_paths.insert((folder.provider, canonical(folder))) {
+                    continue;
+                }
+                let mut account = Donor::new_account(
+                    paths.clone(),
+                    device.gateway.clone(),
+                    folder.clone(),
+                    settings.clone(),
+                )
+                .map_err(StartError::Other)?;
+                let identity = account.logins.identity(folder.provider);
+                if identities
+                    .iter()
+                    .any(|(p, id)| *p == folder.provider && id.same_account(&identity))
+                {
+                    continue;
+                }
+                identities.push((folder.provider, identity));
+                if accounts.len() == protocol::messages::MAX_ACCOUNTS {
+                    return Err(StartError::Other(
+                        "Too many extra login folders for this device.".into(),
+                    ));
+                }
+                account.changed = donor.changed.clone();
+                account.default_donor = Some(donor.clone());
+                accounts.insert(folder.key(), Arc::new(account));
+            }
+            if opts.require_login
+                && donor.current_logins().is_empty()
+                && accounts.values().all(|a| a.current_logins().is_empty())
+            {
+                return Err(StartError::NoLogins);
+            }
+            Some(donor)
         } else {
             None
         };
-        let link =
-            Arc::new(Link::new(device.clone(), key, donor.clone()).map_err(StartError::Other)?);
+        let mut link = Link::new(device.clone(), key, donor.clone()).map_err(StartError::Other)?;
+        link.accounts = accounts;
+        let link = Arc::new(link);
 
         let mut panel_port = None;
         if let Some(donor) = &donor {
-            if opts.refresh {
-                tasks.push(tokio::spawn(refresh::watch(donor.clone())));
-            }
-            let d = donor.clone();
-            tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    d.reload_owner();
-                }
-            }));
             if let Some(pp) = opts.panel_port {
                 match tokio::net::TcpListener::bind(("127.0.0.1", pp)).await {
                     Ok(l) => {
@@ -192,6 +234,18 @@ impl Session {
             });
         }
 
+        for donor in link.donor.iter().chain(link.accounts.values()) {
+            if opts.refresh {
+                tasks.push(tokio::spawn(refresh::watch(donor.clone())));
+            }
+            let donor = donor.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    donor.reload_owner();
+                }
+            }));
+        }
         let runner = tokio::spawn(link.clone().run());
         Ok(Session {
             device,
@@ -222,8 +276,15 @@ impl Session {
         for t in self.tasks {
             t.abort();
         }
-        if let Some(d) = &self.donor {
-            d.drop_all();
+        for donor in self.link.donor.iter().chain(self.link.accounts.values()) {
+            donor.drop_all();
         }
     }
+}
+
+fn canonical(folder: &Folder) -> std::path::PathBuf {
+    folder
+        .path
+        .canonicalize()
+        .unwrap_or_else(|_| folder.path.clone())
 }

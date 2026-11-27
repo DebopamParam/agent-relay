@@ -123,6 +123,7 @@ pub fn donor_from(v: &Value) -> Result<Donor, String> {
         f(m.get("created_at")).unwrap_or(0.0),
         per_provider(m.get("shares"), |w| per_window(w, Value::as_f64)),
     );
+    d.account_of = s(m.get("account_of"));
     d.used_tokens = i(m.get("used_tokens"));
     d.requests = i(m.get("requests"));
     d.paused = m.get("paused").and_then(Value::as_bool).unwrap_or(false);
@@ -165,11 +166,15 @@ pub fn donor_json(d: &Donor) -> Value {
         .iter()
         .map(|(p, n)| (p.as_str().into(), json!(n)))
         .collect();
-    json!({
+    let mut value = json!({
         "id": d.id, "name": d.name, "token_sha": d.token_sha, "created_at": d.created_at,
         "shares": shares, "used_tokens": d.used_tokens, "requests": d.requests, "paused": d.paused,
         "limited_until": limited, "windows": windows, "tokens": tokens,
-    })
+    });
+    if let Some(base) = &d.account_of {
+        value["account_of"] = json!(base);
+    }
+    value
 }
 
 /// A consumer as `Consumer.saved()` writes it.

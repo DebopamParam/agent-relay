@@ -285,3 +285,18 @@ details .cmds + .lab { margin-top: 12px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+button.email {
+  min-height: 0;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+button.email > .blurred { filter: blur(5px); }
+.login-list { margin-bottom: 12px; }
+.login-list li { padding: 12px 0; }
+.login-list .what { gap: 6px; }
+.login-folder { display: grid; gap: 8px; margin-top: 12px; }
+.login-folder label { display: grid; gap: 4px; }

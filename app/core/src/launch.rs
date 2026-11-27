@@ -107,6 +107,8 @@ pub fn codex_serve_profile(paths: &Paths, local: &str) -> std::io::Result<()> {
 
 /// Marks the PATH line in the login shell's output, which a profile may add its own lines to.
 const PATH_MARK: &str = "__relay_path__";
+const CODEX_HOME_MARK: &str = "__RELAY_CODEX_HOME__=";
+const CLAUDE_DIR_MARK: &str = "__RELAY_CLAUDE_CONFIG_DIR__=";
 /// Longest the login shell may take to print its PATH.
 const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -131,7 +133,29 @@ pub fn adopt_login_path() {
     if cfg!(windows) {
         return;
     }
-    let shell = std::env::var("SHELL")
+    let login = login_environment()[0].as_deref().unwrap_or_default();
+    let current = std::env::var("PATH").unwrap_or_default();
+    let home = config::home_dir();
+    let merged = merge_paths(login, &current, &home);
+    if merged != current {
+        std::env::set_var("PATH", &merged);
+    }
+}
+
+/// PATH and the supported CLI home variables from one login shell, cached for the process.
+pub(crate) fn login_environment() -> &'static [Option<String>; 3] {
+    static LOGIN: std::sync::OnceLock<[Option<String>; 3]> = std::sync::OnceLock::new();
+    LOGIN.get_or_init(|| {
+        if cfg!(windows) {
+            Default::default()
+        } else {
+            login_shell_env(&login_shell()).unwrap_or_default()
+        }
+    })
+}
+
+fn login_shell() -> String {
+    std::env::var("SHELL")
         .ok()
         .filter(|s| s.starts_with('/'))
         .unwrap_or_else(|| {
@@ -141,18 +165,13 @@ pub fn adopt_login_path() {
                 "/bin/sh"
             }
             .to_string()
-        });
-    let login = login_shell_path(&shell).unwrap_or_default();
-    let current = std::env::var("PATH").unwrap_or_default();
-    let home = config::home_dir();
-    let merged = merge_paths(&login, &current, &home);
-    if merged != current {
-        std::env::set_var("PATH", &merged);
-    }
+        })
 }
 
-fn login_shell_path(shell: &str) -> Option<String> {
-    let script = format!("printf '\\n{PATH_MARK}%s\\n' \"$PATH\"");
+fn login_shell_env(shell: &str) -> Option<[Option<String>; 3]> {
+    let script = format!(
+        "printf '\n{PATH_MARK}%s\n{CODEX_HOME_MARK}%s\n{CLAUDE_DIR_MARK}%s\n' \"$PATH\" \"$CODEX_HOME\" \"$CLAUDE_CONFIG_DIR\""
+    );
     let mut child = std::process::Command::new(shell)
         .args(["-ilc", &script])
         .stdin(std::process::Stdio::null())
@@ -176,10 +195,12 @@ fn login_shell_path(shell: &str) -> Option<String> {
     }
     let mut out = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
-    out.lines()
-        .rev()
-        .find_map(|l| l.strip_prefix(PATH_MARK))
-        .map(str::to_string)
+    Some([PATH_MARK, CODEX_HOME_MARK, CLAUDE_DIR_MARK].map(|mark| {
+        out.lines()
+            .rev()
+            .find_map(|line| line.strip_prefix(mark))
+            .map(str::to_owned)
+    }))
 }
 
 /// `login`, then `current`, then the [`INSTALL_DIRS`] that exist: once each, empty and
@@ -336,10 +357,12 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let got = login_shell_path(shell.to_str().unwrap()).unwrap();
+        let got = login_shell_env(shell.to_str().unwrap()).unwrap()[0]
+            .clone()
+            .unwrap();
         assert!(got.starts_with("/from/profile:"), "{got}");
         let t = std::time::Instant::now();
-        assert_eq!(login_shell_path(slow.to_str().unwrap()), None);
+        assert_eq!(login_shell_env(slow.to_str().unwrap()), None);
         assert!(t.elapsed() < std::time::Duration::from_secs(10));
     }
 

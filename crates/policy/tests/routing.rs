@@ -1887,3 +1887,42 @@ fn usage_older_than_a_day_is_dropped() {
     c.note_usage(T, 1.0);
     assert_eq!(c.used(BudgetWindow::Day, T), 1);
 }
+
+#[test]
+fn codex_accounts_on_one_device_keep_separate_shares_benches_and_pins() {
+    let base = donor_with("mine", 12.0, 1.0, &[CODEX], 4);
+    let mut extra = donor_with("extra", 26.0, 2.0, &[CODEX], 4);
+    extra.account_of = Some(base.id.clone());
+    let mut relay = pool(vec![base, extra]);
+    let c = consumer("other");
+    let submit = |p: &mut Pool, c, session| p.add_job(slot_job(c, session));
+
+    let first = submit(&mut relay, &c, "keep");
+    assert_eq!(relay.assign(&first, T), Some(How::New));
+    assert_eq!(donor_of(&relay, &first).as_deref(), Some("extra"));
+    assert_eq!(relay.donor("mine").unwrap().share(CODEX, H5), 12.0);
+    assert_eq!(relay.donor("extra").unwrap().share(CODEX, H5), 26.0);
+
+    let next = submit(&mut relay, &c, "keep");
+    assert_eq!(relay.assign(&next, T), Some(How::Pinned));
+    assert_eq!(donor_of(&relay, &next).as_deref(), Some("extra"));
+    assert!(relay.bench("extra", CODEX, &Meta::new(), T).unwrap() > T);
+    assert!(relay.donor("mine").unwrap().limited_until.is_empty());
+
+    let after = submit(&mut relay, &c, "keep");
+    assert_eq!(relay.assign(&after, T), Some(How::Switched));
+    assert_eq!(donor_of(&relay, &after).as_deref(), Some("mine"));
+
+    let base = donor("mine");
+    let mut extra = donor("extra");
+    extra.account_of = Some(base.id.clone());
+    let mut relay = pool(vec![base, extra]);
+    let own = submit(&mut relay, &me(), "own");
+    assert_eq!(relay.assign(&own, T), None);
+    relay.waiting.push_back(own);
+    assert_eq!(relay.next_for("extra", T + 1.0), None);
+    let mut other_device = slot_job(&c, "same-person");
+    other_device.own_donors = vec!["mine".into()];
+    let own = relay.add_job(other_device);
+    assert_eq!(relay.assign(&own, T), None);
+}

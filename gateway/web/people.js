@@ -7,6 +7,14 @@
    own invite; the gateway never routes a person's requests to any of their own computers. */
 import { html, useState, useEffect, useRef } from './preact.js';
 
+export function Email({ text }) {
+  const [shown, setShown] = useState(false);
+  return html`<button type="button" class="email" aria-label=${shown ? 'Hide email' : 'Show email'}
+    aria-pressed=${shown} onClick=${() => setShown(!shown)}>
+    <span class=${shown ? '' : 'blurred'} aria-hidden=${!shown}>${text}</span>
+  </button>`;
+}
+
 export function initPeople(ctx) {
   const { api, errText, Fmt, AGENTS, SHORT, patchSnap, Pill, Chip, Confirm, Seg, Icon } = ctx;
   const DASH = '—';
@@ -61,12 +69,20 @@ export function initPeople(ctx) {
       return p;
     };
     const usage = v2.usage || {};
+    const extras = new Map();
+    for (const d of snap.donors) {
+      if (!d.account_of) continue;
+      if (!extras.has(d.account_of)) extras.set(d.account_of, []);
+      extras.get(d.account_of).push(d.id);
+    }
     for (const d of v2.devices) {
       const p = get(d.person);
       p.devices.push({ ...d, label: label(snap, d) });
       for (const w of ['hour', 'day']) {
         if (d.consumer_id && usage[d.consumer_id]) add(p.used[w], usage[d.consumer_id][w]);
-        if (d.donor_id && usage[d.donor_id]) add(p.gave[w], usage[d.donor_id][w]);
+        for (const id of [d.donor_id, ...(extras.get(d.donor_id) || [])]) {
+          if (id && usage[id]) add(p.gave[w], usage[id][w]);
+        }
       }
     }
     for (const i of v2.invites) get(i.person).invites.push(i);
@@ -75,7 +91,7 @@ export function initPeople(ctx) {
     const latest = v2.release && v2.release.version;
     for (const p of by.values()) {
       p.online = p.devices.filter((d) => d.online).length;
-      p.renew = [...new Set(p.devices.flatMap((d) => d.renew_failed || []))];
+      p.renew = [...new Set(p.devices.flatMap((d) => [...(d.renew_failed || []), ...(d.accounts || []).filter((a) => a.renew_failed).map((a) => a.provider)]))];
       p.behind = p.devices.filter((d) => (min && older(d.version, min)) || (latest && older(d.version, latest)));
       p.last = Math.max(0, ...p.devices.map((d) => d.last_seen || 0));
       p.state = p.online ? 'online' : p.devices.length ? 'offline' : p.invites.some((i) => i.opened_at) ? 'opened' : p.invites.length ? 'invited' : 'expired';
@@ -434,7 +450,7 @@ export function initPeople(ctx) {
       const r = await api('DELETE', `/api/devices/${encodeURIComponent(d.id)}`);
       if (r.ok || r.status === 404) patchSnap((sn) => {
         sn.v2.devices = sn.v2.devices.filter((x) => x.id !== d.id);
-        sn.donors = sn.donors.filter((x) => x.id !== d.donor_id);
+        sn.donors = sn.donors.filter((x) => x.id !== d.donor_id && x.account_of !== d.donor_id);
         sn.consumers = sn.consumers.filter((x) => x.id !== d.consumer_id);
       });
     };
@@ -474,13 +490,28 @@ export function initPeople(ctx) {
               <div><dt>System</dt><dd>${d.os || DASH}</dd></div>
               <div><dt>Joined</dt><dd>${Fmt.ago(d.created_at)}</dd></div>
             </dl>
-            ${d.renew_failed && d.renew_failed.length ? html`<p class="alert bad">${renewText(d.renew_failed)}. The person should sign in to it again on this computer.</p>` : null}
+            ${!d.accounts?.length && d.renew_failed?.length ? html`<p class="alert bad">${renewText(d.renew_failed)}. The person should sign in to it again on this computer.</p>` : null}
             ${behind ? html`<p class="alert ${behind}">${below ? below.text : `Version ${latest} is out.`}</p>` : null}
             ${donor ? html`<${ShareEditor} device=${d} donor=${donor} />` : null}
+            ${d.accounts?.length ? html`<ul class="rels">
+              ${d.accounts.map((a) => {
+                const account = snap.donors.find((x) => x.id === a.donor_id);
+                const agent = account?.providers?.[a.provider];
+                const identity = a.email || a.folder;
+                return html`<li class="rel" key=${a.donor_id + a.provider}>
+                  <${Chip} p=${a.provider} />
+                  <span class="who">
+                    ${identity.includes('@') ? html`<${Email} key=${identity} text=${identity} />` : identity}
+                    <em>${a.renew_failed ? 'Login could not be renewed' : `${Fmt.compact(agent?.used_tokens || 0)} tokens`}</em>
+                  </span>
+                  <button class="btn btn-sm btn-quiet" type="button" onClick=${() => onSelect('donor', a.donor_id)}>Share →</button>
+                </li>`;
+              })}
+            </ul>` : null}
             <${DeviceLogs} device=${d} snap=${snap} />
             <div class="links">
               ${d.consumer_id ? html`<button class="btn btn-sm btn-quiet" type="button" onClick=${() => onSelect('consumer', d.consumer_id)}>Its requests →</button>` : null}
-              ${d.donor_id ? html`<button class="btn btn-sm btn-quiet" type="button" onClick=${() => onSelect('donor', d.donor_id)}>What it serves →</button>` : null}
+              ${d.donor_id && !d.accounts?.length ? html`<button class="btn btn-sm btn-quiet" type="button" onClick=${() => onSelect('donor', d.donor_id)}>What it serves →</button>` : null}
             </div>
           </section>`;
         })}

@@ -50,7 +50,7 @@ DRIVER = shutil.which("tauri-driver") or str(Path.home() / ".cargo/bin/tauri-dri
 SHOTS = Path(sys.argv[sys.argv.index("--shots") + 1]) if "--shots" in sys.argv else None
 GW, UP, WD = 15787, 15900, 15444
 ADMIN = "smoke-admin-token-0123456789"
-EMAIL = "riya.smoke@example.com"  # the stand-in Claude login's account: shown, never sent
+EMAIL = "riya.smoke@example.com"  # the stand-in Claude login's display email
 results = []
 
 
@@ -338,6 +338,12 @@ def main():
         check("first run shows whose Claude login it is", wd.text("#account-claude") == f"{EMAIL} · Claude Max 5x",
               wd.text("#account-claude"))
         check("no account line for a login that is not there", wd.text("#account-codex") is None)
+        check("account email is blurred by default", wd.js(
+            "return getComputedStyle(document.querySelector('#account-claude .email span')).filter.startsWith('blur(')"))
+        wd.click('#account-claude button[aria-label="Show email"]')
+        check("account email can be revealed", wd.js(
+            "return getComputedStyle(document.querySelector('#account-claude .email span')).filter === 'none'"))
+        wd.click('#account-claude button[aria-label="Hide email"]')
         wd.shot("2-first-run")
         wd.js("window.scrollTo(0, document.body.scrollHeight); return true;")
         time.sleep(0.3)
@@ -415,8 +421,9 @@ def main():
             check("the zip holds the app log and no login", status == 200 and "app session started" in log
                   and "sk-ant-oat" not in log and invite["token"] not in log, log[-300:])
             check("the login's email is not in the uploaded log", EMAIL not in log)
-        check("the login's email never reaches the gateway", EMAIL not in json.dumps(state)
-              and EMAIL not in (tmp / "gateway.log").read_text(errors="replace")
+        check("the admin snapshot labels the shared login", EMAIL in json.dumps(state))
+        check("the login's email stays out of gateway logs and disk",
+              EMAIL not in (tmp / "gateway.log").read_text(errors="replace")
               and all(EMAIL not in f.read_text(errors="replace") for f in (tmp / "data").rglob("*.json")))
         wd.shot("6-settings")
 

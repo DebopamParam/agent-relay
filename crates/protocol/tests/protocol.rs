@@ -316,6 +316,7 @@ fn every_message_round_trips() {
             version: "2.0.0".into(),
             share: true,
             renew_failed: vec![Provider::Claude],
+            accounts: Vec::new(),
         },
         Control::Ack { id, bytes: 4096 },
         Control::Req {
@@ -328,6 +329,7 @@ fn every_message_round_trips() {
             rid: Some("req_0123456789abcdef".into()),
         },
         Control::Job {
+            account: None,
             id,
             provider: Provider::Codex,
             path: "/responses".into(),
@@ -358,6 +360,7 @@ fn every_message_round_trips() {
             reason: "client_gone".into(),
         },
         Control::DonorView {
+            accounts: Default::default(),
             view: serde_json::json!({"state": "ready"}),
         },
         Control::Notice {
@@ -453,6 +456,7 @@ fn bounds_are_checked_on_decode() {
         version: "2.0.0".into(),
         share: false,
         renew_failed: vec![],
+        accounts: Vec::new(),
     };
     assert!(Control::decode(&status(64).encode()).is_ok());
     assert_eq!(

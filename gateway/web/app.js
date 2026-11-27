@@ -4,7 +4,7 @@
    at most a few times a second, so heavy traffic costs the same to draw as light traffic. */
 import { html, render, useState, useEffect, useLayoutEffect, useRef, useMemo, useReducer } from './preact.js';
 import { initWizards } from './wizards.js';
-import { initPeople } from './people.js';
+import { Email, initPeople } from './people.js';
 
 const DASH = '—';
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -134,7 +134,7 @@ const store = {
       this.inflight.delete(ev.id);
       this.remember(ev);
       this.trim();
-      if (ev.phase === 'done') { this.pulse('c:' + ev.consumer_id); if (ev.donor_id) this.pulse('d:' + ev.donor_id); }
+      if (ev.phase === 'done') { this.pulse('c:' + ev.consumer_id); if (ev.donor_id) this.pulse('d:' + donorDevice(ev.donor_id)); }
     } else {
       this.inflight.set(ev.id, ev);
     }
@@ -170,10 +170,12 @@ async function refetch() {
 setInterval(() => { if (!document.hidden && Date.now() - store.heard >= 8000) refetch(); }, 4000);
 
 /* ---------------- derived view ---------------- */
+// Account records keep their own details and share one node on the traffic map.
+const donorDevice = (id) => id.split('~', 1)[0];
 const inc = (m, k, n = 1) => m.set(k, (m.get(k) || 0) + n);
 function derive(snap, inflight, recent, pf) {
   const want = (p) => !pf || p === pf;
-  const cLive = new Map(), dLive = new Map(), pairs = new Map();
+  const cLive = new Map(), dLive = new Map(), deviceLive = new Map(), pairs = new Map();
   const pair = (c, d) => {
     const k = c + '|' + d;
     let p = pairs.get(k);
@@ -187,6 +189,7 @@ function derive(snap, inflight, recent, pf) {
     inc(cLive, e.consumer_id);
     if (!e.donor_id) { waiting++; continue; }
     inc(dLive, e.donor_id);
+    inc(deviceLive, donorDevice(e.donor_id));
     const p = pair(e.consumer_id, e.donor_id);
     p.live++; p.last = Math.max(p.last, e.at); p.providers.add(e.provider);
   }
@@ -204,7 +207,14 @@ function derive(snap, inflight, recent, pf) {
   const consumers = new Map(snap.consumers.map((c) => [c.id, c]));
   const donors = new Map(snap.donors.map((d) => [d.id, d]));
   for (const [k, p] of pairs) if (!consumers.has(p.consumer_id) || !donors.has(p.donor_id)) pairs.delete(k);
-  return { cLive, dLive, pairs, flying, waiting, consumers, donors };
+  const devices = new Map(snap.donors.filter((d) => !d.account_of).map((d) => [d.id, d]));
+  for (const account of snap.donors.filter((d) => d.account_of)) {
+    const base = devices.get(account.account_of);
+    if (!base || !['ready', 'busy'].includes(account.state)) continue;
+    devices.set(base.id, { ...base, state: deviceLive.get(base.id) ? 'busy' : 'ready',
+      providers: { ...account.providers, ...base.providers } });
+  }
+  return { cLive, dLive, deviceLive, pairs, flying, waiting, consumers, donors, devices: [...devices.values()] };
 }
 // live: a request is in flight. warm: used within the cache window, so the session is still pinned.
 const relState = (p, warmFor) => (p.live ? 'live' : nowS() - p.last < warmFor ? 'warm' : 'expired');
@@ -283,7 +293,7 @@ function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onList, wa
   const [geo, setGeo] = useState({});
   const [cap, setCap] = useState(8);
   const [size, bump] = useReducer((x) => x + 1, 0);
-  const consumers = snap.consumers, donors = snap.donors;
+  const consumers = snap.consumers, donors = view.devices;
   const cGrid = consumers.length > cap, dGrid = donors.length > cap;
 
   useEffect(() => {
@@ -308,7 +318,7 @@ function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onList, wa
   // What each device shows: on (related to the selection, or nothing selected), and how its wire is drawn.
   const look = (kind, id, liveN) => {
     if (!sel) return { on: true, wire: liveN ? 'live' : 'idle' };
-    if (sel.kind === kind && sel.id === id) return { on: true, wire: liveN ? 'live' : 'warm', picked: true };
+    if (sel.kind === kind && (kind === 'donor' ? donorDevice(sel.id) : sel.id) === id) return { on: true, wire: liveN ? 'live' : 'warm', picked: true };
     if (sel.kind === kind) return { on: false, wire: 'idle' };
     const p = related.get(id);
     if (!p) return { on: false, wire: 'idle' };
@@ -330,7 +340,7 @@ function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onList, wa
   if (cGrid) wire('c:*', geo['c:*'], true, { on: true, wire: view.flying ? 'live' : 'idle' }, view.flying);
   else for (const c of consumers) wire('c:' + c.id, geo['c:' + c.id], true, look('consumer', c.id, view.cLive.get(c.id)), view.cLive.get(c.id));
   if (dGrid) wire('d:*', geo['d:*'], false, { on: true, wire: view.flying - view.waiting > 0 ? 'live' : 'idle' }, view.flying - view.waiting);
-  else for (const d of donors) wire('d:' + d.id, geo['d:' + d.id], false, look('donor', d.id, view.dLive.get(d.id)), view.dLive.get(d.id));
+  else for (const d of donors) wire('d:' + d.id, geo['d:' + d.id], false, look('donor', d.id, view.deviceLive.get(d.id)), view.deviceLive.get(d.id));
 
   const column = (kind, list, grid, liveMap) => {
     const isC = kind === 'consumer', prefix = isC ? 'c:' : 'd:';
@@ -391,7 +401,7 @@ function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onList, wa
         </span>
       </button>
     </div>
-    ${column('donor', donors, dGrid, view.dLive)}
+    ${column('donor', donors, dGrid, view.deviceLive)}
   </section>`;
 }
 
@@ -465,12 +475,15 @@ function patchSnap(fn) { if (store.snap) { fn(store.snap); store.touch(); } }
 function DonorPanel({ d, snap, view, events, relProps, onClose }) {
   const [busy, setBusy] = useState(false);
   // The owner's pause is theirs to lift, from their own device. The admin can still pause on top.
+  const account = snap.v2?.devices?.flatMap((device) => device.accounts || [])
+    .find((a) => a.donor_id === d.id && d.account_of);
+  const identity = account && (account.email || account.folder);
   const paused = d.paused_by === 'admin';
   const toggle = async () => {
     setBusy(true);
     try {
       const r = await api('POST', `/api/donors/${encodeURIComponent(d.id)}/${paused ? 'resume' : 'pause'}`, {});
-      if (r.ok && r.data && r.data.donor) patchSnap((s) => { s.donors = s.donors.map((x) => (x.id === d.id ? r.data.donor : x)); });
+      if (r.ok && r.data && r.data.donor) patchSnap((s) => { s.donors = s.donors.map((x) => (x.id === d.id ? { ...x, ...r.data.donor } : x)); });
     } catch { /* the next state push shows the truth */ }
     setBusy(false);
   };
@@ -484,11 +497,12 @@ function DonorPanel({ d, snap, view, events, relProps, onClose }) {
   const rels = [...view.pairs.values()].filter((p) => p.donor_id === d.id);
   return html`<div class="pane">
     <header class="pane-head">
-      <div class="title"><span class="kind">Donor</span><h2>${d.name}</h2></div>
+      <div class="title"><span class="kind">${account ? AGENTS[account.provider] : 'Donor'}</span><h2>${d.name}</h2>
+        ${identity && (identity.includes('@') ? html`<${Email} key=${identity} text=${identity} />` : identity)}</div>
       <${StatePill} state=${d.state} />${d.paused_by === 'owner' ? html`<span class="sub">by its owner</span>` : null}
       <span class="acts">
         <button class="btn btn-sm" type="button" disabled=${busy} onClick=${toggle}>${paused ? Icon.play() : Icon.pause()}${paused ? 'Resume' : 'Pause'}</button>
-        <${Confirm} label="Remove donor" ask="Remove?" icon=${Icon.trash()} onConfirm=${remove} />
+        ${!d.account_of && html`<${Confirm} label="Remove donor" ask="Remove?" icon=${Icon.trash()} onConfirm=${remove} />`}
         <button class="btn btn-sm btn-icon" type="button" aria-label="Close" title="Close (Esc)" onClick=${onClose}>${Icon.close()}</button>
       </span>
     </header>
@@ -669,7 +683,10 @@ function App() {
   const related = new Map();
   if (sel) for (const p of view.pairs.values()) {
     if (sel.kind === 'donor' && p.donor_id === sel.id) related.set(p.consumer_id, p);
-    if (sel.kind === 'consumer' && p.consumer_id === sel.id) related.set(p.donor_id, p);
+    if (sel.kind === 'consumer' && p.consumer_id === sel.id) {
+      const device = donorDevice(p.donor_id), prev = related.get(device);
+      related.set(device, { live: p.live + (prev?.live || 0), last: Math.max(p.last, prev?.last || 0) });
+    }
   }
   const events = store.recent.filter((e) => (!pf || e.provider === pf) && (!sel || (sel.kind === 'donor' ? e.donor_id === sel.id : e.consumer_id === sel.id)));
   const relProps = { filter: relFilter, setFilter: setRelFilter, onSelect: select, warmFor };

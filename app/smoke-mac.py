@@ -306,8 +306,8 @@ def main():
         page = text("main") or ""
         check("the Claude Code login is read from its keychain item", "Codex · not signed in" in page
               and "Claude Code · not signed in" not in page, page[:400])
-        check("first run shows whose Claude login it is: email from the file, plan from the keychain item",
-              text("#account-claude") == f"{smoke.EMAIL} · Claude Max 5x", text("#account-claude"))
+        check("first run shows whose Claude login it is from settings",
+              text("#account-claude") == smoke.EMAIL, text("#account-claude"))
         js("const a = document.querySelector('#autostart'); if (a && !a.checked) a.click(); return true;")
         shot("2-first-run")
         click("#start")

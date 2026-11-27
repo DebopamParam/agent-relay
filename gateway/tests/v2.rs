@@ -461,6 +461,7 @@ impl Ws {
             version: VERSION.into(),
             share: self.share.is_some(),
             renew_failed: vec![],
+            accounts: Vec::new(),
         };
         self.send(&msg).await;
         self.last_status = Instant::now();
@@ -850,7 +851,7 @@ async fn sockets_are_pinged_capped_and_donors_go_offline() {
     // One status, then silence: offline 15 s after it, while the socket stays open.
     let mut donor = connect(&gw, &d).await;
     donor.set_share(vec![Provider::Codex], 2).await;
-    let Msg::Text(Control::DonorView { view }) = donor
+    let Msg::Text(Control::DonorView { view, .. }) = donor
         .expect("donor_view", 5 * SECOND, |m| {
             matches!(m, Msg::Text(Control::DonorView { .. }))
         })
@@ -2135,6 +2136,7 @@ fn renew_status(failed: Vec<Provider>) -> Control {
         version: VERSION.into(),
         share: false,
         renew_failed: failed,
+        accounts: Vec::new(),
     }
 }
 
@@ -2608,4 +2610,100 @@ async fn without_slack_nothing_is_sent_and_apps_are_told() {
         Value::Null
     );
     a1.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_status_and_an_extra_account_share_the_original_device_socket() {
+    let gw = Gateway::start("accounts", &[]);
+    let d = gw.member(
+        "Ada",
+        "Desk",
+        json!({
+            "uses": true, "shares": {"codex": {"5h": 20, "week": 10}}
+        }),
+    );
+    let mut donor = connect(&gw, &d).await;
+    // Old apps omit accounts entirely and keep their original donor ID.
+    let legacy = Control::Status {
+        logins: vec![Provider::Codex],
+        slots: 2,
+        owner: Value::Null,
+        version: VERSION.into(),
+        share: true,
+        renew_failed: Vec::new(),
+        accounts: Vec::new(),
+    };
+    assert!(!legacy.encode().contains("accounts"));
+    donor.send(&legacy).await;
+    let Msg::Text(Control::DonorView { view, accounts }) = donor
+        .expect("legacy view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    let base = d.donor_id();
+    assert_eq!(view["id"], base);
+    assert_eq!(view["state"], "ready");
+    assert!(accounts.is_empty());
+
+    let key = "0123456789abcdef0123456789abcdef".to_owned();
+    let Control::Status {
+        logins,
+        slots,
+        owner,
+        version,
+        share,
+        renew_failed,
+        ..
+    } = legacy
+    else {
+        unreachable!()
+    };
+    donor
+        .send(&Control::Status {
+            logins,
+            slots,
+            owner,
+            version,
+            share,
+            renew_failed,
+            accounts: vec![protocol::messages::AccountStatus {
+                key: Some(key.clone()),
+                provider: Provider::Codex,
+                available: true,
+                owner: json!({"shares": {"codex": {"5h": 12, "week": 4}}}),
+                renew_failed: false,
+                folder: "work".into(),
+                email: None,
+            }],
+        })
+        .await;
+    let Msg::Text(Control::DonorView { view, accounts }) = donor
+        .expect("account view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    let share = |v: &Value| v["providers"]["codex"]["donation"]["5h"]["share"].as_f64();
+    assert_eq!(share(&view), Some(20.0));
+    assert_eq!(share(&accounts[&key]), Some(12.0));
+    assert_eq!(accounts[&key]["id"], format!("{base}~codex~{key}"));
+
+    let mut own = connect(&gw, &d).await;
+    let id = own
+        .req(&codex_body("own device may not use either account"))
+        .await;
+    assert_eq!(own.response(id, 5 * SECOND).await.0, 429);
+
+    // Switching back to an old app withdraws the extra login without losing its record.
+    let old = sharing(&gw, &d, 2).await;
+    old.close().await;
+    assert_eq!(
+        gw.donor_state(&format!("{base}~codex~{key}"))["state"],
+        "offline"
+    );
 }

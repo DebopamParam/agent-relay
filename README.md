@@ -102,6 +102,19 @@ When a login expires within 5 minutes, the app renews it in place with the agent
 
 The app's Logins rows and `relay status` also say whose login it is: the account's email and plan (for example `riya@example.com · Claude Max`, `ChatGPT Plus`), from Codex's login and Claude Code's `.claude.json`. Nothing shows when the files do not say. The email stays on the computer: the gateway, the admin's dashboard, logs and error reports never get it.
 
+### Share a second login
+
+Open **Logins** in the app, tick **Share** beside each login you want to offer, and set its
+5-hour and weekly shares. The app checks the normal CLI homes, environment settings, shell
+configuration and nearby login folders. If a login is missing, choose **Add a folder…** and
+enter its CLI home. **Copy prompt** gives a coding agent instructions for finding the path.
+When the same account is found in multiple folders, it appears once if its identity is known.
+
+In a terminal, use `relay share --codex-home ~/.codex-work --claude-home ~/.claude-work`.
+Repeat either flag for more folders. The flags add to the logins the command normally
+shares. Each login is renewed in its own folder. Select an email in the app or the admin
+dashboard to reveal it, and select it again to hide it.
+
 ### In a terminal
 
 `relay` (crate `app/core`, installed with the app) does the same without a window:
@@ -165,7 +178,7 @@ Give it to Claude Code, Codex, OpenCode or any agent on that computer. The agent
 
 | Symptom | Cause and fix |
 | --- | --- |
-| The app says a login is missing | The login is in a non-default folder. Start the app (or `relay share`) with `CODEX_HOME=...` or `CLAUDE_CONFIG_DIR=...` pointing at it. |
+| The app says a login is missing | Choose **Add a folder…** under **Logins**, or pass `--codex-home` or `--claude-home` to `relay share`. |
 | Codex answers, but every command or patch fails with `bwrap: loopback: Failed RTM_NEWADDR` | Codex's sandbox cannot start inside Docker or gVisor. The container is the isolation there, so run `relay codex --sandbox danger-full-access`, or give the container `--cap-add SYS_ADMIN --security-opt seccomp=unconfined`. Keep the sandbox on laptops. |
 | `403 This route only serves the Codex client` | The CLI sent a client name the gateway does not know. The gateway log records it as `client_unknown`; add it to `RELAY_CODEX_CLIENTS` on the gateway and restart it. |
 | `400` naming a field | A newer CLI sent a request field that is not on the allowlist. See "Rules" in [AGENTS.md](AGENTS.md). |

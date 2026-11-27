@@ -348,21 +348,34 @@ An invite works once. The device keeps its key in a file only it can read (mode 
 
 | Type | Direction | Fields and meaning |
 | --- | --- | --- |
-| `status` | app → gw | `logins` (`["codex", "claude"]`), `slots` (at most 64), `owner` (see Owner settings and result meta), `version`, `share`, `renew_failed`. Sent every 5 s and on change. `share` is true only on the socket that takes jobs (`relay share`); a second sharing socket of the same device replaces the first, which is closed with 4409. A donor is offline 15 s after its last `status`. `renew_failed` lists logins whose renewal did not move their expiry (see Login refresh). |
-| `donor_view` | gw → app | `view`: the donor object above, after each `status` of a sharing socket, for the owner's page. |
+| `status` | app → gw | `logins` (`["codex", "claude"]`), `slots` (at most 64), `owner` (see Owner settings and result meta), `version`, `share`, `renew_failed`. Sent every 5 s and on change. `share` is true only on the socket that takes jobs (`relay share`); a second sharing socket of the same device replaces the first, which is closed with 4409. A donor is offline 15 s after its last `status`. `renew_failed` lists default logins whose renewal did not move their expiry (see Login refresh). Optional `accounts` is the current list of selected logins. |
+| `donor_view` | gw → app | `view`: the donor object above, after each `status` of a sharing socket, for the owner's page. Optional `accounts` maps extra account keys to donor views. |
 | `req` | app → gw | `id`, `provider`, `path` (`/responses` for Codex; `/v1/messages` or `/v1/messages/count_tokens` for Claude), `query`, `headers` (at most 32 pairs), `body_len`, and optionally `rid`, the request id the app's proxy made (see Request ids); then `body_len` bytes of frames. It goes through every check in What a consumer can send: allowlists, re-encoding, models, budgets, routing. At most 256 open requests and 64 MiB of half-sent bodies per socket. |
-| `job` | gw → app | `id`, `provider`, `path`, `headers`, `body_len`, `rid` (the request id, for the donor's log lines); then the gateway's re-encoded body as frames. The id is the gateway's, not the consumer's. |
+| `job` | gw → app | `id`, `provider`, `path`, `headers`, `body_len`, `rid` (the request id, for the donor's log lines); then the gateway's re-encoded body as frames. The optional `account` selects an extra account. Its absence selects the default login for that provider. The id is the gateway's, not the consumer's. |
 | `res_head` | donor → gw → consumer | `id`, `status`, `meta`: content type, rate-limit headers and `relay-reason` (see Owner settings and result meta). |
 | `res_end` | donor → gw → consumer | `id`, `usage` (`{"input", "cached", "output"}`), `first_byte_ms`. |
 | `res_abort` | donor → gw → consumer | `id`, `reason`: the provider stream broke, or the donor went away after the first byte. |
 | `cancel` | either way | `id`, `reason`. From a consumer: drop the request; the gateway tells the donor. From the gateway to a donor: stop the job. From a donor: as `res_abort`. |
 | `ack` | receiver → sender of a response | `id`, `bytes`: see Flow control. |
-| `notice` | gw → app | `kind` (`update_available`, `share_changed`, `login_not_renewed`, `come_online`), `text` (at most 2 KB). The app shows `text`. `relay-gateway` sends `come_online` to the sharing computers that are not sharing when someone asks donors to come online, and `login_not_renewed` to a computer whose `renew_failed` gains an agent (see Slack alerts); an update warning comes in `welcome`, a share change as a new `welcome`. |
+| `notice` | gw → app | `kind` (`update_available`, `share_changed`, `login_not_renewed`, `come_online`), `text` (at most 2 KB). The app shows `text`. `relay-gateway` sends `come_online` to the sharing computers that are not sharing when someone asks donors to come online, and `login_not_renewed` to a computer with a new account renewal failure (see Slack alerts); an update warning comes in `welcome`, a share change as a new `welcome`. |
 | `ask_donors` | app → gw | No fields. The person pressed **Ask donors to come online** (or ran `relay ask-donors`). Sent only when `welcome.alerts` is present. The gateway answers with `ask_donors_result`. |
 | `ask_donors_result` | gw → app | `outcome`: `sent`, `cooldown` (with `retry_at`, Unix seconds), `muted` (with `muted_until`, Unix seconds, left out for "until the admin turns it back on"), `not_set_up` (no Slack on this gateway), `not_allowed` (the device does not use the pool) or `failed` (Slack refused or did not answer; nothing was counted). A second `ask_donors` on the same socket within 10 s gets `cooldown` without asking Slack. |
 | `logs_request` | gw → app | `upload_id`, `token` (`lgt_…`, one use, 15 minutes). The app zips its log (`relay.log` or `app.log`, scrubbed of keys, tokens, addresses and home paths, plus a short `info.txt` of version and OS) and uploads it to `POST /v2/logs` with the token. Sent after `POST /api/devices/<id>/logs`, or as the answer to `logs_offer`. |
 | `logs_offer` | app → gw | No fields. The person pressed **Send logs** (or ran `relay send-logs`). The gateway answers with `logs_request`; at most one per device every 30 seconds, others are ignored. |
 | `error_report` | app → gw | `event`: one Sentry event, already scrubbed by the app. Sent only when `welcome.errors` is true. The gateway scrubs it again, tags it `source=app`, `device` and `app_version`, and forwards it to its tracker. At most 20 per socket in 10 minutes and 256 KiB each; more are dropped. |
+
+Each item in `status.accounts` carries `key`, `provider`, `available`, `owner`, `renew_failed`,
+`folder` (basename only) and `email` (null if unknown). A null `key` labels the default login
+for its provider. Its routing and settings still come from the top-level fields. An extra
+login has a stable 32-digit lowercase hex key. The gateway accepts up to 16 extra accounts
+for an authenticated sharing device. Each uses the admin's device limit for its provider
+and can report a lower limit in its own `owner`. Omitting an extra account takes it offline
+and retains its accumulated usage. Old apps omit `accounts` and share with their existing
+donor ID.
+
+The admin snapshot lists reported logins under `v2.devices[].accounts` with `provider`,
+`donor_id`, `folder`, `email` and `renew_failed`. An extra donor includes `account_of` with
+the device's original donor ID. Account labels are kept in memory while reported.
 
 The gateway checks every field's bounds and closes the socket with 4400 on a message it cannot read or does not expect.
 
@@ -421,11 +434,11 @@ An answer `{"ok": false, "error": "<code>"}`, an HTTP error or no answer is a fa
 
 naming the agents (Codex, Claude) that have no donor with a free slot (just "Ana asks donors to come online." when both have one), and mentioning each person with a Slack user who has a computer that may share one of those agents and is not sharing it now, never the asker. Names are escaped (`&`, `<`, `>`); mentions are built only from stored member ids that match `^[UW][A-Z0-9]{2,}$`. When the post succeeds, every connected computer that may share and is not sharing gets a `come_online` notice ("… Turn sharing on in Agent Relay if you can."), except the asker's computers. When it fails, the ask is not counted.
 
-**Login could not be renewed.** When a device's `status` adds an agent to `renew_failed` and the device still lists it 10 minutes later (the person's own Codex or Claude Code often renews the login in the meantime), at most once per device and agent every 12 hours (kept in the state file), the gateway posts
+**Login could not be renewed.** When a device reports a renewal failure in `status` and still reports it 10 minutes later (the person's own Codex or Claude Code often renews the login in the meantime), the gateway posts at most once per account every 12 hours. The time of the last alert is kept in the state file.
 
 > <@U0BO>, Agent Relay could not renew your Codex login on Desk, so it is not shared for now. Open Codex once on that computer to sign in again.
 
-starting with the device's person as a mention when they have a Slack user (else their name), and naming the computer, and sends that device a `login_not_renewed` notice. A mute does not hold this message back.
+The message names the computer and the login's agent, plus its email or folder name when available. It mentions the person when they have a linked Slack user. The device also gets a `login_not_renewed` notice. A mute does not hold this message back.
 
 ### Local side
 
@@ -435,7 +448,7 @@ The local key is the agent's proof to the proxy, which refuses any other with a 
 
 ### relay status
 
-`relay status --json` prints `{"home", "gateway", "device_id", "person", "roles", "connected", "refused", "warning", "owner", "usage", "logins"}` and exits 0 when connected, 2 when refused and 3 when the gateway cannot be reached. `logins` says whose login each agent on this computer uses, `{"codex": {"email", "plan"}, "claude": {…}}` (either value null when unknown), only for agents whose files name an account: Codex's `auth.json` (the `id_token`'s `email` and `https://api.openai.com/auth` → `chatgpt_plan_type`, as `ChatGPT Plus`) and Claude Code's `.claude.json` (`oauthAccount.emailAddress`, `planDisplayName`) or its login's `subscriptionType` (as `Claude Max`). It reads files only, never the keychain. The desktop app shows the same in its Logins rows. None of it is sent to the gateway (C1 in `docs/SECURITY.md`).
+`relay status --json` prints `{"home", "gateway", "device_id", "person", "roles", "connected", "refused", "warning", "owner", "usage", "logins"}` and exits 0 when connected, 2 when refused and 3 when the gateway cannot be reached. `logins` says whose login each agent on this computer uses, `{"codex": {"email", "plan"}, "claude": {…}}` (either value null when unknown), only for agents whose files name an account: Codex's `auth.json` (the `id_token`'s `email` and `https://api.openai.com/auth` → `chatgpt_plan_type`, as `ChatGPT Plus`) and Claude Code's `.claude.json` (`oauthAccount.emailAddress`, `planDisplayName`) or its login's `subscriptionType` (as `Claude Max`). It reads files only, never the keychain. The desktop app shows the same display fields in its Logins rows and lets the owner select extra accounts. The `relay status` command keeps its display fields local. Sharing status may include the selected login's email for the admin dashboard (C1 in `docs/SECURITY.md`).
 
 ### relay account
 
@@ -511,7 +524,7 @@ A `req` with the header `x-relay-check: client` asks whether the gateway accepts
 
 ### Login refresh
 
-When a shared login expires within 5 minutes, `relay share` runs the agent's own CLI on the login where it lies: `codex mcp list` for Codex, `claude -p /status` for Claude Code, with `CODEX_HOME` or `CLAUDE_CONFIG_DIR` pointing at the login, for at most 60 s. It then reads the login again. If the expiry did not move, it says "login could not be renewed" on the device and lists the agent in `renew_failed`, which the dashboard shows on the device; it does not try that expiry again until the login changes. `relay` never refreshes a copy of a login and never writes the login files itself.
+When a shared login expires within 5 minutes, `relay share` runs the agent's own CLI on the login where it lies: `codex mcp list` for Codex, `claude -p /status` for Claude Code, with `CODEX_HOME` or `CLAUDE_CONFIG_DIR` pointing at the login, for at most 60 s. It then reads the login again. If the expiry did not move, it says "login could not be renewed" on the device and reports the failure for that login, which the dashboard shows on the device; it does not try that expiry again until the login changes. `relay` never refreshes a copy of a login and never writes the login files itself.
 
 ### Minimum version
 

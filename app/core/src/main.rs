@@ -47,6 +47,8 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
                        per 12 hours; the admin can pause it)
   relay owner [pause|resume <codex|claude>]
 
+Share extra login folders with repeatable --codex-home <dir> and --claude-home <dir>.
+
 Files live in $RELAY_APP_HOME (default ~/.config/agent-relay; on macOS ~/Library/Application
 Support/Agent Relay; on Windows %APPDATA%\\Agent Relay).";
 
@@ -240,6 +242,23 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
         let panel_port: u16 = args.parsed("--panel-port")?.unwrap_or(config::PANEL_PORT);
         let no_panel = args.flag("--no-panel");
         let new_key = args.flag("--new-key");
+        let mut folders = Vec::new();
+        for (provider, flag) in [
+            (provider::Provider::Codex, "--codex-home"),
+            (provider::Provider::Claude, "--claude-home"),
+        ] {
+            while let Some(value) = args.value(flag)? {
+                let folder = relay_core::login_finder::Folder::manual(provider, &value)
+                    .ok_or_else(|| format!("{flag} needs a folder path"))?;
+                if !folder.path.is_dir() {
+                    return Err(format!("{flag} does not name an existing folder"));
+                }
+                folders.push(folder);
+            }
+        }
+        if !folders.is_empty() && !share {
+            return Err("Login folders require sharing.".into());
+        }
         args.done()?;
         Ok((
             share,
@@ -249,9 +268,10 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
             port,
             (!no_panel).then_some(panel_port),
             new_key,
+            folders,
         ))
     })();
-    let (share, serve, slots, stop_at, port, panel_port, new_key) = match parsed {
+    let (share, serve, slots, stop_at, port, panel_port, new_key, folders) = match parsed {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
@@ -279,13 +299,18 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
         new_key,
         refresh: true,
         require_login: true,
+        folders,
+        ..session::Options::default()
     };
     let mut running = match Session::start(paths, device.clone(), key, &opts).await {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
     if let Some(donor) = &running.donor {
-        let names: Vec<&str> = donor.current_logins().iter().map(|p| p.name()).collect();
+        let names: Vec<&str> = std::iter::once(donor)
+            .chain(running.link.accounts.values())
+            .flat_map(|d| d.current_logins().into_iter().map(|p| p.name()))
+            .collect();
         say(&format!(
             "● sharing {} through {}  ({slots} slots{})",
             names.join(" + "),

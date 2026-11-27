@@ -224,6 +224,8 @@ impl DonorState {
 #[derive(Clone, Debug)]
 pub struct Donor {
     pub id: String,
+    /// The device's original donor id for an additional login.
+    pub account_of: Option<String>,
     pub name: String,
     pub token_sha: String,
     pub created_at: f64,
@@ -281,6 +283,7 @@ impl Donor {
     ) -> Donor {
         Donor {
             id: id.into(),
+            account_of: None,
             name: name.into(),
             token_sha: token_sha.into(),
             created_at,

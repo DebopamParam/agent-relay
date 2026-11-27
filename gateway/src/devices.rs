@@ -25,6 +25,31 @@ use std::time::Duration;
 /// Invites that are used or expired stay this long (for the dashboard), then go.
 const INVITE_KEEP_SECONDS: f64 = 86400.0;
 
+/// Account display details from the latest sharing status, kept in memory.
+#[derive(Clone, PartialEq)]
+pub struct SharedAccount {
+    pub key: Option<String>,
+    pub provider: Provider,
+    pub folder: String,
+    pub email: Option<String>,
+    pub renew_failed: bool,
+}
+
+impl std::fmt::Debug for SharedAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedAccount([redacted])")
+    }
+}
+
+impl SharedAccount {
+    pub fn donor_id(&self, base: &str) -> String {
+        self.key.as_ref().map_or_else(
+            || base.to_owned(),
+            |key| format!("{base}~{}~{key}", self.provider.as_str()),
+        )
+    }
+}
+
 /// One app device.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppDevice {
@@ -41,6 +66,7 @@ pub struct AppDevice {
     pub os: Option<String>,
     /// Logins the app tried to renew and could not (the expiry did not move).
     pub renew_failed: Vec<Provider>,
+    pub accounts: Vec<SharedAccount>,
 }
 
 impl AppDevice {
@@ -57,13 +83,24 @@ impl AppDevice {
 
     /// The device in `/api/state`. Never the key.
     pub fn public(&self, online: bool) -> Value {
-        json!({
+        let mut view = json!({
             "id": self.id, "name": self.name, "person": self.person, "roles": self.roles(),
             "consumer_id": self.consumer_id, "donor_id": self.donor_id,
             "created_at": self.created_at, "last_seen": self.last_seen,
             "version": self.version, "os": self.os, "online": online,
             "renew_failed": self.renew_failed,
-        })
+        });
+        if let Some(base) = &self.donor_id {
+            view["accounts"] = json!(self
+                .accounts
+                .iter()
+                .map(|a| json!({
+                    "provider": a.provider, "donor_id": a.donor_id(base),
+                    "folder": a.folder, "email": a.email, "renew_failed": a.renew_failed,
+                }))
+                .collect::<Vec<_>>());
+        }
+        view
     }
 }
 
@@ -190,6 +227,7 @@ pub fn load(data: &Value) -> V2 {
             version: s(d.get("version")),
             os: s(d.get("os")),
             renew_failed: providers(d.get("renew_failed")),
+            accounts: Vec::new(),
         });
     }
     for i in list("invites") {
@@ -504,9 +542,16 @@ pub fn remove_device(relay: &Relay, inner: &mut Inner, device_id: &str) -> bool 
     };
     let device = inner.v2.devices.remove(i);
     let pool = &mut inner.pool;
+    let extras: Vec<String> = pool
+        .donors
+        .iter()
+        .filter(|d| d.account_of.is_some() && d.account_of == device.donor_id)
+        .map(|d| d.id.clone())
+        .collect();
     for item in [device.donor_id.as_deref(), device.consumer_id.as_deref()]
         .into_iter()
         .flatten()
+        .chain(extras.iter().map(String::as_str))
     {
         pool.donors.retain(|d| d.id != item);
         pool.consumers.retain(|c| c.id != item);
@@ -526,10 +571,24 @@ pub fn remove_device(relay: &Relay, inner: &mut Inner, device_id: &str) -> bool 
 /// A donor or consumer was removed or reset by the admin: the device loses that role, and
 /// goes when it has none left. With the lock held.
 pub fn unlink(inner: &mut Inner, item: &str) {
+    let extras: Vec<String> = inner
+        .pool
+        .donors
+        .iter()
+        .filter(|d| d.account_of.as_deref() == Some(item))
+        .map(|d| d.id.clone())
+        .collect();
+    inner.pool.donors.retain(|d| !extras.contains(&d.id));
+    inner
+        .pool
+        .sessions
+        .retain(|_, s| !extras.contains(&s.donor_id));
     let mut gone = Vec::new();
     for d in &mut inner.v2.devices {
         if d.donor_id.as_deref() == Some(item) {
             d.donor_id = None;
+            d.accounts.clear();
+            d.renew_failed.clear();
         }
         if d.consumer_id.as_deref() == Some(item) {
             d.consumer_id = None;
@@ -626,7 +685,13 @@ pub async fn join(relay: Arc<Relay>, mut req: Req) -> Response {
             Some(n) => {
                 let full = !inner.v2.invites[n].shares.is_empty()
                     && inner.pool.cfg.max_donors != 0
-                    && inner.pool.donors.len() >= inner.pool.cfg.max_donors;
+                    && inner
+                        .pool
+                        .donors
+                        .iter()
+                        .filter(|d| d.account_of.is_none())
+                        .count()
+                        >= inner.pool.cfg.max_donors;
                 if full
                     && !inner.v2.invites[n].invite.used
                     && t <= inner.v2.invites[n].invite.expires_at
@@ -686,6 +751,7 @@ pub async fn join(relay: Arc<Relay>, mut req: Req) -> Response {
                                 version: None,
                                 os: None,
                                 renew_failed: Vec::new(),
+                                accounts: Vec::new(),
                             };
                             let roles = device.roles();
                             inner.v2.devices.push(device);
