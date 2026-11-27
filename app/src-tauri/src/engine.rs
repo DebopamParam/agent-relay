@@ -6,15 +6,16 @@
 use crate::logic::{self, Shares};
 use policy::{Owner, Provider, Window};
 use relay_core::config::{self, Device, Paths};
-use relay_core::donor::Logins;
+use relay_core::donor::{Donor, Logins};
 use relay_core::link::{Fatal, Link};
+use relay_core::login_finder::{self, Candidate, Folder};
 use relay_core::session::{Options, Session, StartError};
 use relay_core::{account, join, launch, usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 /// `app.json` in the app home: what the app itself remembers.
@@ -33,6 +34,12 @@ pub struct AppFile {
     /// PATH at launch when an uninstall took it off (a reinstall uninstalls first).
     #[serde(default)]
     pub relay_command: bool,
+    #[serde(default)]
+    pub disabled_defaults: Vec<Provider>,
+    #[serde(default)]
+    pub shared_folders: Vec<Folder>,
+    #[serde(default)]
+    pub added_folders: Vec<Folder>,
 }
 
 fn yes() -> bool {
@@ -46,6 +53,9 @@ impl Default for AppFile {
             keep_fresh: true,
             name: String::new(),
             relay_command: false,
+            disabled_defaults: Vec::new(),
+            shared_folders: Vec::new(),
+            added_folders: Vec::new(),
         }
     }
 }
@@ -73,6 +83,8 @@ struct St {
 pub struct Engine {
     pub paths: Paths,
     st: Mutex<St>,
+    login_candidates: Mutex<Option<(Instant, Vec<Candidate>)>>,
+    settings_change: tokio::sync::Mutex<()>,
     /// Something the tray should look at now.
     pub changed: Notify,
 }
@@ -82,6 +94,8 @@ impl Engine {
         Arc::new(Engine {
             paths,
             st: Mutex::new(St::default()),
+            login_candidates: Mutex::new(None),
+            settings_change: tokio::sync::Mutex::new(()),
             changed: Notify::new(),
         })
     }
@@ -281,15 +295,21 @@ impl Engine {
         config::write_json(&self.paths.owner(), &saved).map_err(|e| e.to_string())
     }
 
-    /// Start on first run: the person's shares (lowered or as the admin set), then sharing
+    /// Start on first run: save the person's chosen shares, then start sharing
     /// and the relay account.
-    pub async fn start(self: &Arc<Self>, shares: Value, keep_fresh: bool) -> Result<(), String> {
-        let admin = self.admin();
-        let wanted = policy::clean_owner(&json!({"shares": shares}));
-        let mut owner = self.owner();
-        owner.shares = wanted.shares;
-        let owner = logic::clamp_owner(&owner, &admin);
-        self.save_owner(&owner)?;
+    pub async fn start(
+        self: &Arc<Self>,
+        shares: Option<Value>,
+        keep_fresh: bool,
+    ) -> Result<(), String> {
+        let _change = self.settings_change.lock().await;
+        if let Some(shares) = shares {
+            let admin = self.admin();
+            let wanted = policy::clean_owner(&json!({"shares": shares}));
+            let mut owner = self.owner();
+            owner.shares = wanted.shares;
+            self.save_owner(&logic::clamp_owner(&owner, &admin))?;
+        }
         let mut f = self.app_file();
         f.started = true;
         f.keep_fresh = keep_fresh;
@@ -320,6 +340,8 @@ impl Engine {
             serve: device.uses(),
             refresh: f.keep_fresh,
             require_login: false,
+            disabled_defaults: f.disabled_defaults,
+            folders: f.shared_folders,
             ..Options::default()
         };
         let mut proxy_error = None;
@@ -397,25 +419,136 @@ impl Engine {
         !agents.is_empty() && agents.iter().all(|p| owner.paused.contains(p))
     }
 
-    /// Lowers (or gives back up to the admin's mark) one share.
+    /// Sets a share within the admin's cap.
     pub fn set_share(&self, provider: &str, window: &str, value: f64) -> Result<(), String> {
         let (Some(p), Some(w)) = (Provider::parse(provider), Window::parse(window)) else {
             return Err("Unknown agent or window.".into());
         };
-        let next = logic::lower_share(&self.owner(), &self.admin(), p, w, value)
-            .ok_or("The admin does not share that, so there is nothing to lower.")?;
+        let next = logic::set_share(&self.owner(), &self.admin(), p, w, value)
+            .ok_or("Choose a share within the admin's limit for that agent and window.")?;
         self.save_owner(&next)
     }
 
-    pub async fn set_keep_fresh(self: &Arc<Self>, on: bool) -> Result<(), String> {
-        let mut f = self.app_file();
-        if f.keep_fresh == on {
-            return Ok(());
+    fn candidates(&self, f: &AppFile) -> Vec<Candidate> {
+        let mut cache = self
+            .login_candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((at, candidates)) = cache.as_ref() {
+            if at.elapsed() < Duration::from_secs(15) {
+                return candidates.clone();
+            }
         }
-        f.keep_fresh = on;
+        let folders: Vec<_> = f
+            .shared_folders
+            .iter()
+            .chain(&f.added_folders)
+            .cloned()
+            .collect();
+        let found = login_finder::discover(&folders);
+        *cache = Some((Instant::now(), found.clone()));
+        found
+    }
+
+    pub async fn add_login(&self, provider: &str, path: &str) -> Result<String, String> {
+        let _change = self.settings_change.lock().await;
+        let provider = Provider::parse(provider).ok_or("Unknown agent.")?;
+        let folder = Folder::manual(provider, path).ok_or("Enter an absolute folder path.")?;
+        if !Logins::for_folder(&folder, cfg!(target_os = "macos")).has_marker(provider) {
+            return Err("No login marker was found in that folder.".into());
+        }
+        let mut f = self.app_file();
+        if f.added_folders.contains(&folder) {
+            return Ok("This folder is already listed.".into());
+        }
+        let mut all: Vec<_> = f
+            .shared_folders
+            .iter()
+            .chain(&f.added_folders)
+            .cloned()
+            .collect();
+        all.push(folder.clone());
+        let found = login_finder::discover(&all);
+        if !found.iter().any(|c| c.folder == folder && !c.primary) {
+            return Ok("This account is already listed.".into());
+        }
+        f.added_folders.push(folder);
         self.save_app_file(&f)?;
-        if f.started {
-            // The renewal runs inside the session: restart it with the new setting.
+        *self
+            .login_candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), found));
+        Ok("Folder added.".into())
+    }
+
+    pub async fn set_login(self: &Arc<Self>, id: &str, enabled: bool) -> Result<(), String> {
+        let _change = self.settings_change.lock().await;
+        let mut f = self.app_file();
+        let candidate = self
+            .candidates(&f)
+            .into_iter()
+            .find(|c| c.id() == id)
+            .ok_or("That login folder is no longer listed.")?;
+        let p = candidate.folder.provider;
+        if enabled && !self.admin().contains_key(&p) {
+            return Err("The admin has not enabled sharing for this agent.".into());
+        }
+        if candidate.primary {
+            f.disabled_defaults.retain(|x| *x != p);
+            if !enabled {
+                f.disabled_defaults.push(p);
+            }
+        } else {
+            f.shared_folders.retain(|x| x != &candidate.folder);
+            if enabled {
+                if f.shared_folders.len() >= protocol::messages::MAX_ACCOUNTS {
+                    return Err("Too many extra logins for this device.".into());
+                }
+                f.shared_folders.push(candidate.folder);
+            }
+        }
+        self.save_app_file(&f)?;
+        self.restart_if_started(f.started).await
+    }
+
+    pub async fn set_login_share(&self, id: &str, window: &str, value: f64) -> Result<(), String> {
+        let _change = self.settings_change.lock().await;
+        let candidate = self
+            .candidates(&self.app_file())
+            .into_iter()
+            .find(|c| c.id() == id)
+            .ok_or("That login folder is no longer listed.")?;
+        let p = candidate.folder.provider;
+        if candidate.primary {
+            return self.set_share(p.as_str(), window, value);
+        }
+        let w = Window::parse(window).ok_or("Unknown window.")?;
+        let path = Donor::account_owner_path(&self.paths, &candidate.folder);
+        let donor = self
+            .lock()
+            .session
+            .as_ref()
+            .and_then(|s| s.link.accounts.get(id))
+            .cloned();
+        let owner = donor.as_ref().map_or_else(
+            || {
+                let data = config::read_json(&path).unwrap_or(Value::Null);
+                policy::clean_owner(&data)
+            },
+            |d| d.owner(),
+        );
+        let owner = logic::set_share(&owner, &self.admin(), p, w, value)
+            .ok_or("Choose a share within the admin's limit for that agent and window.")?;
+        if let Some(donor) = donor {
+            donor.set_owner(&owner.to_json());
+            Ok(())
+        } else {
+            config::write_json(&path, &owner.to_json()).map_err(|e| e.to_string())
+        }
+    }
+
+    async fn restart_if_started(self: &Arc<Self>, started: bool) -> Result<(), String> {
+        if started {
             let session = self.lock().session.take();
             if let Some(s) = session {
                 s.stop().await;
@@ -423,6 +556,17 @@ impl Engine {
             self.start_session().await?;
         }
         Ok(())
+    }
+
+    pub async fn set_keep_fresh(self: &Arc<Self>, on: bool) -> Result<(), String> {
+        let _change = self.settings_change.lock().await;
+        let mut f = self.app_file();
+        if f.keep_fresh == on {
+            return Ok(());
+        }
+        f.keep_fresh = on;
+        self.save_app_file(&f)?;
+        self.restart_if_started(f.started).await
     }
 
     /// The inputs of the tray state.
@@ -447,10 +591,22 @@ impl Engine {
             offline_for: link.as_ref().map_or(Duration::ZERO, |l| l.offline_for()),
             renew_failed: view["renew_failed"]
                 .as_array()
-                .is_some_and(|a| !a.is_empty()),
+                .is_some_and(|a| !a.is_empty())
+                || link.as_ref().is_some_and(|l| {
+                    l.accounts.values().any(|d| {
+                        d.page_state()["renew_failed"]
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty())
+                    })
+                }),
             shares: joined.as_ref().is_some_and(|(d, _)| d.shares()),
             paused_by_owner: !agents.is_empty() && agents.iter().all(|p| owner.paused.contains(p)),
-            paused_by_admin: view["view"]["paused_by"] == "admin",
+            paused_by_admin: view["view"]["paused_by"] == "admin"
+                && link.as_ref().is_none_or(|l| {
+                    l.accounts
+                        .values()
+                        .all(|d| d.page_state()["view"]["paused_by"] == "admin")
+                }),
         }
     }
 
@@ -553,32 +709,55 @@ impl Engine {
                 .collect();
             effective.insert(p.as_str().into(), Value::Object(m));
         }
-        let logins = Logins::from_env();
-        let renew_failed: Vec<String> = donor
-            .as_ref()
-            .map(|d| d.page_state()["renew_failed"].clone())
-            .and_then(|r| serde_json::from_value(r).ok())
-            .unwrap_or_default();
-        let login_list: Vec<Value> = Provider::ALL
-            .iter()
-            .map(|p| {
-                let read = logins.read(*p);
-                // The account's email and plan stay in this window (never in a log or report).
-                let id = read
-                    .as_ref()
-                    .map(|_| logins.identity(*p))
-                    .unwrap_or_default();
+        let login_list: Vec<Value> = if device.shares() {
+            self.candidates(&f).iter().map(|c| {
+                let p = c.folder.provider;
+                let id = c.id();
+                let active = if c.primary {
+                    donor.as_ref().filter(|d| d.providers.contains(&p))
+                } else {
+                    link.as_ref().and_then(|l| l.accounts.get(&id))
+                };
+                let account_owner = if c.primary {
+                    owner.clone()
+                } else {
+                    active.map_or_else(|| {
+                        let path = Donor::account_owner_path(&self.paths, &c.folder);
+                        let data = config::read_json(&path).unwrap_or(Value::Null);
+                        policy::clean_owner(&data)
+                    }, |d| d.owner())
+                };
+                let state = active.map(|d| d.page_state()).unwrap_or(Value::Null);
+                let mut account_view = state["view"]["providers"][p.as_str()].clone();
+                if account_view.is_object() && state["view"]["paused_by"] == "admin" {
+                    account_view["state"] = json!("paused");
+                }
+                let identity = active.map_or_else(|| c.identity.clone(), |d| d.logins.identity(p));
+                let enabled = if c.primary {
+                    !f.disabled_defaults.contains(&p)
+                } else {
+                    f.shared_folders.contains(&c.folder)
+                };
+                let shares: serde_json::Map<String, Value> = admin
+                    .get(&p)
+                    .into_iter()
+                    .flat_map(|windows| windows.keys())
+                    .map(|w| (w.as_str().into(), json!(logic::effective(&account_owner, &admin, p, *w))))
+                    .collect();
                 json!({
-                    "provider": p.as_str(), "name": p.name(),
-                    "found": read.is_ok(),
-                    "email": id.email, "plan": id.plan,
-                    "problem": read.as_ref().err(),
-                    "expires": read.as_ref().ok().and_then(|l| l.expires),
-                    "renew_failed": renew_failed.iter().any(|r| r == p.as_str()),
-                    "shared": admin.contains_key(p),
+                    "id": id, "primary": c.primary, "provider": p, "name": p.name(),
+                    "folder": c.folder.label(), "duplicates": c.duplicates,
+                    "found": c.found, "email": identity.email, "plan": identity.plan,
+                    "expires": active.and_then(|d| d.logins.expiry(p)),
+                    "renew_failed": state["renew_failed"].as_array().is_some_and(|a| a.iter().any(|r| r == p.as_str())),
+                    "shared": admin.contains_key(&p), "enabled": enabled,
+                    "shares": shares,
+                    "view": account_view,
                 })
-            })
-            .collect();
+            }).collect()
+        } else {
+            Vec::new()
+        };
         let store = usage::load(&self.paths);
         let page = donor
             .as_ref()
@@ -600,6 +779,8 @@ impl Engine {
         v["offline_for"] = json!(status.offline_for.as_secs());
         v["fatal"] = json!(link.as_ref().and_then(|l| l.fatal()).map(|f| f.message()));
         v["warning"] = json!(welcome.as_ref().and_then(|w| w.warning.clone()));
+        // The read-only pool view while the admin shows the pool in the apps; null otherwise.
+        v["pool"] = json!(link.as_ref().and_then(|l| l.pool()).flatten());
         // Slack alerts for this person (null from a gateway without them), and the notices
         // that ask the person to do something.
         v["alerts"] = json!(welcome.as_ref().and_then(|w| w.alerts.clone()));
@@ -1021,7 +1202,7 @@ mod tests {
     }
 
     /// Pause and share changes before Start land in owner.json, keep the page key, and a
-    /// share is never saved above the admin's (no admin shares known: nothing to lower).
+    /// share is never saved above the admin's (no admin caps known: nothing to set).
     #[tokio::test]
     async fn owner_changes_before_start_go_to_owner_json() {
         let dir = tempfile::tempdir().unwrap();

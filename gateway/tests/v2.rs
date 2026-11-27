@@ -85,8 +85,11 @@ fn now() -> i64 {
 
 impl Gateway {
     fn start(name: &str, env: &[(&str, &str)]) -> Gateway {
+        Self::start_in(scratch(name).join("data"), env)
+    }
+
+    fn start_in(data: PathBuf, env: &[(&str, &str)]) -> Gateway {
         let port = free_port();
-        let data = scratch(name).join("data");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_relay-gateway"));
         cmd.env("RELAY_ADMIN_TOKEN", ADMIN)
             .env("RELAY_PORT", port.to_string())
@@ -239,8 +242,7 @@ impl Gateway {
 
     /// A device that shares Codex.
     fn donor(&self, name: &str) -> Device {
-        let token =
-            self.invite(json!({"name": name, "shares": {"codex": {"5h": 100, "week": 100}}}));
+        let token = self.invite(json!({"name": name, "shares": {"codex": {"5h": 90, "week": 90}}}));
         self.join(&token, name).expect("joins")
     }
 
@@ -461,6 +463,8 @@ impl Ws {
             version: VERSION.into(),
             share: self.share.is_some(),
             renew_failed: vec![],
+            pool: false,
+            accounts: Vec::new(),
         };
         self.send(&msg).await;
         self.last_status = Instant::now();
@@ -763,7 +767,7 @@ async fn the_handshake_refuses_strangers() {
     let Control::Welcome { shares, .. } = welcome else {
         unreachable!()
     };
-    assert_eq!(shares, json!({"codex": {"5h": 100.0, "week": 100.0}}));
+    assert_eq!(shares, json!({"codex": {"5h": 90.0, "week": 90.0}}));
     ws.close().await;
 
     // A removed device is closed with 4401 and cannot come back.
@@ -850,7 +854,7 @@ async fn sockets_are_pinged_capped_and_donors_go_offline() {
     // One status, then silence: offline 15 s after it, while the socket stays open.
     let mut donor = connect(&gw, &d).await;
     donor.set_share(vec![Provider::Codex], 2).await;
-    let Msg::Text(Control::DonorView { view }) = donor
+    let Msg::Text(Control::DonorView { view, .. }) = donor
         .expect("donor_view", 5 * SECOND, |m| {
             matches!(m, Msg::Text(Control::DonorView { .. }))
         })
@@ -1355,6 +1359,115 @@ async fn a_slow_request_pauses_alone_while_others_on_the_socket_flow() {
 
 // --- People, the invite page and updates (M5) --------------------------------------------
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_share_caps_range_from_one_to_ninety() {
+    let gw = Gateway::start("share-caps", &[]);
+    let desk = gw.donor("Desk");
+    let path = format!("/api/devices/{}/shares", desk.id);
+    for (cap, invite_status, edit_status) in [(0.9, 400, 400), (91.0, 400, 400), (90.0, 201, 200)] {
+        let shares = json!({"codex": {"5h": cap, "week": 1}});
+        let (status, out) = gw.json(
+            "POST",
+            "/api/invites",
+            json!({"name": "Laptop", "shares": shares}),
+        );
+        assert_eq!(status, invite_status, "{out}");
+        let (status, out) = gw.json("POST", &path, json!({"shares": shares}));
+        assert_eq!(status, edit_status, "{out}");
+    }
+    let codex = &gw.donor_state(&desk.donor_id())["providers"]["codex"]["donation"];
+    assert_eq!(codex["5h"]["admin_share"], json!(90.0));
+    assert_eq!(codex["5h"]["owner_share"], Value::Null);
+    assert_eq!(codex["5h"]["share"], json!(70.0));
+    assert_eq!(codex["week"]["share"], json!(1.0));
+
+    let mut ws = sharing(&gw, &desk, 2).await;
+    for (requested, effective) in [(80.0, 80.0), (100.0, 90.0)] {
+        ws.send(&Control::Status {
+            logins: vec![Provider::Codex],
+            slots: 2,
+            owner: json!({"shares": {"codex": {"5h": requested}}}),
+            version: VERSION.into(),
+            share: true,
+            renew_failed: vec![],
+            pool: false,
+            accounts: Vec::new(),
+        })
+        .await;
+        let msg = ws
+            .expect("donor_view", 5 * SECOND, |m| {
+                matches!(m, Msg::Text(Control::DonorView { .. }))
+            })
+            .await;
+        let Msg::Text(Control::DonorView { view, .. }) = msg else {
+            unreachable!()
+        };
+        let five = &view["providers"]["codex"]["donation"]["5h"];
+        assert_eq!(five["owner_share"], json!(requested));
+        assert_eq!(five["share"], json!(effective));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_saved_admin_shares_are_capped() {
+    let data = scratch("old-shares").join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let desk = Device {
+        id: "desk".into(),
+        key: DeviceKey::generate(),
+        joined: json!({"own_donor": "desk-donor"}),
+    };
+    let donor_id = desk.donor_id();
+    let state = json!({
+        "donors": [{
+            "id": donor_id, "name": "Desk", "token_sha": "v2:desk",
+            "shares": {"codex": {"5h": 100, "week": 80}}
+        }],
+        "devices": [{
+            "id": desk.id, "name": "Desk", "person": "Ada", "donor_id": donor_id,
+            "public_key": desk.key.public_b64()
+        }]
+    });
+    std::fs::write(data.join("state.json"), state.to_string()).unwrap();
+    let gw = Gateway::start_in(data, &[]);
+    let mut ws = connect(&gw, &desk).await;
+    for (owner, expected) in [
+        (Value::Null, (70.0, 70.0)),
+        (
+            json!({"shares": {"codex": {"5h": 100, "week": 100}}}),
+            (90.0, 80.0),
+        ),
+    ] {
+        ws.send(&Control::Status {
+            logins: vec![Provider::Codex],
+            slots: 2,
+            owner,
+            version: VERSION.into(),
+            share: true,
+            renew_failed: Vec::new(),
+            pool: false,
+            accounts: Vec::new(),
+        })
+        .await;
+        let Msg::Text(Control::DonorView { view, .. }) = ws
+            .expect("donor view", 5 * SECOND, |m| {
+                matches!(m, Msg::Text(Control::DonorView { .. }))
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        let codex = &view["providers"]["codex"]["donation"];
+        assert_eq!(
+            (
+                codex["5h"]["share"].as_f64(),
+                codex["week"]["share"].as_f64()
+            ),
+            (Some(expected.0), Some(expected.1))
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_invite_page_and_the_admins_people_calls() {
     let gw = Gateway::start("people", &[]);
@@ -1436,7 +1549,7 @@ async fn the_invite_page_and_the_admins_people_calls() {
     for bad in [
         json!({}),
         json!({"shares": {"codex": {"5h": 0}}}),
-        json!({"shares": {"codex": {"5h": 101}}}),
+        json!({"shares": {"codex": {"5h": 91, "week": 12}}}),
     ] {
         let (status, _) = gw.json("POST", &format!("/api/devices/{}/shares", desk.id), bad);
         assert_eq!(status, 400);
@@ -2376,6 +2489,8 @@ fn renew_status(failed: Vec<Provider>) -> Control {
         version: VERSION.into(),
         share: false,
         renew_failed: failed,
+        pool: false,
+        accounts: Vec::new(),
     }
 }
 
@@ -2427,8 +2542,8 @@ async fn slack_alerts_ask_donors_and_report_logins_once() {
             ("RELAY_SLACK_RENEW_GRACE", "1"),
         ],
     );
-    let codex = json!({"shares": {"codex": {"5h": 100, "week": 100}}});
-    let claude = json!({"shares": {"claude": {"5h": 100, "week": 100}}});
+    let codex = json!({"shares": {"codex": {"5h": 90, "week": 90}}});
+    let claude = json!({"shares": {"claude": {"5h": 90, "week": 90}}});
     let ana = gw.member("Ana", "Ana laptop", json!({"uses": true}));
     let dee = gw.member("Dee", "Dee laptop", json!({"uses": true}));
     let bo = gw.member("Bo", "Desk <!channel>", codex);
@@ -2849,4 +2964,528 @@ async fn without_slack_nothing_is_sent_and_apps_are_told() {
         Value::Null
     );
     a1.close().await;
+}
+
+/// The next `pool` message on the socket, as the gateway sent it (text) and decoded.
+async fn next_pool(ws: &mut Ws) -> (String, Option<protocol::messages::PoolView>) {
+    let until = Instant::now() + 15 * SECOND;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "no pool message");
+        match tokio::time::timeout(left, ws.sock.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                if let Control::Pool { view } = Control::decode(t.as_str()).unwrap() {
+                    return (t.to_string(), view);
+                }
+            }
+            Ok(Some(Ok(_))) => continue,
+            other => panic!("socket ended waiting for pool: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pool_shows_in_apps_only_when_the_admin_turns_it_on() {
+    let gw = Gateway::start("pool", &[]);
+    let ada = gw.member(
+        "Ada",
+        "Ada desk",
+        json!({"shares": {"codex": {"5h": 40, "week": 20}}}),
+    );
+    let bo = gw.member("Bo", "Bo laptop", json!({"uses": true}));
+    // Ada's app is an older one: its status does not ask for `pool`.
+    let mut a = sharing(&gw, &ada, 2).await;
+    let mut b = connect(&gw, &bo).await;
+    b.send(&Control::Status {
+        logins: vec![],
+        slots: 1,
+        owner: Value::Null,
+        version: VERSION.into(),
+        share: false,
+        renew_failed: vec![],
+        pool: true,
+        accounts: Vec::new(),
+    })
+    .await;
+    // Off by default: one `pool` without a view.
+    assert_eq!(next_pool(&mut b).await.1, None);
+    assert_eq!(gw.state()["v2"]["pool_view"], false);
+
+    // The admin API: JSON only, a boolean, then on.
+    let (status, _, _) = gw.call(
+        "POST",
+        "/api/pool-view",
+        Some(b"{\"on\": true}"),
+        &[("Cookie", gw.cookie.clone())],
+    );
+    assert_eq!(status, 415);
+    assert_eq!(
+        gw.json("POST", "/api/pool-view", json!({"on": "yes"})).0,
+        400
+    );
+    let (status, got) = gw.json("POST", "/api/pool-view", json!({"on": true}));
+    assert_eq!((status, got), (200, json!({"pool_view": true})));
+    assert_eq!(gw.state()["v2"]["pool_view"], true);
+    let saved = std::fs::read_to_string(gw.data.join("state.json")).unwrap();
+    assert!(saved.contains("\"pool_view\": true"), "{saved}");
+
+    let (_, view) = next_pool(&mut b).await;
+    let view = view.expect("a view once on");
+    let codex = view.agents.iter().find(|x| x.agent == "codex").unwrap();
+    assert_eq!(codex.donors.len(), 1, "{view:?}");
+    let d = &codex.donors[0];
+    assert_eq!((d.name.as_str(), d.device.as_str()), ("Ada", "Ada desk"));
+    assert_eq!(d.state, "ready");
+    assert!(!d.mine);
+    assert_eq!(
+        (d.windows.five_hour.share, d.windows.five_hour.left),
+        (40.0, 40.0)
+    );
+    assert_eq!((d.windows.week.share, d.windows.week.left), (20.0, 20.0));
+    assert_eq!(
+        (codex.pool.five_hour.left, codex.pool.week.left),
+        (40.0, 20.0)
+    );
+    let claude = view.agents.iter().find(|x| x.agent == "claude").unwrap();
+    assert!(claude.donors.is_empty());
+    let budget = view.budget.expect("Bo uses the pool");
+    assert!(budget.hour.limit > 0 && budget.parallel.limit > 0);
+    assert_eq!((budget.hour.used, budget.parallel.used), (0, 0));
+    let people: Vec<&str> = view.board["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["person"].as_str().unwrap())
+        .collect();
+    assert_eq!(people, ["Ada", "Bo"]);
+    assert_eq!(view.board["donors"][0]["name"], "Ada desk");
+    assert_eq!(view.board["consumers"][0]["person"], "Bo");
+
+    // A request, so the board has a session and a recent event.
+    let id = b.req(&codex_body("hello")).await;
+    let (job, _) = a.job(10 * SECOND).await;
+    a.answer(job, b"data: {}\n\n").await;
+    assert_eq!(b.response(id, 10 * SECOND).await.0, 200);
+    let (text, view) = loop {
+        let (text, view) = next_pool(&mut b).await;
+        let v = view.expect("still on");
+        if v.board["recent"].as_array().is_some_and(|r| !r.is_empty()) {
+            break (text, v);
+        }
+    };
+    let board = &view.board;
+    let event = &board["recent"][0];
+    assert_eq!(event["phase"], "done");
+    assert_eq!(event["consumer_id"], board["consumers"][0]["id"]);
+    assert_eq!(event["donor_id"], board["donors"][0]["id"]);
+    assert_eq!(board["sessions"][0]["donor_id"], board["donors"][0]["id"]);
+    assert!(event.get("model").is_none() && event.get("session").is_none());
+    assert_eq!(board["totals"]["requests"], 1);
+    assert_eq!(board["models"]["codex"][0]["model"], "gpt-5");
+
+    // Names, states, counts and times only: no ids, keys, addresses or secrets.
+    let state = gw.state();
+    let mut forbidden: Vec<String> = vec![
+        ada.id.clone(),
+        bo.id.clone(),
+        ada.donor_id(),
+        ada.key.public_b64(),
+        bo.key.public_b64(),
+        ADMIN.into(),
+        "127.0.0.1".into(),
+        "hello".into(),
+    ];
+    for c in state["consumers"].as_array().unwrap() {
+        forbidden.push(c["id"].as_str().unwrap().into());
+    }
+    for e in state["recent"].as_array().unwrap() {
+        forbidden.push(e["id"].as_str().unwrap().into());
+        forbidden.push(e["session"].as_str().unwrap().into());
+    }
+    for f in &forbidden {
+        assert!(!text.contains(f.as_str()), "{f} in {text}");
+    }
+    for key in [
+        "\"ip\"",
+        "last_ip",
+        "token\"",
+        "secret",
+        "public_key",
+        "invite",
+        "slack",
+        "detail",
+        "\"key\"",
+        "\"session\"",
+        "\"rid\"",
+        "logins",
+        "renew_failed",
+        "version",
+    ] {
+        assert!(!text.contains(key), "{key} in {text}");
+    }
+
+    // The older app got none of it.
+    while let Some(m) = a.next(2 * SECOND).await {
+        assert!(!matches!(m, Msg::Text(Control::Pool { .. })), "{m:?}");
+        assert!(!matches!(m, Msg::Closed(_)), "{m:?}");
+    }
+
+    // Off again: the app is told, and hides the view.
+    let (status, _) = gw.json("POST", "/api/pool-view", json!({"on": false}));
+    assert_eq!(status, 200);
+    assert_eq!(next_pool(&mut b).await.1, None);
+    a.close().await;
+    b.close().await;
+}
+
+/// What a member's device holds (its id, its key, a signature, a socket) opens no admin write
+/// route: the pool view is read-only, and every change stays the admin's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_cannot_use_any_admin_write_route() {
+    let gw = Gateway::start("device-not-admin", &[]);
+    let ada = gw.member(
+        "Ada",
+        "Ada desk",
+        json!({"shares": {"codex": {"5h": 40, "week": 20}}, "uses": true}),
+    );
+    let (_, invite) = gw.json("POST", "/api/invites", json!({"name": "Cy", "uses": true}));
+    let invite_id = invite["invite"]["id"].as_str().unwrap().to_string();
+    let state = gw.state();
+    let donor = ada.donor_id();
+    let consumer = state["v2"]["devices"][0]["consumer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut ws = connect(&gw, &ada).await;
+
+    let device = &ada.id;
+    let sig = ada.key.sign_join("relay-admin");
+    let creds = [
+        ("Content-Type", "application/json".to_string()),
+        ("Authorization", format!("Bearer v2:{device}")),
+        (
+            "Cookie",
+            format!("relay_admin={device}; relay_device={device}"),
+        ),
+        ("X-Relay-Device", device.clone()),
+        ("X-Relay-Signature", sig),
+    ];
+    let writes = [
+        ("POST", "/api/logout".to_string(), json!({})),
+        ("POST", format!("/api/donors/{donor}/pause"), json!({})),
+        ("POST", format!("/api/donors/{donor}/resume"), json!({})),
+        (
+            "POST",
+            format!("/api/consumers/{consumer}/limits"),
+            json!({"budget": {"hour": 9e9, "day": 9e9, "parallel": 999}}),
+        ),
+        (
+            "POST",
+            "/api/invites".into(),
+            json!({"name": "Eve", "uses": true}),
+        ),
+        (
+            "POST",
+            "/api/min-version".into(),
+            json!({"version": "9.0.0", "enforce": "now"}),
+        ),
+        ("POST", "/api/pool-view".into(), json!({"on": true})),
+        (
+            "POST",
+            "/api/models".into(),
+            json!({"provider": "codex", "models": ["gpt-x"]}),
+        ),
+        ("POST", "/api/slack/ask".into(), json!({})),
+        (
+            "POST",
+            "/api/slack/mute".into(),
+            json!({"person": "Ada", "mute": "on"}),
+        ),
+        (
+            "POST",
+            "/api/slack/user".into(),
+            json!({"person": "Ada", "user": "U0123ABCD"}),
+        ),
+        ("POST", "/api/test-error".into(), json!({})),
+        ("POST", format!("/api/devices/{device}/logs"), json!({})),
+        (
+            "POST",
+            format!("/api/devices/{device}/shares"),
+            json!({"shares": {"codex": {"5h": 100, "week": 100}}}),
+        ),
+        ("DELETE", format!("/api/donors/{donor}"), json!({})),
+        ("DELETE", format!("/api/consumers/{consumer}"), json!({})),
+        ("DELETE", format!("/api/devices/{device}"), json!({})),
+        ("DELETE", format!("/api/invites/{invite_id}"), json!({})),
+        (
+            "DELETE",
+            "/api/logs/logs_0123456789abcdef".into(),
+            json!({}),
+        ),
+    ];
+    for (method, path, body) in &writes {
+        let body = body.to_string();
+        let (status, _, _) = gw.call(method, path, Some(body.as_bytes()), &creds);
+        assert_eq!(status, 401, "{method} {path}");
+    }
+    // Nor the reads that only the admin has.
+    for path in ["/api/state", "/api/events"] {
+        assert_eq!(gw.call("GET", path, None, &creds[1..]).0, 401, "{path}");
+    }
+
+    // Nothing changed.
+    let after = gw.state();
+    for key in ["invites", "min_version", "pool_view"] {
+        assert_eq!(after["v2"][key], state["v2"][key], "{key}");
+    }
+    let devices = |s: &Value| -> Vec<Value> {
+        s["v2"]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| json!([d["id"], d["roles"], d["donor_id"], d["consumer_id"]]))
+            .collect()
+    };
+    assert_eq!(devices(&after), devices(&state));
+    assert_eq!(
+        after["consumers"][0]["budget"],
+        state["consumers"][0]["budget"]
+    );
+    assert_eq!(
+        after["donors"][0]["paused_by"],
+        state["donors"][0]["paused_by"]
+    );
+    assert_eq!(after["gateway"]["policy"], state["gateway"]["policy"]);
+
+    // On its socket, a message the app does not send closes it, and changes nothing.
+    ws.sock
+        .send(Message::Text(r#"{"type":"pool_view","on":true}"#.into()))
+        .await
+        .unwrap();
+    let closed = ws
+        .expect("close", 5 * SECOND, |m| matches!(m, Msg::Closed(_)))
+        .await;
+    assert!(matches!(closed, Msg::Closed(Some(4400))), "{closed:?}");
+    assert_eq!(gw.state()["v2"]["pool_view"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_status_and_an_extra_account_share_the_original_device_socket() {
+    let gw = Gateway::start("accounts", &[]);
+    let d = gw.member(
+        "Ada",
+        "Desk",
+        json!({
+            "uses": true, "shares": {"codex": {"5h": 90, "week": 10}}
+        }),
+    );
+    let (_, mut donor) = hello(gw.port, &d.id, &d.key, "0.1.2", 0).await.welcomed();
+    // Old apps omit accounts and pool and keep their original donor ID.
+    let legacy = Control::Status {
+        logins: vec![Provider::Codex],
+        slots: 2,
+        owner: Value::Null,
+        version: "0.1.2".into(),
+        share: true,
+        renew_failed: Vec::new(),
+        pool: false,
+        accounts: Vec::new(),
+    };
+    assert!(!legacy.encode().contains("accounts"));
+    assert!(!legacy.encode().contains("pool"));
+    donor.send(&legacy).await;
+    let Msg::Text(Control::DonorView { view, accounts }) = donor
+        .expect("legacy view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    let base = d.donor_id();
+    assert_eq!(view["id"], base);
+    assert_eq!(view["state"], "ready");
+    assert!(accounts.is_empty());
+
+    let key = "0123456789abcdef0123456789abcdef".to_owned();
+    let email = "login@fixture";
+    let status = |owner| Control::Status {
+        logins: vec![Provider::Codex],
+        slots: 2,
+        owner: Value::Null,
+        version: VERSION.into(),
+        share: true,
+        renew_failed: Vec::new(),
+        pool: false,
+        accounts: vec![protocol::messages::AccountStatus {
+            key: Some(key.clone()),
+            provider: Provider::Codex,
+            available: true,
+            owner,
+            renew_failed: false,
+            folder: "private-work-folder".into(),
+            email: Some(email.into()),
+        }],
+    };
+    let extra = format!("{base}~codex~{key}");
+    let shares = |v: &Value| {
+        let win = &v["providers"]["codex"]["donation"];
+        (win["5h"]["share"].as_f64(), win["week"]["share"].as_f64())
+    };
+    for (owner, expected) in [
+        (Value::Null, (70.0, 10.0)),
+        (
+            json!({"shares": {"codex": {"5h": 85, "week": 12}}}),
+            (85.0, 10.0),
+        ),
+    ] {
+        donor.send(&status(owner)).await;
+        let Msg::Text(Control::DonorView { view, accounts }) = donor
+            .expect("account view", 5 * SECOND, |m| {
+                matches!(m, Msg::Text(Control::DonorView { .. }))
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(shares(&view), (Some(70.0), Some(10.0)));
+        assert_eq!(
+            shares(&accounts[&key]),
+            (Some(expected.0), Some(expected.1))
+        );
+        assert_eq!(accounts[&key]["id"], extra);
+    }
+
+    let (code, _) = gw.json("POST", "/api/pool-view", json!({"on": true}));
+    assert_eq!(code, 200);
+    let reader_status = Control::Status {
+        logins: Vec::new(),
+        slots: 1,
+        owner: Value::Null,
+        version: VERSION.into(),
+        share: false,
+        renew_failed: Vec::new(),
+        accounts: Vec::new(),
+        pool: true,
+    };
+    let mut own_client = connect(&gw, &d).await;
+    own_client.send(&reader_status).await;
+    let (_, own) = next_pool(&mut own_client).await;
+    let own = own.unwrap();
+    let codex = own.agents.iter().find(|a| a.agent == "codex").unwrap();
+    assert_eq!(codex.donors.len(), 2);
+    assert!(codex.donors.iter().all(|d| d.mine));
+    assert_eq!(codex.pool.five_hour.share, 0.0);
+    assert_eq!(codex.pool.week.left, 0.0);
+
+    let laptop = gw.member("Ada", "Laptop", json!({"uses": true}));
+    let mut ada_reader = connect(&gw, &laptop).await;
+    ada_reader.send(&reader_status).await;
+    let (_, view) = next_pool(&mut ada_reader).await;
+    let view = view.unwrap();
+    let codex = view.agents.iter().find(|a| a.agent == "codex").unwrap();
+    assert_eq!(codex.donors.len(), 2);
+    assert!(codex.donors.iter().all(|d| d.mine && d.device == "Desk"));
+    assert_eq!(codex.pool.five_hour.left, 0.0);
+    assert_eq!(codex.pool.week.left, 0.0);
+
+    let bo = gw.member("Bo", "Laptop", json!({"uses": true}));
+    let mut reader = connect(&gw, &bo).await;
+    reader.send(&reader_status).await;
+    let (text, view) = next_pool(&mut reader).await;
+    let view = view.unwrap();
+    let codex = view.agents.iter().find(|a| a.agent == "codex").unwrap();
+    assert_eq!(codex.donors.len(), 2);
+    assert_eq!(codex.pool.five_hour.left, 155.0);
+    assert_eq!(codex.pool.week.left, 20.0);
+    assert!(codex
+        .donors
+        .iter()
+        .all(|d| !d.mine && d.name == "Ada" && d.device == "Desk"));
+    let rows = view.board["donors"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|d| d["name"] == "Desk" && d["person"] == "Ada"));
+    assert_ne!(rows[0]["id"], rows[1]["id"]);
+    assert_eq!(rows[1]["account_of"], rows[0]["id"]);
+    assert!(gw.state().to_string().contains(email));
+    for private in [email, "private-work-folder", &extra, &base] {
+        assert!(!text.contains(private), "{private} in {text}");
+    }
+
+    let id = own_client
+        .req(&codex_body("own device may not use either account"))
+        .await;
+    assert_eq!(own_client.response(id, 5 * SECOND).await.0, 429);
+
+    // Switching back to an old app withdraws the extra login without losing its record.
+    let old = sharing(&gw, &d, 2).await;
+    old.close().await;
+    assert_eq!(gw.donor_state(&extra)["state"], "offline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawing_an_extra_login_makes_room_for_its_replacement() {
+    use protocol::messages::{AccountStatus, MAX_ACCOUNTS};
+
+    let gw = Gateway::start("replace-login", &[]);
+    let desk = gw.donor("Desk");
+    let mut ws = connect(&gw, &desk).await;
+    let laptop = gw.consumer("Laptop");
+    let mut user = connect(&gw, &laptop).await;
+    for first in [0, 1, 0] {
+        let selected = if first == 0 { 0 } else { MAX_ACCOUNTS };
+        ws.send(&Control::Status {
+            logins: Vec::new(),
+            slots: 2,
+            owner: Value::Null,
+            version: VERSION.into(),
+            share: true,
+            renew_failed: Vec::new(),
+            pool: false,
+            accounts: (first..first + MAX_ACCOUNTS)
+                .map(|i| AccountStatus {
+                    key: Some(format!("{i:032x}")),
+                    provider: Provider::Codex,
+                    available: i == selected,
+                    owner: Value::Null,
+                    renew_failed: false,
+                    folder: format!("codex-{i}"),
+                    email: None,
+                })
+                .collect(),
+        })
+        .await;
+        let Msg::Text(Control::DonorView { accounts, .. }) = ws
+            .expect("donor view", 5 * SECOND, |m| {
+                matches!(m, Msg::Text(Control::DonorView { .. }))
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(accounts.len(), MAX_ACCOUNTS);
+        assert!((first..first + MAX_ACCOUNTS).all(|i| accounts.contains_key(&format!("{i:032x}"))));
+        let request = user.req(&codex_body("use the selected account")).await;
+        let Msg::Text(Control::Job { id, account, .. }) = ws
+            .expect("job", 5 * SECOND, |m| {
+                matches!(m, Msg::Text(Control::Job { .. }))
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(account, Some(format!("{selected:032x}")));
+        ws.expect(
+            "job body",
+            5 * SECOND,
+            |m| matches!(m, Msg::Bin(wire, _) if *wire == id),
+        )
+        .await;
+        ws.answer(id, b"done").await;
+        assert_eq!(user.response(request, 5 * SECOND).await.0, 200);
+    }
+    let retired = format!("{}~codex~{MAX_ACCOUNTS:032x}", desk.donor_id());
+    assert_eq!(gw.donor_state(&retired)["state"], "offline");
 }

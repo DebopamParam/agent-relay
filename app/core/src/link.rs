@@ -21,10 +21,10 @@ use crate::net::{self, Target};
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use protocol::frame::{self, MAX_FRAME};
-use protocol::messages::{Alerts, AskOutcome, NoticeKind, Role, Usage};
+use protocol::messages::{AccountStatus, Alerts, AskOutcome, NoticeKind, PoolView, Role, Usage};
 use protocol::{close, handshake, Control, DeviceKey, RequestId};
 use provider::{Meta, Provider};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
@@ -149,6 +149,9 @@ struct State {
     ask_waiter: Option<tokio::sync::oneshot::Sender<AskReply>>,
     /// The latest notices worth showing in the window, oldest first.
     notices: std::collections::VecDeque<Notice>,
+    /// The gateway's last `pool`: None before one came on this socket (or from a gateway
+    /// without it), Some(None) while the admin does not show the pool.
+    pool: Option<Option<PoolView>>,
 }
 
 pub struct Link {
@@ -162,6 +165,7 @@ pub struct Link {
     /// Set when the link connects, closes or stops.
     pub up: Notify,
     pub donor: Option<Arc<Donor>>,
+    pub accounts: BTreeMap<String, Arc<Donor>>,
     quiet: bool,
     /// Set by [`Link::shutdown`].
     quit: tokio::sync::watch::Sender<bool>,
@@ -194,6 +198,7 @@ impl Link {
                 .unwrap_or_default(),
             up: Notify::new(),
             donor,
+            accounts: BTreeMap::new(),
             quiet: std::env::var_os("RELAY_QUIET").is_some(),
             quit: tokio::sync::watch::channel(false).0,
             log_source: Mutex::new(Arc::new(crate::logs::bundle)),
@@ -368,6 +373,12 @@ impl Link {
         self.lock().welcome.clone()
     }
 
+    /// The read-only pool summary, while the admin shows the pool in the apps (see
+    /// [`State::pool`]).
+    pub fn pool(&self) -> Option<Option<PoolView>> {
+        self.lock().pool.clone()
+    }
+
     pub fn connected(&self) -> bool {
         let s = self.lock();
         s.out.is_some() && s.welcome.is_some()
@@ -492,6 +503,7 @@ impl Link {
         let (requests, welcomed) = {
             let mut s = self.lock();
             s.out = None;
+            s.pool = None;
             let welcomed = s.welcome.take().is_some();
             if welcomed || s.since.is_none() {
                 s.since = Some(Instant::now());
@@ -501,7 +513,7 @@ impl Link {
         for tx in requests.into_values() {
             let _ = tx.send(Event::Abort("connection to the gateway lost".into()));
         }
-        if let Some(d) = &self.donor {
+        for d in self.donor.iter().chain(self.accounts.values()) {
             d.drop_all();
         }
         self.up.notify_waiters();
@@ -701,6 +713,38 @@ impl Link {
             (Some(d), true) => d.report(),
             _ => (Vec::new(), 1, serde_json::Value::Null, Vec::new()),
         };
+        let mut accounts = Vec::new();
+        if let Some(donor) = self.donor.as_ref().filter(|_| share) {
+            let owner_paused = donor.owner().paused;
+            for &p in &donor.providers {
+                let folder = crate::login_finder::primary_folder(&donor.logins, p);
+                accounts.push(account_status(
+                    donor,
+                    &folder,
+                    None,
+                    logins.contains(&p),
+                    renew_failed.contains(&p),
+                    serde_json::Value::Null,
+                ));
+            }
+            for (key, account) in &self.accounts {
+                let folder = account.folder.as_ref().expect("extra account");
+                let p = folder.provider;
+                let (logins, _, _, renew_failed) = account.report();
+                let mut owner = account.owner();
+                if owner_paused.contains(&p) && !owner.paused.contains(&p) {
+                    owner.paused.push(p);
+                }
+                accounts.push(account_status(
+                    account,
+                    folder,
+                    Some(key.clone()),
+                    logins.contains(&p),
+                    renew_failed.contains(&p),
+                    owner.to_json(),
+                ));
+            }
+        }
         Control::Status {
             logins,
             slots,
@@ -708,6 +752,8 @@ impl Link {
             version: self.version.clone(),
             share,
             renew_failed,
+            pool: true,
+            accounts,
         }
     }
 
@@ -730,7 +776,7 @@ impl Link {
                         let _ = tx.send(Event::Abort(reason));
                     }
                     None => {
-                        if let Some(d) = &self.donor {
+                        for d in self.donor.iter().chain(self.accounts.values()) {
                             d.cancel(id);
                         }
                     }
@@ -738,12 +784,17 @@ impl Link {
             }
             Control::Job {
                 id,
+                account,
                 provider,
                 path,
                 headers,
                 body_len,
                 rid,
-            } => match &self.donor {
+            } => match account
+                .as_ref()
+                .map_or(self.donor.as_ref(), |key| self.accounts.get(key))
+                .filter(|d| d.providers.contains(&provider))
+            {
                 Some(d) => {
                     d.job(out.clone(), id, provider, path, headers, body_len, rid)
                         .await
@@ -760,16 +811,22 @@ impl Link {
                 }
             },
             Control::Ack { id, bytes } => {
-                if let Some(d) = &self.donor {
+                for d in self.donor.iter().chain(self.accounts.values()) {
                     d.ack(id, bytes);
                 }
             }
-            Control::DonorView { view } => {
+            Control::DonorView { view, accounts } => {
                 if let Some(d) = &self.donor {
                     d.set_view(view);
                 }
+                for (key, view) in accounts {
+                    if let Some(d) = self.accounts.get(&key) {
+                        d.set_view(view);
+                    }
+                }
             }
             Control::Notice { kind, text } => self.notice(kind, text),
+            Control::Pool { view } => self.lock().pool = Some(view),
             Control::UpgradeRequired { min_version } => {
                 self.stop(Fatal::Upgrade(min_version));
                 return false;
@@ -843,7 +900,7 @@ impl Link {
                 let _ = tx.send(Event::Data(data.slice(data.len() - chunk.len()..)));
             }
             None => {
-                if let Some(d) = &self.donor {
+                for d in self.donor.iter().chain(self.accounts.values()) {
                     d.frame(out.clone(), id, &data).await;
                 }
             }
@@ -1004,4 +1061,27 @@ fn getrandom(buf: &mut [u8]) -> bool {
         *b = u8::from_str_radix(&t[i * 2..i * 2 + 2], 16).unwrap_or(0);
     }
     true
+}
+
+fn account_status(
+    donor: &Donor,
+    folder: &crate::login_finder::Folder,
+    key: Option<String>,
+    available: bool,
+    renew_failed: bool,
+    owner: serde_json::Value,
+) -> AccountStatus {
+    AccountStatus {
+        key,
+        provider: folder.provider,
+        available,
+        owner,
+        renew_failed,
+        folder: folder.label(),
+        email: donor
+            .logins
+            .identity(folder.provider)
+            .email
+            .filter(|e| e.len() <= 254),
+    }
 }

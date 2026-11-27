@@ -5,7 +5,7 @@
 //! A person is the `person` name their invites and devices carry. Each computer joins with
 //! its own invite; their consumers are never routed to any donor of the same person.
 
-use crate::devices::{shares_json, PendingInvite};
+use crate::devices::{shares_json, AppDevice, PendingInvite};
 use crate::http::{api_error, json_body, json_ok, send_json, Req};
 use crate::relay::{Inner, Relay};
 use axum::response::Response;
@@ -16,20 +16,13 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The donors of every other computer of the person this consumer belongs to (v2), which
-/// its requests must never reach, as its own.
-pub fn own_donors(inner: &Inner, consumer_id: &str) -> Vec<String> {
-    let Some(me) = inner.v2.device_of_consumer(consumer_id) else {
-        return Vec::new();
-    };
-    if me.person.is_empty() {
-        return Vec::new();
-    }
+/// The original donor IDs of a device and its person's other devices.
+pub fn own_donors(inner: &Inner, me: &AppDevice) -> Vec<String> {
     inner
         .v2
         .devices
         .iter()
-        .filter(|d| d.id != me.id && d.person == me.person)
+        .filter(|d| d.id == me.id || (!me.person.is_empty() && d.person == me.person))
         .filter_map(|d| d.donor_id.clone())
         .collect()
 }
@@ -69,25 +62,16 @@ pub fn revoke_invite(relay: &Relay, id: &str) -> Response {
 }
 
 /// `POST /api/devices/<id>/shares`: `{"shares": {"claude": {"5h": 20, "week": 10}}}`, the
-/// admin's share for a computer that shares. Takes effect on the next request; the app hears
+/// admin's share cap for a computer that shares. Takes effect on the next request; the app hears
 /// it in a new `welcome`, so its sliders stop at the new mark.
 pub async fn set_shares(relay: Arc<Relay>, mut req: Req, device_id: &str) -> Response {
     let data = match json_body(&mut req).await {
         Ok(d) => d,
         Err(r) => return r,
     };
-    let shares = crate::admin::parse_shares(data.get("shares"));
-    let in_range = shares
-        .values()
-        .flat_map(|s| s.values())
-        .all(|x| *x > 0.0 && *x <= 100.0);
-    if shares.is_empty() || !in_range {
-        return api_error(
-            400,
-            "Shares must name an agent and be between 1 and 100 percent",
-            "relay_error",
-        );
-    }
+    let Some(shares) = crate::admin::validated_shares(data.get("shares")) else {
+        return crate::admin::invalid_shares();
+    };
     enum Outcome {
         Missing,
         NotSharing,
@@ -105,6 +89,17 @@ pub async fn set_shares(relay: Arc<Relay>, mut req: Req, device_id: &str) -> Res
                     None => Outcome::Missing,
                     Some(d) => {
                         d.shares = shares.clone();
+                        for account in pool
+                            .donors
+                            .iter_mut()
+                            .filter(|d| d.account_of.as_ref() == Some(&donor_id))
+                        {
+                            let agent = account.id.split('~').nth(1).and_then(Provider::parse);
+                            account.shares = agent
+                                .and_then(|p| Some((p, shares.get(&p)?.clone())))
+                                .into_iter()
+                                .collect();
+                        }
                         let public = pool
                             .donor(&donor_id)
                             .map(|d| d.public(&pool.cfg, crate::now()))

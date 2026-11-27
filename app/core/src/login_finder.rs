@@ -1,0 +1,366 @@
+//! Locate login homes using paths and display identity. No credentials leave this module.
+
+use crate::config;
+use crate::donor::{Identity, Logins};
+use protocol::messages::MAX_SHORT;
+use provider::Provider;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    pub provider: Provider,
+    pub path: PathBuf,
+    /// Claude's normal home uses the unsuffixed Keychain item and ~/.claude.json.
+    #[serde(default)]
+    pub implicit_claude: bool,
+}
+
+impl Folder {
+    pub fn manual(provider: Provider, text: &str) -> Option<Self> {
+        let home = config::home_dir();
+        let path = expand(&home, text)?;
+        let mut folder = Self {
+            provider,
+            implicit_claude: provider == Provider::Claude && path == home.join(".claude"),
+            path,
+        };
+        folder.normalize();
+        Some(folder)
+    }
+
+    pub fn key(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.provider.as_str());
+        hash.update([u8::from(self.implicit_claude)]);
+        hash.update(self.path.as_os_str().as_encoded_bytes());
+        crate::keychain::hex(&hash.finalize()[..16])
+    }
+
+    pub fn label(&self) -> String {
+        self.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
+            .take(MAX_SHORT / 4)
+            .collect()
+    }
+
+    fn normalize(&mut self) {
+        // Keep Claude's path spelling for the Keychain service and renewal. Its hash uses
+        // CLAUDE_CONFIG_DIR verbatim. Canonical paths still deduplicate equivalent files.
+        if self.provider == Provider::Codex || !cfg!(target_os = "macos") {
+            if let Ok(path) = self.path.canonicalize() {
+                self.path = path;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Candidate {
+    pub folder: Folder,
+    pub identity: Identity,
+    pub primary: bool,
+    pub found: bool,
+    pub duplicates: usize,
+    has_credentials: bool,
+}
+
+impl Candidate {
+    pub fn id(&self) -> String {
+        if self.primary {
+            self.folder.provider.as_str().to_owned()
+        } else {
+            self.folder.key()
+        }
+    }
+}
+
+fn env_name(p: Provider) -> &'static str {
+    match p {
+        Provider::Claude => "CLAUDE_CONFIG_DIR",
+        Provider::Codex => "CODEX_HOME",
+    }
+}
+
+pub fn primary_folder(logins: &Logins, p: Provider) -> Folder {
+    let mut folder = Folder {
+        provider: p,
+        path: match p {
+            Provider::Codex => logins.codex_home.clone(),
+            Provider::Claude => logins.claude_dir.clone(),
+        },
+        implicit_claude: p == Provider::Claude
+            && logins.claude_json == config::home_dir().join(".claude.json"),
+    };
+    folder.normalize();
+    folder
+}
+
+pub fn discover(manual: &[Folder]) -> Vec<Candidate> {
+    let vars = crate::launch::login_environment();
+    let shell = &vars[1..];
+    let home = config::home_dir();
+    let logins = Logins::from_env();
+    Provider::ALL
+        .into_iter()
+        .zip(shell)
+        .flat_map(|(p, shell)| {
+            discover_in(
+                &home,
+                primary_folder(&logins, p),
+                shell.as_deref(),
+                manual,
+                cfg!(target_os = "macos"),
+            )
+        })
+        .collect()
+}
+
+fn expand(home: &Path, text: &str) -> Option<PathBuf> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    for prefix in ["~/", "$HOME/", "${HOME}/"] {
+        if let Some(tail) = text.strip_prefix(prefix) {
+            return Some(home.join(tail));
+        }
+    }
+    let path = PathBuf::from(text);
+    path.is_absolute().then_some(path)
+}
+
+/// Read literal assignments and aliases. Shell expressions, substitutions and wrappers
+/// need the person's help. The files are never evaluated by this parser.
+fn rc_paths(home: &Path, p: Provider) -> impl Iterator<Item = PathBuf> + '_ {
+    [
+        ".zshrc",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".config/fish/config.fish",
+    ]
+    .into_iter()
+    .filter_map(|rc| std::fs::read_to_string(home.join(rc)).ok())
+    .flat_map(move |text| {
+        text.lines()
+            .filter_map(|line| {
+                let line = line.trim_start();
+                let name = env_name(p);
+                let assignment = format!("{name}=");
+                let value = if let Some(export) = line.strip_prefix("export ") {
+                    export.trim_start().strip_prefix(&assignment)?
+                } else if line.starts_with("alias ") {
+                    let (before, value) = line.split_once(&assignment)?;
+                    if !before.ends_with([' ', '\'', '"']) {
+                        return None;
+                    }
+                    value
+                } else {
+                    ["set -gx ", "set -x "]
+                        .iter()
+                        .find_map(|prefix| line.strip_prefix(prefix))?
+                        .strip_prefix(name)?
+                        .strip_prefix(char::is_whitespace)?
+                        .trim_start()
+                };
+                let value = match value.as_bytes().first().copied()? {
+                    quote @ (b'\'' | b'"') => value[1..].split(char::from(quote)).next()?,
+                    _ => value.split([' ', '\t', '\'', '"', ';', '|', '&']).next()?,
+                };
+                if value.contains(['`', '\\']) || value.contains("$(") {
+                    return None;
+                }
+                let path = expand(home, value)?;
+                (!path.to_string_lossy().contains('$')).then_some(path)
+            })
+            .collect::<Vec<_>>()
+    })
+}
+
+fn discover_in(
+    home: &Path,
+    primary: Folder,
+    shell: Option<&str>,
+    manual: &[Folder],
+    keychain: bool,
+) -> Vec<Candidate> {
+    let provider = primary.provider;
+    let implicit = match provider {
+        Provider::Codex => ".codex",
+        Provider::Claude => ".claude",
+    };
+    let explicit = |path| Folder {
+        provider,
+        path,
+        implicit_claude: false,
+    };
+    let mut folders = vec![primary];
+    folders.extend(manual.iter().filter(|f| f.provider == provider).cloned());
+    folders.push(Folder {
+        path: home.join(implicit),
+        provider,
+        implicit_claude: provider == Provider::Claude,
+    });
+    folders.extend(shell.and_then(|value| expand(home, value)).map(explicit));
+    folders.extend(rc_paths(home, provider).map(explicit));
+    let mut siblings: Vec<_> = std::fs::read_dir(home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(implicit))
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    siblings.sort();
+    folders.extend(siblings.into_iter().map(explicit));
+
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for (i, mut folder) in folders.into_iter().enumerate() {
+        folder.normalize();
+        let paths = Logins::for_folder(&folder, keychain);
+        let has_credentials = paths.has_credential_source(provider);
+        let found = has_credentials || paths.has_identity_marker(provider);
+        let primary = i == 0;
+        let manual = manual.contains(&folder);
+        if !found && !primary && !manual {
+            continue;
+        }
+        let canonical = folder
+            .path
+            .canonicalize()
+            .unwrap_or_else(|_| folder.path.clone());
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let identity = paths.finder_identity(provider);
+        if let Some(other) = candidates
+            .iter_mut()
+            .find(|c| c.has_credentials == has_credentials && identity.same_account(&c.identity))
+        {
+            other.duplicates += 1;
+            continue;
+        }
+        candidates.push(Candidate {
+            folder,
+            identity,
+            primary,
+            found,
+            duplicates: 0,
+            has_credentials,
+        });
+    }
+    candidates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn claude_marker(dir: &Path, email: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(".claude.json"),
+            json!({"oauthAccount": {"emailAddress": email, "planDisplayName": "Pro"}}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn finds_literal_paths_and_deduplicates_account_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let env = home.join("env");
+        let sibling = home.join(".claude-work");
+        let shell = home.join("from shell");
+        let alias = home.join("from alias");
+        let manual = home.join("manual");
+        let default = home.join(".claude");
+        std::fs::create_dir_all(home.join(".claude-cache")).unwrap();
+        claude_marker(&env, "ada@example.invalid");
+        claude_marker(&sibling, "ADA@example.invalid");
+        claude_marker(&shell, "shell@example.invalid");
+        claude_marker(&alias, "alias@example.invalid");
+        claude_marker(&manual, "manual@example.invalid");
+        claude_marker(home, "default@example.invalid");
+        std::fs::write(
+            home.join(".zshrc"),
+            "alias work='CLAUDE_CONFIG_DIR=\"$HOME/from alias\" claude'\nexport CLAUDE_CONFIG_DIR=$(touch should-not-run)\n",
+        )
+        .unwrap();
+        let folder = |path| Folder {
+            provider: Provider::Claude,
+            path,
+            implicit_claude: false,
+        };
+        let found = discover_in(
+            home,
+            folder(env.clone()),
+            shell.to_str(),
+            &[folder(manual.clone())],
+            false,
+        );
+        assert_eq!(
+            found
+                .iter()
+                .map(|c| c.folder.path.as_path())
+                .collect::<Vec<_>>(),
+            [&env, &manual, &default, &shell, &alias]
+        );
+        assert!(found[0].primary);
+        assert_eq!(found[0].duplicates, 1);
+        assert_eq!(found[0].identity.plan.as_deref(), Some("Claude Pro"));
+        assert!(!home.join("should-not-run").exists());
+    }
+
+    #[test]
+    fn signed_out_defaults_do_not_hide_other_login_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let work = home.join(".claude-work");
+        claude_marker(home, "ada@fixture");
+        claude_marker(&work, "ada@fixture");
+        std::fs::write(
+            work.join(".credentials.json"),
+            json!({"claudeAiOauth": {"accessToken": "fixture-login"}}).to_string(),
+        )
+        .unwrap();
+        let primary = Folder {
+            provider: Provider::Claude,
+            path: home.join(".claude"),
+            implicit_claude: true,
+        };
+        let found = discover_in(home, primary, None, &[], false);
+        assert!(found.iter().any(|c| !c.primary && c.folder.path == work));
+    }
+
+    #[test]
+    fn finds_codex_by_marker_even_when_it_has_no_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let primary = Folder {
+            provider: Provider::Codex,
+            path: home.join(".codex"),
+            implicit_claude: false,
+        };
+        let extra = home.join(".codex-work");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::write(extra.join("auth.json"), "{}").unwrap();
+        std::fs::write(home.join(".profile"), "export CODEX_HOME=~/other\n").unwrap();
+        std::fs::create_dir_all(home.join("other")).unwrap();
+        std::fs::write(home.join("other/auth.json"), "{}").unwrap();
+        let found = discover_in(home, primary, None, &[], false);
+        assert_eq!(found.len(), 3);
+        assert!(!found[0].found);
+        assert_eq!(found[2].folder.path, extra);
+        assert!(found[2].identity.is_empty());
+    }
+}

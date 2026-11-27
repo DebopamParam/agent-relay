@@ -25,7 +25,7 @@ Each computer runs the **Agent Relay** app (or its terminal twin, `relay`) and k
 - **Sessions stick.** The gateway keeps each agent session on the same donor, so the provider's prompt cache keeps hitting. A session moves when its donor uses up that agent's share or hits the provider's limit. A provider limit benches only until the provider says to retry, or until the full window resets: a 5-hour limit does not wait for the weekly reset. A session idle for longer than the cache lasts (5 minutes by default) has nothing left to lose, so it may also move, if its donor is at least a quarter more loaded than the least loaded one.
 - **Load is shared fairly.** A session that needs a donor goes where the load is lowest for the share that donor still offers. Load is counted in tokens, not sessions, so one long thread weighs more than several small sub-agents, and a donor sharing 40% takes twice the work of one sharing 20%.
 - **Shares per agent.** One computer can share Codex, Claude Code or both, each with its own slice of the 5-hour and weekly limits, for example 20% and 10%. Requests still running, and use the provider has not reported yet, count against the share at a deliberately low estimate of tokens per percent point, so many requests at once cannot overshoot it. A donor that runs nothing may always take one request, so a single large one can still pass the share a little.
-- **The owner comes first.** No donor takes new work once its account's own total use, in either window, reaches 90% (`RELAY_ACCOUNT_CEILING`), whatever its share. The owner can pause an agent or lower its shares at any time in the app. The dashboard shows that agent, and a donor kept out only by the ceiling, as **At ceiling**.
+- **The owner comes first.** No donor takes new work once its account's own total use, in either window, reaches 90% (`RELAY_ACCOUNT_CEILING`), whatever its share. The owner can pause an agent or adjust its shares up to the admin's caps at any time in the app. The dashboard shows that agent, and a donor kept out only by the ceiling, as **At ceiling**.
 - **Busy donors queue, they do not fail.** Each donor serves as many requests at once as it has slots (2 by default). When every donor is full, requests wait for the next free slot, oldest first, up to `RELAY_QUEUE_SECONDS` (240 by default). A session waits for a slot on its own donor, where its cache is, for up to `RELAY_PIN_WAIT_SECONDS` (30) before it moves to a free one. A computer that goes offline is noticed within seconds and its requests go elsewhere.
 - **A broken donor login does not reach the user.** If the provider rejects a donor's login, or the app cannot read it or reach the provider, the request goes to another donor and that donor is set aside until its login changes. The app keeps logins fresh with the agent's own CLI before they expire.
 - **Separate profiles.** The using computer gets its own Codex and Claude Code profiles for the relay. Its personal `~/.codex` and `~/.claude` are not touched.
@@ -70,9 +70,11 @@ The dashboard and its API need an admin login. It lasts 12 hours, and logging ou
 
 ### 2. Add a person
 
-On the dashboard, **Add person** asks for their name and the computer's, then what that computer does: **Shares** (which agents, and what percent of each 5-hour and weekly limit) and/or **Uses** (tokens per hour and per day, requests at once). It makes one invite link, `https://relay.example.com/join#inv_…`, to send them; it works once, and stops working after 7 days if unused (`RELAY_SETUP_KEY_DAYS`). The dialog then follows it from made to opened, joined and connected. Add each of a person's computers the same way, under the same person.
+On the dashboard, **Add person** asks for their name and the computer's, then what that computer does: **Shares** (which agents, and the maximum share of each 5-hour and weekly limit, from 1% to 90% and defaulting to 90%) and/or **Uses** (tokens per hour and per day, requests at once). It makes one invite link, `https://relay.example.com/join#inv_…`, to send them; it works once, and stops working after 7 days if unused (`RELAY_SETUP_KEY_DAYS`). The dialog then follows it from made to opened, joined and connected. Add each of a person's computers the same way, under the same person.
 
-**People** lists everyone with their computers, roles, online state, app version, logins that could not be renewed, and what they used from and gave to the pool in the last hour and day; there the admin changes a computer's shares or budgets, revokes an invite, asks a computer for its logs, or removes it. **Settings** sets the minimum app version (now, in 24 hours, or a warning only), shows the models seen per agent, and can limit each agent to a list of models.
+**People** lists everyone with their computers, roles, online state, app version, logins that could not be renewed, and what they used from and gave to the pool in the last hour and day; there the admin changes a computer's share caps or budgets, revokes an invite, asks a computer for its logs, or removes it. **Settings** sets the minimum app version (now, in 24 hours, or a warning only), shows the models seen per agent, and can limit each agent to a list of models.
+
+**Settings → Show the pool in the apps** (off by default) gives every app a read-only **Pool** tab: who is sharing each agent and in what state, what is left of each share and when it resets, the person's own budget, and below that the dashboard's main view. Each shared account has its own row under its agent, labeled with the person's and computer's names. **Left for you** leaves out all the accounts on your computers. The view omits account emails, login folders, keys, invites, addresses and prompts. `relay pool` prints the same summary in a terminal (`--json` for scripts). Turning it off hides the tab at once.
 
 ### Slack alerts (optional)
 
@@ -87,11 +89,11 @@ Limits: a person may ask at most once every 12 hours, across all their computers
 
 ### 3. Join
 
-The link opens the invite page, which says who the invite is for and what it lets the computer do, offers the app for their system (Linux `.deb` and `.AppImage`, a macOS `.dmg` for Apple Silicon and Intel with the first-launch steps for an app not notarized yet, a Windows installer with the SmartScreen step for an installer not signed yet) and, once it is installed, an **Open in Agent Relay** button (a `relay://join/…` link), or the link to paste into the app. The app shows the gateway, their name and what they are invited to do, and lets them lower (never raise) each share before they press **Start**. Nothing is shared before that.
+The link opens the invite page, which says who the invite is for and what it lets the computer do, offers the app for their system (Linux `.deb` and `.AppImage`, a macOS `.dmg` for Apple Silicon and Intel with the first-launch steps for an app not notarized yet, a Windows installer with the SmartScreen step for an installer not signed yet) and, once it is installed, an **Open in Agent Relay** button (a `relay://join/…` link), or the link to paste into the app. The app shows the gateway, their name and what they are invited to do, and starts each share at 70% or the admin's cap if it is lower. The owner can set each share from 0% to that cap before they press **Start**. Nothing is shared before that.
 
 On Windows the installer is for the person only: it needs no administrator and installs into `%LOCALAPPDATA%\Agent Relay`. It is not code-signed yet, so the first time Windows says *Windows protected your PC*: click **More info**, then **Run anyway** (and **Keep** if the browser warns about the download). Updates install without asking. Uninstall it under **Settings → Apps**; its box *Delete the application data* also removes the app's home (`%APPDATA%\Agent Relay`, with the device key). Windows' Smart App Control, when it is on, blocks unsigned programs outright and has no Run anyway; such a computer waits for a signed build. Details: [docs/design/windows.md](docs/design/windows.md).
 
-From then on the app starts with the computer, sits in the tray (sharing, paused, needs attention, offline) and keeps logins fresh (on by default; **Settings → Keep logins fresh**). The owner can pause an agent, or lower its 5-hour and weekly limits below the ones the admin set; the gateway uses the lower of the two, so the admin's is the hard cap. Closing the window keeps it running; Quit in the tray menu stops it.
+From then on the app starts with the computer, sits in the tray (sharing, paused, needs attention, offline) and keeps logins fresh (on by default; **Settings → Keep logins fresh**). The owner can pause an agent or change its 5-hour and weekly shares under **This computer**. If the owner has never chosen a share, the device shares 70%, even when an admin's saved cap is higher. A lower cap reduces the default, and the gateway reduces any saved cap above 90% to 90%. Closing the window keeps it running; Quit in the tray menu stops it.
 
 The app reads logins where the CLIs keep them, and never copies them:
 
@@ -100,7 +102,23 @@ The app reads logins where the CLIs keep them, and never copies them:
 
 When a login expires within 5 minutes, the app renews it in place with the agent's own CLI, and reports "login could not be renewed" when that does not work. The app finds the CLI on the PATH of the person's login shell, so this works when it was opened from the Finder or at login.
 
-The app's Logins rows and `relay status` also say whose login it is: the account's email and plan (for example `riya@example.com · Claude Max`, `ChatGPT Plus`), from Codex's login and Claude Code's `.claude.json`. Nothing shows when the files do not say. The email stays on the computer: the gateway, the admin's dashboard, logs and error reports never get it.
+The app's Logins rows and `relay status` show the account's email and plan when available. The gateway holds the emails of shared accounts in memory for the admin dashboard and configured renewal alerts. Emails stay out of the Pool tab, logs, disk state and error reports.
+
+### Share a second login
+
+Open **Logins** in the app, tick **Share** beside each login you want to offer, and set its
+5-hour and weekly shares. Each account starts at 70% or the admin's cap for that agent and
+window, whichever is lower. You can raise or lower each account's share within that cap.
+The app checks the normal CLI homes, environment settings, shell
+configuration and nearby login folders. If a login is missing, choose **Add a folder…** and
+enter its CLI home. **Copy prompt** gives a coding agent instructions for finding the path.
+When multiple folders identify the same account, the app groups folders with a login
+file or Keychain item separately from folders with only old account details.
+
+In a terminal, use `relay share --codex-home ~/.codex-work --claude-home ~/.claude-work`.
+Repeat either flag for more folders. The flags add to the logins the command normally
+shares. Each login is renewed in its own folder. Select an email in the app or the admin
+dashboard to reveal it, and select it again to hide it.
 
 ### In a terminal
 
@@ -116,10 +134,13 @@ relay status                                       # connected, refused or offli
 relay owner pause codex                            # the owner's own controls
 relay send-logs                                    # send this computer's log to the relay admin
 relay ask-donors                                   # ask donors on the relay's Slack channel to come online
+relay pool                                         # who shares what is left, when the admin shows the pool in the apps; --json
 relay account                                      # the relay account for other apps: home, environment, shell line; --json
 relay account check                                # is everything in place? no tokens spent; --json, --client-name
 relay skill path                                   # where the skill for your coding agent is (relay skill print: its text)
 ```
+
+`relay share` prints a link to the local owner page, where the owner can pause agents and set shares up to the admin's caps.
 
 `relay codex` starts the normal Codex CLI with its own relay profile, and `relay claude` the same for Claude Code. Either way the agent talks to the app's local proxy on 127.0.0.1, which sends each request over the app's socket. Plain `codex` and `claude` on the same computer still use its own logins.
 
@@ -165,7 +186,7 @@ Give it to Claude Code, Codex, OpenCode or any agent on that computer. The agent
 
 | Symptom | Cause and fix |
 | --- | --- |
-| The app says a login is missing | The login is in a non-default folder. Start the app (or `relay share`) with `CODEX_HOME=...` or `CLAUDE_CONFIG_DIR=...` pointing at it. |
+| The app says a login is missing | Choose **Add a folder…** under **Logins**, or pass `--codex-home` or `--claude-home` to `relay share`. |
 | Codex answers, but every command or patch fails with `bwrap: loopback: Failed RTM_NEWADDR` | Codex's sandbox cannot start inside Docker or gVisor. The container is the isolation there, so run `relay codex --sandbox danger-full-access`, or give the container `--cap-add SYS_ADMIN --security-opt seccomp=unconfined`. Keep the sandbox on laptops. |
 | `403 This route only serves the Codex client` | The CLI sent a client name the gateway does not know. The gateway log records it as `client_unknown`; add it to `RELAY_CODEX_CLIENTS` on the gateway and restart it. |
 | `400` naming a field | A newer CLI sent a request field that is not on the allowlist. See "Rules" in [AGENTS.md](AGENTS.md). |

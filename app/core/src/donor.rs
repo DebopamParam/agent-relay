@@ -26,7 +26,7 @@ use provider::{Meta, Provider, UsageScanner};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
@@ -103,6 +103,109 @@ impl Logins {
             claude_dir,
             claude_json,
             items,
+        }
+    }
+
+    pub fn for_folder(folder: &crate::login_finder::Folder, keychain: bool) -> Self {
+        let mut logins = Self {
+            codex_home: PathBuf::new(),
+            claude_dir: PathBuf::new(),
+            claude_json: PathBuf::new(),
+            items: None,
+        };
+        match folder.provider {
+            Provider::Codex => logins.codex_home = folder.path.clone(),
+            Provider::Claude => {
+                logins.claude_dir = folder.path.clone();
+                let config_dir = if folder.implicit_claude {
+                    folder.path.parent().unwrap_or(&folder.path)
+                } else {
+                    &folder.path
+                };
+                logins.claude_json = config_dir.join(".claude.json");
+            }
+        }
+        if keychain {
+            logins.items = Some(LoginItems {
+                keychain: crate::keychain::Keychain::from_env(),
+                codex: crate::keychain::codex_item(&logins.codex_home),
+                claude: crate::keychain::claude_service(
+                    (!folder.implicit_claude).then(|| folder.path.as_os_str()),
+                ),
+            });
+        }
+        logins
+    }
+
+    pub fn has_marker(&self, provider: Provider) -> bool {
+        self.has_identity_marker(provider) || self.has_credential_source(provider)
+    }
+
+    pub(crate) fn has_identity_marker(&self, provider: Provider) -> bool {
+        provider == Provider::Claude
+            && (self.claude_json.is_file() || self.claude_dir.join(".claude.json").is_file())
+    }
+
+    /// Checks for a login file or item without reading the login.
+    pub(crate) fn has_credential_source(&self, provider: Provider) -> bool {
+        self.file(provider).is_file()
+            || self.items.as_ref().is_some_and(|items| match provider {
+                Provider::Codex => items
+                    .keychain
+                    .contains(&items.codex.0, Some(&items.codex.1)),
+                Provider::Claude => items.keychain.contains(&items.claude, None),
+            })
+    }
+
+    /// Finder may read display claims from files, and only checks existence in Keychain.
+    pub fn finder_identity(&self, provider: Provider) -> Identity {
+        match provider {
+            Provider::Codex => {
+                #[derive(serde::Deserialize)]
+                struct Auth {
+                    tokens: Option<Tokens>,
+                }
+                #[derive(serde::Deserialize)]
+                struct Tokens {
+                    id_token: Option<Value>,
+                    account_id: Option<String>,
+                }
+                let data =
+                    config::read_json::<Auth>(&self.file(provider)).and_then(|auth| auth.tokens);
+                let mut identity =
+                    codex_token_identity(data.as_ref().and_then(|t| t.id_token.as_ref()));
+                identity.account_id = data.and_then(|t| t.account_id).filter(|id| !id.is_empty());
+                identity
+            }
+            Provider::Claude => {
+                #[derive(serde::Deserialize)]
+                struct Credentials {
+                    #[serde(rename = "claudeAiOauth")]
+                    oauth: Option<Plan>,
+                }
+                #[derive(serde::Deserialize, serde::Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Plan {
+                    subscription_type: Option<String>,
+                    rate_limit_tier: Option<String>,
+                }
+                let mut identity = claude_config_identity(&self.claude_identity_path());
+                if identity.plan.is_none() {
+                    identity.plan = config::read_json::<Credentials>(&self.file(provider))
+                        .and_then(|c| c.oauth)
+                        .and_then(|plan| claude_plan(&json!(plan)));
+                }
+                identity
+            }
+        }
+    }
+
+    fn claude_identity_path(&self) -> PathBuf {
+        let legacy = self.claude_dir.join(".config.json");
+        match std::fs::metadata(&legacy) {
+            Ok(m) if m.is_file() && m.len() > 0 => legacy,
+            _ if self.claude_json.is_file() => self.claude_json.clone(),
+            _ => self.claude_dir.join(".claude.json"),
         }
     }
 
@@ -226,8 +329,8 @@ impl Logins {
     }
 
     /// Which account the agent's login belongs to (email and plan), as the agent's own files
-    /// say; empty when they do not. Read where the login is read, never written. It stays on
-    /// this device: not in `status`, logs or error reports.
+    /// say; empty when they do not. A shared login may report its display email in status.
+    /// Plans stay on this device.
     pub fn identity(&self, provider: Provider) -> Identity {
         match provider {
             Provider::Codex => self
@@ -236,12 +339,7 @@ impl Logins {
                 .unwrap_or_default(),
             Provider::Claude => {
                 // Claude Code reads a non-empty `.config.json` in its folder before `.claude.json`.
-                let legacy = self.claude_dir.join(".config.json");
-                let config = match std::fs::metadata(&legacy) {
-                    Ok(m) if m.is_file() && m.len() > 0 => legacy,
-                    _ => self.claude_json.clone(),
-                };
-                let mut id = claude_config_identity(&config);
+                let mut id = claude_config_identity(&self.claude_identity_path());
                 if id.plan.is_none() {
                     id.plan = self
                         .json(Provider::Claude)
@@ -306,15 +404,27 @@ fn jwt_claims(token: &str) -> Option<Value> {
 pub struct Identity {
     pub email: Option<String>,
     pub plan: Option<String>,
+    account_id: Option<String>,
 }
 
 impl std::fmt::Debug for Identity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Identity([on this device only])")
+        f.write_str("Identity([redacted])")
     }
 }
 
 impl Identity {
+    pub fn same_account(&self, other: &Self) -> bool {
+        match (&self.account_id, &other.account_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self
+                .email
+                .as_ref()
+                .zip(other.email.as_ref())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.email.is_none() && self.plan.is_none()
     }
@@ -371,7 +481,13 @@ fn plan_words(code: &str) -> Option<String> {
 /// Codex keeps the account in the login's `id_token`: `email`, and the ChatGPT plan as
 /// `https://api.openai.com/auth` → `chatgpt_plan_type`.
 fn codex_identity(auth: &Value) -> Identity {
-    let token = auth.get("tokens").and_then(|t| t.get("id_token"));
+    let tokens = auth.get("tokens");
+    let mut identity = codex_token_identity(tokens.and_then(|t| t.get("id_token")));
+    identity.account_id = shown(tokens.and_then(|t| t.get("account_id")), 128);
+    identity
+}
+
+fn codex_token_identity(token: Option<&Value>) -> Identity {
     let token = token
         .and_then(Value::as_str)
         .or_else(|| token?.get("raw_jwt")?.as_str());
@@ -391,6 +507,7 @@ fn codex_identity(auth: &Value) -> Identity {
     Identity {
         email: email(claims.get("email")).or_else(|| email(profile?.get("email"))),
         plan,
+        account_id: None,
     }
 }
 
@@ -433,6 +550,7 @@ fn claude_config_identity(path: &std::path::Path) -> Identity {
             let account = config.get("oauthAccount");
             Identity {
                 email: email(account.and_then(|a| a.get("emailAddress"))),
+                account_id: shown(account.and_then(|a| a.get("accountUuid")), 128),
                 plan: shown(account.and_then(|a| a.get("planDisplayName")), 40).map(|p| {
                     if p.starts_with("Claude") {
                         p
@@ -483,6 +601,10 @@ struct State {
 pub struct Donor {
     pub logins: Logins,
     pub settings: Settings,
+    pub providers: Vec<Provider>,
+    pub folder: Option<crate::login_finder::Folder>,
+    pub default_donor: Option<Arc<Donor>>,
+    owner_path: PathBuf,
     pub paths: Paths,
     pub gateway: String,
     upstream: HashMap<Provider, Target>,
@@ -498,6 +620,35 @@ impl Donor {
         logins: Logins,
         settings: Settings,
     ) -> Result<Donor, String> {
+        let owner_path = paths.owner();
+        Self::open(paths, gateway, logins, settings, owner_path)
+    }
+
+    pub fn account_owner_path(paths: &Paths, folder: &crate::login_finder::Folder) -> PathBuf {
+        paths.home.join(format!("owner-{}.json", folder.key()))
+    }
+
+    pub fn new_account(
+        paths: Paths,
+        gateway: String,
+        folder: crate::login_finder::Folder,
+        settings: Settings,
+    ) -> Result<Self, String> {
+        let logins = Logins::for_folder(&folder, cfg!(target_os = "macos"));
+        let owner_path = Self::account_owner_path(&paths, &folder);
+        let mut donor = Self::open(paths, gateway, logins, settings, owner_path)?;
+        donor.providers = vec![folder.provider];
+        donor.folder = Some(folder);
+        Ok(donor)
+    }
+
+    fn open(
+        paths: Paths,
+        gateway: String,
+        logins: Logins,
+        settings: Settings,
+        owner_path: PathBuf,
+    ) -> Result<Self, String> {
         let mut upstream = HashMap::new();
         for (p, var, default) in [
             (
@@ -514,10 +665,14 @@ impl Donor {
             let url = std::env::var(var).unwrap_or_else(|_| default.to_string());
             upstream.insert(p, Target::parse(&url)?);
         }
-        let (owner, panel_key, stamp) = load_owner(&paths);
+        let (owner, panel_key, stamp) = load_owner(&owner_path);
         Ok(Donor {
             logins,
             settings,
+            providers: Provider::ALL.to_vec(),
+            folder: None,
+            default_donor: None,
+            owner_path,
             paths,
             gateway,
             upstream,
@@ -558,8 +713,8 @@ impl Donor {
             st.owner = owner.clone();
             let mut saved = owner.to_json();
             saved["key"] = json!(st.panel_key);
-            let _ = config::write_json(&self.paths.owner(), &saved);
-            st.owner_stamp = stamp(&self.paths);
+            let _ = config::write_json(&self.owner_path, &saved);
+            st.owner_stamp = stamp(&self.owner_path);
         }
         self.changed.notify_one();
         owner
@@ -567,13 +722,13 @@ impl Donor {
 
     /// Picks up `owner.json` written by another process (`relay owner`).
     pub fn reload_owner(&self) {
-        let now = stamp(&self.paths);
+        let now = stamp(&self.owner_path);
         let changed = {
             let st = self.lock();
             now != st.owner_stamp
         };
         if changed {
-            let (owner, key, s) = load_owner(&self.paths);
+            let (owner, key, s) = load_owner(&self.owner_path);
             let mut st = self.lock();
             st.owner = owner;
             st.panel_key = key;
@@ -612,7 +767,11 @@ impl Donor {
                 .is_none_or(|t| t.elapsed() > Duration::from_secs(ttl))
         };
         if stale {
-            let found = self.logins.available();
+            let found: HashMap<_, _> = self
+                .providers
+                .iter()
+                .filter_map(|p| Some((*p, fingerprint(&self.logins.read(*p).ok()?.headers))))
+                .collect();
             let mut back = Vec::new();
             {
                 let mut st = self.lock();
@@ -636,7 +795,7 @@ impl Donor {
             }
         }
         let st = self.lock();
-        Provider::ALL
+        self.providers
             .iter()
             .copied()
             .filter(|p| st.logins.1.contains_key(p) && !st.rejected.contains_key(p))
@@ -645,7 +804,11 @@ impl Donor {
 
     /// The provider refused this device's login: stop offering it until it changes.
     fn reject(&self, provider: Provider) {
-        let mark = self.logins.available().remove(&provider);
+        let mark = self
+            .logins
+            .read(provider)
+            .ok()
+            .map(|l| fingerprint(&l.headers));
         let mut st = self.lock();
         if let Some(mark) = mark {
             st.rejected.insert(provider, mark);
@@ -676,6 +839,7 @@ impl Donor {
             "gateway": self.gateway,
             "logins": logins,
             "owner": st.owner.to_json(),
+            "default_share": policy::consts::DEFAULT_OWNER_SHARE,
             "view": st.view,
             "view_age": if st.view_at > 0.0 { json!(provider::py_round(config::now() - st.view_at, 1)) } else { Value::Null },
             "history": history,
@@ -685,6 +849,10 @@ impl Donor {
 
     fn paused(&self, provider: Provider) -> bool {
         self.lock().owner.paused.contains(&provider)
+            || self
+                .default_donor
+                .as_ref()
+                .is_some_and(|d| d.paused(provider))
     }
 
     fn limited(&self, provider: Provider) -> bool {
@@ -867,16 +1035,14 @@ fn short(id: RequestId) -> String {
     id.to_string()[..8].to_string()
 }
 
-fn stamp(paths: &Paths) -> Option<std::time::SystemTime> {
-    std::fs::metadata(paths.owner())
-        .and_then(|m| m.modified())
-        .ok()
+fn stamp(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// (settings, page key, file time). The key is made once and kept, so a bookmarked page
 /// keeps working.
-fn load_owner(paths: &Paths) -> (policy::Owner, String, Option<std::time::SystemTime>) {
-    let data: Value = config::read_json(&paths.owner()).unwrap_or(Value::Null);
+fn load_owner(path: &Path) -> (policy::Owner, String, Option<std::time::SystemTime>) {
+    let data: Value = config::read_json(path).unwrap_or(Value::Null);
     let owner = policy::clean_owner(&data);
     let key = data
         .get("key")
@@ -889,11 +1055,11 @@ fn load_owner(paths: &Paths) -> (policy::Owner, String, Option<std::time::System
             let k = protocol::token_urlsafe(24);
             let mut saved = owner.to_json();
             saved["key"] = json!(k);
-            let _ = config::write_json(&paths.owner(), &saved);
+            let _ = config::write_json(path, &saved);
             k
         }
     };
-    (owner, key, stamp(paths))
+    (owner, key, stamp(path))
 }
 
 /// One job being served.
@@ -1325,7 +1491,7 @@ mod tests {
             Some("riya.claude@example.com · Claude Max 20x"),
             "the plan from the login when the settings file has none"
         );
-        assert_eq!(format!("{claude:?}"), "Identity([on this device only])");
+        assert_eq!(format!("{claude:?}"), "Identity([redacted])");
 
         // The plan name Claude Code saved wins; a legacy .config.json wins over .claude.json.
         let config = |email: &str, plan: &str| {
@@ -1393,7 +1559,7 @@ mod tests {
     /// The account's email is for the person on this device: what the app sends the gateway
     /// (`status`, the owner page) never holds it, and an error report that quotes it loses it.
     #[tokio::test]
-    async fn an_account_email_never_leaves_this_device() {
+    async fn legacy_status_and_owner_page_omit_email_and_error_reports_scrub_it() {
         let dir = tempfile::tempdir().unwrap();
         let l = logins(dir.path());
         signed_in(&l);
@@ -1423,6 +1589,8 @@ mod tests {
             version: "0.0.0".into(),
             share: true,
             renew_failed,
+            pool: true,
+            accounts: Vec::new(),
         }
         .encode();
         let page = d.page_state().to_string();

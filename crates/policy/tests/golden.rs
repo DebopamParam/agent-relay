@@ -6,6 +6,7 @@
 //! mismatch never hides behind an old one.
 
 use base64::Engine as _;
+use policy::consts::DEFAULT_OWNER_SHARE;
 use policy::donor::clean_owner;
 use policy::json::{self, Json, Object};
 use policy::relay;
@@ -211,6 +212,20 @@ fn build_donor(spec: &Value) -> Donor {
         .as_array()
         .map(|ps| ps.iter().map(provider).collect());
     d.owner = clean_owner(&spec["owner"]);
+    // The frozen v1 cases used the admin's full share when the owner left a window unset.
+    // Replay those effective limits as explicit choices so the routing comparisons still hold.
+    for (&provider, windows) in &d.shares {
+        for (&window, &cap) in windows {
+            if cap > DEFAULT_OWNER_SHARE {
+                d.owner
+                    .shares
+                    .entry(provider)
+                    .or_default()
+                    .entry(window)
+                    .or_insert(cap);
+            }
+        }
+    }
     d.limited_until = per_provider(&spec["limited_until"], f);
     d.recent = per_provider(&spec["recent"], |r| (f(&r[0]), f(&r[1])));
     d.pending = per_provider(&spec["pending"], f);

@@ -1,5 +1,8 @@
 //! The constants of server.py that are not read from the environment, with the same names.
 
+/// Share of each window when the device owner has not chosen a limit.
+pub const DEFAULT_OWNER_SHARE: f64 = 70.0;
+
 /// A donor's recent load fades with this half-life, so placement follows the last minutes.
 pub const LOAD_HALF_LIFE_SECONDS: f64 = 600.0;
 /// Every request counts as at least this many tokens of load while it runs.

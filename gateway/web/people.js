@@ -7,10 +7,20 @@
    own invite; the gateway never routes a person's requests to any of their own computers. */
 import { html, useState, useEffect, useRef } from './preact.js';
 
+export function Email({ text }) {
+  const [shown, setShown] = useState(false);
+  return html`<button type="button" class="email" aria-label=${shown ? 'Hide email' : 'Show email'}
+    aria-pressed=${shown} onClick=${() => setShown(!shown)}>
+    <span class=${shown ? '' : 'blurred'} aria-hidden=${!shown}>${text}</span>
+  </button>`;
+}
+
 export function initPeople(ctx) {
   const { api, errText, Fmt, AGENTS, SHORT, patchSnap, Pill, Chip, Confirm, Seg, Icon } = ctx;
   const DASH = '—';
   const M = 1e6;
+  const MAX_SHARE = 90;
+  const validShare = (value) => value >= 1 && value <= MAX_SHARE;
 
   /* ---------------- model of people ---------------- */
   const ver = (s) => {
@@ -61,12 +71,20 @@ export function initPeople(ctx) {
       return p;
     };
     const usage = v2.usage || {};
+    const extras = new Map();
+    for (const d of snap.donors) {
+      if (!d.account_of) continue;
+      if (!extras.has(d.account_of)) extras.set(d.account_of, []);
+      extras.get(d.account_of).push(d.id);
+    }
     for (const d of v2.devices) {
       const p = get(d.person);
       p.devices.push({ ...d, label: label(snap, d) });
       for (const w of ['hour', 'day']) {
         if (d.consumer_id && usage[d.consumer_id]) add(p.used[w], usage[d.consumer_id][w]);
-        if (d.donor_id && usage[d.donor_id]) add(p.gave[w], usage[d.donor_id][w]);
+        for (const id of [d.donor_id, ...(extras.get(d.donor_id) || [])]) {
+          if (id && usage[id]) add(p.gave[w], usage[id][w]);
+        }
       }
     }
     for (const i of v2.invites) get(i.person).invites.push(i);
@@ -75,7 +93,7 @@ export function initPeople(ctx) {
     const latest = v2.release && v2.release.version;
     for (const p of by.values()) {
       p.online = p.devices.filter((d) => d.online).length;
-      p.renew = [...new Set(p.devices.flatMap((d) => d.renew_failed || []))];
+      p.renew = [...new Set(p.devices.flatMap((d) => [...(d.renew_failed || []), ...(d.accounts || []).filter((a) => a.renew_failed).map((a) => a.provider)]))];
       p.behind = p.devices.filter((d) => (min && older(d.version, min)) || (latest && older(d.version, latest)));
       p.last = Math.max(0, ...p.devices.map((d) => d.last_seen || 0));
       p.state = p.online ? 'online' : p.devices.length ? 'offline' : p.invites.some((i) => i.opened_at) ? 'opened' : p.invites.length ? 'invited' : 'expired';
@@ -120,7 +138,7 @@ export function initPeople(ctx) {
   const fresh = (o) => ({
     step: 0, person: o.person || '', name: '', err: '', busy: false, result: null,
     shares: !!o.shares, uses: o.uses !== false,
-    agents: { codex: { on: true, h: '20', w: '10' }, claude: { on: true, h: '20', w: '10' } },
+    agents: { codex: { on: true, h: String(MAX_SHARE), w: String(MAX_SHARE) }, claude: { on: true, h: String(MAX_SHARE), w: String(MAX_SHARE) } },
     hour: '5', day: '10', par: '30',
   });
 
@@ -141,7 +159,7 @@ export function initPeople(ctx) {
       for (const [p, a] of Object.entries(s.agents)) {
         if (!a.on) continue;
         const h = Number(a.h), w = Number(a.w);
-        if (!(h > 0 && h <= 100 && w > 0 && w <= 100)) return null;
+        if (!validShare(h) || !validShare(w)) return null;
         out[p] = { '5h': h, week: w };
       }
       return Object.keys(out).length ? out : null;
@@ -158,7 +176,7 @@ export function initPeople(ctx) {
       if (s.step === 1) {
         if (!s.shares && !s.uses) return set({ err: 'Pick at least one: shares or uses.' });
         const sh = s.shares ? shares() : null;
-        if (s.shares && !sh) return set({ err: 'Share at least one agent, with shares between 1 and 100%.' });
+        if (s.shares && !sh) return set({ err: `Share at least one agent, with caps between 1 and ${MAX_SHARE}%.` });
         const b = s.uses ? budget() : null;
         if (s.uses && !b) return set({ err: 'Use positive limits, with the hourly limit no more than the daily one.' });
         set({ busy: true });
@@ -200,14 +218,14 @@ export function initPeople(ctx) {
       </div>`;
       if (s.step === 1) return html`<div class="wz-body">
         <div class="role">
-          <div class="role-head"><${Switch} on=${s.shares} label="Shares" onChange=${(v) => set({ shares: v })} /><b>Shares</b><span class="hint">Lends part of their plan to the group.</span></div>
+          <div class="role-head"><${Switch} on=${s.shares} label="Shares" onChange=${(v) => set({ shares: v })} /><b>Shares</b><span class="hint">Set the most this computer may share in each window.</span></div>
           ${s.shares ? html`<div class="agents">
             ${Object.entries(s.agents).map(([p, a]) => html`<div class="agent-row ${a.on ? '' : 'off'}" key=${p}>
               <${Switch} on=${a.on} label=${`Share ${AGENTS[p]}`} onChange=${(v) => set({ agents: { ...s.agents, [p]: { ...a, on: v } } })} />
               <span class="a-name">${AGENTS[p]}</span>
-              <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share of the 5-hour limit`} value=${a.h} disabled=${!a.on}
+              <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share cap for the 5-hour limit`} value=${a.h} disabled=${!a.on}
                 onInput=${(e) => set({ agents: { ...s.agents, [p]: { ...a, h: e.target.value } } })} /><span>% of 5h</span>
-              <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share of the weekly limit`} value=${a.w} disabled=${!a.on}
+              <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share cap for the weekly limit`} value=${a.w} disabled=${!a.on}
                 onInput=${(e) => set({ agents: { ...s.agents, [p]: { ...a, w: e.target.value } } })} /><span>% weekly</span>
             </div>`)}
           </div>` : null}
@@ -294,7 +312,7 @@ export function initPeople(ctx) {
       const out = {};
       for (const p of ['codex', 'claude']) {
         const a = donor && donor.providers && donor.providers[p];
-        out[p] = a ? { on: true, h: String(a.donation['5h'].admin_share), w: String(a.donation.week.admin_share) } : { on: false, h: '20', w: '10' };
+        out[p] = a ? { on: true, h: String(a.donation['5h'].admin_share), w: String(a.donation.week.admin_share) } : { on: false, h: String(MAX_SHARE), w: String(MAX_SHARE) };
       }
       return out;
     };
@@ -303,8 +321,8 @@ export function initPeople(ctx) {
     if (!donor) return null;
     if (!edit) {
       return html`<div class="shares-now">
-        ${Object.entries(donor.providers || {}).map(([p, a]) => html`<span key=${p}><${Chip} p=${p} />${a.donation['5h'].admin_share}% of 5h · ${a.donation.week.admin_share}% weekly</span>`)}
-        <button class="btn btn-sm" type="button" onClick=${() => { setEdit(current()); setMsg(''); }}>Change shares</button>
+        ${Object.entries(donor.providers || {}).map(([p, a]) => html`<span key=${p}><${Chip} p=${p} />up to ${a.donation['5h'].admin_share}% of 5h · ${a.donation.week.admin_share}% weekly</span>`)}
+        <button class="btn btn-sm" type="button" onClick=${() => { setEdit(current()); setMsg(''); }}>Change share caps</button>
       </div>`;
     }
     const save = async () => {
@@ -312,7 +330,7 @@ export function initPeople(ctx) {
       for (const [p, a] of Object.entries(edit)) {
         if (!a.on) continue;
         const h = Number(a.h), w = Number(a.w);
-        if (!(h > 0 && h <= 100 && w > 0 && w <= 100)) return setMsg('Shares are between 1 and 100%.');
+        if (!validShare(h) || !validShare(w)) return setMsg(`Share caps are between 1 and ${MAX_SHARE}%.`);
         shares[p] = { '5h': h, week: w };
       }
       if (!Object.keys(shares).length) return setMsg('Share at least one agent, or remove the computer.');
@@ -325,8 +343,8 @@ export function initPeople(ctx) {
       ${Object.entries(edit).map(([p, a]) => html`<div class="agent-row ${a.on ? '' : 'off'}" key=${p}>
         <${Switch} on=${a.on} label=${`Share ${AGENTS[p]}`} onChange=${(v) => setEdit({ ...edit, [p]: { ...a, on: v } })} />
         <span class="a-name">${SHORT[p]}</span>
-        <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share of the 5-hour limit`} value=${a.h} disabled=${!a.on} onInput=${(e) => setEdit({ ...edit, [p]: { ...a, h: e.target.value } })} /><span>% 5h</span>
-        <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share of the weekly limit`} value=${a.w} disabled=${!a.on} onInput=${(e) => setEdit({ ...edit, [p]: { ...a, w: e.target.value } })} /><span>% week</span>
+        <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share cap for the 5-hour limit`} value=${a.h} disabled=${!a.on} onInput=${(e) => setEdit({ ...edit, [p]: { ...a, h: e.target.value } })} /><span>% 5h</span>
+        <input class="input num" inputmode="decimal" aria-label=${`${AGENTS[p]} share cap for the weekly limit`} value=${a.w} disabled=${!a.on} onInput=${(e) => setEdit({ ...edit, [p]: { ...a, w: e.target.value } })} /><span>% week</span>
       </div>`)}
       <div class="row-acts">${msg ? html`<span class="hint err">${msg}</span>` : null}
         <button class="btn btn-sm btn-quiet" type="button" onClick=${() => setEdit(null)}>Cancel</button>
@@ -434,7 +452,7 @@ export function initPeople(ctx) {
       const r = await api('DELETE', `/api/devices/${encodeURIComponent(d.id)}`);
       if (r.ok || r.status === 404) patchSnap((sn) => {
         sn.v2.devices = sn.v2.devices.filter((x) => x.id !== d.id);
-        sn.donors = sn.donors.filter((x) => x.id !== d.donor_id);
+        sn.donors = sn.donors.filter((x) => x.id !== d.donor_id && x.account_of !== d.donor_id);
         sn.consumers = sn.consumers.filter((x) => x.id !== d.consumer_id);
       });
     };
@@ -474,13 +492,28 @@ export function initPeople(ctx) {
               <div><dt>System</dt><dd>${d.os || DASH}</dd></div>
               <div><dt>Joined</dt><dd>${Fmt.ago(d.created_at)}</dd></div>
             </dl>
-            ${d.renew_failed && d.renew_failed.length ? html`<p class="alert bad">${renewText(d.renew_failed)}. The person should sign in to it again on this computer.</p>` : null}
+            ${!d.accounts?.length && d.renew_failed?.length ? html`<p class="alert bad">${renewText(d.renew_failed)}. The person should sign in to it again on this computer.</p>` : null}
             ${behind ? html`<p class="alert ${behind}">${below ? below.text : `Version ${latest} is out.`}</p>` : null}
             ${donor ? html`<${ShareEditor} device=${d} donor=${donor} />` : null}
+            ${d.accounts?.length ? html`<ul class="rels">
+              ${d.accounts.map((a) => {
+                const account = snap.donors.find((x) => x.id === a.donor_id);
+                const agent = account?.providers?.[a.provider];
+                const identity = a.email || a.folder;
+                return html`<li class="rel" key=${a.donor_id + a.provider}>
+                  <${Chip} p=${a.provider} />
+                  <span class="who">
+                    ${identity.includes('@') ? html`<${Email} key=${identity} text=${identity} />` : identity}
+                    <em>${a.renew_failed ? 'Login could not be renewed' : `${Fmt.compact(agent?.used_tokens || 0)} tokens`}</em>
+                  </span>
+                  <button class="btn btn-sm btn-quiet" type="button" onClick=${() => onSelect('donor', a.donor_id)}>Share →</button>
+                </li>`;
+              })}
+            </ul>` : null}
             <${DeviceLogs} device=${d} snap=${snap} />
             <div class="links">
               ${d.consumer_id ? html`<button class="btn btn-sm btn-quiet" type="button" onClick=${() => onSelect('consumer', d.consumer_id)}>Its requests →</button>` : null}
-              ${d.donor_id ? html`<button class="btn btn-sm btn-quiet" type="button" onClick=${() => onSelect('donor', d.donor_id)}>What it serves →</button>` : null}
+              ${d.donor_id && !d.accounts?.length ? html`<button class="btn btn-sm btn-quiet" type="button" onClick=${() => onSelect('donor', d.donor_id)}>What it serves →</button>` : null}
             </div>
           </section>`;
         })}
@@ -572,6 +605,24 @@ export function initPeople(ctx) {
     </section>`;
   }
 
+  /* Show the pool in the apps: one switch for everyone. Read-only for members. */
+  function PoolInApps({ snap }) {
+    const on = !!snap.v2.pool_view;
+    const [msg, setMsg] = useState('');
+    const set = async (v) => {
+      const r = await api('POST', '/api/pool-view', { on: v === 'on' });
+      if (!r.ok) return setMsg(errText(r.data, `The gateway answered ${r.status}.`));
+      setMsg('');
+      patchSnap((sn) => { sn.v2.pool_view = !!(r.data && r.data.pool_view); });
+    };
+    return html`<section class="block share">
+      <header><h3>Show the pool in the apps</h3><${Seg} label="Show the pool in the apps" value=${on ? 'on' : 'off'} onChange=${set} options=${[['on', 'On'], ['off', 'Off']]} /></header>
+      <p class="hint">${on ? 'Every app shows a Pool tab: who is sharing, what is left, its own budget, and this main view (people, devices, totals, models in use). Read-only. Never keys, logins, invites, addresses or prompts.'
+        : 'Apps show only their own computer and account.'}</p>
+      ${msg ? html`<p class="hint err">${msg}</p>` : null}
+    </section>`;
+  }
+
   /* Error reports and logs (M6): where they are, and a test error to check the path. */
   function Observability({ snap }) {
     const [msg, setMsg] = useState('');
@@ -598,6 +649,7 @@ export function initPeople(ctx) {
       </header>
       <div class="pane-body">
         <${Updates} snap=${snap} />
+        <${PoolInApps} snap=${snap} />
         <${Observability} snap=${snap} />
         <${SlackSettings} snap=${snap} />
         <h3 class="pane-sub">Models seen in the last 7 days</h3>

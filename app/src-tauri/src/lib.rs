@@ -2,7 +2,7 @@
 //! icon with four states, and relay-core's sharing and local proxy running in-process.
 //!
 //! - [`engine`]: the work (join, first-run preview, one relay-core session).
-//! - [`logic`]: share lowering and the tray state, with no UI in them.
+//! - [`logic`]: owner shares and the tray state, with no UI in them.
 //! - [`zip`]: the archive "Send logs" saves.
 //!
 //! - [`update`]: updates from the gateway the app joined, checked against the built-in key.
@@ -199,7 +199,7 @@ async fn join(engine: State<'_, Arc<Engine>>, link: String, name: String) -> Res
 async fn start(
     engine: State<'_, Arc<Engine>>,
     app: AppHandle,
-    shares: Value,
+    shares: Option<Value>,
     keep_fresh: bool,
     autostart: bool,
 ) -> Result<(), String> {
@@ -224,6 +224,34 @@ async fn set_share(
     value: f64,
 ) -> Result<(), String> {
     engine.set_share(&provider, &window, value)
+}
+
+#[tauri::command]
+async fn set_login(
+    engine: State<'_, Arc<Engine>>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    engine.inner().clone().set_login(&id, enabled).await
+}
+
+#[tauri::command]
+async fn add_login(
+    engine: State<'_, Arc<Engine>>,
+    provider: String,
+    path: String,
+) -> Result<String, String> {
+    engine.add_login(&provider, &path).await
+}
+
+#[tauri::command]
+async fn set_login_share(
+    engine: State<'_, Arc<Engine>>,
+    id: String,
+    window: String,
+    value: f64,
+) -> Result<(), String> {
+    engine.set_login_share(&id, &window, value).await
 }
 
 #[tauri::command]
@@ -341,6 +369,9 @@ pub fn run() {
             start,
             set_paused,
             set_share,
+            set_login,
+            add_login,
+            set_login_share,
             set_keep_fresh,
             set_autostart,
             check_update,

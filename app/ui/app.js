@@ -1,7 +1,9 @@
 // Agent Relay app window. No build step: an ES module on the vendored preact.js, the same
 // file the dashboard uses. Everything comes from the app's `view` command, polled each
 // second; every change goes through one command and the next poll shows it.
-import { html, render, useState, useEffect, useRef } from './preact.js';
+import { html, render, useState, useEffect, useRef, useMemo } from './preact.js';
+// The dashboard's main view (gateway/web/board.js, copied byte for byte): the Pool tab draws it.
+import * as Board from './board.js';
 
 const NAMES = { claude: 'Claude Code', codex: 'Codex' };
 const WINDOWS = [['5h', '5-hour'], ['week', 'Weekly']];
@@ -105,61 +107,111 @@ function Join({ v }) {
   </main>`;
 }
 
-// --- First run: welcome, lower the share, Start ----------------------------------------
+// --- First run: welcome, set the share, Start ----------------------------------------
 
-function Logins({ v, compact }) {
-  return html`<ul class="list">${v.logins.map((l) => {
-    const tone = l.renew_failed ? 'bad' : l.found ? 'ok' : 'warn';
-    const text = l.renew_failed ? 'could not be renewed. Open it on this computer once to sign in again.'
-      : l.found ? (l.expires ? `signed in · fresh until ${clock(l.expires)}` : 'signed in')
-      : 'not signed in';
-    // Whose login it is, from the agent's own files; it stays on this computer.
-    const account = l.found && [l.email, l.plan].filter(Boolean).join(' · ');
-    return html`<li><${Agent} p=${l.provider} name="" /><span class="what"><span><b>${l.name}</b> · <span class=${`t-${tone}`}>${text}</span></span>
-      ${account && html`<span class="acct" id=${`account-${l.provider}`} title=${account}>${account}</span>`}
-      ${!l.found && l.shared && !compact && html`<span class="note">Sharing starts by itself once you sign in to ${l.name} here.</span>`}</span></li>`;
-  })}</ul>`;
+function Email({ text }) {
+  const [shown, setShown] = useState(false);
+  return html`<button type="button" class="email" aria-label=${shown ? 'Hide email' : 'Show email'}
+    aria-pressed=${shown} onClick=${() => setShown(!shown)}>
+    <span class=${shown ? '' : 'blurred'} aria-hidden=${!shown}>${text}</span>
+  </button>`;
 }
 
-function ShareSliders({ provider, admin, values, onChange, disabled }) {
+function LoginShares({ login: l, admin, act, preview }) {
+  const [draft, setDraft] = useState({});
+  const p = l.provider;
   return WINDOWS.filter(([w]) => admin[w] != null).map(([w, label]) => {
-    const cap = admin[w], val = Math.min(values[w] ?? cap, cap);
-    return html`<div class="win"><div class="win-top"><b>${label} share</b><span class="val num" id=${`share-${provider}-${w}`}>${pct(val)}</span></div>
-      <input type="range" min="0" max=${cap} step="1" value=${val} disabled=${disabled || !cap} style=${fill(val, cap)}
-        aria-label=${`${label} share for ${NAMES[provider]}`} data-p=${provider} data-w=${w}
-        onInput=${(e) => onChange(w, Math.min(+e.target.value, cap), false)}
-        onChange=${(e) => onChange(w, Math.min(+e.target.value, cap), true)} /></div>`;
+    const cap = admin[w], val = Math.min(draft[w] ?? l.shares[w], cap);
+    const donation = l.view?.donation?.[w];
+    return html`<div class="win" key=${w}><div class="win-top"><b>${label} share</b>
+      <span class="val num" id=${`share-${l.id}-${w}`}>
+        ${preview ? pct(val) : `${pct(donation?.donated ?? 0)} used of ${pct(val)}`}
+      </span></div>
+      ${!preview && html`<${Bar} d=${donation} cap=${val} />`}
+      <input type="range" min="0" max=${cap} step=${Number.isInteger(cap) && Number.isInteger(val) ? 1 : 'any'} value=${val} disabled=${!l.enabled || !cap} style=${fill(val, cap)}
+        aria-label=${`${label} share for ${l.name}`} data-p=${p} data-w=${w}
+        onInput=${(e) => setDraft((prev) => ({ ...prev, [w]: +e.target.value }))}
+        onChange=${async (e) => {
+          await act('set_login_share', { id: l.id, window: w, value: Math.min(+e.target.value, cap) });
+          setDraft((prev) => ({ ...prev, [w]: null }));
+        }} /></div>`;
   });
+}
+
+function Logins({ v, act, preview }) {
+  const [adding, setAdding] = useState(false);
+  const [provider, setProvider] = useState(() => Object.keys(v.admin)[0] || 'codex');
+  const [path, setPath] = useState('');
+  const [message, setMessage] = useState('');
+  const [pending, setPending] = useState(null);
+  const add = async (e) => {
+    e.preventDefault();
+    const answer = await act('add_login', { provider, path });
+    if (answer) { setMessage(answer); setPath(''); setAdding(false); }
+  };
+  return html`<ul class="list login-list">${v.logins.map((l) => {
+    const tone = l.renew_failed ? 'bad' : l.found ? 'ok' : 'warn';
+    const text = l.renew_failed ? 'could not be renewed. Sign in again in this folder.'
+      : l.found ? (l.expires ? `signed in · fresh until ${clock(l.expires)}` : 'login found')
+      : 'not signed in';
+    const state = l.view && DONOR_STATES[l.view.state];
+    return html`<li key=${l.id}><div class="what">
+      <div class="row"><span class="grow"><${Agent} p=${l.provider} /> · <span class=${`t-${tone}`}>${text}</span></span>
+        ${!preview && state && html`<${Pill} tone=${state[0]}>${state[1]}<//>`}
+        ${l.shared && html`<label class="row"><input type="checkbox" checked=${l.enabled} disabled=${pending != null}
+          aria-label=${`Share ${l.name} login`} onChange=${async (e) => {
+            setPending(l.id);
+            await act('set_login', { id: l.id, enabled: e.target.checked });
+            setPending(null);
+          }} /> Share</label>`}
+      </div>
+      ${(l.email || l.plan) && html`<span class="acct" id=${`account-${l.id}`}>
+        ${l.email && html`<${Email} key=${l.email} text=${l.email} />`}${l.email && l.plan ? ' · ' : ''}${l.plan?.includes('@') ? html`<${Email} key=${l.plan} text=${l.plan} />` : l.plan}</span>`}
+      <span class="sub">${l.folder.includes('@') ? html`<${Email} key=${l.folder} text=${l.folder} />` : l.folder}
+        ${l.duplicates ? ' · This account was found in more than one folder.' : ''}</span>
+      ${l.shared && html`<${LoginShares} login=${l} admin=${v.admin[l.provider]} act=${act} preview=${preview} />`}
+    </div></li>`;
+  })}</ul>
+  <div class="row">
+    <button type="button" class="small" onClick=${() => { setAdding(!adding); setMessage(''); }} aria-expanded=${adding}>Add a folder…</button>
+    <${Copy} label="Copy prompt" text=${`Read the Find login folders section of the Agent Relay skill at "${v.skill}". Find the folders where my Claude Code and Codex logins live, including custom homes in environment variables, shell setup and CLI wrappers. Report the agent and absolute path for each folder so I can add it in Agent Relay. Do not open, print, copy or refresh any credentials.`} />
+  </div>
+  ${adding && html`<form class="login-folder" onSubmit=${add}>
+    <label>Agent <select value=${provider} onChange=${(e) => setProvider(e.target.value)}>
+      ${Object.entries(NAMES).map(([id, name]) => html`<option value=${id}>${name}</option>`)}
+    </select></label>
+    <label>Login folder <input type="text" value=${path} required onInput=${(e) => setPath(e.target.value)} /></label>
+    <button type="submit">Add</button>
+  </form>`}
+  ${message && html`<p class="note" role="status">${message}</p>`}`;
 }
 
 function Welcome({ v }) {
   const d = v.device;
-  const [shares, setShares] = useState(null);
   const [fresh, setFresh] = useState(v.settings.keep_fresh);
   const [auto, setAuto] = useState(true);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  const own = shares ?? (v.owner.shares || {});
-  const providers = Object.keys(v.admin);
+  const act = async (cmd, args) => {
+    setErr('');
+    try {
+      const answer = await call(cmd, args);
+      window.dispatchEvent(new Event('relay-refresh'));
+      return answer;
+    } catch (e) { setErr(String(e)); }
+  };
   const start = async () => {
     setBusy(true); setErr('');
-    try { await call('start', { shares: own, keepFresh: fresh, autostart: auto }); } catch (x) { setErr(String(x)); }
+    try { await call('start', { keepFresh: fresh, autostart: auto }); } catch (x) { setErr(String(x)); }
     setBusy(false);
   };
   return html`<main>
     <${Intro} id="welcome" title=${`Welcome, ${d.person}`}>Joining <b>${d.gateway_host}</b> as <b>${d.name}</b><//>
     ${v.fatal && html`<p class="err">${v.fatal}</p>`}
-    ${d.shares && html`<section class="card"><header><h2>Logins on this computer</h2></header><${Logins} v=${v} /></section>
-      ${!v.welcomed && html`<section class="card"><header class="card-head"><span class="dot live"></span><p class="note">Connecting to ${d.gateway_host} for your share…</p></header></section>`}
-      ${providers.map((p) => html`<section class="card"><header class="card-head"><h2><${Agent} p=${p} /></h2>
-        <span class="sub">the admin allows up to ${WINDOWS.filter(([w]) => v.admin[p][w] != null).map(([w]) => pct(v.admin[p][w])).join(' · ')}</span></header>
-        <${ShareSliders} provider=${p} admin=${v.admin[p]} values=${own[p] || {}}
-          onChange=${(w, x) => setShares((cur) => {
-            // From the latest state: two changes before a redraw must not undo each other.
-            const o = cur ?? (v.owner.shares || {});
-            return { ...o, [p]: { ...(o[p] || {}), [w]: x } };
-          })} />
-        <p class="note">You can lower your share or pause any time. It never goes above the admin's.</p></section>`)}`}
+    ${d.shares && html`<section class="card"><header><h2>Logins on this computer</h2></header>
+      ${!v.welcomed && html`<p class="note">Connecting to ${d.gateway_host} for your share…</p>`}
+      ${v.welcomed && html`<p class="note">You can adjust each share up to the admin's limit.</p>`}
+      <${Logins} v=${v} act=${act} preview=${true} /></section>`}
     ${d.uses && html`<section class="card"><header><h2>Relay account</h2></header>
       <p class="note">A second account from the pool for when your own limit runs out. Start it in a terminal with:</p>
       <div class="cmds"><${Cmd} text="relay claude" /><${Cmd} text="relay codex" /></div>
@@ -194,7 +246,6 @@ function ThisComputer({ v, act }) {
     return html`<section class="card"><header><h2>This computer only uses the pool</h2></header>
       <p class="note">Its logins are not shared. Ask the admin for an invite that shares if you want to give some back.</p></section>`;
   }
-  const view = v.donor_view?.providers || {};
   const served = v.served_today;
   const paused = v.paused || v.paused_by_admin;
   return html`
@@ -204,34 +255,13 @@ function ThisComputer({ v, act }) {
       <button id="pause" class=${v.paused ? 'main' : ''} onClick=${() => act('set_paused', { paused: !v.paused })}>${v.paused ? 'Resume sharing' : 'Pause sharing'}</button></header>
       <p class="note">${v.paused ? 'Nothing new is sent to this computer. Running answers finish.' : 'Others use this computer\'s logins up to your share.'}</p>
     </section>
-    ${Object.keys(v.admin).map((p) => {
-      const a = view[p];
-      const [tone, said] = (a && v.connected && (DONOR_STATES[a.state] || ['mute', a.state])) || [];
-      return html`<section class="card"><header class="card-head"><h2><${Agent} p=${p} /></h2><span class="grow"></span>
-        ${said && html`<${Pill} tone=${tone}>${said}<//>`}</header>
-        ${WINDOWS.filter(([w]) => v.admin[p][w] != null).map(([w, label]) => {
-          const dn = a?.donation?.[w], eff = v.effective[p]?.[w];
-          return html`<div class="win"><div class="win-top"><b>${label}</b><span class="val num">${pct(dn?.donated ?? 0)} used of ${pct(eff)}</span></div>
-            <${Bar} d=${dn} cap=${eff} />
-            <${Lower} p=${p} w=${w} cap=${v.admin[p][w]} value=${eff} act=${act} label=${label} /></div>`;
-        })}</section>`;
-    })}
-    <section class="card"><header><h2>Logins</h2></header><${Logins} v=${v} compact=${true} />
+    <section class="card"><header><h2>Logins</h2></header><${Logins} v=${v} act=${act} />
       <label class="check ruled"><span><b>Keep logins fresh</b><span class="sub">renews a login shortly before it runs out, with the agent's own CLI</span></span>
         <input type="checkbox" checked=${v.settings.keep_fresh} onChange=${(e) => act('set_keep_fresh', { on: e.target.checked })} /></label></section>
     <section class="card"><header class="card-head"><h2>Served for the pool today</h2>
       ${v.last_served && html`<span class="sub">last ${ago(v.last_served)}</span>`}</header>
       <div class="figures" id="served"><div><span>Requests</span><b class="num">${served.requests}</b></div>
         <div><span>Tokens</span><b class="num">${tokens(served.input + served.output)}</b></div></div></section>`;
-}
-
-function Lower({ p, w, cap, value, act, label }) {
-  const [draft, setDraft] = useState(null);
-  const shown = draft ?? value;
-  return html`<details><summary>Your ${label.toLowerCase()} share: ${pct(shown)} (admin allows ${pct(cap)})</summary>
-    <input type="range" min="0" max=${cap} step="1" value=${shown} style=${fill(shown ?? 0, cap)} aria-label=${`${label} share for ${NAMES[p]}`}
-      onInput=${(e) => setDraft(Math.min(+e.target.value, cap))}
-      onChange=${async (e) => { await act('set_share', { provider: p, window: w, value: Math.min(+e.target.value, cap) }); setDraft(null); }} /></details>`;
 }
 
 function RelayAccount({ v, act, setTab }) {
@@ -433,6 +463,103 @@ function Settings({ v, act }) {
       ${logs && html`<p class="note" id="logs-result">${logs}</p>`}</section>`;
 }
 
+// --- Pool: what the gateway shows every app while the admin turns it on. Read-only -------
+
+const POOL_STATES = {
+  ready: ['ok', 'available'], busy: ['live', 'busy'], exhausted: ['warn', 'at its share'], ceiling: ['warn', 'its account is nearly used up'],
+  limited: ['warn', 'limited'], paused: ['mute', 'paused'], owner_off: ['mute', 'not shared by owner'], unavailable: ['bad', 'unavailable'],
+};
+const left = (w) => (w ? `${pct(w.left)} of ${pct(w.share)} left${w.resets_at ? `, resets ${when(w.resets_at)}` : ''}` : '-');
+
+function PoolAgent({ a }) {
+  const name = NAMES[a.agent] || a.agent;
+  const online = a.donors.filter((d) => !d.mine).length;
+  return html`<section class="card" id=${`pool-${a.agent}`}><header class="card-head"><h2><${Agent} p=${a.agent} /></h2>
+    <span class="sub">${online ? `${online} donor${online === 1 ? '' : 's'} online` : ''}</span></header>
+    ${!a.donors.length ? html`<p class="note">Nobody is sharing ${name} right now.</p>` : html`
+      ${!online ? html`<p class="note">Only your own logins share ${name} right now; the pool does not send you to them.</p>` : WINDOWS.map(([w, label]) => html`<div class="win-top"><b>${label} left for you</b><span class="val num">${pct(a.pool[w].left)} <em>of ${pct(a.pool[w].share)}</em></span></div>`)}
+      <ul class="list">${a.donors.map((d) => {
+        const [tone, said] = POOL_STATES[d.state] || ['mute', d.state];
+        return html`<li><span class=${`dot ${tone}`}></span><span class="what"><span><b>${d.name}</b>${`${d.device ? ` · ${d.device}` : ''}${d.mine ? ' (yours)' : ''} · `}<span class=${`t-${tone}`}>${said}${d.state === 'limited' && d.until ? ` until ${when(d.until)}` : ''}</span></span>
+          ${WINDOWS.map(([w, label]) => html`<span class="acct">${label}: ${left(d.windows[w])}</span>`)}</span></li>`;
+      })}</ul>`}
+  </section>`;
+}
+
+function PoolBudget({ b }) {
+  const row = (label, x, fmt) => html`<div><span>${label}</span><b class="num">${fmt(x.used)}</b><em class="sub">of ${fmt(x.limit)}</em></div>`;
+  return html`<section class="card" id="pool-budget"><header><h2>Your budget</h2></header>
+    <div class="figures three">${row('This hour', b.hour, tokens)}${row('Today', b.day, tokens)}${row('At once', b.parallel, String)}</div></section>`;
+}
+
+// The dashboard's map, overview and activity on the gateway's read-only board. A click only
+// highlights; nothing here opens an editor or changes anything.
+function PoolBoard({ board, gateway }) {
+  const [pf, setPf] = useState('');
+  const [sel, setSel] = useState(null);
+  // A pulse per device when one of its requests finishes, as on the dashboard.
+  const seen = useRef(null), pulses = useRef(new Map());
+  const recent = useMemo(() => [...board.recent].sort((a, b) => b.at - a.at), [board]);
+  const snap = useMemo(() => ({ ...board, gateway: { ...board.gateway, public_url: gateway } }), [board, gateway]);
+  const inflight = useMemo(() => new Map(board.inflight.map((e) => [e.id, e])), [board]);
+  const view = useMemo(() => Board.derive(snap, inflight, recent, pf), [snap, inflight, recent, pf]);
+  useMemo(() => {
+    const fresh = seen.current;
+    seen.current = new Set(recent.map((e) => e.id));
+    if (!fresh) return;
+    const bump = new Set();
+    for (const e of recent) if (e.phase === 'done' && !fresh.has(e.id)) {
+      bump.add('c:' + e.consumer_id);
+      if (e.donor_id) bump.add('d:' + Board.donorDevice(view.donors, e.donor_id));
+    }
+    for (const k of bump) pulses.current.set(k, (pulses.current.get(k) || 0) + 1);
+  }, [recent, view.donors]);
+  const picked = sel && (sel.kind === 'donor' ? view.donors.has(sel.id) : view.consumers.has(sel.id)) ? sel : null;
+  const related = Board.mapRelations(view, picked);
+  const select = (kind, id) => setSel(kind === 'donor' || kind === 'consumer' ? { kind, id } : null);
+  const events = recent.filter((e) => (!pf || e.provider === pf) && (!picked || (picked.kind === 'donor' ? e.donor_id === picked.id : e.consumer_id === picked.id)));
+  const offered = [...new Set(board.donors.flatMap((d) => Object.keys(d.providers || {})))];
+  const warmFor = board.gateway.policy?.cache_seconds || 300;
+  return html`<div class="board" id="pool-board">
+    <div class="board-top"><h3>The whole pool</h3><span class="grow"></span>
+      ${offered.length > 1 ? html`<${Board.Seg} label="Agent" value=${pf} onChange=${setPf} options=${[['', 'All'], ...offered.map((p) => [p, Board.SHORT[p] || p])]} />` : null}</div>
+    <${Board.MapView} snap=${snap} view=${view} sel=${picked} related=${related} relFilter="all" pf=${pf} warmFor=${warmFor}
+      onSelect=${select} pulses=${pulses.current} />
+    <div class="side"><${Board.Overview} snap=${snap} view=${view} events=${events} onSelect=${select} /></div>
+  </div>
+  <${PoolPeople} board=${board} />
+  <${PoolModels} models=${board.models} />`;
+}
+
+function PoolPeople({ board }) {
+  const people = new Map();
+  for (const d of board.people) {
+    const p = people.get(d.person) || { name: d.person, online: false, last: 0, used: 0, gave: 0, requests: 0 };
+    p.online ||= d.online; p.last = Math.max(p.last, d.last_seen || 0);
+    p.used += d.used?.day.tokens || 0; p.gave += d.gave?.day.tokens || 0; p.requests += d.used?.day.requests || 0;
+    people.set(d.person, p);
+  }
+  const list = [...people.values()].sort((a, b) => b.online - a.online || b.used + b.gave - a.used - a.gave);
+  return html`<section class="card" id="pool-people"><header class="card-head"><h2>People</h2><span class="sub">last 24 hours</span></header>
+    <ul class="list">${list.map((p) => html`<li><span class=${`dot ${p.online ? 'live' : ''}`}></span><span class="what"><span><b>${p.name}</b>${` · ${p.online ? 'online' : p.last ? `seen ${ago(p.last)}` : 'not seen yet'}`}</span>
+      <span class="acct">used ${tokens(p.used)} tokens in ${p.requests} requests · gave ${tokens(p.gave)}</span></span></li>`)}</ul></section>`;
+}
+
+function PoolModels({ models }) {
+  const rows = Object.entries(models || {}).flatMap(([p, l]) => l.map((m) => ({ p, ...m })));
+  if (!rows.length) return null;
+  return html`<section class="card" id="pool-models"><header class="card-head"><h2>Models in use</h2><span class="sub">last 7 days</span></header>
+    <ul class="list">${rows.map((m) => html`<li><${Agent} p=${m.p} name="" /><span class="what"><span><code>${m.model}</code> · ${m.requests} requests</span></span></li>`)}</ul></section>`;
+}
+
+function Pool({ v }) {
+  const pool = v.pool;
+  return html`
+    ${pool.agents.map((a) => html`<${PoolAgent} a=${a} />`)}
+    ${pool.budget && html`<${PoolBudget} b=${pool.budget} />`}
+    ${pool.board && html`<${PoolBoard} board=${pool.board} gateway=${v.device.gateway} />`}`;
+}
+
 function Main({ v }) {
   const [tab, setTab] = useState(v.device.shares ? 'computer' : 'account');
   const [err, setErr] = useState('');
@@ -443,7 +570,9 @@ function Main({ v }) {
   };
   useEffect(() => window.scrollTo(0, 0), [tab]);
   const [tone, label] = TRAY[v.tray] || TRAY.offline;
-  const tabs = [['computer', 'This computer'], ['account', 'Relay account'], ...(v.device.uses ? [['apps', 'Other apps']] : []), ['settings', 'Settings']];
+  const tabs = [['computer', 'This computer'], ['account', 'Relay account'], ...(v.pool ? [['pool', 'Pool']] : []), ...(v.device.uses ? [['apps', 'Other apps']] : []), ['settings', 'Settings']];
+  // The admin can turn the Pool tab off while it is open.
+  useEffect(() => { if (tab === 'pool' && !v.pool) setTab(v.device.shares ? 'computer' : 'account'); }, [tab, !v.pool]);
   return html`<main>
     <header class="head"><div class="row"><div class="brand grow"><${Mark} /><h1 class="name">Agent Relay</h1></div>
       <${Pill} tone=${tone} id="tray-state" state=${v.tray}>${label}<//></div>
@@ -455,6 +584,7 @@ function Main({ v }) {
     <nav class="tabs" role="tablist">${tabs.map(([k, t]) => html`<button class=${tab === k ? 'on' : ''} id=${`tab-${k}`} role="tab" aria-selected=${tab === k} onClick=${() => setTab(k)}>${t}</button>`)}</nav>
     ${tab === 'computer' && html`<${ThisComputer} v=${v} act=${act} />`}
     ${tab === 'account' && html`<${RelayAccount} v=${v} act=${act} setTab=${setTab} />`}
+    ${tab === 'pool' && v.pool && html`<${Pool} v=${v} />`}
     ${tab === 'apps' && v.device.uses && html`<${OtherApps} v=${v} act=${act} />`}
     ${tab === 'settings' && html`<${Settings} v=${v} act=${act} />`}
     ${err && err !== v.update?.error && html`<p class="err">${err}</p>`}

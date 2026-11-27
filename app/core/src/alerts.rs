@@ -1,8 +1,9 @@
-//! Slack alerts on the person's side: what `relay ask-donors` prints for the gateway's
-//! answer. The desktop app words the same outcomes in its window (app/ui/app.js).
+//! Slack alerts and the pool on the person's side: what `relay ask-donors` prints for the
+//! gateway's answer, and what `relay pool` prints of the pool. The desktop app words the same
+//! in its window (app/ui/app.js).
 
 use crate::link::AskReply;
-use protocol::messages::AskOutcome;
+use protocol::messages::{AskOutcome, PoolDonor, PoolView, PoolWindow};
 
 /// The line for the person, and whether the ask went out. `now` is Unix seconds.
 pub fn outcome_text(reply: &AskReply, now: i64) -> (String, bool) {
@@ -39,6 +40,108 @@ pub fn outcome_text(reply: &AskReply, now: i64) -> (String, bool) {
             false,
         ),
     }
+}
+
+/// A donor state of the `pool` summary, as the app says it.
+fn state_text(d: &PoolDonor) -> String {
+    match d.state.as_str() {
+        "ready" => "available".into(),
+        "busy" => "busy".into(),
+        "exhausted" => "at its share".into(),
+        "ceiling" => "its account is nearly used up".into(),
+        "limited" => match d.until {
+            Some(t) => format!("limited until {}", utc(t)),
+            None => "limited".into(),
+        },
+        "paused" => "paused".into(),
+        "owner_off" => "not shared by owner".into(),
+        "unavailable" => "unavailable".into(),
+        other => other.into(),
+    }
+}
+
+fn agent_name(agent: &str) -> &str {
+    provider::Provider::parse(agent).map_or(agent, |p| p.name())
+}
+
+fn pct(x: f64) -> String {
+    let r = (x * 10.0).round() / 10.0;
+    if r.fract() == 0.0 {
+        format!("{r:.0}%")
+    } else {
+        format!("{r:.1}%")
+    }
+}
+
+fn window_text(label: &str, w: &PoolWindow) -> String {
+    let mut s = format!("{label} {} of {} left", pct(w.left), pct(w.share));
+    if let Some(r) = w.resets_at {
+        s.push_str(&format!(", resets {}", utc(r)));
+    }
+    s
+}
+
+/// Weighted tokens: `1.2M`, `850k`, `12`.
+fn tokens(n: i64) -> String {
+    match n {
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 1_000 => format!("{}k", n / 1000),
+        n => n.to_string(),
+    }
+}
+
+/// What `relay pool` prints: per agent who is online and what is left, then the person's own
+/// budget. None: the admin does not show the pool.
+pub fn pool_text(view: Option<&PoolView>) -> String {
+    let Some(view) = view else {
+        return "Your admin does not show the pool in the apps.".into();
+    };
+    let mut out = String::new();
+    for a in &view.agents {
+        let name = agent_name(&a.agent);
+        let others: Vec<&PoolDonor> = a.donors.iter().filter(|d| !d.mine).collect();
+        if others.is_empty() && a.donors.is_empty() {
+            out.push_str(&format!("{name}: nobody is sharing it right now.\n"));
+        } else if others.is_empty() {
+            out.push_str(&format!(
+                "{name}: only your own logins share it right now; the pool does not send you to them.\n"
+            ));
+        } else {
+            let n = others.len();
+            out.push_str(&format!(
+                "{name}: {n} donor{} online. Left for you: {}, {}.\n",
+                if n == 1 { "" } else { "s" },
+                window_text("5-hour", &a.pool.five_hour),
+                window_text("weekly", &a.pool.week),
+            ));
+        }
+        for d in &a.donors {
+            let who = if d.device.is_empty() {
+                d.name.clone()
+            } else {
+                format!("{} ({})", d.name, d.device)
+            };
+            out.push_str(&format!(
+                "  {who}{}: {}. {}; {}.\n",
+                if d.mine { ", yours" } else { "" },
+                state_text(d),
+                window_text("5-hour", &d.windows.five_hour),
+                window_text("weekly", &d.windows.week),
+            ));
+        }
+    }
+    if let Some(b) = &view.budget {
+        out.push_str(&format!(
+            "Your budget: {} of {} tokens used this hour, {} of {} today, {} of {} requests at once.\n",
+            tokens(b.hour.used),
+            tokens(b.hour.limit),
+            tokens(b.day.used),
+            tokens(b.day.limit),
+            b.parallel.used,
+            b.parallel.limit,
+        ));
+    }
+    out.trim_end().to_string()
 }
 
 /// `2026-11-24 09:30 UTC`.
@@ -126,6 +229,84 @@ mod tests {
         assert!(t.contains("uses the pool"), "{t}");
         let (t, ok) = outcome_text(&reply(AskOutcome::Failed, None, None), now);
         assert!(!ok && t.contains("try again later"), "{t}");
+    }
+
+    /// A `pool` message as the gateway sends it, with a field and a state this app does not
+    /// know yet.
+    const POOL: &str = r#"{"type":"pool","view":{"agents":[
+      {"agent":"claude","pool":{"5h":{"share":40.0,"left":32.5},"week":{"share":20.0,"left":11.0}},
+       "donors":[
+        {"name":"Ada","device":"Ada desk","state":"ready","windows":{
+          "5h":{"share":40.0,"left":32.5,"resets_at":1795512600},"week":{"share":20.0,"left":11.0}}},
+        {"name":"Bo","device":"Bo laptop","state":"limited","until":1795512600,"windows":{
+          "5h":{"share":10.0,"left":0.0},"week":{"share":10.0,"left":4.0}}},
+        {"name":"Cy","device":"","state":"sleeping","mine":true,"future":1,"windows":{
+          "5h":{"share":5.0,"left":5.0},"week":{"share":5.0,"left":5.0}}}]},
+      {"agent":"codex","pool":{"5h":{"share":0.0,"left":0.0},"week":{"share":0.0,"left":0.0}},
+       "donors":[]}],
+     "budget":{"hour":{"limit":5000000,"used":1200000},"day":{"limit":10000000,"used":3000000},
+               "parallel":{"limit":30,"used":2}},
+     "board":{"totals":{"requests":3}}}}"#;
+
+    #[test]
+    fn a_pool_of_only_your_own_logins_says_so() {
+        let own = POOL.replace(
+            r#""donors":[]}"#,
+            r#""donors":[{"name":"Cy","device":"Cy desk","state":"ready","mine":true,"windows":{
+              "5h":{"share":70.0,"left":70.0},"week":{"share":70.0,"left":70.0}}}]}"#,
+        );
+        let protocol::Control::Pool { view } = protocol::Control::decode(&own).unwrap() else {
+            panic!("not a pool message");
+        };
+        let text = pool_text(view.as_ref());
+        assert!(
+            text.contains(
+                "Codex: only your own logins share it right now; the pool does not send you to them.\n  Cy (Cy desk), yours: available."
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_pool_summary_parses_and_reads() {
+        let protocol::Control::Pool { view } = protocol::Control::decode(POOL).unwrap() else {
+            panic!("not a pool message");
+        };
+        let view = view.expect("a view");
+        assert_eq!(view.agents[0].donors[2].state, "sleeping");
+        assert!(view.agents[0].donors[2].mine);
+        assert_eq!(view.board["totals"]["requests"], 3);
+        let text = pool_text(Some(&view));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "Claude Code: 2 donors online. Left for you: 5-hour 32.5% of 40% left, weekly 11% of 20% left."
+        );
+        assert_eq!(
+            lines[1],
+            "  Ada (Ada desk): available. 5-hour 32.5% of 40% left, resets 2026-11-24 09:30 UTC; weekly 11% of 20% left."
+        );
+        assert!(
+            lines[2].starts_with("  Bo (Bo laptop): limited until 2026-11-24 09:30 UTC."),
+            "{text}"
+        );
+        assert!(lines[3].starts_with("  Cy, yours: sleeping."), "{text}");
+        assert_eq!(lines[4], "Codex: nobody is sharing it right now.");
+        assert_eq!(
+            lines[5],
+            "Your budget: 1.2M of 5.0M tokens used this hour, 3.0M of 10.0M today, 2 of 30 requests at once."
+        );
+        // Off: the app hides the view.
+        let protocol::Control::Pool { view } =
+            protocol::Control::decode(r#"{"type":"pool"}"#).unwrap()
+        else {
+            panic!("not a pool message");
+        };
+        assert_eq!(view, None);
+        assert_eq!(
+            pool_text(None),
+            "Your admin does not show the pool in the apps."
+        );
     }
 
     #[test]

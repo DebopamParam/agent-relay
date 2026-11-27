@@ -43,7 +43,7 @@ const RIYA_LAPTOP: u16 = GW + 43;
 const ADMIN: &str = "test-admin-token-0123456789";
 const DONOR_ACCESS: &str = "donor-access-token-abcdefghijklmnop";
 const DONOR_CLAUDE: &str = "sk-ant-oat-donor-claude-login-0123456789";
-/// The accounts the donor's logins belong to (Codex, Claude Code): shown on the donor, never sent.
+/// The fixture's Codex and Claude Code display identities.
 const DONOR_EMAILS: [&str; 2] = ["donor.codex@example.com", "donor.claude@example.com"];
 const CODEX_CLIENT: [(&str, &str); 2] = [
     ("originator", "codex_exec"),
@@ -248,8 +248,7 @@ impl E2e {
         let tmp = &self.tmp;
         let donor_home = tmp.join("donor");
         // The donor's logins name their accounts, as the CLIs write them: Codex in the
-        // id_token's claims, Claude Code in its settings file. The app shows them on this
-        // device only.
+        // id_token's claims, Claude Code in its settings file.
         let b64 = |v: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
         let id_token = format!(
             "{}.{}.{}",
@@ -432,9 +431,9 @@ impl E2e {
                 == 400
         };
         self.check(
-            "share outside 1-100% refused",
+            "share outside 1–90% refused",
             bad(json!({"codex": {"5h": 0, "week": 10}}))
-                && bad(json!({"claude": {"5h": 20, "week": 150}})),
+                && bad(json!({"claude": {"5h": 20, "week": 91}})),
             (),
         );
         self.check(
@@ -953,8 +952,8 @@ impl E2e {
         );
         let body = get(GW, "/api/state", admin).text();
         self.check(
-            "the logins' emails never reach the gateway",
-            DONOR_EMAILS.iter().all(|e| !body.contains(e)),
+            "the admin snapshot labels the shared logins",
+            DONOR_EMAILS.iter().all(|e| body.contains(e)),
             (),
         );
         self.check(
@@ -1113,6 +1112,101 @@ impl E2e {
             (),
         );
         self.pool_checks();
+    }
+
+    fn multi_account(&self, upstream: u16) {
+        let gateway = GW + 2;
+        let local = GW + 45;
+        let public = format!("http://127.0.0.1:{gateway}");
+        self.start_gateway(
+            gateway,
+            "accounts-data",
+            &[("RELAY_PUBLIC_URL", public)],
+            "accounts-gateway.log",
+        );
+        assert!(wait_for(15.0, || get(gateway, "/health", &[]).status == 200));
+        let cookie = login(gateway);
+        let share_home = self.tmp.join("accounts-donor");
+        let base = share_home.join(".codex");
+        let extra = share_home.join(".codex-work");
+        for (folder, id) in [(&base, "base"), (&extra, "work")] {
+            write(
+                folder.join("auth.json"),
+                json!({
+                    "tokens": {"access_token": format!("stand-in-multi-{id}"), "account_id": id}
+                })
+                .to_string(),
+            );
+        }
+        let (_, invite) = self.invite(
+            gateway,
+            &cookie,
+            json!({
+                "name": "Desk", "shares": {"codex": {"5h": 5, "week": 5}}
+            }),
+        );
+        let relay_home = share_home.join(".relay");
+        let env = with(
+            &self.env,
+            &[
+                ("HOME", s(share_home.display())),
+                ("CODEX_HOME", s(base.display())),
+                ("CLAUDE_CONFIG_DIR", s(share_home.join(".claude").display())),
+                ("RELAY_APP_HOME", s(relay_home.display())),
+                (
+                    "AGENT_RELAY_CODEX_UPSTREAM",
+                    format!("http://127.0.0.1:{upstream}"),
+                ),
+            ],
+        );
+        assert!(self
+            .join(invite["link"].as_str().unwrap(), &env, &relay_home)
+            .ok());
+        self.procs.spawn(
+            self.relay_cmd(
+                &[
+                    "share",
+                    "--no-panel",
+                    "--codex-home",
+                    extra.to_str().unwrap(),
+                ],
+                &env,
+            ),
+            Some(&self.tmp.join("accounts-donor.log")),
+        );
+        let (_, invite) = self.invite(gateway, &cookie, json!({"name": "Laptop", "uses": true}));
+        let user_home = self.tmp.join("accounts-user");
+        assert!(self
+            .join(invite["link"].as_str().unwrap(), &self.env, &user_home)
+            .ok());
+        let user = self.device(&user_home, local, &self.env, "accounts-user.log");
+        let get_state = || self.state(gateway, &cookie);
+        assert!(wait_for(15.0, || {
+            get_state()["donors"]
+                .as_array()
+                .is_some_and(|d| d.len() == 2 && d.iter().all(|x| x["state"] == "ready"))
+        }));
+
+        let before = self.up.count();
+        for i in 0..14 {
+            let reply = responses(&user, &format!("account-{i}"), None, none());
+            assert!(reply.status == 200 || reply.status == 429);
+        }
+        let seen = self.seen_since(before);
+        assert!(seen.iter().any(|r| r["account"] == "base"));
+        assert!(seen.iter().any(|r| r["account"] == "work"));
+        assert!(
+            seen.len() < 14,
+            "shares should stop further calls to both logins"
+        );
+        let state = get_state();
+        for record in state["donors"].as_array().unwrap() {
+            let five = &record["providers"]["codex"]["donation"]["5h"];
+            assert!(
+                (0.0..=5.0).contains(&five["donated"].as_f64().unwrap()) && five["donated"] != 0
+            );
+            assert!(record["used_tokens"].as_i64().unwrap() > 0);
+        }
     }
 
     fn refusal_checks(&self, key: &Device) {
@@ -2065,13 +2159,12 @@ fn app_server_turn(env: &[(String, String)], client_name: &str, cwd: &Path) -> S
     done.to_string()
 }
 
-#[test]
-fn end_to_end() {
+fn e2e_fixture(upstream: u16) -> E2e {
     let (gateway, relay) = binaries();
     let tmp = Scratch::new("relay-e2e-");
-    let up = Upstream::start(UP).expect("the stand-in providers' port is free");
+    let up = Upstream::start(upstream).expect("the stand-in providers' port is free");
     let env = clean_env(&tmp.0);
-    let t = E2e {
+    E2e {
         procs: Procs::default(),
         tmp,
         c: Checks::default(),
@@ -2079,7 +2172,19 @@ fn end_to_end() {
         relay,
         up,
         env,
-    };
+    }
+}
+
+#[test]
+fn multi_codex_accounts_end_to_end() {
+    let upstream = UP + 2;
+    let t = e2e_fixture(upstream);
+    t.multi_account(upstream);
+}
+
+#[test]
+fn end_to_end() {
+    let t = e2e_fixture(UP);
     t.main();
     let E2e { procs, tmp, c, .. } = t;
     // Every child stops before the folder goes, so none writes into it as it is removed.

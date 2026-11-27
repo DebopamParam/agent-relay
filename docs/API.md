@@ -58,7 +58,7 @@ The dashboard, the deck and the Agent Relay app (the desktop app and `relay`, sh
 
 `quota` is `null` until the agent has served a request that returned provider rate-limit headers. Percentages are 0 to 100: for Codex from `x-codex-primary/secondary-used-percent`, for Claude from `anthropic-ratelimit-unified-5h/7d-utilization` (times 100).
 
-`donation` has one entry per usage window. `share` is the percent of that window's limit the relay may use: the lower of `admin_share`, set in the dashboard, and `owner_share`, set by the device owner (`null` when the owner set none). The owner can only lower it. `base` is the account's usage when the relay first used the window, or `null` before then. `donated` is how far the reported usage has risen since. The provider reports usage for the whole account, so the owner's own use in the same window counts too: the relay can take less than its share, never more. `expected` is `donated` plus what will add once reported: the requests the donor holds now, those that finished less than 5 seconds before the latest reading or after it (the gateway assumes the provider's meter lags at most that long; anything older is in the reading, or worth less than its rounding step), and those that were running when the window's first reading came (they may or may not be in `base`, so they count on top). `account_pct` is the account's total use counted the same way (`null` before a reading). The gateway estimates the tokens per percent point from pairs of readings and the tokens of the requests that ran wholly between them, low on purpose, so `expected` errs high. It never goes below 5,000 tokens a point (500,000 a window, far below any paid plan); what it learns can only raise that. A donor that holds nothing and has had no reading for 5 minutes goes by the reported numbers alone, so a guess that is too high cannot keep it out until the window resets; the next reading then drops that guess for good. The agent stops taking new work once `expected` reaches `share`, or `account_pct` reaches the ceiling, in either window, until that window resets. While it runs requests, it takes another only if that one's expected cost still fits in the share; a donor that runs nothing may always take one. `inflight_tokens` is the expected cost of the requests it holds. `used_tokens` counts tokens served through the relay.
+`donation` has one entry per usage window. `share` is the effective percentage of that window's limit the relay may use. `admin_share` is the cap set in the dashboard. `owner_share` is the device owner's requested percentage, or `null` when unset. The gateway uses `min(admin_share, owner_share ?? 70)`. `base` is the account's usage when the relay first used the window, or `null` before then. `donated` is how far the reported usage has risen since. The provider reports usage for the whole account, so the owner's own use in the same window counts too: the relay can take less than its share, never more. `expected` is `donated` plus what will add once reported: the requests the donor holds now, those that finished less than 5 seconds before the latest reading or after it (the gateway assumes the provider's meter lags at most that long; anything older is in the reading, or worth less than its rounding step), and those that were running when the window's first reading came (they may or may not be in `base`, so they count on top). `account_pct` is the account's total use counted the same way (`null` before a reading). The gateway estimates the tokens per percent point from pairs of readings and the tokens of the requests that ran wholly between them, low on purpose, so `expected` errs high. It never goes below 5,000 tokens a point (500,000 a window, far below any paid plan); what it learns can only raise that. A donor that holds nothing and has had no reading for 5 minutes goes by the reported numbers alone, so a guess that is too high cannot keep it out until the window resets; the next reading then drops that guess for good. The agent stops taking new work once `expected` reaches `share`, or `account_pct` reaches the ceiling, in either window, until that window resets. While it runs requests, it takes another only if that one's expected cost still fits in the share; a donor that runs nothing may always take one. `inflight_tokens` is the expected cost of the requests it holds. `used_tokens` counts tokens served through the relay.
 
 **Consumer.** The use of the pool by one computer: its relay profiles for Codex and Claude Code, bound to that computer's app.
 
@@ -191,11 +191,12 @@ All need an admin login, except `/login`, `POST /api/login` and `/health`. A log
 | `POST /api/consumers/<id>/limits` | Body `{"budget": {...}, "donor_id": "dnr_…" or null}`, any subset of the budget; `donor_id` left out keeps the link. Limits are positive, `hour` at most `day`, `parallel` at most 1000. 200 `{consumer}`. |
 | `POST /api/consumers/<id>/flags/dismiss` | Body `{}`. Forgets the consumer's `flags` and sets `flag_count` to 0; logs `event=flags_dismissed`. 200 `{consumer}`, 404 for an unknown id. |
 | `DELETE /api/consumers/<id>` | 204. The computer loses its using role, and is removed (its sockets closed with 4401) when it has no other. |
-| `POST /api/invites` | v2. Body `{"name": "...", "person": "...", "uses": true, "shares": {...}, "budget": {...}}`: `person` defaults to `name`; at least one role, `uses` and/or `shares` (`{"codex": {"5h": 20, "week": 10}, "claude": {"5h": 20, "week": 10}}`: at least one agent, percent above 0 and at most 100); `budget` optional, `{"hour": 20000000, "day": 100000000, "parallel": 50}` by default. 201 `{invite, token, link, commands}`; `link` is `<public URL>/join#inv_…`. See Relay app (v2) below. |
+| `POST /api/invites` | v2. Body `{"name": "...", "person": "...", "uses": true, "shares": {...}, "budget": {...}}`: `person` defaults to `name`; at least one role, `uses` and/or `shares` (`{"codex": {"5h": 20, "week": 10}, "claude": {"5h": 20, "week": 10}}`: at least one agent, caps from 1% to 90% inclusive); `budget` optional, `{"hour": 20000000, "day": 100000000, "parallel": 50}` by default. 201 `{invite, token, link, commands}`; `link` is `<public URL>/join#inv_…`. See Relay app (v2) below. |
 | `POST /api/min-version` | v2. Body `{"version": "2.1.0", "enforce": "now" \| "24h" \| "never"}`, or `{"version": null}` to clear it. 200 `{min_version}`. |
+| `POST /api/pool-view` | v2. Body `{"on": true}` or `{"on": false}`: **Show the pool in the apps**, one switch for everyone, off by default and kept in the state file. While on, every app that asks for it gets the `pool` message (see Socket); turning it off sends each of them `{"type": "pool"}` without a view. 200 `{"pool_view": <bool>}`; 400 for any other body. |
 | `DELETE /api/devices/<id>` | v2. 204. Removes the device with its donor and consumer, and closes its sockets with 4401. |
 | `DELETE /api/invites/<id>` | v2. 204: the unused invite stops working at once. 404 for an unknown id, 409 for an invite already used (remove the device instead). |
-| `POST /api/devices/<id>/shares` | v2. Body `{"shares": {"claude": {"5h": 20, "week": 10}}}`, as in `POST /api/invites`. The admin's share for a computer that shares; the next request uses it, and the app gets a new `welcome` so the owner's sliders stop at it. 200 `{donor, shares}`; 400 for bad shares or a computer that does not share, 404 for an unknown device. |
+| `POST /api/devices/<id>/shares` | v2. Body `{"shares": {"claude": {"5h": 20, "week": 10}}}`, as in `POST /api/invites`. Sets the admin's share caps for a sharing computer. The caps take effect on the next request and a new `welcome` updates the owner's sliders. 200 `{donor, shares}`; 400 for bad shares or a computer that does not share, 404 for an unknown device. |
 | `POST /api/devices/<id>/logs` | v2. Body `{}`. Asks the device's app for its log: the gateway sends `logs_request` with a one-use upload token on the device's socket, and the app uploads a zip to `POST /v2/logs`. 202 `{upload_id}`; 409 when the device is offline, 404 for an unknown device. The upload shows in the snapshot's `v2.logs` when it is complete. |
 | `GET /api/logs/<id>` | v2. The uploaded zip, as an attachment. 404 for an unknown id. |
 | `DELETE /api/logs/<id>` | v2. 204. Deletes the upload now; the gateway deletes every upload 30 days after it arrived anyway. |
@@ -227,14 +228,14 @@ Every `POST` and `DELETE` must send `Content-Type: application/json`. The gatewa
   "recent": [ "Request event with phase done, failed or cancelled, newest first, at most 30" ],
   "totals": { "requests": 42, "failed": 1, "input_tokens": 512000, "cached_tokens": 431000, "output_tokens": 18000, "first_byte_ms_p50": 790 },
   "v2": { "devices": [ "Device" ], "invites": [ "Invite, without its token" ], "invite_history": [ "Used or expired invite" ],
-          "min_version": null, "usage": { "<consumer or donor id>": "Usage" },
+          "min_version": null, "pool_view": false, "usage": { "<consumer or donor id>": "Usage" },
           "models": { "codex": [ { "model": "gpt-5.5", "requests": 12, "last_at": 1793500000 } ], "claude": [] },
           "release": null, "logs": [ "Log upload" ], "errors": true,
           "slack": { "enabled": true, "admin_next_at": null, "people": { "Ana": "Slack person" } } }
 }
 ```
 
-`relay-gateway` alone sends `v2`. A device is `{"id": "app_…", "name", "person", "roles": ["shares", "uses"], "consumer_id", "donor_id", "created_at", "last_seen", "version", "os", "online", "renew_failed": ["claude"]}`: its donor and consumer also appear in `donors` and `consumers`, with the token `v2:<device id>`. `min_version` is `{"version": "2.1.0", "enforce": "now" | "never" | <Unix time>}`.
+`relay-gateway` alone sends `v2`. A device is `{"id": "app_…", "name", "person", "roles": ["shares", "uses"], "consumer_id", "donor_id", "created_at", "last_seen", "version", "os", "online", "renew_failed": ["claude"]}`: its donor and consumer also appear in `donors` and `consumers`, with the token `v2:<device id>`. `min_version` is `{"version": "2.1.0", "enforce": "now" | "never" | <Unix time>}`. `pool_view` is whether the apps show the pool (`POST /api/pool-view`).
 
 An invite is `{"id", "name", "person", "roles", "shares", "budget", "created_at", "expires_at", "used", "device_id", "opened_at"}`; `opened_at` is when the invite page first showed it, and `invite_history` adds `expired`. Usage is `{"hour", "day", "week", "month"}`: the last 60 minutes, the last 24 hours, and the last 7 and 30 calendar days (UTC), each `{"requests", "failed", "refused", "input_tokens", "cached_tokens", "output_tokens"}`, for a consumer id (what the device used) and a donor id (what it gave). Counts live in `usage.json` beside the state file. `models` lists per route the models requested in the last 7 days, most used first. `release` is what the releases folder offers (`{"version", "pub_date", "platforms", "downloads"}`, see Downloads and updates), or null. A log upload is `{"id": "logs_…", "device_id", "device", "person", "by": "admin" | "person", "at", "bytes", "url": "/api/logs/<id>"}`, newest first; `errors` says whether error reports go to a tracker. `slack.enabled` says whether a Slack bot is set up (the token itself never leaves the gateway's environment); `admin_next_at` is when the admin's button works again after a press, or null. A Slack person is `{"user_id": "U0123ABCD" or null, "user_name": "Ana" or null, "next_at": <Unix seconds> or null, "muted": false, "muted_until": <Unix seconds> or null}`: `next_at` is when the person may ask again, `muted_until` null while `muted` means until turned back on. People with nothing set are left out.
 
@@ -289,7 +290,7 @@ Refusals are logged as `request_refused` with the consumer id and the reason (`w
 
 ### Owner settings and result meta
 
-The owner's own settings travel in `status` as `owner`: `{"paused": ["codex"], "shares": {"claude": {"5h": 10, "week": 5}}}`, at most 2048 bytes as compact JSON. The gateway keeps known agents and windows and values from 0 to 100, and ignores a malformed value. `logins` lists the logins the app can read and has not had rejected; the gateway routes only those agents to it. `slots` is how many jobs it takes at once; the gateway counts at most 64.
+The owner's own settings travel in `status` as `owner`: `{"paused": ["codex"], "shares": {"claude": {"5h": 10, "week": 5}}}`, at most 2048 bytes as compact JSON. The gateway keeps known agents and windows and values from 0 to 100, and ignores a malformed value. The owner can set each share from 0% up to the admin's cap. The gateway applies that cap to every reported value and reduces any saved admin cap above 90% to 90% on load. If the owner has never chosen a share for a window, the gateway uses 70% or the admin's cap, whichever is lower. `logins` lists the logins the app can read and has not had rejected; the gateway routes only those agents to it. `slots` is how many jobs it takes at once; the gateway counts at most 64.
 
 A donor's `res_head` carries `status` and `meta`: the provider's rate-limit headers (`x-codex-*`, or `anthropic-ratelimit-unified-*` and `retry-after`) plus `content-type`. When the app itself, not the provider, explains the status, meta has `relay-reason`: `upstream_limit` (provider 429), `donor_limit` (`--stop-at`), `login_rejected` (provider 401; the app then leaves that login out of `logins` until the login on the device changes), `login_unavailable` (503, the app could not read its login), `unreachable` (502, it could not reach the provider) or `donor_paused` (503, the owner paused the agent after the gateway sent the request; the gateway sends it to another donor and marks nothing).
 
@@ -297,12 +298,12 @@ A provider 429 benches that agent on that donor: until the reset time of a windo
 
 ### Owner page
 
-`relay share` (and the desktop app) serves the owner's page on `127.0.0.1:47900` (`--panel-port`; `--no-panel` turns it off). It answers only requests whose `Host` is `127.0.0.1:<port>` or `localhost:<port>`, so another site cannot reach it through DNS rebinding, with 403 otherwise. The page key is created once and kept in `owner.json` (mode 600) in the app's home, with the owner's settings; `relay share` prints the page link with the key after `#`, which the browser never sends.
+The owner can set a share or reset it to the default from the page. `relay share` (and the desktop app) serves the owner's page on `127.0.0.1:47900` (`--panel-port`; `--no-panel` turns it off). It answers only requests whose `Host` is `127.0.0.1:<port>` or `localhost:<port>`, so another site cannot reach it through DNS rebinding, with 403 otherwise. The page key is created once and kept in `owner.json` (mode 600) in the app's home, with the owner's settings; `relay share` prints the page link with the key after `#`, which the browser never sends.
 
 | Method and path | Result |
 | --- | --- |
 | `GET /` | The page. |
-| `GET /api/state` | Header `X-Owner-Key`. 200 `{"gateway", "logins", "owner", "view", "view_age", "history"}`: `view` is the donor object the last `donor_view` carried and `view_age` its age in seconds, `history` the last 30 requests. 401 without the key. |
+| `GET /api/state` | Header `X-Owner-Key`. 200 `{"gateway", "logins", "owner", "default_share", "view", "view_age", "history"}`. `default_share` is the default percentage (70) before the admin cap. `view` is the donor object from the last `donor_view` and `view_age` is its age in seconds. `history` holds the last 30 requests. 401 without the key. |
 | `POST /api/owner` | Header `X-Owner-Key`, `Content-Type: application/json`, body at most 4 KB: `{"paused": [...], "shares": {...}}` as in `status`'s `owner`. 200 with the state. The app sends the new settings in a `status` at once. |
 
 The custom header means a browser must ask before sending it from another site, and the page never allows that.
@@ -354,21 +355,35 @@ An invite works once. The device keeps its key in a file only it can read (mode 
 
 | Type | Direction | Fields and meaning |
 | --- | --- | --- |
-| `status` | app → gw | `logins` (`["codex", "claude"]`), `slots` (at most 64), `owner` (see Owner settings and result meta), `version`, `share`, `renew_failed`. Sent every 5 s and on change. `share` is true only on the socket that takes jobs (`relay share`); a second sharing socket of the same device replaces the first, which is closed with 4409. A donor is offline 15 s after its last `status`. `renew_failed` lists logins whose renewal did not move their expiry (see Login refresh). |
-| `donor_view` | gw → app | `view`: the donor object above, after each `status` of a sharing socket, for the owner's page. |
+| `status` | app → gw | `logins` (`["codex", "claude"]`), `slots` (at most 64), `owner` (see Owner settings and result meta), `version`, `share`, `renew_failed`. Sent every 5 s and on change. `share` is true only on the socket that takes jobs (`relay share`); a second sharing socket of the same device replaces the first, which is closed with 4409. A donor is offline 15 s after its last `status`. `renew_failed` lists default logins whose renewal did not move their expiry (see Login refresh). Optional `accounts` is the current list of selected logins. Set `pool` to true to receive the read-only pool view. Older apps omit this field and never receive a `pool` message. |
+| `pool` | gw → app | `view`: the read-only Pool view below, or left out while the admin does not show the pool in the apps. Sent only to a socket whose `status` had `pool: true`: once after that status, then whenever the view changes, checked every 5 s and right after the admin's switch. |
+| `donor_view` | gw → app | `view`: the donor object above, after each `status` of a sharing socket, for the owner's page. Optional `accounts` maps extra account keys to donor views. |
 | `req` | app → gw | `id`, `provider`, `path` (`/responses` for Codex; `/v1/messages` or `/v1/messages/count_tokens` for Claude), `query`, `headers` (at most 32 pairs), `body_len`, and optionally `rid`, the request id the app's proxy made (see Request ids); then `body_len` bytes of frames. It goes through every check in What a consumer can send: allowlists, re-encoding, models, budgets, routing. At most 256 open requests and 64 MiB of half-sent bodies per socket. |
-| `job` | gw → app | `id`, `provider`, `path`, `headers`, `body_len`, `rid` (the request id, for the donor's log lines); then the gateway's re-encoded body as frames. The id is the gateway's, not the consumer's. |
+| `job` | gw → app | `id`, `provider`, `path`, `headers`, `body_len`, `rid` (the request id, for the donor's log lines); then the gateway's re-encoded body as frames. The optional `account` selects an extra account. Its absence selects the default login for that provider. The id is the gateway's, not the consumer's. |
 | `res_head` | donor → gw → consumer | `id`, `status`, `meta`: content type, rate-limit headers and `relay-reason` (see Owner settings and result meta). |
 | `res_end` | donor → gw → consumer | `id`, `usage` (`{"input", "cached", "output"}`), `first_byte_ms`. |
 | `res_abort` | donor → gw → consumer | `id`, `reason`: the provider stream broke, or the donor went away after the first byte. |
 | `cancel` | either way | `id`, `reason`. From a consumer: drop the request; the gateway tells the donor. From the gateway to a donor: stop the job. From a donor: as `res_abort`. |
 | `ack` | receiver → sender of a response | `id`, `bytes`: see Flow control. |
-| `notice` | gw → app | `kind` (`update_available`, `share_changed`, `login_not_renewed`, `come_online`), `text` (at most 2 KB). The app shows `text`. `relay-gateway` sends `come_online` to the sharing computers that are not sharing when someone asks donors to come online, and `login_not_renewed` to a computer whose `renew_failed` gains an agent (see Slack alerts); an update warning comes in `welcome`, a share change as a new `welcome`. |
+| `notice` | gw → app | `kind` (`update_available`, `share_changed`, `login_not_renewed`, `come_online`), `text` (at most 2 KB). The app shows `text`. `relay-gateway` sends `come_online` to the sharing computers that are not sharing when someone asks donors to come online, and `login_not_renewed` to a computer with a new account renewal failure (see Slack alerts); an update warning comes in `welcome`, a share change as a new `welcome`. |
 | `ask_donors` | app → gw | No fields. The person pressed **Ask donors to come online** (or ran `relay ask-donors`). Sent only when `welcome.alerts` is present. The gateway answers with `ask_donors_result`. |
 | `ask_donors_result` | gw → app | `outcome`: `sent`, `cooldown` (with `retry_at`, Unix seconds), `muted` (with `muted_until`, Unix seconds, left out for "until the admin turns it back on"), `not_set_up` (no Slack on this gateway), `not_allowed` (the device does not use the pool) or `failed` (Slack refused or did not answer; nothing was counted). A second `ask_donors` on the same socket within 10 s gets `cooldown` without asking Slack. |
 | `logs_request` | gw → app | `upload_id`, `token` (`lgt_…`, one use, 15 minutes). The app zips its log (`relay.log` or `app.log`, scrubbed of keys, tokens, addresses and home paths, plus a short `info.txt` of version and OS) and uploads it to `POST /v2/logs` with the token. Sent after `POST /api/devices/<id>/logs`, or as the answer to `logs_offer`. |
 | `logs_offer` | app → gw | No fields. The person pressed **Send logs** (or ran `relay send-logs`). The gateway answers with `logs_request`; at most one per device every 30 seconds, others are ignored. |
 | `error_report` | app → gw | `event`: one Sentry event, already scrubbed by the app. Sent only when `welcome.errors` is true. The gateway scrubs it again, tags it `source=app`, `device` and `app_version`, and forwards it to its tracker. At most 20 per socket in 10 minutes and 256 KiB each; more are dropped. |
+
+Each item in `status.accounts` carries `key`, `provider`, `available`, `owner`, `renew_failed`,
+`folder` (basename only) and `email` (null if unknown). A null `key` labels the default login
+for its provider. Its routing and settings still come from the top-level fields. An extra
+login has a stable 32-digit lowercase hex key. The gateway accepts up to 16 extra accounts
+in each `status` from an authenticated sharing device. Each uses its own `owner` settings,
+with the same 70% default and the admin's cap for that provider and window. Omitting an
+extra account takes it offline and retains its accumulated usage. Old apps omit
+`accounts` and share with their existing donor ID.
+
+The admin snapshot lists reported logins under `v2.devices[].accounts` with `provider`,
+`donor_id`, `folder`, `email` and `renew_failed`. An extra donor includes `account_of` with
+the device's original donor ID. Account labels are kept in memory while reported.
 
 The gateway checks every field's bounds and closes the socket with 4400 on a message it cannot read or does not expect.
 
@@ -393,6 +408,37 @@ The gateway checks every field's bounds and closes the socket with 4400 on a mes
 | 4403 | Refused at the handshake. | Stops. |
 | 4409 | Another process of the device took over sharing. | Keeps the socket for its own use and stops sharing. |
 | 4426 | Upgrade required. | Stops and says which version is needed. |
+
+### Pool view
+
+What every app sees while the admin turns on **Show the pool in the apps** (`POST /api/pool-view`). Read-only: it rides the device's own socket, and nothing in it lets the app change anything. The gateway builds it from an explicit list of fields, never by copying the dashboard's snapshot, and the whole `pool` message stays under 64 KB: until it fits, the gateway halves the board's lists, then leaves `board` out, then halves the donor lists; the sums stay whole.
+
+```json
+{ "type": "pool", "view": {
+  "agents": [ { "agent": "codex",
+                "pool": { "5h": { "share": 40, "left": 32.5, "resets_at": null }, "week": { "share": 20, "left": 11, "resets_at": null } },
+                "donors": [ { "name": "Ada", "device": "Ada desk", "state": "ready", "until": null,
+                              "windows": { "5h": { "share": 40, "left": 32.5, "resets_at": 1793510000 }, "week": { "share": 20, "left": 11, "resets_at": 1793900000 } } } ] } ],
+  "budget": { "hour": { "limit": 5000000, "used": 120000 }, "day": { "limit": 10000000, "used": 400000 }, "parallel": { "limit": 30, "used": 1 } },
+  "board": { } } }
+```
+
+- `agents`: one entry per agent. `donors` lists online donor accounts (at most 100), available first, with the person's and computer's names and a `state` of `ready`, `busy`, `exhausted` (its share is used), `ceiling` (its account is nearly used up), `limited` (the provider limited it, with `until` when known), `paused` (by its owner or the admin), `owner_off` (its owner shares 0%) or `unavailable` (no login, login rejected, provider unreachable). `mine` marks every account on the viewing device and the same person's other devices. `windows` gives the share and what is left of it, in percent of the account, with the provider's reset time when known. `pool` sums `share` and `left` over every `ready` and `busy` account outside that person's devices.
+- `budget`: this device's own consumer budget and use (tokens this hour and today, requests at once), or null for a computer that only shares.
+- `board`: the dashboard's main view, in the snapshot's shapes but with fewer fields. Ids are aliases (`d…`, `c…`, `r…` and 12 hex digits) that stay the same while the gateway runs and match across the lists, never the gateway's own ids:
+  - `gateway`: `queued`, `providers`, `policy.cache_seconds`.
+  - `donors`: one row per donor record, including extra accounts. Fields are `id`, `name`, `person`, `account_of` (the alias of the device's original donor, or null), `state`, `paused_by`, `used_tokens`, `last_seen`, `active_jobs`, `slots`, `requests`, and `providers` per agent: `state`, `used_tokens`, `donation` (`5h` and `week`: `share`, `admin_share`, `owner_share`, `donated`, `base`) and `quota` (`primary_pct`, `secondary_pct`, `primary_reset_at`, `secondary_reset_at`) or null.
+  - `consumers`: `id`, `name`, `person`, `device` (a bool), `requests`, `budget`, `used`, `active`, `flag_count`, `flags` (the newest one only, `{"kind", "n", "at"}`, no detail), `last_seen`, `recent_flags`, `budget_reached`.
+  - `sessions`: `consumer_id`, `donor_id`, `provider`, `sub`, `turns`, `input_tokens`, `cached_tokens`, `output_tokens`, `last_at`; no session key.
+  - `recent`: `id`, `phase`, `at`, `consumer_id`, `donor_id`, `provider`, `route`, `status`, `input_tokens`, `cached_tokens`, `output_tokens`, `ms`; no model, session or reason.
+  - `inflight`: the requests now running, `id`, `consumer_id`, `donor_id` (null while waiting), `provider`, `at`.
+  - `totals`: as in the snapshot.
+  - `models`: per agent, the models requested in the last 7 days (`model`, `requests`, at most 20), not who asked for them.
+  - `people`: one row per device, `person`, `name`, `online`, `roles`, `last_seen`, and `used` and `gave` (or null) with `hour` and `day` each `{"requests", "failed", "tokens"}`. `gave` includes all accounts on the device.
+
+The view omits account emails and login folders, keys, tokens, invites, addresses, Slack settings, versions, prompts, bodies and device IDs.
+
+`relay pool` prints the same view as text (`--json` as JSON).
 
 ### Log uploads
 
@@ -427,11 +473,11 @@ An answer `{"ok": false, "error": "<code>"}`, an HTTP error or no answer is a fa
 
 naming the agents (Codex, Claude) that have no donor with a free slot (just "Ana asks donors to come online." when both have one), and mentioning each person with a Slack user who has a computer that may share one of those agents and is not sharing it now, never the asker. Names are escaped (`&`, `<`, `>`); mentions are built only from stored member ids that match `^[UW][A-Z0-9]{2,}$`. When the post succeeds, every connected computer that may share and is not sharing gets a `come_online` notice ("… Turn sharing on in Agent Relay if you can."), except the asker's computers. When it fails, the ask is not counted.
 
-**Login could not be renewed.** When a device's `status` adds an agent to `renew_failed` and the device still lists it 10 minutes later (the person's own Codex or Claude Code often renews the login in the meantime), at most once per device and agent every 12 hours (kept in the state file), the gateway posts
+**Login could not be renewed.** When a device reports a renewal failure in `status` and still reports it 10 minutes later (the person's own Codex or Claude Code often renews the login in the meantime), the gateway posts at most once per account every 12 hours. The time of the last alert is kept in the state file.
 
 > <@U0BO>, Agent Relay could not renew your Codex login on Desk, so it is not shared for now. Open Codex once on that computer to sign in again.
 
-starting with the device's person as a mention when they have a Slack user (else their name), and naming the computer, and sends that device a `login_not_renewed` notice. A mute does not hold this message back.
+The message names the computer and the login's agent, plus its email or folder name when available. It mentions the person when they have a linked Slack user. The device also gets a `login_not_renewed` notice. A mute does not hold this message back.
 
 ### Local side
 
@@ -441,7 +487,7 @@ The local key is the agent's proof to the proxy, which refuses any other with a 
 
 ### relay status
 
-`relay status --json` prints `{"home", "gateway", "device_id", "person", "roles", "connected", "refused", "warning", "owner", "usage", "logins"}` and exits 0 when connected, 2 when refused and 3 when the gateway cannot be reached. `logins` says whose login each agent on this computer uses, `{"codex": {"email", "plan"}, "claude": {…}}` (either value null when unknown), only for agents whose files name an account: Codex's `auth.json` (the `id_token`'s `email` and `https://api.openai.com/auth` → `chatgpt_plan_type`, as `ChatGPT Plus`) and Claude Code's `.claude.json` (`oauthAccount.emailAddress`, `planDisplayName`) or its login's `subscriptionType` (as `Claude Max`). It reads files only, never the keychain. The desktop app shows the same in its Logins rows. None of it is sent to the gateway (C1 in `docs/SECURITY.md`).
+`relay status --json` prints `{"home", "gateway", "device_id", "person", "roles", "connected", "refused", "warning", "owner", "usage", "logins"}` and exits 0 when connected, 2 when refused and 3 when the gateway cannot be reached. `logins` says whose login each agent on this computer uses, `{"codex": {"email", "plan"}, "claude": {…}}` (either value null when unknown), only for agents whose files name an account: Codex's `auth.json` (the `id_token`'s `email` and `https://api.openai.com/auth` → `chatgpt_plan_type`, as `ChatGPT Plus`) and Claude Code's `.claude.json` (`oauthAccount.emailAddress`, `planDisplayName`) or its login's `subscriptionType` (as `Claude Max`). It reads files only, never the keychain. The desktop app shows the same display fields in its Logins rows and lets the owner select extra accounts. The `relay status` command keeps its display fields local. Sharing status may include the selected login's email for the admin dashboard (C1 in `docs/SECURITY.md`).
 
 ### relay account
 
@@ -517,7 +563,7 @@ A `req` with the header `x-relay-check: client` asks whether the gateway accepts
 
 ### Login refresh
 
-When a shared login expires within 5 minutes, `relay share` runs the agent's own CLI on the login where it lies: `codex mcp list` for Codex, `claude -p /status` for Claude Code, with `CODEX_HOME` or `CLAUDE_CONFIG_DIR` pointing at the login, for at most 60 s. It then reads the login again. If the expiry did not move, it says "login could not be renewed" on the device and lists the agent in `renew_failed`, which the dashboard shows on the device; it does not try that expiry again until the login changes. `relay` never refreshes a copy of a login and never writes the login files itself.
+When a shared login expires within 5 minutes, `relay share` runs the agent's own CLI on the login where it lies: `codex mcp list` for Codex, `claude -p /status` for Claude Code, with `CODEX_HOME` or `CLAUDE_CONFIG_DIR` pointing at the login, for at most 60 s. It then reads the login again. If the expiry did not move, it says "login could not be renewed" on the device and reports the failure for that login, which the dashboard shows on the device; it does not try that expiry again until the login changes. `relay` never refreshes a copy of a login and never writes the login files itself.
 
 ### Minimum version
 

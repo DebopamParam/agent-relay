@@ -280,9 +280,10 @@ impl Job {
 
     /// False for the donor it must not go back to, and for the consumer's own donors.
     pub fn may_use(&self, donor: &Donor) -> bool {
+        let same_device = |id: &str| id == donor.id || donor.account_of.as_deref() == Some(id);
         self.avoid.as_deref() != Some(donor.id.as_str())
-            && self.own_donor.as_deref() != Some(donor.id.as_str())
-            && !self.own_donors.iter().any(|d| d == &donor.id)
+            && !self.own_donor.as_deref().is_some_and(same_device)
+            && !self.own_donors.iter().any(|id| same_device(id))
     }
 
     /// Clears what the last donor answered, so the request can go to another one.

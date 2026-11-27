@@ -127,6 +127,7 @@ pub async fn serve(settings: Settings, relay: Arc<Relay>) -> Result<(), String> 
     tokio::spawn(events::state_pusher(relay.clone()));
     tokio::spawn(usage::saver(relay.clone()));
     tokio::spawn(logs::sweeper(relay.clone()));
+    tokio::spawn(ws::pool_pusher(relay.clone()));
     tracing::info!(
         event = "ready",
         bind = settings.bind.as_str(),

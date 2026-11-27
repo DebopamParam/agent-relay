@@ -74,7 +74,7 @@ pub struct Fault {
     pub dropped: bool,
 }
 
-/// The device owner's own settings. They can only lower the admin's.
+/// The device owner's own settings. The admin's share caps each window.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Owner {
     pub paused: Vec<Provider>,
@@ -82,6 +82,17 @@ pub struct Owner {
 }
 
 impl Owner {
+    /// The owner's choice or the default, capped by the admin's share.
+    pub fn effective_share(&self, provider: Provider, window: Window, admin: f64) -> f64 {
+        let requested = self
+            .shares
+            .get(&provider)
+            .and_then(|s| s.get(&window))
+            .copied()
+            .unwrap_or(DEFAULT_OWNER_SHARE);
+        admin.min(requested)
+    }
+
     pub fn to_json(&self) -> serde_json::Value {
         let mut paused: Vec<&str> = self.paused.iter().map(|p| p.as_str()).collect();
         paused.sort_unstable();
@@ -224,6 +235,8 @@ impl DonorState {
 #[derive(Clone, Debug)]
 pub struct Donor {
     pub id: String,
+    /// The device's original donor id for an additional login.
+    pub account_of: Option<String>,
     pub name: String,
     pub token_sha: String,
     pub created_at: f64,
@@ -281,6 +294,7 @@ impl Donor {
     ) -> Donor {
         Donor {
             id: id.into(),
+            account_of: None,
             name: name.into(),
             token_sha: token_sha.into(),
             created_at,
@@ -355,7 +369,7 @@ impl Donor {
         }
     }
 
-    /// The admin's share, or the owner's own limit when that is lower. The admin's is the hard cap.
+    /// The share in effect, with the admin's share as the hard cap.
     pub fn share(&self, provider: Provider, window: Window) -> f64 {
         let admin = self
             .shares
@@ -363,15 +377,7 @@ impl Donor {
             .and_then(|s| s.get(&window))
             .copied()
             .unwrap_or(0.0);
-        match self
-            .owner
-            .shares
-            .get(&provider)
-            .and_then(|s| s.get(&window))
-        {
-            Some(own) => admin.min(*own),
-            None => admin,
-        }
+        self.owner.effective_share(provider, window, admin)
     }
 
     pub fn owner_paused(&self, provider: Provider) -> bool {

@@ -6,6 +6,7 @@
 //! relay serve [--port P] [--new-key] [--share ...]
 //! relay codex [codex arguments]      relay claude [claude arguments]
 //! relay status [--json]
+//! relay pool [--json]
 //! relay account [claude|codex] [--json] [--port P]
 //! relay account check [claude|codex] [--client-name NAME] [--json] [--port P]
 //! relay skill path | print
@@ -36,6 +37,8 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
   relay codex [args]   start Codex through the relay (arguments pass through)
   relay claude [args]  start Claude Code through the relay
   relay status [--json]
+  relay pool [--json]  who shares each agent right now and what is left, if the admin shows
+                       the pool in the apps
   relay account [claude|codex] [--json] [--port P]
                        the relay as a separate account for other apps: home, env, proxy state
   relay account check [claude|codex] [--client-name NAME] [--json] [--port P]
@@ -46,6 +49,8 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
   relay ask-donors     ask donors on the relay's Slack channel to come online (at most once
                        per 12 hours; the admin can pause it)
   relay owner [pause|resume <codex|claude>]
+
+Share extra login folders with repeatable --codex-home <dir> and --claude-home <dir>.
 
 Files live in $RELAY_APP_HOME (default ~/.config/agent-relay; on macOS ~/Library/Application
 Support/Agent Relay; on Windows %APPDATA%\\Agent Relay).";
@@ -143,6 +148,7 @@ fn main() -> ExitCode {
             "skill" => cmd_skill(Args { rest }, &paths),
             "send-logs" => cmd_send_logs(Args { rest }, &paths).await,
             "ask-donors" => cmd_ask_donors(Args { rest }, &paths).await,
+            "pool" => cmd_pool(Args { rest }, &paths).await,
             "owner" => cmd_owner(rest, &paths),
             // Windows: the installer's uninstall step takes the command off the PATH.
             #[cfg(windows)]
@@ -240,6 +246,23 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
         let panel_port: u16 = args.parsed("--panel-port")?.unwrap_or(config::PANEL_PORT);
         let no_panel = args.flag("--no-panel");
         let new_key = args.flag("--new-key");
+        let mut folders = Vec::new();
+        for (provider, flag) in [
+            (provider::Provider::Codex, "--codex-home"),
+            (provider::Provider::Claude, "--claude-home"),
+        ] {
+            while let Some(value) = args.value(flag)? {
+                let folder = relay_core::login_finder::Folder::manual(provider, &value)
+                    .ok_or_else(|| format!("{flag} needs a folder path"))?;
+                if !folder.path.is_dir() {
+                    return Err(format!("{flag} does not name an existing folder"));
+                }
+                folders.push(folder);
+            }
+        }
+        if !folders.is_empty() && !share {
+            return Err("Login folders require sharing.".into());
+        }
         args.done()?;
         Ok((
             share,
@@ -249,9 +272,10 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
             port,
             (!no_panel).then_some(panel_port),
             new_key,
+            folders,
         ))
     })();
-    let (share, serve, slots, stop_at, port, panel_port, new_key) = match parsed {
+    let (share, serve, slots, stop_at, port, panel_port, new_key, folders) = match parsed {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
@@ -279,13 +303,18 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
         new_key,
         refresh: true,
         require_login: true,
+        folders,
+        ..session::Options::default()
     };
     let mut running = match Session::start(paths, device.clone(), key, &opts).await {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
     if let Some(donor) = &running.donor {
-        let names: Vec<&str> = donor.current_logins().iter().map(|p| p.name()).collect();
+        let names: Vec<&str> = std::iter::once(donor)
+            .chain(running.link.accounts.values())
+            .flat_map(|d| d.current_logins().into_iter().map(|p| p.name()))
+            .collect();
         say(&format!(
             "● sharing {} through {}  ({slots} slots{})",
             names.join(" + "),
@@ -519,6 +548,53 @@ async fn cmd_ask_donors(args: Args, paths: &Paths) -> ExitCode {
             }
         }
         Err(e) => fail(e),
+    }
+}
+
+/// `relay pool`: the read-only pool summary the gateway sends while the admin shows the pool
+/// in the apps.
+async fn cmd_pool(mut args: Args, paths: &Paths) -> ExitCode {
+    let as_json = args.flag("--json");
+    if let Err(e) = args.done() {
+        return fail(e);
+    }
+    let (device, key) = match config::load(paths) {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    std::env::set_var("RELAY_QUIET", "1");
+    let link = match Link::new(device, key, None) {
+        Ok(l) => Arc::new(l),
+        Err(e) => return fail(e),
+    };
+    let runner = tokio::spawn(link.clone().run());
+    let mut pool = None;
+    if link.wait_up(Duration::from_secs(10)).await {
+        // The gateway answers the first status; one without the pool never does.
+        for _ in 0..50 {
+            pool = link.pool();
+            if pool.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let fatal = link.fatal();
+    link.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), runner).await;
+    match (pool, fatal) {
+        (Some(view), _) if as_json => {
+            println!("{}", serde_json::json!({ "pool": view }));
+            ExitCode::SUCCESS
+        }
+        (Some(view), _) => {
+            println!("{}", relay_core::alerts::pool_text(view.as_ref()));
+            ExitCode::SUCCESS
+        }
+        (None, Some(f)) => fail(f.message()),
+        (None, None) => {
+            fail("No pool summary from the gateway: it is unreachable, or older than this app.")
+        }
     }
 }
 

@@ -137,11 +137,15 @@ impl Sim {
         let mut providers = serde_json::Map::new();
         for (p, share) in shares.as_object().into_iter().flatten() {
             let label = AGENTS.iter().find(|(k, _)| k == p).map_or("", |(_, v)| *v);
+            let donation = |w: &str| {
+                let cap = share[w].as_f64().unwrap();
+                json!({"share": cap.min(70.0), "admin_share": cap, "owner_share": null,
+                       "donated": 0.0, "base": null})
+            };
             providers.insert(
                 p.clone(),
                 json!({"name": label, "state": "ok", "used_tokens": 0, "quota": null,
-                       "donation": {"5h": {"share": share["5h"], "donated": 0.0, "base": null},
-                                    "week": {"share": share["week"], "donated": 0.0, "base": null}}}),
+                       "donation": {"5h": donation("5h"), "week": donation("week")}}),
             );
         }
         let logins: Vec<&String> = providers.keys().collect();
@@ -958,13 +962,13 @@ impl Fixture {
             let in_range = shares.values().all(|v| {
                 ["5h", "week"]
                     .iter()
-                    .all(|w| v[w].as_f64().is_some_and(|x| x > 0.0 && x <= 100.0))
+                    .all(|w| v[w].as_f64().is_some_and(|x| (1.0..=90.0).contains(&x)))
             });
             if shares.is_empty() || !in_range {
                 return error(
                     out,
                     400,
-                    "Shares must name an agent and be between 1 and 100 percent",
+                    "Shares must name an agent and be between 1 and 90 percent",
                 );
             }
         }

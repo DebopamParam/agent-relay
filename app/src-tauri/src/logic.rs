@@ -1,5 +1,5 @@
 //! The app's own decisions, with no window, tray or socket in them, so they are tested
-//! alone: how far a person may lower their share, and which of the four tray states shows.
+//! alone: how a person may set their share, and which of the four tray states shows.
 
 use policy::{Owner, Provider, Window};
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use std::time::Duration;
 pub type Shares = BTreeMap<Provider, BTreeMap<Window, f64>>;
 
 /// The admin's shares from `welcome` (`{"claude": {"5h": 20, "week": 10}}`). Anything
-/// unknown or outside 0..=100 is dropped.
+/// unknown or outside 0..=100 is dropped. Older gateways may have higher caps.
 pub fn admin_shares(v: &serde_json::Value) -> Shares {
     let mut out = Shares::new();
     let Some(obj) = v.as_object() else {
@@ -34,11 +34,8 @@ pub fn admin_shares(v: &serde_json::Value) -> Shares {
     out
 }
 
-/// The owner's settings with one share set to `requested`, never above the admin's. A
-/// value at (or above) the admin's mark removes the owner's own limit, so the admin's
-/// applies. None when the admin shares nothing for that agent and window: there is nothing
-/// to lower, and the app must not invent a limit the gateway does not know.
-pub fn lower_share(
+/// The owner's settings with one share set. An explicit choice at the cap is saved too.
+pub fn set_share(
     owner: &Owner,
     admin: &Shares,
     provider: Provider,
@@ -46,20 +43,19 @@ pub fn lower_share(
     requested: f64,
 ) -> Option<Owner> {
     let cap = *admin.get(&provider)?.get(&window)?;
-    if !requested.is_finite() {
+    if !requested.is_finite() || requested > cap {
         return None;
     }
-    let mut next = owner.clone();
-    let value = (requested.clamp(0.0, cap) * 10.0).round() / 10.0;
-    let entry = next.shares.entry(provider).or_default();
-    if value >= cap {
-        entry.remove(&window);
+    let value = if requested == cap {
+        cap
     } else {
-        entry.insert(window, value);
-    }
-    if entry.is_empty() {
-        next.shares.remove(&provider);
-    }
+        ((requested.max(0.0) * 10.0).round() / 10.0).min(cap)
+    };
+    let mut next = owner.clone();
+    next.shares
+        .entry(provider)
+        .or_default()
+        .insert(window, value);
     Some(next)
 }
 
@@ -72,26 +68,25 @@ pub fn clamp_owner(owner: &Owner, admin: &Shares) -> Owner {
     };
     for (p, ws) in &owner.shares {
         for (w, v) in ws {
-            if let Some(n) = lower_share(&next, admin, *p, *w, *v) {
-                next = n;
+            if let Some(cap) = admin.get(p).and_then(|windows| windows.get(w)) {
+                if let Some(n) = set_share(&next, admin, *p, *w, if *v > *cap { *cap } else { *v })
+                {
+                    next = n;
+                }
             }
         }
     }
     next
 }
 
-/// The share in effect: the owner's own when lower, else the admin's.
+/// The share in effect, with the admin's share as the hard cap.
 pub fn effective(owner: &Owner, admin: &Shares, provider: Provider, window: Window) -> f64 {
     let cap = admin
         .get(&provider)
         .and_then(|w| w.get(&window))
         .copied()
         .unwrap_or(0.0);
-    owner
-        .shares
-        .get(&provider)
-        .and_then(|w| w.get(&window))
-        .map_or(cap, |v| v.min(cap))
+    owner.effective_share(provider, window, cap)
 }
 
 /// Pause or resume every agent this device shares.
@@ -192,29 +187,31 @@ mod tests {
     }
 
     #[test]
-    fn lowering_never_raises_above_the_admin() {
-        let a = admin();
+    fn setting_a_share_can_raise_it_to_the_cap_and_refuses_more() {
+        let a = admin_shares(&json!({"claude": {"5h": 90, "week": 10}}));
         let o = Owner::default();
-        let low = lower_share(&o, &a, Provider::Claude, Window::FiveHour, 15.0).unwrap();
+        assert_eq!(effective(&o, &a, Provider::Claude, Window::FiveHour), 70.0);
+        assert_eq!(effective(&o, &a, Provider::Claude, Window::Week), 10.0);
+        let low = set_share(&o, &a, Provider::Claude, Window::FiveHour, 15.0).unwrap();
         assert_eq!(
             effective(&low, &a, Provider::Claude, Window::FiveHour),
             15.0
         );
-        // Asking for more than the admin allows lands on the admin's mark, as no own limit.
-        let high = lower_share(&low, &a, Provider::Claude, Window::FiveHour, 80.0).unwrap();
-        assert!(!high.shares.contains_key(&Provider::Claude));
+        let high = set_share(&low, &a, Provider::Claude, Window::FiveHour, 90.0).unwrap();
+        assert_eq!(high.shares[&Provider::Claude][&Window::FiveHour], 90.0);
         assert_eq!(
             effective(&high, &a, Provider::Claude, Window::FiveHour),
-            20.0
+            90.0
         );
+        assert!(set_share(&high, &a, Provider::Claude, Window::FiveHour, 90.1).is_none());
         // Below zero is zero; values round to a tenth.
-        let zero = lower_share(&o, &a, Provider::Claude, Window::Week, -4.0).unwrap();
+        let zero = set_share(&o, &a, Provider::Claude, Window::Week, -4.0).unwrap();
         assert_eq!(zero.shares[&Provider::Claude][&Window::Week], 0.0);
-        let r = lower_share(&o, &a, Provider::Claude, Window::Week, 3.06).unwrap();
+        let r = set_share(&o, &a, Provider::Claude, Window::Week, 3.06).unwrap();
         assert_eq!(r.shares[&Provider::Claude][&Window::Week], 3.1);
-        // Nothing to lower where the admin shares nothing, and no NaN.
-        assert!(lower_share(&o, &a, Provider::Codex, Window::Week, 1.0).is_none());
-        assert!(lower_share(&o, &a, Provider::Claude, Window::Week, f64::NAN).is_none());
+        // No choice where the admin shares nothing, and no NaN.
+        assert!(set_share(&o, &a, Provider::Codex, Window::Week, 1.0).is_none());
+        assert!(set_share(&o, &a, Provider::Claude, Window::Week, f64::NAN).is_none());
         // Every value in range, for any request.
         for req in [
             -1e9,
@@ -228,7 +225,7 @@ mod tests {
             1e9,
             f64::INFINITY,
         ] {
-            if let Some(n) = lower_share(&o, &a, Provider::Claude, Window::Week, req) {
+            if let Some(n) = set_share(&o, &a, Provider::Claude, Window::Week, req) {
                 let e = effective(&n, &a, Provider::Claude, Window::Week);
                 assert!((0.0..=10.0).contains(&e), "{req} gave {e}");
             }
@@ -257,8 +254,10 @@ mod tests {
         let c = clamp_owner(&o, &a);
         assert_eq!(c.paused, vec![Provider::Codex]);
         assert_eq!(c.shares.len(), 1);
-        assert_eq!(c.shares[&Provider::Claude].len(), 1);
-        assert_eq!(c.shares[&Provider::Claude][&Window::Week], 4.0);
+        assert_eq!(
+            c.shares[&Provider::Claude],
+            BTreeMap::from([(Window::FiveHour, 20.0), (Window::Week, 4.0)])
+        );
         assert_eq!(effective(&c, &a, Provider::Claude, Window::FiveHour), 20.0);
     }
 

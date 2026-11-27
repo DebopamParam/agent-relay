@@ -50,7 +50,7 @@ DRIVER = shutil.which("tauri-driver") or str(Path.home() / ".cargo/bin/tauri-dri
 SHOTS = Path(sys.argv[sys.argv.index("--shots") + 1]) if "--shots" in sys.argv else None
 GW, UP, WD = 15787, 15900, 15444
 ADMIN = "smoke-admin-token-0123456789"
-EMAIL = "riya.smoke@example.com"  # the stand-in Claude login's account: shown, never sent
+EMAIL = "riya.smoke@example.com"  # the stand-in Claude login's display email
 results = []
 
 
@@ -234,12 +234,14 @@ def main():
         return 2
     tmp = Path(tempfile.mkdtemp(prefix="relay-app-smoke-"))
     home = tmp / "home"
-    for d in (".config", ".local/share", ".cache", "Downloads", ".codex", ".claude"):
+    for d in (".config", ".local/share", ".cache", "Downloads", ".codex", ".claude", ".claude-work"):
         (home / d).mkdir(parents=True)
     # Stand-in logins (never real ones): Claude valid for two hours, Codex absent.
     (home / ".claude" / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
         "accessToken": "sk-ant-oat-smoke-login-0123456789", "expiresAt": int((time.time() + 7200) * 1000),
         "subscriptionType": "max", "rateLimitTier": "default_claude_max_5x"}}))
+    (home / ".claude-work" / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-ant-oat-smoke-extra-0123456789", "expiresAt": int((time.time() + 7200) * 1000)}}))
     # Claude Code names the login's account in its settings file ($CLAUDE_CONFIG_DIR/.claude.json).
     (home / ".claude" / ".claude.json").write_text(json.dumps({"numStartups": 3, "oauthAccount": {
         "accountUuid": "00000000-0000-4000-8000-000000000001", "emailAddress": EMAIL,
@@ -268,7 +270,7 @@ def main():
         admin = {"Cookie": cookie}
         status, raw, _ = call("POST", "/api/invites", {
             "name": "Desk PC", "person": "Riya", "uses": True,
-            "shares": {"claude": {"5h": 20, "week": 10}, "codex": {"5h": 30, "week": 20}}}, admin)
+            "shares": {"claude": {"5h": 90, "week": 10}, "codex": {"5h": 30, "week": 20}}}, admin)
         invite = json.loads(raw)
         check("invite made through the admin API", status == 201, raw[:200])
         deep = "relay://join/{}?gateway={}".format(invite["token"], urllib.parse.quote(f"http://127.0.0.1:{GW}", safe=""))
@@ -323,10 +325,23 @@ def main():
               wd.text("#welcome"))
         check("the device key is mode 600", (app_home / "device.key").stat().st_mode & 0o777 == 0o600)
         check("the admin's shares arrive for first run", wait_for(lambda: wd.js(
-            "return document.querySelectorAll('input[type=range]').length") == 4, 15))
-        maxes = wd.js("return [...document.querySelectorAll('input[type=range]')].map(r => [r.dataset.p, r.dataset.w, r.max])")
-        check("each slider stops at the admin's mark", sorted(maxes) == sorted(
-            [["claude", "5h", "20"], ["claude", "week", "10"], ["codex", "5h", "30"], ["codex", "week", "20"]]), maxes)
+            "return document.querySelectorAll('input[type=range]').length") == 6, 15))
+        shares = wd.js("return [...document.querySelectorAll('input[type=range]')].map(r => [r.dataset.p, r.dataset.w, r.max, r.value])")
+        check("each login starts at 70% or its cap", sorted(shares) == sorted([
+            ["claude", "5h", "90", "70"], ["claude", "week", "10", "10"],
+            ["claude", "5h", "90", "70"], ["claude", "week", "10", "10"],
+            ["codex", "5h", "30", "30"], ["codex", "week", "20", "20"]]), shares)
+        extra = wd.js("""const row = [...document.querySelectorAll('.login-list li')].find(r => r.textContent.includes('.claude-work'));
+                          return row ? '#' + row.querySelector('.val').id : null;""")
+        check("the extra account has its own share controls", bool(extra))
+        extra_row = "document.querySelector(arguments[0]).closest('li')"
+        wd.js(f"{extra_row}.querySelector('input[type=checkbox]').click(); return true;", extra)
+        check("the extra account can be selected on first run", wait_for(lambda: wd.js(
+            f"return !{extra_row}.querySelector('input[type=range]').disabled;", extra)))
+        wd.js(f"""const r = {extra_row}.querySelector('input[data-w="5h"]');
+                   r.value = 85; r.dispatchEvent(new Event('input', {{bubbles: true}}));
+                   r.dispatchEvent(new Event('change', {{bubbles: true}})); return true;""", extra)
+        check("the extra account can raise its share above 70%", wait_for(lambda: wd.text(extra) == "85%"))
         # Lower Claude's 5-hour share to 15; try to raise Codex's weekly past the admin's 20.
         wd.js("""for (const [p, w, v] of [['claude', '5h', 15], ['codex', 'week', 60]]) {
                    const r = document.querySelector(`input[data-p="${p}"][data-w="${w}"]`);
@@ -338,6 +353,12 @@ def main():
         check("first run shows whose Claude login it is", wd.text("#account-claude") == f"{EMAIL} · Claude Max 5x",
               wd.text("#account-claude"))
         check("no account line for a login that is not there", wd.text("#account-codex") is None)
+        check("account email is blurred by default", wd.js(
+            "return getComputedStyle(document.querySelector('#account-claude .email span')).filter.startsWith('blur(')"))
+        wd.click('#account-claude button[aria-label="Show email"]')
+        check("account email can be revealed", wd.js(
+            "return getComputedStyle(document.querySelector('#account-claude .email span')).filter === 'none'"))
+        wd.click('#account-claude button[aria-label="Hide email"]')
         wd.shot("2-first-run")
         wd.js("window.scrollTo(0, document.body.scrollHeight); return true;")
         time.sleep(0.3)
@@ -353,9 +374,10 @@ def main():
         check("the gateway sees the donor ready", wait_for(lambda: donor()["state"] == "ready", 20), donor().get("state"))
         check("the lowered share reaches the gateway", wait_for(
             lambda: donor()["providers"]["claude"]["donation"]["5h"]["share"] == 15), donor()["providers"]["claude"]["donation"])
-        check("an untouched share stays the admin's", donor()["providers"]["codex"]["donation"]["week"]["share"] == 20)
+        check("the owner can set a share at the cap", donor()["providers"]["codex"]["donation"]["week"]["share"] == 20)
         owner = json.loads((app_home / "owner.json").read_text())
-        check("the owner's share is never above the admin's", owner["shares"] == {"claude": {"5h": 15.0}}, owner["shares"])
+        check("the owner's shares are saved within their caps",
+              owner["shares"] == {"claude": {"5h": 15.0}, "codex": {"week": 20.0}}, owner["shares"])
         wait_for(lambda: "used of" in (wd.text("main") or ""), 5)
         check("This computer shows whose Claude login it is", wd.text("#account-claude") == f"{EMAIL} · Claude Max 5x",
               wd.text("#account-claude"))
@@ -364,6 +386,18 @@ def main():
         time.sleep(0.3)
         wd.shot("3b-this-computer-logins")
         wd.js("window.scrollTo(0, 0); return true;")
+
+        check("the admin can show the Pool tab", call("POST", "/api/pool-view", {"on": True}, admin)[0] == 200)
+        check("the Pool tab opens and shows the board", wait_for(lambda: wd.click("#tab-pool"))
+              and wait_for(lambda: wd.text("#pool-board") is not None))
+        check("the Pool tab shows both local accounts separately", wait_for(lambda: wd.js("""
+            const own = [...document.querySelectorAll('#pool-claude li')].filter(r => r.textContent.includes('(yours)'));
+            return own.length === 2 && own.some(r => r.textContent.includes('85%')) && own.some(r => r.textContent.includes('15%'));
+        """)))
+        check("the Pool tab omits the login email", wd.js("return !document.body.textContent.includes(arguments[0]);", EMAIL))
+        wd.click("#tab-computer")
+        check("the Logins list still blurs the email", wd.js(
+            "return getComputedStyle(document.querySelector('#account-claude .email span')).filter.startsWith('blur(')"))
 
         wd.click("#tab-account")
         check("the relay account is ready", wait_for(lambda: wd.text("#account-state") == "Ready"), wd.text("#account-state"))
@@ -415,8 +449,9 @@ def main():
             check("the zip holds the app log and no login", status == 200 and "app session started" in log
                   and "sk-ant-oat" not in log and invite["token"] not in log, log[-300:])
             check("the login's email is not in the uploaded log", EMAIL not in log)
-        check("the login's email never reaches the gateway", EMAIL not in json.dumps(state)
-              and EMAIL not in (tmp / "gateway.log").read_text(errors="replace")
+        check("the admin snapshot labels the shared login", EMAIL in json.dumps(state))
+        check("the login's email stays out of gateway logs and disk",
+              EMAIL not in (tmp / "gateway.log").read_text(errors="replace")
               and all(EMAIL not in f.read_text(errors="replace") for f in (tmp / "data").rglob("*.json")))
         wd.shot("6-settings")
 

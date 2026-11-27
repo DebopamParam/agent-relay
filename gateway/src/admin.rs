@@ -4,6 +4,7 @@
 
 use crate::http::{api_error, json_body, json_ok, py_str, send_json, Req};
 use crate::relay::Relay;
+use axum::response::Response;
 use policy::Budget;
 use provider::{Provider, Window};
 use serde_json::{json, Map, Value};
@@ -110,6 +111,27 @@ pub fn parse_shares(raw: Option<&Value>) -> BTreeMap<Provider, BTreeMap<Window, 
     shares
 }
 
+pub(crate) const ADMIN_SHARE_CAP: f64 = 90.0;
+
+/// Validate new admin caps.
+pub fn validated_shares(raw: Option<&Value>) -> Option<BTreeMap<Provider, BTreeMap<Window, f64>>> {
+    let shares = parse_shares(raw);
+    let valid = !shares.is_empty()
+        && shares
+            .values()
+            .flat_map(|s| s.values())
+            .all(|x| (1.0..=ADMIN_SHARE_CAP).contains(x));
+    valid.then_some(shares)
+}
+
+pub fn invalid_shares() -> Response {
+    api_error(
+        400,
+        &format!("Shares must name an agent and be between 1 and {ADMIN_SHARE_CAP} percent"),
+        "relay_error",
+    )
+}
+
 /// `parse_budget` with Python's `data.get("budget")`: null counts as left out.
 fn budget_of(data: &Map<String, Value>, base: Budget) -> Option<Budget> {
     policy::parse_budget(get(data, "budget"), base)
@@ -172,7 +194,11 @@ pub async fn consumer_limits(relay: Arc<Relay>, mut req: Req) -> axum::response:
                 let donor_id = match data.get("donor_id") {
                     None => Ok(c.donor_id.clone()),
                     Some(Value::Null) => Ok(None),
-                    Some(Value::String(d)) if inner.pool.donor(d).is_some() => Ok(Some(d.clone())),
+                    Some(Value::String(d)) => inner
+                        .pool
+                        .donor(d)
+                        .map(|account| Some(account.account_of.as_ref().unwrap_or(d).clone()))
+                        .ok_or(()),
                     Some(_) => Err(()),
                 };
                 match (donor_id, budget) {
@@ -248,6 +274,19 @@ pub async fn delete(relay: Arc<Relay>, req: Req) -> axum::response::Response {
     let (kind, item) = rest.split_once('/').unwrap_or((rest, ""));
     let removed = {
         let mut inner = relay.lock();
+        if kind == "donors"
+            && inner
+                .pool
+                .donor(item)
+                .is_some_and(|d| d.account_of.is_some())
+            && inner.conns.values().any(|c| c.dispatches(item))
+        {
+            return api_error(
+                409,
+                "This login is still shared by its device",
+                "relay_error",
+            );
+        }
         let pool = &mut inner.pool;
         let removed = match kind {
             "donors" => pool

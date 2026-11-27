@@ -1,5 +1,6 @@
 //! The gateway binary over real sockets: the retired v1 paths, the login lockout, the state
-//! file across a restart, and the dashboard event stream.
+//! file across a restart, and the dashboard event stream. Also that the app window's copies of
+//! the dashboard's shared scripts match them byte for byte.
 //!
 //! Each test starts its own `relay-gateway` on a free loopback port with a throwaway data
 //! directory (removed afterwards unless the test failed), and talks plain HTTP/1.1 to it.
@@ -368,4 +369,19 @@ fn the_event_stream_says_hello_and_pings_every_15_s() {
     // Without a login there is no stream.
     let (status, _, _) = gw.call("GET", "/api/events", None, &[]);
     assert_eq!(status, 401);
+}
+
+/// The app's window loads copies of the dashboard's `preact.js` and `board.js` (no build step,
+/// so the files are copied): they must stay byte-identical.
+#[test]
+fn the_app_window_shares_the_dashboards_scripts_byte_for_byte() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    for name in ["preact.js", "board.js"] {
+        let web = std::fs::read(root.join("gateway/web").join(name)).unwrap();
+        let app = std::fs::read(root.join("app/ui").join(name)).unwrap();
+        assert!(
+            web == app,
+            "app/ui/{name} differs from gateway/web/{name}: copy it again"
+        );
+    }
 }

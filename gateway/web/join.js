@@ -27,10 +27,10 @@
     const roles = $('roles');
     if (v.shares) {
       const parts = Object.entries(v.shares).map(([agent, w]) => {
-        const marks = Object.entries(w).map(([k, x]) => `${x}% of each ${WINDOWS[k] || k} limit`);
+        const marks = Object.entries(w).map(([k, x]) => `up to ${x}% of each ${WINDOWS[k] || k} limit`);
         return `${AGENTS[agent] || agent} (${marks.join(', ')})`;
       });
-      roles.append(li(`This computer will share ${parts.join(' and ')} with the group.`));
+      roles.append(li(`This computer can share ${parts.join(' and ')} with the group.`));
     }
     if (v.uses) {
       const b = v.budget || {};

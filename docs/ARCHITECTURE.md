@@ -168,9 +168,15 @@ flowchart TD
   FAULT -- no --> STREAM["stream to consumer"]
 ```
 
+A device can offer multiple logins to one provider over its authenticated sharing socket.
+The default logins keep the original donor ID. Each extra login has its own donor record
+and can take jobs for its own provider only. The router pins a session to the donor record
+that served it and benches that record if its provider limits it. Consumer exclusion uses
+the original device donor ID, so it covers every account on that device.
+
 A provider limit benches that agent on that donor only until the window that is full resets: a 5-hour limit does not wait for the weekly reset. Without a full window, the provider's `retry-after` or a short, doubling wait decides. The bench is saved at once, so a gateway restart keeps it.
 
-The share the router reads is the lower of the admin's and the owner's. The owner sets theirs in the app (or on the page `relay share` serves), and the app sends it with every `status`:
+The router uses the owner's chosen share or 70% if unset, capped by the admin's maximum. The owner sets theirs in the app (or on the page `relay share` serves), and the app sends it with every `status`:
 
 ```mermaid
 flowchart LR

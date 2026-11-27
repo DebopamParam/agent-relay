@@ -1,6 +1,6 @@
 ---
 name: agent-relay-account
-description: Adds Agent Relay as a separate Claude Code or Codex account in the app the person runs coding agents in (T3 Code, herdr, Conductor, Zed, VS Code or Cursor, a terminal), next to their own accounts, and checks it works. Use when asked to set up, add or fix an Agent Relay (relay) account.
+description: Adds Agent Relay as a separate Claude Code or Codex account in the app the person runs coding agents in (T3 Code, herdr, Conductor, Zed, VS Code or Cursor, a terminal), next to their own accounts, and checks it works. Also locates the CLI login folders someone wants to share.
 ---
 
 # Agent Relay as a separate account
@@ -34,3 +34,14 @@ description: Adds Agent Relay as a separate Claude Code or Codex account in the 
 3. Add `Claude (relay)` and/or `Codex (relay)` with `accounts.<agent>.home` and every entry of `accounts.<agent>.env`, empty values included.
 4. Run `relay account check --json`, adding `--client-name '<name>'` when the app runs `codex app-server` with its own name (the recipe says which). Exit 0: done. Otherwise follow the `hint` of the step in `failed`; for `client:codex`, give the person `admin_line` to send their relay admin.
 5. Report: what you added and where, the backups, the check result, and any line for the admin.
+
+
+## Find login folders
+
+For a request to find login folders, start here. Check `CODEX_HOME` and `CLAUDE_CONFIG_DIR`
+in the environment, then look for their assignments in shell startup files, aliases, and
+CLI wrappers. Include the normal homes and similar names such as `~/.codex-work`.
+Check only whether `auth.json` (Codex), `.credentials.json` or `.claude.json` (Claude Code)
+exists. On macOS a Claude login may be in Keychain. Never retrieve its value. Do not open,
+print, copy, or refresh credential files, or run wrappers whose behavior is unclear.
+Report the agent and absolute folder path so the person can use **Add a folder…** in Logins.
