@@ -117,13 +117,16 @@ export function derive(snap, inflight, recent, pf) {
   }
   for (const [k, p] of pairs) if (!consumers.has(p.consumer_id) || !donors.has(p.donor_id)) pairs.delete(k);
   // The board keeps the account records, while the map draws traffic per device.
-  const devices = new Map(snap.donors.filter((d) => donorDevice(donors, d.id) === d.id).map((d) => [d.id, d]));
+  // A device's card stands for all its logins: it can serve an agent when any of them can.
+  const devices = new Map(snap.donors.filter((d) => donorDevice(donors, d.id) === d.id).map((d) => [d.id, { ...d, logins: [d] }]));
   for (const account of snap.donors) {
     const base = devices.get(account.account_of);
     if (!base) continue;
     const ready = ['ready', 'busy'].includes(account.state);
+    const providers = { ...base.providers };
+    for (const [p, a] of Object.entries(account.providers || {})) if (!providers[p] || (providers[p].state !== 'ok' && a.state === 'ok')) providers[p] = a;
     devices.set(base.id, { ...base, state: ready ? (deviceLive.get(base.id) ? 'busy' : 'ready') : base.state,
-      providers: { ...account.providers, ...base.providers } });
+      providers, logins: [...base.logins, account] });
   }
   return { cLive, dLive, deviceLive, pairs, flying, waiting, consumers, donors, devices: [...devices.values()] };
 }
@@ -132,13 +135,28 @@ export function mapRelations(view, sel) {
   const related = new Map();
   if (!sel) return related;
   for (const p of view.pairs.values()) {
-    if (sel.kind === 'donor' && p.donor_id === sel.id) related.set(p.consumer_id, p);
+    if (sel.kind === 'donor' && donorDevice(view.donors, p.donor_id) === sel.id) {
+      const prev = related.get(p.consumer_id);
+      related.set(p.consumer_id, prev ? { live: p.live + prev.live, last: Math.max(p.last, prev.last) } : p);
+    }
     if (sel.kind === 'consumer' && p.consumer_id === sel.id) {
       const device = donorDevice(view.donors, p.donor_id), prev = related.get(device);
       related.set(device, { live: p.live + (prev?.live || 0), last: Math.max(p.last, prev?.last || 0) });
     }
   }
   return related;
+}
+// The consumers a device served, over all its logins: one entry per consumer.
+export function devicePairs(view, id) {
+  const out = new Map();
+  for (const p of view.pairs.values()) {
+    if (donorDevice(view.donors, p.donor_id) !== id) continue;
+    const q = out.get(p.consumer_id);
+    if (!q) { out.set(p.consumer_id, { ...p, donor_id: id, providers: new Set(p.providers) }); continue; }
+    q.live += p.live; q.sessions += p.sessions; q.turns += p.turns; q.input += p.input; q.cached += p.cached;
+    q.last = Math.max(q.last, p.last); for (const a of p.providers) q.providers.add(a);
+  }
+  return [...out.values()];
 }
 // live: a request is in flight. warm: used within the cache window, so the session is still pinned.
 export const relState = (p, warmFor) => (p.live ? 'live' : nowS() - p.last < warmFor ? 'warm' : 'expired');
@@ -369,7 +387,7 @@ export function Overview({ snap, view, events, onSelect, extra }) {
     if (['ready', 'busy'].includes(d.state) && !bad.length) continue;
     if (d.state === 'exhausted' && agents.length && agents.every((a) => a.state === 'ok' || ownerOff(a))) continue;
     const why = ['ready', 'busy'].includes(d.state) ? bad.map(([p, a]) => `${SHORT[p] || p}: ${STATE_TEXT[a.state] || a.state}`).join(' · ') : STATE_TEXT[d.state] || d.state;
-    issues.push({ kind: 'donor', id: d.id, name: d.name, why, t: ['ready', 'busy'].includes(d.state) ? 'warn' : tone(d.state) });
+    issues.push({ kind: 'donor', id: donorDevice(view.donors, d.id), name: d.name, why, t: ['ready', 'busy'].includes(d.state) ? 'warn' : tone(d.state) });
   }
   if (extra) issues.push(...extra);
   for (const c of snap.consumers) {
