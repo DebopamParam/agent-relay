@@ -260,6 +260,23 @@ impl Sim {
             devices.push(sim.device(&name, person, d["id"].as_str(), None));
             sim.donors.push(d);
         }
+        // The first device also shares a second Codex login (a colleague's, signed in on the
+        // same computer); its default Codex login has used its share.
+        if let (Some(base), Some(dev)) = (sim.donors.first().cloned(), devices.first_mut()) {
+            let base_id = base["id"].as_str().unwrap_or_default().to_string();
+            let mut extra = sim.new_donor(
+                base["name"].as_str().unwrap_or_default(),
+                &json!({"codex": {"5h": 30, "week": 20}}),
+            );
+            extra["id"] = json!(format!("{base_id}~codex~{}", sim.id("")));
+            extra["account_of"] = json!(base_id);
+            dev["accounts"] = json!([
+                {"donor_id": base_id, "provider": "codex", "folder": ".codex", "email": "owner@example.com", "renew_failed": false},
+                {"donor_id": base_id, "provider": "claude", "folder": ".claude", "email": "owner@example.com", "renew_failed": false},
+                {"donor_id": extra["id"], "provider": "codex", "folder": ".codex-colleague", "email": "colleague@example.com", "renew_failed": false}]);
+            sim.donors[0]["providers"]["codex"]["state"] = json!("exhausted");
+            sim.donors.push(extra);
+        }
         // With a large pool, a few donors are in the states an operator has to notice.
         for (i, state) in [
             (7, "offline"),

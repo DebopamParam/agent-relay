@@ -4,7 +4,7 @@
    at most a few times a second, so heavy traffic costs the same to draw as light traffic. */
 import { html, render, useState, useEffect, useMemo, useReducer } from './preact.js';
 import {
-  DASH, clamp, nowS, Fmt, AGENTS, SHORT, STATE_TEXT, tone, agentState, flagText, isRecentFlag, derive, mapRelations, relState,
+  DASH, clamp, nowS, Fmt, AGENTS, SHORT, STATE_TEXT, tone, agentState, flagText, isRecentFlag, derive, mapRelations, relState, donorDevice, devicePairs,
   Chip, Pill, StatePill, Icon, Confirm, Seg, MapView, Activity, Overview,
 } from './board.js';
 import { initWizards } from './wizards.js';
@@ -157,16 +157,28 @@ function patchSnap(fn) { if (store.snap) { fn(store.snap); store.touch(); } }
 function DonorPanel({ d, snap, view, events, relProps, onClose }) {
   const [busy, setBusy] = useState(false);
   // The owner's pause is theirs to lift, from their own device. The admin can still pause on top.
-  const account = snap.v2?.devices?.flatMap((device) => device.accounts || [])
-    .find((a) => a.donor_id === d.id && d.account_of);
+  const accounts = snap.v2?.devices?.flatMap((device) => device.accounts || []) || [];
+  const account = accounts.find((a) => a.donor_id === d.id && d.account_of);
   const identity = account && (account.email || account.folder);
+  // Every login the device shares, each with its own meters: two Codex logins are two sections.
+  const logins = view.devices.find((x) => x.id === d.id)?.logins || [d];
+  const sections = logins.flatMap((l) => Object.entries(l.providers || {}).map(([p, a]) => [l, p, a]));
+  const several = (p) => sections.filter(([, q]) => q === p).length > 1;
+  const who = (l, p) => {
+    const a = accounts.find((x) => x.donor_id === l.id && x.provider === p);
+    return a && (a.email || a.folder);
+  };
+  const sum = (k) => logins.reduce((n, l) => n + (l[k] || 0), 0);
   const paused = d.paused_by === 'admin';
+  // Pause and resume hold for every login of the device.
   const toggle = async () => {
     setBusy(true);
-    try {
-      const r = await api('POST', `/api/donors/${encodeURIComponent(d.id)}/${paused ? 'resume' : 'pause'}`, {});
-      if (r.ok && r.data && r.data.donor) patchSnap((s) => { s.donors = s.donors.map((x) => (x.id === d.id ? { ...x, ...r.data.donor } : x)); });
-    } catch { /* the next state push shows the truth */ }
+    for (const l of logins) {
+      try {
+        const r = await api('POST', `/api/donors/${encodeURIComponent(l.id)}/${paused ? 'resume' : 'pause'}`, {});
+        if (r.ok && r.data && r.data.donor) patchSnap((s) => { s.donors = s.donors.map((x) => (x.id === l.id ? { ...x, ...r.data.donor } : x)); });
+      } catch { /* the next state push shows the truth */ }
+    }
     setBusy(false);
   };
   const remove = async () => {
@@ -176,7 +188,7 @@ function DonorPanel({ d, snap, view, events, relProps, onClose }) {
       onClose();
     }
   };
-  const rels = [...view.pairs.values()].filter((p) => p.donor_id === d.id);
+  const rels = devicePairs(view, d.id);
   return html`<div class="pane">
     <header class="pane-head">
       <div class="title"><span class="kind">${account ? AGENTS[account.provider] : 'Donor'}</span><h2>${d.name}</h2>
@@ -191,17 +203,18 @@ function DonorPanel({ d, snap, view, events, relProps, onClose }) {
     <div class="pane-body">
       <dl class="facts">
         <div><dt>Serving</dt><dd class="num">${view.dLive.get(d.id) || 0}<span> of ${d.slots ?? DASH}</span></dd></div>
-        <div><dt>Requests</dt><dd class="num">${Fmt.compact(d.requests)}</dd></div>
-        <div><dt>Tokens</dt><dd class="num">${Fmt.compact(d.used_tokens)}</dd></div>
+        <div><dt>Requests</dt><dd class="num">${Fmt.compact(sum('requests'))}</dd></div>
+        <div><dt>Tokens</dt><dd class="num">${Fmt.compact(sum('used_tokens'))}</dd></div>
         <div><dt>Seen</dt><dd>${Fmt.ago(d.last_seen)}</dd></div>
       </dl>
-      ${Object.entries(d.providers || {}).map(([p, a]) => {
+      ${sections.map(([l, p, a]) => {
         const q = a.quota, h = a.donation['5h'], w = a.donation.week;
         const row = (label, don, pct, reset) => html`<${Meter} label=${label} reset=${reset} base=${don.base ?? pct ?? 0} used=${don.donated || 0} cap=${don.share}
           right=${html`<b>${Fmt.pct(don.donated || 0, don.donated > 0 && don.donated < 10 ? 1 : 0)}</b> of ${Fmt.pct(don.share)}${
             don.share < don.admin_share ? html`<span class="sub"> (${don.owner_share == null ? 'default share' : "owner's limit"}, cap ${Fmt.pct(don.admin_share)})</span>` : null}`} />`;
-        return html`<section class="block share" key=${p}>
-          <header><${Chip} p=${p} />${a.state === 'ok' ? null : html`<${StatePill} state=${agentState(a)} />`}<span class="sub num">${Fmt.compact(a.used_tokens)} tokens</span></header>
+        const login = several(p) && who(l, p);
+        return html`<section class="block share" key=${l.id + p}>
+          <header><${Chip} p=${p} />${login ? (login.includes('@') ? html`<${Email} key=${login} text=${login} />` : html`<span class="sub">${login}</span>`) : null}${a.state === 'ok' ? null : html`<${StatePill} state=${agentState(a)} />`}<span class="sub num">${Fmt.compact(a.used_tokens)} tokens</span></header>
           ${row('5-hour share', h, q ? q.primary_pct : null, q && q.primary_reset_at)}
           ${row('Weekly share', w, q ? q.secondary_pct : null, q && q.secondary_reset_at)}
         </section>`;
@@ -320,7 +333,8 @@ function App() {
       : n.list ? `#${n.list}s` : `#${n.kind}=${encodeURIComponent(n.id)}`;
     history.replaceState(null, '', hash || location.pathname);
   };
-  const select = (kind, id) => go(kind === 'person' ? { page: 'person', id } : kind ? { kind, id } : null);
+  // A login's records open its device, which shows every login it shares.
+  const select = (kind, id) => go(kind === 'person' ? { page: 'person', id } : kind ? { kind, id: kind === 'donor' && view ? donorDevice(view.donors, id) : id } : null);
 
   const snap = store.snap;
   const view = useMemo(() => (snap ? derive(snap, store.inflight, store.recent, pf) : null), [store.version, snap, pf]);
@@ -332,7 +346,7 @@ function App() {
   const picked = sel && (sel.kind === 'donor' ? view.donors.get(sel.id) : view.consumers.get(sel.id));
   if (sel && !picked) sel = null;
   const related = mapRelations(view, sel);
-  const events = store.recent.filter((e) => (!pf || e.provider === pf) && (!sel || (sel.kind === 'donor' ? e.donor_id === sel.id : e.consumer_id === sel.id)));
+  const events = store.recent.filter((e) => (!pf || e.provider === pf) && (!sel || (sel.kind === 'donor' ? donorDevice(view.donors, e.donor_id) === sel.id : e.consumer_id === sel.id)));
   const relProps = { filter: relFilter, setFilter: setRelFilter, onSelect: select, warmFor };
   const offered = new Set(snap.donors.flatMap((d) => Object.keys(d.providers || {})));
 

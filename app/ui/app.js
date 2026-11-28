@@ -536,8 +536,8 @@ function PoolBoard({ board, gateway }) {
   }, [recent, view.donors]);
   const picked = sel && (sel.kind === 'donor' ? view.donors.has(sel.id) : view.consumers.has(sel.id)) ? sel : null;
   const related = Board.mapRelations(view, picked);
-  const select = (kind, id) => setSel(kind === 'donor' || kind === 'consumer' ? { kind, id } : null);
-  const events = recent.filter((e) => (!pf || e.provider === pf) && (!picked || (picked.kind === 'donor' ? e.donor_id === picked.id : e.consumer_id === picked.id)));
+  const select = (kind, id) => setSel(kind === 'donor' ? { kind, id: Board.donorDevice(view.donors, id) } : kind === 'consumer' ? { kind, id } : null);
+  const events = recent.filter((e) => (!pf || e.provider === pf) && (!picked || (picked.kind === 'donor' ? Board.donorDevice(view.donors, e.donor_id) === picked.id : e.consumer_id === picked.id)));
   const offered = [...new Set(board.donors.flatMap((d) => Object.keys(d.providers || {})))];
   const warmFor = board.gateway.policy?.cache_seconds || 300;
   return html`<div class="board" id="pool-board">
