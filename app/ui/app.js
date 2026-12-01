@@ -123,11 +123,12 @@ function LoginShares({ login: l, admin, act, preview }) {
   return WINDOWS.filter(([w]) => admin[w] != null).map(([w, label]) => {
     const cap = admin[w], val = Math.min(draft[w] ?? l.shares[w], cap);
     const donation = l.view?.donation?.[w];
+    const stop = stopsAt(donation, val);
     return html`<div class="win" key=${w}><div class="win-top"><b>${label} share</b>
       <span class="val num" id=${`share-${l.id}-${w}`}>
-        ${preview ? pct(val) : `${pct(donation?.donated ?? 0)} used of ${pct(val)}`}
+        ${preview ? pct(val) : usedText(donation, stop, val)}
       </span></div>
-      ${!preview && html`<${Bar} d=${donation} cap=${val} />`}
+      ${!preview && html`<${Bar} d=${donation} stop=${stop ?? val} />`}
       <input type="range" min="0" max=${cap} step=${Number.isInteger(cap) && Number.isInteger(val) ? 1 : 'any'} value=${val} disabled=${!l.enabled || !cap} style=${fill(val, cap)}
         aria-label=${`${label} share for ${l.name}`} data-p=${p} data-w=${w}
         onInput=${(e) => setDraft((prev) => ({ ...prev, [w]: +e.target.value }))}
@@ -237,11 +238,30 @@ function Welcome({ v }) {
 
 // --- Tabs ---------------------------------------------------------------------------------
 
-function Bar({ d, cap }) {
-  // Grey: the account's own use; accent: what the pool used; the mark: the share limit.
-  const own = Math.min(100, d?.account_pct ?? 0), pool = Math.min(100, d?.donated ?? 0), mark = Math.min(100, cap ?? 0);
-  return html`<div class="bar"><i class="own" style=${`width:${own}%`}></i><i class="pool" style=${`width:${Math.min(pool, own || pool)}%`}></i>
-    ${cap != null && html`<b style=${`left:${mark}%`}></b>`}</div>`;
+// Where sharing stops in the account's use of a window (percent of the account): the share on
+// top of where the account stood when the relay began, or the gateway's ceiling. `val` is the
+// share as set here, which may be a slider position not saved yet. None before the relay used
+// the window.
+function stopsAt(d, val) {
+  if (d?.base == null) return null;
+  const ceiling = d.stops_at != null && d.stops_at < d.base + d.share - 0.01 ? d.stops_at : 100;
+  return Math.min(d.base + val, ceiling);
+}
+
+// The account's whole use of the window against where sharing stops. Both are percent of the
+// account, as the provider reports them, so they match what Codex or Claude Code show.
+function usedText(d, stop, val) {
+  if (d?.account_pct == null) return `no reading yet · share ${pct(val)}`;
+  const before = d.base > 0 ? ` (${pct(d.base)} before sharing)` : '';
+  return `${pct(d.account_pct)} used of ${pct(stop ?? val)}${before}`;
+}
+
+function Bar({ d, stop }) {
+  // Grey: the account's use before the relay began; accent: its use since (the pool's and the
+  // owner's); the mark: where sharing stops.
+  const used = Math.min(100, d?.account_pct ?? 0), base = Math.min(used, d?.base ?? used), mark = Math.min(100, stop ?? 0);
+  return html`<div class="bar"><i class="own" style=${`width:${base}%`}></i><i class="pool" style=${`left:${base}%;width:${used - base}%`}></i>
+    ${stop != null && html`<b style=${`left:${mark}%`}></b>`}</div>`;
 }
 
 const DONOR_STATES = {

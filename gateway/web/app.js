@@ -110,16 +110,18 @@ setInterval(() => { if (!document.hidden && Date.now() - store.heard >= 8000) re
 
 
 /* ---------------- inspector ---------------- */
-function Meter({ label, right, used, base = 0, cap = null, reset }) {
-  const full = cap != null && used >= cap;
-  const warn = cap != null && used >= cap * 0.85;
+// stop: where sharing ends in the account's use (the share on top of base, or the ceiling).
+function Meter({ label, right, used, base = 0, cap = null, stop = null, reset }) {
+  const room = stop != null ? stop - base : cap;
+  const full = room != null && used >= room;
+  const warn = room != null && used >= room * 0.85;
   const tip = reset ? `Window resets ${new Date(reset * 1000).toLocaleString()}` : undefined;
   return html`<div class="meter" title=${tip}>
     <div class="meter-top"><span>${label}${reset ? html`<em>resets in ${Fmt.span(reset - nowS())}</em>` : null}</span><span class="num">${right}</span></div>
     <div class="track ${full ? 'full' : warn ? 'warn' : ''}">
       ${base ? html`<i class="own" style="width:${clamp(base, 0, 100)}%"></i>` : null}
       <i class="given" style="left:${clamp(base, 0, 100)}%;width:${clamp(used, 0, 100 - clamp(base, 0, 100))}%"></i>
-      ${cap != null ? html`<b class="cap" style="left:${clamp(base + cap, 0, 100)}%"></b>` : null}
+      ${cap != null ? html`<b class="cap" style="left:${clamp(stop ?? base + cap, 0, 100)}%"></b>` : null}
     </div>
   </div>`;
 }
@@ -209,9 +211,10 @@ function DonorPanel({ d, snap, view, events, relProps, onClose }) {
       </dl>
       ${sections.map(([l, p, a]) => {
         const q = a.quota, h = a.donation['5h'], w = a.donation.week;
-        const row = (label, don, pct, reset) => html`<${Meter} label=${label} reset=${reset} base=${don.base ?? pct ?? 0} used=${don.donated || 0} cap=${don.share}
+        const row = (label, don, pct, reset) => html`<${Meter} label=${label} reset=${reset} base=${don.base ?? pct ?? 0} used=${don.donated || 0} cap=${don.share} stop=${don.stops_at}
           right=${html`<b>${Fmt.pct(don.donated || 0, don.donated > 0 && don.donated < 10 ? 1 : 0)}</b> of ${Fmt.pct(don.share)}${
-            don.share < don.admin_share ? html`<span class="sub"> (${don.owner_share == null ? 'default share' : "owner's limit"}, cap ${Fmt.pct(don.admin_share)})</span>` : null}`} />`;
+            don.share < don.admin_share ? html`<span class="sub"> (${don.owner_share == null ? 'default share' : "owner's limit"}, cap ${Fmt.pct(don.admin_share)})</span>` : null}${
+            don.stops_at != null && don.base != null && don.stops_at < don.base + don.share - 0.01 ? html`<span class="sub"> · account at ${Fmt.pct(don.account_pct ?? 0)}, stops at ${Fmt.pct(don.stops_at)}</span>` : null}`} />`;
         const login = several(p) && who(l, p);
         return html`<section class="block share" key=${l.id + p}>
           <header><${Chip} p=${p} />${login ? (login.includes('@') ? html`<${Email} key=${login} text=${login} />` : html`<span class="sub">${login}</span>`) : null}${a.state === 'ok' ? null : html`<${StatePill} state=${agentState(a)} />`}<span class="sub num">${Fmt.compact(a.used_tokens)} tokens</span></header>
