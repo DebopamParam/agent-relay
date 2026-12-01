@@ -8,7 +8,7 @@ pub fn apply_codex_usage(
     donor: &mut Donor,
     report: Option<&protocol::messages::CodexUsageReport>,
     t: f64,
-) -> bool {
+) -> (bool, bool) {
     let changed = donor.codex_polling != report.is_some();
     donor.codex_polling = report.is_some();
     let sampled = report.and_then(|r| r.reading).is_some_and(|reading| {
@@ -17,7 +17,7 @@ pub fn apply_codex_usage(
         (t - provider::CODEX_USAGE_FRESH_SECONDS..=t + 30.0).contains(&reading.read_at)
             && donor.note_codex_usage(reading)
     });
-    changed || sampled
+    (changed || sampled, sampled)
 }
 
 pub fn apply_report(

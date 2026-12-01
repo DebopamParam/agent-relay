@@ -471,6 +471,39 @@ def main():
             return !!first && first === document.querySelector('main .card') && /left of 20\\.0M/.test(first.textContent)
               && /left of 100\\.0M/.test(first.textContent) && !document.body.textContent.includes('left for you');
         """), wd.text("#pool-budget"))
+
+        def map_layout():
+            return wd.js("""
+                const map = document.querySelector('#pool-board .map');
+                const consumer = map.querySelector('.col-c .node');
+                const donor = map.querySelector('.col-d .node');
+                const hub = map.querySelector('.hub');
+                const visible = (el) => el && el.getBoundingClientRect().width > 0;
+                if (![consumer, donor, hub, hub.querySelector('em'), consumer.querySelector('.ring'),
+                      donor.querySelector('.ring'), donor.querySelector('.agents')].every(visible)) return null;
+                const c = consumer.getBoundingClientRect(), d = donor.getBoundingClientRect();
+                const h = hub.getBoundingClientRect(), bounds = map.getBoundingClientRect();
+                if (!(bounds.left < c.left && c.right < h.left && h.right < d.left && d.right < bounds.right
+                      && document.documentElement.scrollWidth <= window.innerWidth)) return null;
+                const ends = [...map.querySelectorAll('.wire .base')].map(path => {
+                    const first = path.getPointAtLength(0), last = path.getPointAtLength(path.getTotalLength());
+                    return last.x - first.x;
+                });
+                return ends.length >= 2 && ends.every(width => width > 2)
+                    ? [c.height, h.width] : null;
+            """)
+
+        check("the Pool map keeps its gateway, wires and meters in a window",
+              wait_for(map_layout, 4))
+        windowed_map = map_layout()
+        wd.js("document.querySelector('#pool-board').scrollIntoView({block: 'start'});")
+        wd.shot("pool-map-windowed")
+        wd.req("POST", rect_path, {"width": 1540, "height": 940})
+        check("the Pool map scales up its cards and gateway in a wide window",
+              wait_for(lambda: windowed_map and (wide := map_layout())
+                       and all(w > n for w, n in zip(wide, windowed_map)), 4))
+        wd.js("document.querySelector('#pool-board').scrollIntoView({block: 'start'});")
+        wd.shot("pool-map-wide")
         wd.req("POST", rect_path, {"width": 380, "height": compact["height"]})
         check("all five tabs fit the minimum documented width", wait_for(lambda: wd.js("""
             const tabs = document.querySelector('.tabs');
@@ -478,6 +511,9 @@ def main():
                 tabs.scrollWidth <= tabs.clientWidth &&
                 document.documentElement.scrollWidth <= window.innerWidth;
         """)))
+        check("the Pool map keeps all three connected columns at the minimum width", wait_for(map_layout, 4))
+        wd.js("document.querySelector('#pool-board').scrollIntoView({block: 'start'});")
+        wd.shot("pool-map-compact")
         wd.req("POST", rect_path, {"width": compact["width"], "height": compact["height"]})
         check("the Pool tab omits the login email", wd.js("return !document.body.textContent.includes(arguments[0]);", EMAIL))
         wd.click("#tab-computer")

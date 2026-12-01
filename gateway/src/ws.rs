@@ -826,11 +826,12 @@ impl Session {
                 && r.provider == Provider::Codex
                 && shares.contains_key(&Provider::Codex)
         });
-        changed |= crate::donor::apply_codex_usage(
+        let (usage_changed, mut usage_sampled) = crate::donor::apply_codex_usage(
             main,
             default_codex.and_then(|r| r.codex_usage.as_ref()),
             t,
         );
+        changed |= usage_changed;
         let view = main.public(cfg, t);
         let mut active = BTreeMap::from([(base.clone(), None)]);
         let mut account_views = BTreeMap::new();
@@ -869,7 +870,10 @@ impl Session {
                     .into_iter()
                     .collect();
                 changed |= crate::donor::apply_report(d, cfg, t, logins, slots, report.owner);
-                changed |= crate::donor::apply_codex_usage(d, report.codex_usage.as_ref(), t);
+                let (usage_changed, sampled) =
+                    crate::donor::apply_codex_usage(d, report.codex_usage.as_ref(), t);
+                changed |= usage_changed;
+                usage_sampled |= sampled;
                 active.insert(id, Some(key.clone()));
                 account_views.insert(key.clone(), d.public(cfg, t));
             }
@@ -918,7 +922,7 @@ impl Session {
                 d.last_seen = 0.0;
             }
         }
-        if created {
+        if created || usage_sampled {
             self.relay.save(inner);
         }
         drop(guard);

@@ -220,7 +220,6 @@ export function Seg({ value, options, onChange, label }) {
 }
 
 /* ---------------- map ---------------- */
-export const ROW_H = 50;  // a row and the gap under it, in px
 export const donorShare = (d) => {
   let v = 0;
   for (const a of Object.values(d.providers || {})) {
@@ -250,7 +249,13 @@ export function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onL
   useLayoutEffect(() => {
     const el = root.current, R = el.getBoundingClientRect();
     const body = el.querySelector('.col-body');
-    if (body) { const n = Math.max(3, Math.floor((body.clientHeight + 6) / ROW_H)); if (n !== cap) setCap(n); }
+    if (body) {
+      const style = getComputedStyle(body);
+      const row = parseFloat(style.getPropertyValue('--map-row-height')) || 44;
+      const gap = parseFloat(style.rowGap) || 0;
+      const n = Math.max(3, Math.floor((body.clientHeight + gap) / (row + gap)));
+      if (n !== cap) setCap(n);
+    }
     const g = {};
     for (const a of el.querySelectorAll('[data-anchor]')) {
       const r = a.getBoundingClientRect();
