@@ -135,6 +135,23 @@ button.small.done { color: var(--ok); }
 .card > button { align-self: flex-start; }
 .card > button.big { align-self: stretch; }
 
+.share-switch {
+  height: 30px; gap: 6px; padding: 0 8px; font-size: 12px;
+  color: var(--muted); background: transparent; border-color: var(--line-2);
+}
+.share-switch[aria-checked="true"] { color: var(--text); }
+.switch-state { min-width: 19px; text-align: start; }
+.switch-track {
+  display: inline-flex; align-items: center; width: 27px; height: 16px; padding: 2px;
+  border-radius: 99px; background: var(--raise); border: 1px solid var(--line-2);
+}
+.switch-track::before {
+  content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--muted);
+  transition: transform 0.15s var(--ease);
+}
+.share-switch[aria-checked="true"] .switch-track { background: var(--ok); border-color: transparent; }
+.share-switch[aria-checked="true"] .switch-track::before { transform: translateX(11px); background: var(--bg); }
+
 /* fields */
 label.field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
 input[type=text] {
@@ -506,3 +523,50 @@ button.email > .blurred { filter: blur(5px); }
 .login-list .what { gap: 6px; }
 .login-folder { display: grid; gap: 8px; margin-top: 12px; }
 .login-folder label { display: grid; gap: 4px; }
+
+/* The same controls reflow from the tray-sized window into a desktop workspace. */
+.navigation, .workspace-body, .tab-content { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.page-title { display: none; }
+.login-list .what { overflow-wrap: anywhere; }
+
+@media (min-width: 800px) {
+  .workspace {
+    max-width: 1760px; min-height: 100vh; padding: 0;
+    display: grid; grid-template-columns: clamp(184px, 17vw, 240px) minmax(0, 1fr); gap: 0;
+  }
+  .navigation {
+    position: sticky; top: 0; align-self: start; height: 100vh; overflow-y: auto;
+    background: var(--panel); border-inline-end: 1px solid var(--line-2); padding: 28px 14px; gap: 28px;
+  }
+  .navigation .head { padding: 0 6px; }
+  .navigation .head .row { flex-wrap: wrap; }
+  .navigation .head .headline { padding-left: 0; white-space: normal; }
+  .navigation .tabs { display: flex; flex-direction: column; background: none; border: 0; padding: 0; gap: 5px; }
+  .tabs button { justify-content: flex-start; text-align: start; padding: 9px 12px; min-height: 38px; }
+  .tabs button.on { background: var(--raise); box-shadow: inset 3px 0 var(--live); }
+  .workspace-body { padding: 28px clamp(18px, 2.5vw, 44px); gap: 16px; }
+  .page-title { display: block; font-size: clamp(22px, 2vw, 32px); letter-spacing: -.03em; }
+  .tab-content { gap: 16px; }
+  .tab-content > .card { padding: 18px; }
+  .workspace .login-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; }
+  .workspace .login-list > li { min-width: 0; padding: 14px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--inset); }
+  .workspace .foot { text-align: left; }
+}
+@media (min-width: 1120px) {
+  .tab-computer, .tab-account, .tab-settings, .tab-pool {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start;
+  }
+  .tab-computer .accounts, .tab-pool > .board, .tab-content > .err { grid-column: 1 / -1; }
+  .tab-computer .activity { grid-column: 2; grid-row: 1; }
+  .tab-computer .card { align-self: stretch; }
+  .tab-apps { max-width: 1000px; }
+}
+.login-options { min-width: 0; }
+.login-options summary { cursor: pointer; color: var(--muted); padding-block: 5px; }
+.login-options summary:hover, .login-options[open] summary { color: var(--text); }
+.usage-window { display: grid; gap: 4px; margin-block-start: 6px; }
+.login-options .win, .login-options .note { margin-block: 8px; }
+@media (max-width: 479px) {
+  .navigation .tabs { grid-auto-columns: minmax(0, 1fr); }
+  .navigation .tabs button { padding: 4px 2px; white-space: normal; height: auto; min-height: 36px; }
+}

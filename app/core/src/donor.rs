@@ -598,7 +598,7 @@ struct State {
     owner: policy::Owner,
     panel_key: String,
     owner_stamp: Option<std::time::SystemTime>,
-    weekly_pct: HashMap<Provider, f64>,
+    weekly_usage: HashMap<Provider, (f64, Option<f64>)>,
     logins: (Option<Instant>, HashMap<Provider, String>),
     rejected: HashMap<Provider, String>,
     view: Value,
@@ -690,7 +690,7 @@ impl Donor {
                 owner,
                 panel_key,
                 owner_stamp: stamp,
-                weekly_pct: HashMap::new(),
+                weekly_usage: HashMap::new(),
                 logins: (None, HashMap::new()),
                 rejected: HashMap::new(),
                 view: Value::Null,
@@ -866,7 +866,11 @@ impl Donor {
     }
 
     fn limited(&self, provider: Provider) -> bool {
-        let pct = self.lock().weekly_pct.get(&provider).copied();
+        let pct = self
+            .lock()
+            .weekly_usage
+            .get(&provider)
+            .and_then(|(pct, reset)| reset.is_none_or(|at| config::now() < at).then_some(*pct));
         donor_side::limited_locally(self.settings.stop_at, pct)
     }
 
@@ -1210,7 +1214,13 @@ impl JobRun {
             resp.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         );
         if let Some(pct) = provider::weekly_pct(provider, &meta) {
-            d.lock().weekly_pct.insert(provider, pct);
+            let reset = provider::quota_from_meta(provider, &meta)
+                .and_then(|quota| quota.secondary_reset_at)
+                .filter(|at| *at > 0.0);
+            let mut st = d.lock();
+            let usage = st.weekly_usage.entry(provider).or_default();
+            let previous_reset = usage.1.filter(|at| *at > config::now());
+            *usage = (pct, reset.or(previous_reset));
         }
         if resp.status != 200 {
             let raw = tokio::time::timeout(
@@ -1287,7 +1297,7 @@ impl JobRun {
         })
         .await;
         crate::usage::record_served(&d.paths, usage);
-        let pct = d.lock().weekly_pct.get(&provider).copied();
+        let pct = d.lock().weekly_usage.get(&provider).map(|(pct, _)| *pct);
         crate::say(&format!(
             "✓ {id}  {name}  first token {}  total {:.1}s  {:.0} KB{}",
             first.map_or("-".into(), |f| format!("{:.1}s", f.as_secs_f64())),
@@ -1316,6 +1326,34 @@ mod tests {
             claude_json: dir.join("claude").join(".claude.json"),
             items: None,
         }
+    }
+
+    #[test]
+    fn the_local_weekly_stop_expires_at_the_reported_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Donor::new(
+            Paths {
+                home: dir.path().to_owned(),
+            },
+            "http://127.0.0.1:1".into(),
+            logins(dir.path()),
+            Settings {
+                slots: 1,
+                stop_at: 90.0,
+            },
+        )
+        .unwrap();
+        let now = config::now();
+        d.lock()
+            .weekly_usage
+            .insert(Provider::Codex, (95.0, Some(now + 60.0)));
+        assert!(d.limited(Provider::Codex));
+        d.lock()
+            .weekly_usage
+            .insert(Provider::Codex, (95.0, Some(now - 1.0)));
+        assert!(!d.limited(Provider::Codex));
+        d.lock().weekly_usage.insert(Provider::Codex, (95.0, None));
+        assert!(d.limited(Provider::Codex));
     }
 
     #[test]

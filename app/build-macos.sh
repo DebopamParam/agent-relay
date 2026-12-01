@@ -56,7 +56,7 @@ for b in agent-relay relay; do echo "$b: $(lipo -archs "$app/Contents/MacOS/$b")
 [ $bundle = 1 ] || exit 0
 
 mkdir -p "$out"
-dmg=$(ls "$root/target/universal-apple-darwin/release/bundle/dmg/"*.dmg | head -1)
+dmg="$root/target/universal-apple-darwin/release/bundle/dmg/Agent Relay_${version}_universal.dmg"
 cp "$dmg" "$out/agent-relay_${version}_universal.dmg"
 # The updater's archive: the app at its top, without macOS's ._ metadata files.
 COPYFILE_DISABLE=1 tar -C "$macos" --no-xattrs -czf "$out/agent-relay_${version}_universal.app.tar.gz" "Agent Relay.app"

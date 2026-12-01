@@ -480,9 +480,8 @@ impl Pool {
         job.claimed_at = t;
         job.held = job.reserved.as_ref().map_or(MIN_REQUEST_TOKENS, |r| r.1);
         let (provider, held) = (job.provider, job.held);
-        let cfg = self.cfg.clone();
-        if let Some(d) = self.donor_mut(donor_id) {
-            d.note_claimed(&cfg, provider, t);
+        if let Some(d) = self.donors.iter_mut().find(|d| d.id == donor_id) {
+            d.note_claimed(&self.cfg, provider, t);
             *d.inflight.entry(provider).or_insert(0.0) += held;
             d.active_jobs += 1;
         }

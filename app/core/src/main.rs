@@ -36,6 +36,7 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
                        keep the local proxy running for apps that start the CLI themselves
   relay codex [args]   start Codex through the relay (arguments pass through)
   relay claude [args]  start Claude Code through the relay
+  relay agy [args]     start Google Antigravity locally with your own sign-in
   relay status [--json]
   relay pool [--json]  who shares each agent right now and what is left, if the admin shows
                        the pool in the apps
@@ -111,6 +112,26 @@ impl Args {
 }
 
 fn main() -> ExitCode {
+    // A local Antigravity session needs only the user's terminal and the official CLI.
+    // Dispatch before opening the relay home, logging or connecting to a gateway.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("agy")) {
+        let Some(path) = launch::which("agy") else {
+            return fail("Antigravity CLI (agy) was not found on PATH. Install it from https://antigravity.google/download and reopen this terminal.");
+        };
+        let mut cmd = std::process::Command::new(path);
+        cmd.args(args);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            return fail(cmd.exec());
+        }
+        #[cfg(not(unix))]
+        match cmd.status() {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(e) => return fail(e),
+        }
+    }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = argv.first().cloned() else {
         println!("{HELP}");

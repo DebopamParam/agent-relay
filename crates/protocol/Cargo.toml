@@ -4,7 +4,6 @@ description = "Agent Relay v2 wire protocol: messages, framing, Ed25519 handshak
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 publish.workspace = true
 
 [dependencies]

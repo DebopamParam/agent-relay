@@ -4,7 +4,6 @@ description = "Agent Relay desktop app: joins a gateway by invite, shares this c
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 publish.workspace = true
 default-run = "agent-relay"
 
