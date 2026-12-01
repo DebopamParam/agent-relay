@@ -382,7 +382,7 @@ def main():
         owner = json.loads((app_home / "owner.json").read_text())
         check("the owner's shares are saved within their caps",
               owner["shares"] == {"claude": {"5h": 15.0}, "codex": {"week": 20.0}}, owner["shares"])
-        wait_for(lambda: "used of" in (wd.text("main") or ""), 5)
+        wait_for(lambda: "used of" in (wd.text("main") or "") or "no reading yet" in (wd.text("main") or ""), 5)
         check("This computer shows whose Claude login it is", wd.text("#account-claude") == f"{EMAIL} · Claude Max 5x",
               wd.text("#account-claude"))
         wd.shot("3-this-computer")
@@ -490,7 +490,8 @@ def main():
         wd.click("#tab-computer")
         check("a lost gateway shows as offline after a minute", wait_for(
             lambda: wd.js("return document.querySelector('#tray-state').dataset.state") == "offline", 90, 1))
-        check("the shares stay on screen while offline", "used of 15%" in (wd.text("main") or ""))
+        check("the shares stay on screen while offline", wd.js(
+            "return document.querySelector('input[data-p=claude][data-w=\"5h\"]')?.value") == "15")
         wd.shot("7-offline")
 
         # The gateway is back, and the admin requires a version newer than this app.

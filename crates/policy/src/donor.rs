@@ -273,6 +273,9 @@ pub struct Donor {
     /// provider -> {prompt prefix mark: time this login last sent it}.
     pub warm: BTreeMap<Provider, HashMap<Mark, f64>>,
     pub owner: Owner,
+    /// provider -> (no try before this time, wait after the next try) for a login kept out by
+    /// readings that may be old. In memory only.
+    pub probe: BTreeMap<Provider, (f64, f64)>,
 }
 
 fn get0(m: &BTreeMap<Provider, f64>, p: Provider) -> f64 {
@@ -320,6 +323,7 @@ impl Donor {
             pending: BTreeMap::new(),
             warm: BTreeMap::new(),
             owner: Owner::default(),
+            probe: BTreeMap::new(),
         }
     }
 
@@ -494,6 +498,7 @@ impl Donor {
                 Some(w) => pct < w.pct - 1.0,
             };
             if fresh {
+                self.probe.remove(&provider);
                 let w = WindowState {
                     base: pct,
                     pct,
@@ -697,8 +702,53 @@ impl Donor {
     }
 
     pub fn eligible(&self, cfg: &Config, provider: Provider, t: f64) -> bool {
-        matches!(self.state(cfg, t), DonorState::Ready | DonorState::Busy)
-            && self.provider_state(cfg, provider, t, false) == ProviderState::Ok
+        (matches!(self.state(cfg, t), DonorState::Ready | DonorState::Busy)
+            && self.provider_state(cfg, provider, t, false) == ProviderState::Ok)
+            || self.probe_due(cfg, provider, t)
+    }
+
+    /// Kept out only by its usage readings, and none of them is newer than
+    /// `cfg.probe_after_seconds`: the provider reports usage only in its answers, so a window
+    /// that reset early (a banked reset) would otherwise keep the login out until the old
+    /// window's end. One request at a time, with a growing wait while the account stays full.
+    pub fn probe_due(&self, cfg: &Config, provider: Provider, t: f64) -> bool {
+        if self.paused_by().is_some()
+            || !self.alive(t)
+            || get0(&self.inflight, provider) > 0.0
+            || self.limited_until.get(&provider).copied().unwrap_or(0.0) > t
+            || self.probe.get(&provider).is_some_and(|(next, _)| t < *next)
+        {
+            return false;
+        }
+        if !matches!(
+            self.provider_state(cfg, provider, t, true),
+            ProviderState::Ceiling | ProviderState::Exhausted
+        ) {
+            return false;
+        }
+        let reads: Vec<Option<f64>> = Window::ALL
+            .iter()
+            .filter_map(|w| self.current(provider, *w, t).map(|w| w.read_at))
+            .collect();
+        !reads.is_empty()
+            && reads
+                .iter()
+                .all(|r| r.is_some_and(|r| t - r > cfg.probe_after_seconds))
+    }
+
+    /// A request was placed here. When it is a [`Donor::probe_due`] try, the next try waits.
+    pub fn note_claimed(&mut self, cfg: &Config, provider: Provider, t: f64) {
+        if self.provider_state(cfg, provider, t, false) == ProviderState::Ok {
+            return;
+        }
+        let wait = self
+            .probe
+            .get(&provider)
+            .map_or(cfg.probe_after_seconds, |(_, w)| *w);
+        self.probe.insert(
+            provider,
+            (t + wait, (wait * 2.0).min(PROBE_MAX_WAIT_SECONDS)),
+        );
     }
 
     /// Kept out only by expected costs while it runs requests: their answers bring readings
@@ -718,6 +768,11 @@ impl Donor {
             let mut donation = serde_json::Map::new();
             for w in Window::ALL {
                 let (expected, pct) = self.predicted(*p, w, t, false);
+                // Where the relay stops in this window's account use: its share on top of where
+                // the account stood when the relay began, or the ceiling, whichever comes first.
+                let base = self.current(*p, w, t).map(|w| w.base);
+                let stops_at =
+                    base.map(|b| py_round((b + self.share(*p, w)).min(cfg.account_ceiling), 2));
                 donation.insert(
                     w.as_str().into(),
                     json!({
@@ -727,7 +782,8 @@ impl Donor {
                         "donated": py_round(self.donated(*p, w, t), 2),
                         "expected": py_round(expected, 2),
                         "account_pct": pct.map(|v| py_round(v, 2)),
-                        "base": self.current(*p, w, t).map(|w| w.base),
+                        "base": base,
+                        "stops_at": stops_at,
                     }),
                 );
             }

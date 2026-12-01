@@ -21,6 +21,11 @@ pub const STRONG_POINTS: f64 = 5.0;
 pub const METER_LAG_SECONDS: f64 = 5.0;
 /// An idle donor's guess about unreported tokens lapses after this long.
 pub const GUESS_SECONDS: f64 = 300.0;
+/// A login kept out only by usage readings older than this gets one request, whose answer
+/// brings a fresh reading: a window reset early (a banked reset, a plan change) shows at once.
+pub const PROBE_AFTER_SECONDS: f64 = 300.0;
+/// Each try that finds the account still full doubles the wait before the next, up to this.
+pub const PROBE_MAX_WAIT_SECONDS: f64 = 3600.0;
 /// How often a failed request may move to another donor because of a donor-side fault.
 pub const MAX_FAILOVERS: u32 = 3;
 /// A donor whose login the provider rejected is tried again after this long.

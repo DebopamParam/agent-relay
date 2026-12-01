@@ -31,6 +31,9 @@ pub struct Config {
     pub codex_clients: Vec<String>,
     /// `RELAY_SETUP_KEY_DAYS` in seconds: an unused setup key stops working after this.
     pub setup_key_seconds: f64,
+    /// A login kept out only by usage readings older than this gets one request to refresh
+    /// them (see [`crate::Donor::probe_due`]); infinite turns that off, as in v1.
+    pub probe_after_seconds: f64,
 }
 
 impl Default for Config {
@@ -47,6 +50,7 @@ impl Default for Config {
             models: BTreeMap::new(),
             codex_clients: Vec::new(),
             setup_key_seconds: 7.0 * 86400.0,
+            probe_after_seconds: crate::consts::PROBE_AFTER_SECONDS,
         }
     }
 }
@@ -87,6 +91,7 @@ impl Config {
                 .map(String::from)
                 .collect(),
             setup_key_seconds: num("RELAY_SETUP_KEY_DAYS", 7.0)? * 86400.0,
+            probe_after_seconds: consts::PROBE_AFTER_SECONDS,
         };
         for (provider, var) in [
             (Provider::Codex, "RELAY_CODEX_MODELS"),

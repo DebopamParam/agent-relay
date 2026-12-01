@@ -355,7 +355,11 @@ fn apply_policy_matches_server_py() {
 
 #[test]
 fn route_and_donor_estimates_match_server_py() {
-    let cfg = Config::default();
+    // v1 never retried a login kept out by old readings.
+    let cfg = Config {
+        probe_after_seconds: f64::INFINITY,
+        ..Config::default()
+    };
     let mut r = Report::default();
     for case in load("route") {
         let name = case["name"].as_str().unwrap();
