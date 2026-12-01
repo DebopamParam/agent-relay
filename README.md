@@ -97,6 +97,8 @@ From then on the app starts with the computer, sits in the tray (sharing, paused
 
 In a wide window, **This computer** shows active logins side by side. Each login shows its last reported usage. Open **Adjust shares** for its controls or **Login details** for its folder and renewal time.
 
+When sharing Codex, Agent Relay checks each enabled login’s usage directly with OpenAI every three minutes, including while it is idle or stopped. Errors increase the wait between checks. The Logins card shows the percentages OpenAI last reported and explains when a window has no current reading.
+
 With Google Antigravity CLI installed on the PATH, `relay agy [args]` starts the official CLI locally with its usual profile. It works before joining a gateway. **Settings → Local Antigravity CLI** has the terminal command.
 
 The app reads logins where the CLIs keep them, and never copies them:

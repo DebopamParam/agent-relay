@@ -136,7 +136,7 @@ function LoginShares({ login: l, admin, act, preview }) {
   if (preview) return windows.map(slider);
   return html`${l.enabled && windows.map(([w, label]) => {
     const d = l.view?.donation?.[w];
-    const stop = stopsAt(d, l.shares[w]);
+    const stop = d?.stale ? null : stopsAt(d, l.shares[w]);
     return html`<div class="usage-window" key=${w}><div class="win-top"><b>${label}</b>
       <span class="val num">${usedText(d, stop, l.shares[w])}</span></div>
       ${reportedPct(d) != null && html`<${Bar} d=${d} stop=${stop} />`}</div>`;
@@ -266,9 +266,21 @@ function reportedPct(d) {
   return d && 'reported_pct' in d ? d.reported_pct : d?.account_pct;
 }
 
-function usedText(d, stop, val) {
-  if (reportedPct(d) == null) return `no reading yet · share ${pct(val)}`;
-  return stop == null ? `${pct(reportedPct(d))} used` : `${pct(reportedPct(d))} used · stops at ${pct(stop)}`;
+export function usedText(d, stop, val) {
+  const used = reportedPct(d);
+  if (used != null && d?.stale) return `${used}% last reported · reading is out of date`;
+  if (used != null) return stop == null ? `${used}% used` : `${used}% used · stops at ${pct(stop)}`;
+  let reason = 'no reading yet';
+  if (d?.blocked_by) {
+    reason = `not used while the ${d.blocked_by === 'week' ? 'weekly' : '5-hour'} sharing limit is reached`;
+  } else if (d?.not_reported) {
+    reason = 'provider did not report this window';
+  } else if (d?.reset_at) {
+    reason = `reset at ${clock(d.reset_at)} · not read since`;
+  } else if (d?.has_reading) {
+    reason = 'no current reading';
+  }
+  return `${reason} · share ${pct(val)}`;
 }
 
 function Bar({ d, stop }) {
@@ -280,7 +292,7 @@ function Bar({ d, stop }) {
 }
 
 const DONOR_STATES = {
-  ok: ['ok', 'ready'], paused: ['warn', 'paused'], exhausted: ['warn', 'limit used'], ceiling: ['warn', 'your own use is high'],
+  ok: ['ok', 'ready'], paused: ['warn', 'paused'], exhausted: ['warn', 'limit used'], ceiling: ['warn', 'account sharing ceiling reached'],
   login_rejected: ['bad', 'login rejected'], unreachable: ['bad', 'provider unreachable'], no_login: ['mute', 'not signed in'], off: ['mute', 'not shared'],
 };
 

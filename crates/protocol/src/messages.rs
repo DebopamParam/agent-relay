@@ -218,6 +218,14 @@ pub struct AccountStatus {
     pub renew_failed: bool,
     pub folder: String,
     pub email: Option<String>,
+    /// Presence advertises passive Codex polling, even before the first successful reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_usage: Option<CodexUsageReport>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodexUsageReport {
+    pub reading: Option<provider::CodexUsageReading>,
 }
 
 /// One control message.
@@ -544,7 +552,11 @@ impl Control {
                                     && e.contains('@')
                                     && !e.chars().any(|c| c.is_control() || c.is_whitespace())
                             })
-                            && (a.owner.is_null() || a.owner.to_string().len() <= MAX_OWNER),
+                            && (a.owner.is_null() || a.owner.to_string().len() <= MAX_OWNER)
+                            && a.codex_usage.as_ref().is_none_or(|usage| {
+                                a.provider == Provider::Codex
+                                    && usage.reading.as_ref().is_none_or(|r| r.valid())
+                            }),
                         "accounts",
                     )?;
                 }

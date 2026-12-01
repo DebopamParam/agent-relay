@@ -179,6 +179,7 @@ fn window_state(v: &Value) -> WindowState {
         reported_pct: None,
         reset_at: opt_f(v.get("reset_at")),
         read_at: opt_f(v.get("read_at")),
+        endpoint: false,
         since: opt_f(v.get("since")),
         pre: opt_f(v.get("pre")).unwrap_or(0.0),
         recent: v

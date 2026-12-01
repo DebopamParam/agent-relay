@@ -8,7 +8,7 @@
 use futures_util::{SinkExt as _, StreamExt as _};
 use protocol::frame::{self, MAX_FRAME};
 use protocol::handshake::{self, DeviceKey};
-use protocol::messages::{JoinRequest, Role, Usage};
+use protocol::messages::{AccountStatus, CodexUsageReport, JoinRequest, Role, Usage};
 use protocol::{close, Control, RequestId, WINDOW};
 use provider::{Meta, Provider};
 use serde_json::{json, Value};
@@ -3309,6 +3309,20 @@ async fn legacy_status_and_an_extra_account_share_the_original_device_socket() {
 
     let key = "0123456789abcdef0123456789abcdef".to_owned();
     let email = "login@fixture";
+    let read_at = relay_gateway::now();
+    let usage = |week| {
+        Some(CodexUsageReport {
+            reading: Some(provider::CodexUsageReading {
+                read_at,
+                quota: provider::Quota {
+                    secondary_pct: Some(week),
+                    secondary_reset_at: Some(read_at + 86400.0),
+                    ..provider::Quota::default()
+                },
+                limit_reached: false,
+            }),
+        })
+    };
     let status = |owner| Control::Status {
         logins: vec![Provider::Codex],
         slots: 2,
@@ -3317,15 +3331,28 @@ async fn legacy_status_and_an_extra_account_share_the_original_device_socket() {
         share: true,
         renew_failed: Vec::new(),
         pool: false,
-        accounts: vec![protocol::messages::AccountStatus {
-            key: Some(key.clone()),
-            provider: Provider::Codex,
-            available: true,
-            owner,
-            renew_failed: false,
-            folder: "private-work-folder".into(),
-            email: Some(email.into()),
-        }],
+        accounts: vec![
+            AccountStatus {
+                codex_usage: usage(16.0),
+                key: Some(key.clone()),
+                provider: Provider::Codex,
+                available: true,
+                owner,
+                renew_failed: false,
+                folder: "private-work-folder".into(),
+                email: Some(email.into()),
+            },
+            AccountStatus {
+                codex_usage: usage(28.0),
+                key: None,
+                provider: Provider::Codex,
+                available: true,
+                owner: Value::Null,
+                renew_failed: false,
+                folder: ".codex".into(),
+                email: None,
+            },
+        ],
     };
     let extra = format!("{base}~codex~{key}");
     let shares = |v: &Value| {
@@ -3354,6 +3381,10 @@ async fn legacy_status_and_an_extra_account_share_the_original_device_socket() {
             (Some(expected.0), Some(expected.1))
         );
         assert_eq!(accounts[&key]["id"], extra);
+        let weekly = |v: &Value| v["providers"]["codex"]["donation"]["week"].clone();
+        assert_eq!(weekly(&view)["reported_pct"], 28.0);
+        assert_eq!(weekly(&accounts[&key])["reported_pct"], 16.0);
+        assert_eq!(weekly(&view)["reading_source"], "endpoint");
     }
 
     let (code, _) = gw.json("POST", "/api/pool-view", json!({"on": true}));
@@ -3446,6 +3477,7 @@ async fn withdrawing_an_extra_login_makes_room_for_its_replacement() {
             pool: false,
             accounts: (first..first + MAX_ACCOUNTS)
                 .map(|i| AccountStatus {
+                    codex_usage: None,
                     key: Some(format!("{i:032x}")),
                     provider: Provider::Codex,
                     available: i == selected,

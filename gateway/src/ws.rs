@@ -821,6 +821,16 @@ impl Session {
             .find(|d| d.id == base)
             .expect("just found");
         let mut changed = crate::donor::apply_report(main, cfg, t, logins, slots, owner);
+        let default_codex = reports.iter().find(|r| {
+            r.key.is_none()
+                && r.provider == Provider::Codex
+                && shares.contains_key(&Provider::Codex)
+        });
+        changed |= crate::donor::apply_codex_usage(
+            main,
+            default_codex.and_then(|r| r.codex_usage.as_ref()),
+            t,
+        );
         let view = main.public(cfg, t);
         let mut active = BTreeMap::from([(base.clone(), None)]);
         let mut account_views = BTreeMap::new();
@@ -859,6 +869,7 @@ impl Session {
                     .into_iter()
                     .collect();
                 changed |= crate::donor::apply_report(d, cfg, t, logins, slots, report.owner);
+                changed |= crate::donor::apply_codex_usage(d, report.codex_usage.as_ref(), t);
                 active.insert(id, Some(key.clone()));
                 account_views.insert(key.clone(), d.public(cfg, t));
             }

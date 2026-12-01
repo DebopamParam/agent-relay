@@ -140,3 +140,122 @@ fn the_display_retains_the_last_report_while_routing_counts_work_in_flight() {
     assert!(week["account_pct"].as_f64().unwrap() > 90.0);
     assert_eq!(week["account_ceiling"], cfg.account_ceiling);
 }
+
+fn endpoint(quota: Quota, read_at: f64, limit_reached: bool) -> provider::CodexUsageReading {
+    provider::CodexUsageReading {
+        quota,
+        read_at,
+        limit_reached,
+    }
+}
+
+#[test]
+fn polling_replaces_a_stale_high_reading_even_for_a_small_drop() {
+    let cfg = Config::default();
+    let mut d = at_ceiling(T - 3600.0);
+    d.codex_polling = true;
+    let quota = reading(89.5, T + 42.0 * 3600.0);
+    assert!(d.note_codex_usage(endpoint(quota, T, false)));
+    assert!(d.eligible(&cfg, CODEX, T));
+    let week = d.current(CODEX, Window::Week, T).unwrap();
+    assert_eq!(week.pct, 89.5);
+    assert_eq!(week.read_at, Some(T));
+    assert!(week.endpoint);
+}
+
+#[test]
+fn an_early_reset_reopens_the_login_even_during_a_cooldown() {
+    let cfg = Config::default();
+    let mut d = at_ceiling(T - 60.0);
+    d.codex_polling = true;
+    d.limited_until.insert(CODEX, T + 3600.0);
+    d.codex_benched_at = Some(T - 10.0);
+    assert!(!d.eligible(&cfg, CODEX, T));
+    let quota = reading(28.0, T + 7.0 * 86400.0);
+    assert!(d.note_codex_usage(endpoint(quota, T, false)));
+    assert!(d.eligible(&cfg, CODEX, T));
+    let week = d.current(CODEX, Window::Week, T).unwrap();
+    assert_eq!(week.base, 28.0);
+    assert_eq!(week.reset_at, quota.secondary_reset_at);
+
+    // A heartbeat may repeat a sample, but cannot clear a newer cooldown.
+    d.codex_benched_at = Some(T + 1.0);
+    d.limited_until.insert(CODEX, T + 300.0);
+    assert!(!d.note_codex_usage(endpoint(quota, T, false)));
+    assert!(!d.eligible(&cfg, CODEX, T + 1.0));
+}
+
+#[test]
+fn a_stale_weekly_stop_expires_independently_of_other_readings() {
+    let cfg = Config::default();
+    let mut d = at_ceiling(T - 3600.0);
+    d.codex_polling = true;
+    d.note_quota(
+        CODEX,
+        &Quota {
+            secondary_pct: None,
+            ..reading(90.0, T + 1000.0)
+        },
+        T,
+    );
+    assert!(!d.probe_due(&cfg, CODEX, T));
+    assert_eq!(d.provider_state(&cfg, CODEX, T, false), ProviderState::Ok);
+    assert!(d.eligible(&cfg, CODEX, T));
+
+    d.note_quota(CODEX, &reading(90.0, T + 1000.0), T + 1.0);
+    assert!(!d.eligible(&cfg, CODEX, T + 1.0));
+}
+
+#[test]
+fn an_in_flight_endpoint_read_cannot_replace_newer_response_headers() {
+    let mut d = at_ceiling(T - 60.0);
+    d.codex_polling = true;
+    d.note_quota(CODEX, &reading(92.0, T + 42.0 * 3600.0), T + 1.0);
+    d.note_codex_usage(endpoint(reading(28.0, T + 42.0 * 3600.0), T, false));
+    let week = d.current(CODEX, Window::Week, T + 1.0).unwrap();
+    assert_eq!(week.pct, 92.0);
+    assert!(!week.endpoint);
+}
+
+#[test]
+fn public_usage_explains_missing_windows_and_keeps_expired_readings_for_display() {
+    let cfg = Config::default();
+    let mut d = at_ceiling(T - 30.0);
+    let mut quota = reading(90.0, T + 42.0 * 3600.0);
+    quota.primary_reset_at = Some(T + 5.0);
+    d.note_quota(CODEX, &quota, T);
+    let view = d.public(&cfg, T + 5.0);
+    let five = &view["providers"]["codex"]["donation"]["5h"];
+    assert_eq!(five["reported_pct"], serde_json::Value::Null);
+    assert_eq!(five["reset_at"], T + 5.0);
+    assert_eq!(five["blocked_by"], "week");
+
+    let view = d.public(&cfg, T + 43.0 * 3600.0);
+    let five = &view["providers"]["codex"]["donation"]["5h"];
+    assert_eq!(five["blocked_by"], serde_json::Value::Null);
+    assert_eq!(five["reset_at"], T + 5.0);
+
+    d.windows.clear();
+    let view = d.public(&cfg, T);
+    let five = &view["providers"]["codex"]["donation"]["5h"];
+    assert_eq!(five["reading_source"], serde_json::Value::Null);
+    assert_eq!(five["reset_at"], serde_json::Value::Null);
+    assert_eq!(five["not_reported"], false);
+    assert_eq!(five["has_reading"], false);
+
+    quota.primary_pct = None;
+    quota.primary_reset_at = None;
+    quota.secondary_pct = Some(16.0);
+    d.note_quota(CODEX, &quota, T);
+    let view = d.public(&cfg, T);
+    let five = &view["providers"]["codex"]["donation"]["5h"];
+    assert_eq!(five["has_reading"], true);
+    assert_eq!(five["reading_source"], serde_json::Value::Null);
+    d.codex_polling = true;
+    d.note_codex_usage(endpoint(quota, T + 1.0, false));
+    let view = d.public(&cfg, T + 1.0);
+    assert_eq!(
+        view["providers"]["codex"]["donation"]["5h"]["not_reported"],
+        true
+    );
+}

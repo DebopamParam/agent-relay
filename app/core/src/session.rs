@@ -243,6 +243,16 @@ impl Session {
             if opts.refresh {
                 tasks.push(tokio::spawn(refresh::watch(donor.clone())));
             }
+            if let Some(target) = donor
+                .codex_usage_target
+                .as_ref()
+                .filter(|_| donor.providers.contains(&Provider::Codex))
+            {
+                tasks.push(tokio::spawn(crate::codex_usage::watch(
+                    donor.clone(),
+                    target.clone(),
+                )));
+            }
             let donor = donor.clone();
             tasks.push(tokio::spawn(async move {
                 loop {

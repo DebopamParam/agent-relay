@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::consts::*;
 use crate::request::Mark;
-use provider::{py_round, Provider, Quota, Window};
+use provider::{py_round, CodexUsageReading, Provider, Quota, Window, CODEX_USAGE_FRESH_SECONDS};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// One usage window of one provider on one donor, as the relay last saw it.
@@ -19,6 +19,8 @@ pub struct WindowState {
     pub reset_at: Option<f64>,
     /// When the latest reading came. None for a window from an older state file.
     pub read_at: Option<f64>,
+    /// The last reading was from the Codex usage endpoint.
+    pub endpoint: bool,
     /// When the window's first reading came; requests started later are measured against it.
     pub since: Option<f64>,
     /// Tokens of requests that were running at the first reading.
@@ -40,6 +42,11 @@ impl WindowState {
             reset_at,
             ..WindowState::default()
         }
+    }
+
+    fn fresh_codex_reading(&self, t: f64) -> bool {
+        self.read_at
+            .is_some_and(|at| t - at <= CODEX_USAGE_FRESH_SECONDS)
     }
 }
 
@@ -249,6 +256,11 @@ pub struct Donor {
     pub paused: bool,
     /// provider -> time the provider said to wait until.
     pub limited_until: BTreeMap<Provider, f64>,
+    /// When the Codex cooldown was assigned, so an older poll cannot clear it.
+    pub codex_benched_at: Option<f64>,
+    pub codex_usage: Option<CodexUsageReading>,
+    /// The connected app can check usage without sending model requests.
+    pub codex_polling: bool,
     /// provider -> limits in a row without a full window. In memory only.
     pub limit_strikes: BTreeMap<Provider, u32>,
     pub windows: BTreeMap<Provider, BTreeMap<Window, WindowState>>,
@@ -308,6 +320,9 @@ impl Donor {
             requests: 0,
             paused: false,
             limited_until: BTreeMap::new(),
+            codex_benched_at: None,
+            codex_usage: None,
+            codex_polling: false,
             limit_strikes: BTreeMap::new(),
             windows: BTreeMap::new(),
             tokens: BTreeMap::new(),
@@ -392,10 +407,40 @@ impl Donor {
 
     pub fn current(&self, provider: Provider, window: Window, t: f64) -> Option<&WindowState> {
         let w = self.windows.get(&provider)?.get(&window)?;
+        if self.omitted_by_endpoint(provider, window, Some(w)) {
+            return None;
+        }
         match truthy(w.reset_at) {
             Some(reset) if t >= reset => None,
             _ => Some(w),
         }
+    }
+
+    fn omitted_by_endpoint(
+        &self,
+        provider: Provider,
+        window: Window,
+        old: Option<&WindowState>,
+    ) -> bool {
+        provider == Provider::Codex
+            && self.codex_usage.is_some_and(|reading| {
+                reading.quota.pct(window).is_none()
+                    && old
+                        .and_then(|w| w.read_at)
+                        .is_none_or(|at| at <= reading.read_at)
+            })
+    }
+
+    fn active_endpoint_limit(&self, t: f64) -> bool {
+        self.codex_usage.is_some_and(|r| {
+            let full = |w| r.quota.pct(w).is_some_and(|pct| pct >= FULL_PCT);
+            let any_full = Window::ALL.into_iter().any(full);
+            r.limit_reached
+                && t - r.read_at <= CODEX_USAGE_FRESH_SECONDS
+                && Window::ALL
+                    .into_iter()
+                    .any(|w| (!any_full || full(w)) && r.quota.reset_at(w).is_some_and(|at| at > t))
+        })
     }
 
     fn current_mut(
@@ -461,8 +506,31 @@ impl Donor {
     pub fn headroom(&self, provider: Provider, t: f64, settled: bool) -> f64 {
         Window::ALL
             .iter()
-            .map(|w| self.share(provider, *w) - self.predicted(provider, *w, t, settled).0)
+            .map(|w| self.share(provider, *w) - self.routing_prediction(provider, *w, t, settled).0)
             .fold(f64::INFINITY, f64::min)
+    }
+
+    fn routing_prediction(
+        &self,
+        provider: Provider,
+        window: Window,
+        t: f64,
+        settled: bool,
+    ) -> (f64, Option<f64>) {
+        if provider == Provider::Codex
+            && self.codex_polling
+            && self
+                .current(provider, window, t)
+                .is_some_and(|w| !w.fresh_codex_reading(t))
+        {
+            let busy = if settled {
+                0.0
+            } else {
+                get0(&self.inflight, provider)
+            };
+            return (busy / self.tokens_per_pct(provider, window, t), None);
+        }
+        self.predicted(provider, window, t, settled)
     }
 
     /// Whether a request of this expected cost still fits the share next to what the donor
@@ -473,7 +541,7 @@ impl Donor {
         }
         Window::ALL.iter().all(|w| {
             self.share(provider, *w)
-                - self.predicted(provider, *w, t, false).0
+                - self.routing_prediction(provider, *w, t, false).0
                 - cost / self.tokens_per_pct(provider, *w, t)
                 >= 0.0
         })
@@ -481,7 +549,7 @@ impl Donor {
 
     pub fn over_ceiling(&self, cfg: &Config, provider: Provider, t: f64, settled: bool) -> bool {
         Window::ALL.iter().any(|w| {
-            self.predicted(provider, *w, t, settled)
+            self.routing_prediction(provider, *w, t, settled)
                 .1
                 .is_some_and(|pct| pct >= cfg.account_ceiling)
         })
@@ -489,15 +557,50 @@ impl Donor {
 
     /// A usage reading from the provider's response headers.
     pub fn note_quota(&mut self, provider: Provider, quota: &Quota, t: f64) {
+        self.note_reading(provider, quota, t, false);
+    }
+
+    pub fn note_codex_usage(&mut self, reading: CodexUsageReading) -> bool {
+        if self
+            .codex_usage
+            .is_some_and(|r| r.read_at >= reading.read_at)
+        {
+            return false;
+        }
+        self.note_reading(Provider::Codex, &reading.quota, reading.read_at, true);
+        self.codex_usage = Some(reading);
+        if !reading.limit_reached && self.codex_benched_at.is_none_or(|t| t < reading.read_at) {
+            self.limited_until.remove(&Provider::Codex);
+            self.limit_strikes.remove(&Provider::Codex);
+        }
+        true
+    }
+
+    fn note_reading(&mut self, provider: Provider, quota: &Quota, t: f64, endpoint: bool) {
+        let exact = provider == Provider::Codex && (endpoint || self.codex_polling);
         self.windows.entry(provider).or_default();
         for window in Window::ALL {
             let Some(pct) = quota.pct(window) else {
                 continue;
             };
             let reset = quota.reset_at(window);
+            if self.windows[&provider]
+                .get(&window)
+                .and_then(|w| w.read_at)
+                .is_some_and(|at| at > t || (endpoint && at == t))
+                || (provider == Provider::Codex && self.codex_usage.is_some_and(|r| r.read_at >= t))
+            {
+                continue;
+            }
             let fresh = match self.current(provider, window, t) {
                 None => true,
-                Some(w) => pct < w.pct - 1.0,
+                Some(w) => {
+                    (!endpoint && pct < w.pct - 1.0)
+                        || (endpoint
+                            && reset
+                                .zip(w.reset_at)
+                                .is_some_and(|(new, old)| (new - old).abs() > 60.0))
+                }
             };
             if fresh {
                 self.probe.remove(&provider);
@@ -506,6 +609,7 @@ impl Donor {
                     pct,
                     reset_at: reset,
                     read_at: Some(t),
+                    endpoint,
                     since: Some(t),
                     ..WindowState::default()
                 };
@@ -523,8 +627,15 @@ impl Donor {
             // Finished well before this reading: in it, or worth less than a point.
             w.recent.retain(|(end, _)| *end > t - METER_LAG_SECONDS);
             w.read_at = Some(t);
-            w.reported_pct = (pct < w.pct).then_some(pct);
-            w.pct = w.pct.max(pct);
+            w.endpoint = endpoint;
+            if exact {
+                w.pct = pct;
+                w.base = w.base.min(pct);
+                w.reported_pct = None;
+            } else {
+                w.reported_pct = (pct < w.pct).then_some(pct);
+                w.pct = w.pct.max(pct);
+            }
             w.reset_at = truthy(reset).or(w.reset_at);
             let snapshot = w.clone();
             let (b, strong) = bound(&mut self.samples, provider, window, &snapshot, t);
@@ -643,7 +754,9 @@ impl Donor {
         if self.logins.as_ref().is_some_and(|l| !l.contains(&provider)) {
             return ProviderState::NoLogin;
         }
-        if self.limited_until.get(&provider).copied().unwrap_or(0.0) > t {
+        if self.limited_until.get(&provider).copied().unwrap_or(0.0) > t
+            || (provider == Provider::Codex && self.active_endpoint_limit(t))
+        {
             return ProviderState::Exhausted;
         }
         if self.over_ceiling(cfg, provider, t, settled) {
@@ -715,7 +828,8 @@ impl Donor {
     /// that reset early (a banked reset) would otherwise keep the login out until the old
     /// window's end. One request at a time, with a growing wait while the account stays full.
     pub fn probe_due(&self, cfg: &Config, provider: Provider, t: f64) -> bool {
-        if self.paused_by().is_some()
+        if (provider == Provider::Codex && self.codex_polling)
+            || self.paused_by().is_some()
             || !self.alive(t)
             || Window::ALL.iter().any(|w| self.share(provider, *w) <= 0.0)
             || get0(&self.inflight, provider) > 0.0
@@ -770,11 +884,27 @@ impl Donor {
         let mut providers = serde_json::Map::new();
         for (p, admin) in &self.shares {
             let mut donation = serde_json::Map::new();
+            let windows = self.windows.get(p);
+            let has_reading = windows.is_some_and(|w| !w.is_empty());
             for w in Window::ALL {
                 let (expected, pct) = self.predicted(*p, w, t, false);
                 // Where the relay stops in this window's account use: its share on top of where
                 // the account stood when the relay began, or the ceiling, whichever comes first.
                 let reading = self.current(*p, w, t);
+                let last = windows.and_then(|windows| windows.get(&w));
+                let other = match w {
+                    Window::FiveHour => Window::Week,
+                    Window::Week => Window::FiveHour,
+                };
+                let (other_used, other_pct) = self.routing_prediction(*p, other, t, true);
+                let blocked_by = (reading.is_none()
+                    && (other_pct.is_some_and(|pct| pct >= cfg.account_ceiling)
+                        || (other_pct.is_some() && other_used >= self.share(*p, other))))
+                .then_some(other.as_str());
+                let missing = self.omitted_by_endpoint(*p, w, last);
+                let stale = *p == Provider::Codex
+                    && self.codex_polling
+                    && reading.is_some_and(|w| !w.fresh_codex_reading(t));
                 let base = reading.map(|w| w.base);
                 let stops_at =
                     base.map(|b| py_round((b + self.share(*p, w)).min(cfg.account_ceiling), 2));
@@ -791,6 +921,13 @@ impl Donor {
                         "stops_at": stops_at,
                         "account_ceiling": cfg.account_ceiling,
                         "reported_pct": reading.map(|w| w.reported_pct.unwrap_or(w.pct)),
+                        "read_at": last.and_then(|w| w.read_at),
+                        "reset_at": last.and_then(|w| w.reset_at),
+                        "reading_source": last.map(|w| if w.endpoint { "endpoint" } else { "headers" }),
+                        "blocked_by": blocked_by,
+                        "not_reported": missing,
+                        "stale": stale,
+                        "has_reading": has_reading,
                     }),
                 );
             }

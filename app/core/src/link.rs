@@ -1083,5 +1083,9 @@ fn account_status(
             .identity(folder.provider)
             .email
             .filter(|e| e.len() <= 254),
+        codex_usage: (folder.provider == Provider::Codex && donor.codex_usage_target.is_some())
+            .then(|| protocol::messages::CodexUsageReport {
+                reading: donor.codex_usage(),
+            }),
     }
 }

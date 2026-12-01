@@ -22,7 +22,7 @@ use policy::donor_side::{self, Decline};
 use protocol::frame::{self, BodyAssembler, MAX_CHUNK};
 use protocol::messages::Usage;
 use protocol::{Control, RequestId, WINDOW};
-use provider::{Meta, Provider, UsageScanner};
+use provider::{CodexUsageReading, Meta, Provider, UsageScanner, CODEX_USAGE_FRESH_SECONDS};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -372,7 +372,7 @@ fn secrets_of(obj: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn fingerprint(headers: &[(String, String)]) -> String {
+pub(crate) fn fingerprint(headers: &[(String, String)]) -> String {
     let sorted: std::collections::BTreeMap<&str, &str> = headers
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -598,7 +598,8 @@ struct State {
     owner: policy::Owner,
     panel_key: String,
     owner_stamp: Option<std::time::SystemTime>,
-    weekly_usage: HashMap<Provider, (f64, Option<f64>)>,
+    weekly_usage: HashMap<Provider, (f64, Option<f64>, f64)>,
+    codex_usage: Option<CodexUsageReading>,
     logins: (Option<Instant>, HashMap<Provider, String>),
     rejected: HashMap<Provider, String>,
     view: Value,
@@ -618,6 +619,7 @@ pub struct Donor {
     pub paths: Paths,
     pub gateway: String,
     upstream: HashMap<Provider, Target>,
+    pub(crate) codex_usage_target: Option<Target>,
     st: Mutex<State>,
     /// A change the gateway should hear now (the link sends `status`).
     pub changed: Arc<Notify>,
@@ -686,11 +688,13 @@ impl Donor {
             paths,
             gateway,
             upstream,
+            codex_usage_target: crate::codex_usage::target()?,
             st: Mutex::new(State {
                 owner,
                 panel_key,
                 owner_stamp: stamp,
                 weekly_usage: HashMap::new(),
+                codex_usage: None,
                 logins: (None, HashMap::new()),
                 rejected: HashMap::new(),
                 view: Value::Null,
@@ -752,6 +756,33 @@ impl Donor {
         let mut st = self.lock();
         st.view = view;
         st.view_at = config::now();
+    }
+
+    pub(crate) fn codex_usage(&self) -> Option<CodexUsageReading> {
+        self.lock().codex_usage
+    }
+
+    pub(crate) fn set_codex_usage(&self, reading: CodexUsageReading) {
+        let mut st = self.lock();
+        st.codex_usage = Some(reading);
+        let p = Provider::Codex;
+        if st
+            .weekly_usage
+            .get(&p)
+            .is_none_or(|usage| usage.2 <= reading.read_at)
+        {
+            match reading.quota.secondary_pct {
+                Some(pct) => {
+                    st.weekly_usage
+                        .insert(p, (pct, reading.quota.secondary_reset_at, reading.read_at));
+                }
+                None => {
+                    st.weekly_usage.remove(&p);
+                }
+            }
+        }
+        drop(st);
+        self.changed.notify_one();
     }
 
     pub fn set_renew_failed(&self, failed: Vec<Provider>) {
@@ -866,11 +897,17 @@ impl Donor {
     }
 
     fn limited(&self, provider: Provider) -> bool {
-        let pct = self
-            .lock()
+        let now = config::now();
+        let st = self.lock();
+        let pct = st
             .weekly_usage
             .get(&provider)
-            .and_then(|(pct, reset)| reset.is_none_or(|at| config::now() < at).then_some(*pct));
+            .and_then(|(pct, reset, read)| {
+                let fresh = provider != Provider::Codex
+                    || self.codex_usage_target.is_none()
+                    || now - read <= CODEX_USAGE_FRESH_SECONDS;
+                (fresh && reset.is_none_or(|at| now < at)).then_some(*pct)
+            });
         donor_side::limited_locally(self.settings.stop_at, pct)
     }
 
@@ -1220,7 +1257,7 @@ impl JobRun {
             let mut st = d.lock();
             let usage = st.weekly_usage.entry(provider).or_default();
             let previous_reset = usage.1.filter(|at| *at > config::now());
-            *usage = (pct, reset.or(previous_reset));
+            *usage = (pct, reset.or(previous_reset), config::now());
         }
         if resp.status != 200 {
             let raw = tokio::time::timeout(
@@ -1297,7 +1334,7 @@ impl JobRun {
         })
         .await;
         crate::usage::record_served(&d.paths, usage);
-        let pct = d.lock().weekly_usage.get(&provider).map(|(pct, _)| *pct);
+        let pct = d.lock().weekly_usage.get(&provider).map(|usage| usage.0);
         crate::say(&format!(
             "✓ {id}  {name}  first token {}  total {:.1}s  {:.0} KB{}",
             first.map_or("-".into(), |f| format!("{:.1}s", f.as_secs_f64())),
@@ -1346,13 +1383,15 @@ mod tests {
         let now = config::now();
         d.lock()
             .weekly_usage
-            .insert(Provider::Codex, (95.0, Some(now + 60.0)));
+            .insert(Provider::Codex, (95.0, Some(now + 60.0), now));
         assert!(d.limited(Provider::Codex));
         d.lock()
             .weekly_usage
-            .insert(Provider::Codex, (95.0, Some(now - 1.0)));
+            .insert(Provider::Codex, (95.0, Some(now - 1.0), now));
         assert!(!d.limited(Provider::Codex));
-        d.lock().weekly_usage.insert(Provider::Codex, (95.0, None));
+        d.lock()
+            .weekly_usage
+            .insert(Provider::Codex, (95.0, None, now));
         assert!(d.limited(Provider::Codex));
     }
 

@@ -596,12 +596,15 @@ pub fn pool_donors(inner: &Inner, t: f64) -> Vec<(Provider, Vec<PoolEntry>)> {
                 let window = |w: Window| {
                     let don = &a["donation"][w.as_str()];
                     let share = num(&don["share"]);
-                    let resets = d
-                        .quota
-                        .get(p)
-                        .and_then(|q| q.reset_at(w))
-                        .or_else(|| d.current(*p, w, t).and_then(|x| x.reset_at))
-                        .filter(|r| *r > t);
+                    let resets = if *p == Provider::Codex && d.codex_polling {
+                        d.current(*p, w, t).and_then(|x| x.reset_at)
+                    } else {
+                        d.quota
+                            .get(p)
+                            .and_then(|q| q.reset_at(w))
+                            .or_else(|| d.current(*p, w, t).and_then(|x| x.reset_at))
+                    }
+                    .filter(|r| *r > t);
                     PoolWindow {
                         share: round(share),
                         left: round(share - num(&don["donated"])),

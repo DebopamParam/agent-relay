@@ -34,9 +34,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,9 +51,34 @@ CHROME = os.environ.get("RELAY_CHROME") or next(
 DRIVER = shutil.which("tauri-driver") or str(Path.home() / ".cargo/bin/tauri-driver")
 SHOTS = Path(sys.argv[sys.argv.index("--shots") + 1]) if "--shots" in sys.argv else None
 GW, UP, WD = 15787, 15900, 15444
+CODEX_USAGE = {"user-a": (0, 28), "user-b": (100, 16)}
 ADMIN = "smoke-admin-token-0123456789"
 EMAIL = "riya.smoke@example.com"  # the stand-in Claude login's display email
 results = []
+
+
+class CodexUsageHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        user = self.headers.get("Authorization", "").removeprefix("Bearer smoke-codex-")
+        if (self.path != "/wham/usage" or user not in CODEX_USAGE
+                or self.headers.get("ChatGPT-Account-Id") != "ws-smoke"
+                or self.headers.get("User-Agent") != "codex_cli_rs"):
+            return self.send_error(401)
+        short, week = CODEX_USAGE[user]
+        now = int(time.time())
+        body = json.dumps({"rate_limit": {
+            "limit_reached": short == 100,
+            "primary_window": {"used_percent": short, "limit_window_seconds": 18000, "reset_at": now + 3600},
+            "secondary_window": {"used_percent": week, "limit_window_seconds": 604800, "reset_at": now + 432000},
+        }}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
 
 
 def check(name, ok, detail=""):
@@ -256,6 +283,9 @@ def main():
         "NO_AT_BRIDGE": "1", "LIBGL_ALWAYS_SOFTWARE": "1", "WEBKIT_DISABLE_COMPOSITING_MODE": "1",
     })
     app_home = home / ".config" / "agent-relay"
+    usage_server = ThreadingHTTPServer(("127.0.0.1", 0), CodexUsageHandler)
+    threading.Thread(target=usage_server.serve_forever, daemon=True).start()
+    env["AGENT_RELAY_CODEX_USAGE_UPSTREAM"] = f"http://127.0.0.1:{usage_server.server_port}/wham/usage"
     procs = []
     wd = WebDriver(WD)
     try:
@@ -523,7 +553,7 @@ def main():
                 "chatgpt_plan_type": "team", "chatgpt_account_id": "ws-smoke", "chatgpt_user_id": user}}
             (home / name).mkdir()
             (home / name / "auth.json").write_text(json.dumps({"tokens": {
-                "id_token": f"{b64({})}.{b64(claims)}.smoke", "access_token": "smoke-codex-seat", "account_id": "ws-smoke"}}))
+                "id_token": f"{b64({})}.{b64(claims)}.smoke", "access_token": f"smoke-codex-{user}", "account_id": "ws-smoke"}}))
         seat(".codex-seat-a", "user-a", "seat.a@example.com")
         seat(".codex-seat-b", "user-b", "seat.b@example.com")
         seat(".codex-seat-copy", "user-a", "seat.a@example.com")
@@ -532,6 +562,56 @@ def main():
                          if wd.js("return [...document.querySelectorAll('.login-list li .sub')].some(e => e.textContent.split(' · ')[0].trim().endsWith(arguments[0]))", n)]
         check("two seats of one ChatGPT workspace show as two logins", wait_for(
             lambda: seats() == [".codex-seat-a", ".codex-seat-b"], 40, 2), seats())
+        for email, (short, week) in zip(("seat.a@example.com", "seat.b@example.com"), CODEX_USAGE.values()):
+            row = """
+                const row = [...document.querySelectorAll('.login-list li')].find(r =>
+                    r.querySelector('.acct')?.textContent.includes(arguments[0]));
+            """
+            wd.js(row + "const toggle = row.querySelector('[role=switch]');"
+                  "if (toggle.getAttribute('aria-checked') !== 'true') toggle.click();", email)
+            readings = lambda: wd.js(row + "return [...row.querySelectorAll('.usage-window .val')]"
+                                     ".map(e => e.textContent.split(' · ')[0]);", email)
+            check(f"{email} receives both usage windows without a model request",
+                  wait_for(lambda: readings() == [f"{short}% used", f"{week}% used"], 30), readings())
+
+        def stored():
+            data = json.loads((tmp / "data/state.json").read_text())
+            return [
+                {name: {k: w[k] for k in ("pct", "reset_at", "read_at", "source")}
+                 for name, w in d["windows"]["codex"].items()}
+                for d in data["donors"] if d.get("account_of")
+                and d.get("codex_usage")
+            ]
+
+        check("the gateway saves the two endpoint readings",
+              wait_for(lambda: sorted((s["5h"]["pct"], s["week"]["pct"]) for s in stored())
+                       == sorted(CODEX_USAGE.values()), 20))
+        if SHOTS is not None:
+            (SHOTS / "codex-usage-after.json").write_text(json.dumps(stored(), indent=2) + "\n")
+        messages = wd.req("POST", f"/session/{wd.sid}/execute/async", {"script": """
+            const done = arguments[arguments.length - 1];
+            import('./app.js').then(({usedText}) => done([
+                usedText({blocked_by: 'week'}, null, 90),
+                usedText({reset_at: 1795992857}, null, 90),
+                usedText({}, null, 90),
+                usedText({not_reported: true}, null, 90),
+                usedText({reported_pct: 0}, 90, 90),
+                usedText({has_reading: true}, null, 90)
+            ])).catch(e => done(String(e)));
+        """, "args": []})
+        check("the Logins card explains missing readings and shows a reported zero",
+              isinstance(messages, list) and messages[0].startswith("not used while the weekly sharing limit")
+              and messages[1].startswith("reset at ") and "not read since" in messages[1]
+              and messages[2].startswith("no reading yet")
+              and messages[3].startswith("provider did not report this window")
+              and messages[4].startswith("0% used")
+              and messages[5].startswith("no current reading"), messages)
+        wd.req("POST", f"/session/{wd.sid}/window/rect", {"width": 1540, "height": 940})
+        wd.js("""window.scrollTo(0, 0);
+            for (const button of document.querySelectorAll('.accounts .acct .email')) {
+              if (button.textContent.includes('seat.')) button.click();
+            }""")
+        wd.shot("codex-usage-logins")
 
         # The gateway goes away: after a minute the app says offline.
         gw.terminate()
@@ -563,6 +643,8 @@ def main():
         check("smoke run finished", False, repr(e))
     finally:
         wd.quit()
+        usage_server.shutdown()
+        usage_server.server_close()
         for p in reversed(procs):
             try:
                 os.killpg(p.pid, 15) if os.getpgid(p.pid) == p.pid else p.terminate()

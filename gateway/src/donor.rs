@@ -4,6 +4,22 @@ use policy::{Config, Donor, Owner};
 use provider::Provider;
 use serde_json::{json, Value};
 
+pub fn apply_codex_usage(
+    donor: &mut Donor,
+    report: Option<&protocol::messages::CodexUsageReport>,
+    t: f64,
+) -> bool {
+    let changed = donor.codex_polling != report.is_some();
+    donor.codex_polling = report.is_some();
+    let sampled = report.and_then(|r| r.reading).is_some_and(|reading| {
+        // Status is retried on reconnect and can carry an old sample. Never use a stale
+        // report to clear a cooldown or let a client timestamp pin a window in the future.
+        (t - provider::CODEX_USAGE_FRESH_SECONDS..=t + 30.0).contains(&reading.read_at)
+            && donor.note_codex_usage(reading)
+    });
+    changed || sampled
+}
+
 pub fn apply_report(
     donor: &mut Donor,
     cfg: &Config,

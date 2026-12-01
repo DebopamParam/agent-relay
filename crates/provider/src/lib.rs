@@ -216,6 +216,35 @@ pub struct Quota {
     pub secondary_reset_at: Option<f64>,
 }
 
+/// Minimum time between passive Codex usage requests, including retries.
+pub const CODEX_USAGE_INTERVAL: u64 = 180;
+/// A reading can stop sharing for one polling interval plus time for a retry/check.
+pub const CODEX_USAGE_FRESH_SECONDS: f64 = 240.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CodexUsageReading {
+    pub read_at: f64,
+    pub quota: Quota,
+    pub limit_reached: bool,
+}
+
+impl CodexUsageReading {
+    pub fn valid(&self) -> bool {
+        self.read_at.is_finite()
+            && self.read_at > 0.0
+            && Window::ALL.iter().any(|&w| self.quota.pct(w).is_some())
+            && Window::ALL
+                .iter()
+                .all(|&w| match (self.quota.pct(w), self.quota.reset_at(w)) {
+                    (Some(pct), Some(reset)) => {
+                        (0.0..=100.0).contains(&pct) && reset.is_finite() && reset > 0.0
+                    }
+                    (None, None) => true,
+                    _ => false,
+                })
+    }
+}
+
 impl Quota {
     pub fn pct(&self, window: Window) -> Option<f64> {
         match window {
