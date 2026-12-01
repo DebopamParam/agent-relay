@@ -299,7 +299,7 @@ def main():
                                       stderr=subprocess.STDOUT))
 
         display = ":%d" % (90 + os.getpid() % 9)
-        procs.append(subprocess.Popen(["Xvfb", display, "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
+        procs.append(subprocess.Popen(["Xvfb", display, "-screen", "0", "1600x1000x24", "-nolisten", "tcp"],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         env["DISPLAY"] = display
         time.sleep(1)
@@ -353,7 +353,10 @@ def main():
             "const d = document.querySelector('details.idle-logins'); return !!d && !d.open && d.textContent.includes('Codex')"))
         wd.click("details.idle-logins summary")
         check("the fold opens on a click", wait_for(lambda: wd.js("return document.querySelector('details.idle-logins').open")))
-        check("Codex shows as not signed in", "Codex · not signed in" in (wd.text("main") or ""))
+        check("Codex shows as not signed in", wd.js("""
+            return [...document.querySelectorAll('.login-list li')].some(row =>
+                row.querySelector('.agent.codex') && row.textContent.includes('not signed in'));
+        """))
         check("first run shows whose Claude login it is", wd.text("#account-claude") == f"{EMAIL} · Claude Max 5x",
               wd.text("#account-claude"))
         check("no account line for a login that is not there", wd.text("#account-codex") is None)
@@ -382,7 +385,6 @@ def main():
         owner = json.loads((app_home / "owner.json").read_text())
         check("the owner's shares are saved within their caps",
               owner["shares"] == {"claude": {"5h": 15.0}, "codex": {"week": 20.0}}, owner["shares"])
-        wait_for(lambda: "used of" in (wd.text("main") or "") or "no reading yet" in (wd.text("main") or ""), 5)
         check("This computer shows whose Claude login it is", wd.text("#account-claude") == f"{EMAIL} · Claude Max 5x",
               wd.text("#account-claude"))
         wd.shot("3-this-computer")
@@ -390,6 +392,31 @@ def main():
         time.sleep(0.3)
         wd.shot("3b-this-computer-logins")
         wd.js("window.scrollTo(0, 0); return true;")
+        options = ".accounts .login-options"
+        check("share sliders are tucked away on the main screen", wd.js(
+            "return !document.querySelector('.accounts details[open] input[type=range]')"))
+        wd.click(options + " summary")
+        check("Adjust shares opens the selected account's controls", wd.js(
+            "return document.querySelector('.accounts details[open] input[type=range]').getBoundingClientRect().width > 0"))
+        wd.click(options + " summary")
+        # WebKitGTK exposes the standard W3C window rect commands through tauri-driver.
+        rect_path = f"/session/{wd.sid}/window/rect"
+        compact = wd.req("GET", rect_path)
+        wd.req("POST", rect_path, {"width": 1540, "height": 940})
+        check("wide navigation sits beside the login cards", wait_for(lambda: wd.js("""
+            const nav = document.querySelector('.navigation').getBoundingClientRect();
+            const cards = [...document.querySelectorAll('.accounts > .login-list > li')];
+            return nav.right <= cards[0].getBoundingClientRect().left && cards.length >= 2
+              && cards[0].offsetTop === cards[1].offsetTop
+              && document.documentElement.scrollWidth <= window.innerWidth;
+        """)))
+        wd.shot("desktop-sharing")
+        wd.req("POST", rect_path, {"width": compact["width"], "height": compact["height"]})
+        check("compact navigation returns above the accounts", wait_for(lambda: wd.js("""
+            return document.querySelector('.tabs').getBoundingClientRect().bottom <=
+              document.querySelector('.accounts').getBoundingClientRect().top &&
+              document.documentElement.scrollWidth <= window.innerWidth;
+        """)))
 
         check("the admin can show the Pool tab", call("POST", "/api/pool-view", {"on": True}, admin)[0] == 200)
         check("the Pool tab opens and shows the board", wait_for(lambda: wd.click("#tab-pool"))
@@ -405,6 +432,14 @@ def main():
             return !!first && first === document.querySelector('main .card') && /left of 20\\.0M/.test(first.textContent)
               && /left of 100\\.0M/.test(first.textContent) && !document.body.textContent.includes('left for you');
         """), wd.text("#pool-budget"))
+        wd.req("POST", rect_path, {"width": 380, "height": compact["height"]})
+        check("all five tabs fit the minimum documented width", wait_for(lambda: wd.js("""
+            const tabs = document.querySelector('.tabs');
+            return window.innerWidth === 380 && tabs.children.length === 5 &&
+                tabs.scrollWidth <= tabs.clientWidth &&
+                document.documentElement.scrollWidth <= window.innerWidth;
+        """)))
+        wd.req("POST", rect_path, {"width": compact["width"], "height": compact["height"]})
         check("the Pool tab omits the login email", wd.js("return !document.body.textContent.includes(arguments[0]);", EMAIL))
         wd.click("#tab-computer")
         check("the Logins list still blurs the email", wd.js(
@@ -464,6 +499,11 @@ def main():
         check("the login's email stays out of gateway logs and disk",
               EMAIL not in (tmp / "gateway.log").read_text(errors="replace")
               and all(EMAIL not in f.read_text(errors="replace") for f in (tmp / "data").rglob("*.json")))
+        wd.click("#local-agy")
+        check("Settings shows the local Antigravity command", wd.js(
+            "return document.querySelector('#local-agy').parentElement.open && " +
+            "document.querySelector('#local-agy + p + .cmd code').textContent === 'relay agy'"))
+        wd.click("#local-agy")
         wd.shot("6-settings")
 
         # Two colleagues' Codex seats in one ChatGPT workspace share its account_id but are two

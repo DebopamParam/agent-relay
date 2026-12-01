@@ -325,7 +325,6 @@ def main():
             lambda: "claude" in (donor().get("providers") or {}), 10), list((donor().get("providers") or {})))
         check("the lowered share reaches the gateway", wait_for(
             lambda: donor()["providers"]["claude"]["donation"]["5h"]["share"] == 15), donor()["providers"]["claude"]["donation"])
-        wait_for(lambda: "used of" in (text("main") or ""), 5)
         shot("3-this-computer")
         menu_bar_shot("tray-sharing")
 

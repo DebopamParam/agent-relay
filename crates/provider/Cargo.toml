@@ -4,7 +4,6 @@ description = "Provider stream handling shared by the gateway and the app: usage
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 publish.workspace = true
 
 [dependencies]

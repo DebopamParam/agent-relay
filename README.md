@@ -95,6 +95,10 @@ On Windows the installer is for the person only: it needs no administrator and i
 
 From then on the app starts with the computer, sits in the tray (sharing, paused, needs attention, offline) and keeps logins fresh (on by default; **Settings → Keep logins fresh**). The owner can pause an agent or change its 5-hour and weekly shares under **This computer**. If the owner has never chosen a share, the device shares 70%, even when an admin's saved cap is higher. A lower cap reduces the default, and the gateway reduces any saved cap above 90% to 90%. Closing the window keeps it running; Quit in the tray menu stops it.
 
+In a wide window, **This computer** shows active logins side by side. Each login shows its last reported usage. Open **Adjust shares** for its controls or **Login details** for its folder and renewal time.
+
+With Google Antigravity CLI installed on the PATH, `relay agy [args]` starts the official CLI locally with its usual profile. It works before joining a gateway. **Settings → Local Antigravity CLI** has the terminal command.
+
 The app reads logins where the CLIs keep them, and never copies them:
 
 - **Codex:** `$CODEX_HOME/auth.json`, or `~/.codex/auth.json` (on Windows `%USERPROFILE%\.codex\auth.json`). On macOS, a login Codex keeps in the keychain is read there too (macOS asks once; choose **Always Allow**). On Linux and Windows, if Codex stores its login in the OS keychain or Credential Manager, set `cli_auth_credentials_store = "file"` in its `config.toml` and sign in again.

@@ -83,6 +83,7 @@ fn window_from(v: &Value) -> Option<WindowState> {
     Some(WindowState {
         base: f(m.get("base"))?,
         pct: f(m.get("pct"))?,
+        reported_pct: f(m.get("reported_pct")),
         reset_at: f(m.get("reset_at")),
         read_at: f(m.get("read_at")),
         since: f(m.get("since")),
@@ -97,6 +98,9 @@ fn window_json(w: &WindowState) -> Value {
     let mut m = Map::new();
     m.insert("base".into(), json!(w.base));
     m.insert("pct".into(), json!(w.pct));
+    if let Some(pct) = w.reported_pct {
+        m.insert("reported_pct".into(), json!(pct));
+    }
     m.insert("reset_at".into(), json!(w.reset_at));
     if let Some(t) = w.read_at {
         m.insert("read_at".into(), json!(t));

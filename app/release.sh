@@ -44,6 +44,27 @@ if [ -n "$macos$windows" ]; then
     updater="$windows/agent-relay_${version}_x64-setup.exe"
     [ -f "$updater" ] || { echo "Missing $updater: build version $version on Windows with app/build-windows.ps1" >&2; exit 1; }
   fi
+  python3 - "$macos" "$windows" "$version" <<'PYTHON'
+import hashlib, json, sys
+from pathlib import Path
+
+macos, windows, version = sys.argv[1:]
+folder = Path(macos or windows)
+files = (
+    {"dmg": f"agent-relay_{version}_universal.dmg", "app.tar.gz": f"agent-relay_{version}_universal.app.tar.gz"}
+    if macos else {"nsis": f"agent-relay_{version}_x64-setup.exe"}
+)
+built = json.loads((folder / "build.json").read_text())
+if built.get("version") != version:
+    sys.exit(f"{folder} holds version {built.get('version')}, expected {version}")
+for kind, name in files.items():
+    with (folder / name).open("rb") as f:
+        digest = hashlib.sha256()
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    if built.get("files", {}).get(kind, {}).get("sha256") != digest.hexdigest():
+        sys.exit(f"{name} does not match build.json. Copy the build again.")
+PYTHON
   [ -x "$here/node_modules/.bin/tauri" ] || (cd "$here" && npm ci --no-audit --no-fund)
   rm -f "$updater.sig"
   "$here/node_modules/.bin/tauri" signer sign --app-version "$version" "$updater" >/dev/null
@@ -63,21 +84,13 @@ bundle, out, version, notes, macos, windows = (Path(sys.argv[1]), Path(sys.argv[
 if windows:
     # One per-user NSIS installer: the download, and the updater's file (Tauri runs it with /UPDATE).
     system, arch = "windows", "x86_64"
-    built = json.loads((Path(windows) / "build.json").read_text())
-    if built.get("version") != version:
-        sys.exit(f"{windows} holds version {built.get('version')}, not {version}")
     name = f"agent-relay_{version}_x64-setup.exe"
-    if built.get("files", {}).get("nsis", {}).get("sha256") != hashlib.sha256((Path(windows) / name).read_bytes()).hexdigest():
-        sys.exit(f"{name} does not match build.json: copy the build again")
     found = {"nsis": (Path(windows) / name, name)}
     updater_keys = {"nsis": ["windows-x86_64-nsis", "windows-x86_64"]}
     signed = {"nsis"}
 elif macos:
     # One universal app: the .dmg to download, the .app.tar.gz for the updater on both arches.
     system, arch = "macos", "universal"
-    built = json.loads((Path(macos) / "build.json").read_text())
-    if built.get("version") != version:
-        sys.exit(f"{macos} holds version {built.get('version')}, not {version}")
     found = {
         "dmg": (Path(macos) / f"agent-relay_{version}_universal.dmg", f"agent-relay_{version}_universal.dmg"),
         "app": (Path(macos) / f"agent-relay_{version}_universal.app.tar.gz", f"agent-relay_{version}_universal.app.tar.gz"),

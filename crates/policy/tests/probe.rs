@@ -116,3 +116,27 @@ fn turned_off_as_in_v1() {
     };
     assert!(!at_ceiling(T - 86400.0).eligible(&cfg, CODEX, T));
 }
+
+#[test]
+fn a_zero_owner_share_stays_off_even_after_readings_age() {
+    let mut donor = at_ceiling(T - 3600.0);
+    donor
+        .owner
+        .shares
+        .entry(CODEX)
+        .or_default()
+        .insert(Window::Week, 0.0);
+    assert!(!donor.eligible(&Config::default(), CODEX, T));
+}
+
+#[test]
+fn the_display_retains_the_last_report_while_routing_counts_work_in_flight() {
+    let cfg = Config::default();
+    let mut d = at_ceiling(T - 10.0);
+    d.note_quota(CODEX, &reading(89.5, T + 42.0 * 3600.0), T);
+    d.inflight.insert(CODEX, 10_000.0);
+    let week = &d.public(&cfg, T)["providers"]["codex"]["donation"]["week"];
+    assert_eq!(week["reported_pct"], 89.5);
+    assert!(week["account_pct"].as_f64().unwrap() > 90.0);
+    assert_eq!(week["account_ceiling"], cfg.account_ceiling);
+}

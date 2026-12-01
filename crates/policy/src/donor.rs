@@ -12,8 +12,10 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 pub struct WindowState {
     /// Account usage when the relay first used this window.
     pub base: f64,
-    /// Latest reported usage.
+    /// Routing high-water mark within the current window.
     pub pct: f64,
+    /// Latest reading when it was lower than the high-water mark.
+    pub reported_pct: Option<f64>,
     pub reset_at: Option<f64>,
     /// When the latest reading came. None for a window from an older state file.
     pub read_at: Option<f64>,
@@ -521,7 +523,8 @@ impl Donor {
             // Finished well before this reading: in it, or worth less than a point.
             w.recent.retain(|(end, _)| *end > t - METER_LAG_SECONDS);
             w.read_at = Some(t);
-            w.pct = if pct > w.pct { pct } else { w.pct };
+            w.reported_pct = (pct < w.pct).then_some(pct);
+            w.pct = w.pct.max(pct);
             w.reset_at = truthy(reset).or(w.reset_at);
             let snapshot = w.clone();
             let (b, strong) = bound(&mut self.samples, provider, window, &snapshot, t);
@@ -714,6 +717,7 @@ impl Donor {
     pub fn probe_due(&self, cfg: &Config, provider: Provider, t: f64) -> bool {
         if self.paused_by().is_some()
             || !self.alive(t)
+            || Window::ALL.iter().any(|w| self.share(provider, *w) <= 0.0)
             || get0(&self.inflight, provider) > 0.0
             || self.limited_until.get(&provider).copied().unwrap_or(0.0) > t
             || self.probe.get(&provider).is_some_and(|(next, _)| t < *next)
@@ -770,7 +774,8 @@ impl Donor {
                 let (expected, pct) = self.predicted(*p, w, t, false);
                 // Where the relay stops in this window's account use: its share on top of where
                 // the account stood when the relay began, or the ceiling, whichever comes first.
-                let base = self.current(*p, w, t).map(|w| w.base);
+                let reading = self.current(*p, w, t);
+                let base = reading.map(|w| w.base);
                 let stops_at =
                     base.map(|b| py_round((b + self.share(*p, w)).min(cfg.account_ceiling), 2));
                 donation.insert(
@@ -784,6 +789,8 @@ impl Donor {
                         "account_pct": pct.map(|v| py_round(v, 2)),
                         "base": base,
                         "stops_at": stops_at,
+                        "account_ceiling": cfg.account_ceiling,
+                        "reported_pct": reading.map(|w| w.reported_pct.unwrap_or(w.pct)),
                     }),
                 );
             }

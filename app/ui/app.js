@@ -120,15 +120,11 @@ function Email({ text }) {
 function LoginShares({ login: l, admin, act, preview }) {
   const [draft, setDraft] = useState({});
   const p = l.provider;
-  return WINDOWS.filter(([w]) => admin[w] != null).map(([w, label]) => {
+  const windows = WINDOWS.filter(([w]) => admin[w] != null);
+  const slider = ([w, label]) => {
     const cap = admin[w], val = Math.min(draft[w] ?? l.shares[w], cap);
-    const donation = l.view?.donation?.[w];
-    const stop = stopsAt(donation, val);
     return html`<div class="win" key=${w}><div class="win-top"><b>${label} share</b>
-      <span class="val num" id=${`share-${l.id}-${w}`}>
-        ${preview ? pct(val) : usedText(donation, stop, val)}
-      </span></div>
-      ${!preview && html`<${Bar} d=${donation} stop=${stop ?? val} />`}
+      <span class="val num" id=${`share-${l.id}-${w}`}>${pct(val)}</span></div>
       <input type="range" min="0" max=${cap} step=${Number.isInteger(cap) && Number.isInteger(val) ? 1 : 'any'} value=${val} disabled=${!l.enabled || !cap} style=${fill(val, cap)}
         aria-label=${`${label} share for ${l.name}`} data-p=${p} data-w=${w}
         onInput=${(e) => setDraft((prev) => ({ ...prev, [w]: +e.target.value }))}
@@ -136,7 +132,17 @@ function LoginShares({ login: l, admin, act, preview }) {
           await act('set_login_share', { id: l.id, window: w, value: Math.min(+e.target.value, cap) });
           setDraft((prev) => ({ ...prev, [w]: null }));
         }} /></div>`;
-  });
+  };
+  if (preview) return windows.map(slider);
+  return html`${l.enabled && windows.map(([w, label]) => {
+    const d = l.view?.donation?.[w];
+    const stop = stopsAt(d, l.shares[w]);
+    return html`<div class="usage-window" key=${w}><div class="win-top"><b>${label}</b>
+      <span class="val num">${usedText(d, stop, l.shares[w])}</span></div>
+      ${reportedPct(d) != null && html`<${Bar} d=${d} stop=${stop} />`}</div>`;
+  })}
+  ${l.enabled && html`<details class="login-options"><summary>Adjust shares</summary>${windows.map(slider)}</details>`}`;
+
 }
 
 function Logins({ v, act, preview }) {
@@ -158,7 +164,7 @@ function Logins({ v, act, preview }) {
       : 'not signed in';
     const state = l.view && DONOR_STATES[l.view.state];
     return html`<li key=${l.id}><div class="what">
-      <div class="row"><span class="grow"><${Agent} p=${l.provider} /> · <span class=${`t-${tone}`}>${text}</span></span>
+      <div class="row"><span class="grow"><${Agent} p=${l.provider} /></span>
         ${!preview && state && html`<${Pill} tone=${state[0]}>${state[1]}<//>`}
         ${l.shared && html`<label class="row"><input type="checkbox" checked=${l.enabled} disabled=${pending != null}
           aria-label=${`Share ${l.name} login`} onChange=${async (e) => {
@@ -169,9 +175,13 @@ function Logins({ v, act, preview }) {
       </div>
       ${(l.email || l.plan) && html`<span class="acct" id=${`account-${l.id}`}>
         ${l.email && html`<${Email} key=${l.email} text=${l.email} />`}${l.email && l.plan ? ' · ' : ''}${l.plan?.includes('@') ? html`<${Email} key=${l.plan} text=${l.plan} />` : l.plan}</span>`}
-      <span class="sub">${l.folder.includes('@') ? html`<${Email} key=${l.folder} text=${l.folder} />` : l.folder}
-        ${l.duplicates ? ' · This account was found in more than one folder.' : ''}</span>
+      ${l.found && !l.email && !l.plan && html`<span class="acct">${l.folder.includes('@') ? html`<${Email} text=${l.folder} />` : l.folder}</span>`}
+      ${(!l.found || l.renew_failed) && html`<p class=${`t-${tone}`}>${text}</p>`}
       ${l.shared && html`<${LoginShares} login=${l} admin=${v.admin[l.provider]} act=${act} preview=${preview} />`}
+      <details class="login-options"><summary>Login details</summary>
+      ${l.found && !l.renew_failed && html`<p class="note">${text}</p>`}
+      <span class="sub">${l.folder.includes('@') ? html`<${Email} key=${l.folder} text=${l.folder} />` : l.folder}
+        ${l.duplicates ? ' · This account was found in more than one folder.' : ''}</span></details>
     </div></li>`;
   };
   // Logins that are signed in and shared, or need a new sign-in, stay in view; the rest fold away.
@@ -244,22 +254,25 @@ function Welcome({ v }) {
 // the window.
 function stopsAt(d, val) {
   if (d?.base == null) return null;
-  const ceiling = d.stops_at != null && d.stops_at < d.base + d.share - 0.01 ? d.stops_at : 100;
+  const ceiling = d.account_ceiling ?? (d.stops_at != null && d.stops_at < d.base + d.share ? d.stops_at : 100);
   return Math.min(d.base + val, ceiling);
 }
 
 // The account's whole use of the window against where sharing stops. Both are percent of the
 // account, as the provider reports them, so they match what Codex or Claude Code show.
+function reportedPct(d) {
+  return d && 'reported_pct' in d ? d.reported_pct : d?.account_pct;
+}
+
 function usedText(d, stop, val) {
-  if (d?.account_pct == null) return `no reading yet · share ${pct(val)}`;
-  const before = d.base > 0 ? ` (${pct(d.base)} before sharing)` : '';
-  return `${pct(d.account_pct)} used of ${pct(stop ?? val)}${before}`;
+  if (reportedPct(d) == null) return `no reading yet · share ${pct(val)}`;
+  return stop == null ? `${pct(reportedPct(d))} used` : `${pct(reportedPct(d))} used · stops at ${pct(stop)}`;
 }
 
 function Bar({ d, stop }) {
   // Grey: the account's use before the relay began; accent: its use since (the pool's and the
   // owner's); the mark: where sharing stops.
-  const used = Math.min(100, d?.account_pct ?? 0), base = Math.min(used, d?.base ?? used), mark = Math.min(100, stop ?? 0);
+  const used = Math.min(100, reportedPct(d) ?? 0), base = Math.min(used, d?.base ?? used), mark = Math.min(100, stop ?? 0);
   return html`<div class="bar"><i class="own" style=${`width:${base}%`}></i><i class="pool" style=${`left:${base}%;width:${used - base}%`}></i>
     ${stop != null && html`<b style=${`left:${mark}%`}></b>`}</div>`;
 }
@@ -282,12 +295,12 @@ function ThisComputer({ v, act }) {
       <${Pill} tone=${paused ? 'warn' : v.connected ? 'ok' : 'live'} id="sharing-state">${v.paused_by_admin ? 'Paused by the admin' : v.paused ? 'Paused by you' : v.connected ? 'On' : 'Connecting'}<//>
       <span class="grow"></span>
       <button id="pause" class=${v.paused ? 'main' : ''} onClick=${() => act('set_paused', { paused: !v.paused })}>${v.paused ? 'Resume sharing' : 'Pause sharing'}</button></header>
-      <p class="note">${v.paused ? 'Nothing new is sent to this computer. Running answers finish.' : 'Others use this computer\'s logins up to your share.'}</p>
+      <p class="note">${paused ? 'Nothing new is sent to this computer. Running answers finish.' : 'Others use this computer\'s logins up to your share.'}</p>
     </section>
-    <section class="card"><header><h2>Logins</h2></header><${Logins} v=${v} act=${act} />
+    <section class="card accounts"><header><h2>Logins</h2></header><${Logins} v=${v} act=${act} />
       <label class="check ruled"><span><b>Keep logins fresh</b><span class="sub">renews a login shortly before it runs out, with the agent's own CLI</span></span>
         <input type="checkbox" checked=${v.settings.keep_fresh} onChange=${(e) => act('set_keep_fresh', { on: e.target.checked })} /></label></section>
-    <section class="card"><header class="card-head"><h2>Served for the pool today</h2>
+    <section class="card activity"><header class="card-head"><h2>Served for the pool today</h2>
       ${v.last_served && html`<span class="sub">last ${ago(v.last_served)}</span>`}</header>
       <div class="figures" id="served"><div><span>Requests</span><b class="num">${served.requests}</b></div>
         <div><span>Tokens</span><b class="num">${tokens(served.input + served.output)}</b></div></div></section>`;
@@ -486,6 +499,9 @@ function Settings({ v, act }) {
         <${UpdateButton} v=${v} act=${act} />`
         : html`<p class="note">This build updates by hand: download the new version from the gateway's page.</p><${Cmd} text=${`${d.gateway.replace(/\/$/, '')}/get/app`} />`}
       ${v.update?.error && html`<p class="err">${v.update.error}</p>`}</section>
+    <section class="card"><details class="login-options"><summary id="local-agy">Local Antigravity CLI</summary>
+      <p class="note">Run Antigravity in your terminal with your own Google sign-in on this computer.</p>
+      <${Cmd} text="relay agy" /></details></section>
     <section class="card"><header><h2>Problems?</h2></header>
       <p class="note">Send logs sends this app's log to your relay admin. It holds ids and timings, never prompts or logins.</p>
       <button id="send-logs" onClick=${async () => { setLogs('Sending…'); try { setLogs(await call('send_logs')); } catch (x) { setLogs(String(x)); } }}>Send logs</button>
@@ -613,22 +629,26 @@ function Main({ v }) {
   const tabs = [['computer', 'This computer'], ['account', 'Relay account'], ...(v.pool ? [['pool', 'Pool']] : []), ...(v.device.uses ? [['apps', 'Other apps']] : []), ['settings', 'Settings']];
   // The admin can turn the Pool tab off while it is open.
   useEffect(() => { if (tab === 'pool' && !v.pool) setTab(v.device.shares ? 'computer' : 'account'); }, [tab, !v.pool]);
-  return html`<main>
-    <header class="head"><div class="row"><div class="brand grow"><${Mark} /><h1 class="name">Agent Relay</h1></div>
+  return html`<main class="workspace">
+    <aside class="navigation"><header class="head"><div class="row"><div class="brand grow"><${Mark} /><h1 class="name">Agent Relay</h1></div>
       <${Pill} tone=${tone} id="tray-state" state=${v.tray}>${label}<//></div>
       <div class="headline" id="headline">${v.headline}</div></header>
+    <nav class="tabs" role="tablist">${tabs.map(([k, t]) => html`<button class=${tab === k ? 'on' : ''} id=${`tab-${k}`} role="tab" aria-selected=${tab === k} onClick=${() => setTab(k)}>${t}</button>`)}</nav></aside>
+    <div class="workspace-body"><h2 class="page-title">${tabs.find(([key]) => key === tab)?.[1]}</h2>
     ${v.fatal && html`<p class="err">${v.fatal}</p>`}
     ${v.warning && html`<p class="err">${v.warning}</p>`}
     ${v.start_error && html`<p class="err">${v.start_error}</p>`}
     <${Notices} v=${v} />
-    <nav class="tabs" role="tablist">${tabs.map(([k, t]) => html`<button class=${tab === k ? 'on' : ''} id=${`tab-${k}`} role="tab" aria-selected=${tab === k} onClick=${() => setTab(k)}>${t}</button>`)}</nav>
+    <div class=${`tab-content tab-${tab}`}>
+
     ${tab === 'computer' && html`<${ThisComputer} v=${v} act=${act} />`}
     ${tab === 'account' && html`<${RelayAccount} v=${v} act=${act} setTab=${setTab} />`}
     ${tab === 'pool' && v.pool && html`<${Pool} v=${v} />`}
     ${tab === 'apps' && v.device.uses && html`<${OtherApps} v=${v} act=${act} />`}
     ${tab === 'settings' && html`<${Settings} v=${v} act=${act} />`}
+    </div>
     ${err && err !== v.update?.error && html`<p class="err">${err}</p>`}
-    <div class="foot">Agent Relay ${v.version}${v.settings.autostart ? ' · starts with this computer' : ''}</div>
+    <div class="foot">Agent Relay ${v.version}${v.settings.autostart ? ' · starts with this computer' : ''}</div></div>
   </main>`;
 }
 

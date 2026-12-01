@@ -176,6 +176,7 @@ fn window_state(v: &Value) -> WindowState {
     WindowState {
         base: f(&v["base"]),
         pct: f(&v["pct"]),
+        reported_pct: None,
         reset_at: opt_f(v.get("reset_at")),
         read_at: opt_f(v.get("read_at")),
         since: opt_f(v.get("since")),

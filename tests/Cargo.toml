@@ -4,7 +4,6 @@ description = "Black-box tests of Agent Relay: stand-in providers, the end-to-en
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 publish.workspace = true
 # The integration tests are listed below; nothing under tests/ is found by name.
 autotests = false
