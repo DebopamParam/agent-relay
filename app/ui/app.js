@@ -166,12 +166,14 @@ function Logins({ v, act, preview }) {
     return html`<li key=${l.id}><div class="what">
       <div class="row"><span class="grow"><${Agent} p=${l.provider} /></span>
         ${!preview && state && html`<${Pill} tone=${state[0]}>${state[1]}<//>`}
-        ${l.shared && html`<label class="row"><input type="checkbox" checked=${l.enabled} disabled=${pending != null}
-          aria-label=${`Share ${l.name} login`} onChange=${async (e) => {
+        ${l.shared && html`<button type="button" class="share-switch" role="switch"
+          aria-checked=${String(l.enabled)} aria-label=${`Share ${l.name} login`} disabled=${pending != null}
+          onClick=${async () => {
             setPending(l.id);
-            await act('set_login', { id: l.id, enabled: e.target.checked });
+            await act('set_login', { id: l.id, enabled: !l.enabled });
             setPending(null);
-          }} /> Share</label>`}
+          }}><span aria-hidden="true">Share</span><span class="switch-track" aria-hidden="true"></span>
+          <span class="switch-state" aria-hidden="true">${l.enabled ? 'On' : 'Off'}</span></button>`}
       </div>
       ${(l.email || l.plan) && html`<span class="acct" id=${`account-${l.id}`}>
         ${l.email && html`<${Email} key=${l.email} text=${l.email} />`}${l.email && l.plan ? ' · ' : ''}${l.plan?.includes('@') ? html`<${Email} key=${l.plan} text=${l.plan} />` : l.plan}</span>`}

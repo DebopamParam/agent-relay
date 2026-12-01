@@ -135,6 +135,23 @@ button.small.done { color: var(--ok); }
 .card > button { align-self: flex-start; }
 .card > button.big { align-self: stretch; }
 
+.share-switch {
+  height: 30px; gap: 6px; padding: 0 8px; font-size: 12px;
+  color: var(--muted); background: transparent; border-color: var(--line-2);
+}
+.share-switch[aria-checked="true"] { color: var(--text); }
+.switch-state { min-width: 19px; text-align: start; }
+.switch-track {
+  display: inline-flex; align-items: center; width: 27px; height: 16px; padding: 2px;
+  border-radius: 99px; background: var(--raise); border: 1px solid var(--line-2);
+}
+.switch-track::before {
+  content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--muted);
+  transition: transform 0.15s var(--ease);
+}
+.share-switch[aria-checked="true"] .switch-track { background: var(--ok); border-color: transparent; }
+.share-switch[aria-checked="true"] .switch-track::before { transform: translateX(11px); background: var(--bg); }
+
 /* fields */
 label.field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
 input[type=text] {

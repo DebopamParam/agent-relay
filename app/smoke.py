@@ -335,8 +335,17 @@ def main():
                           return row ? '#' + row.querySelector('.val').id : null;""")
         check("the extra account has its own share controls", bool(extra))
         extra_row = "document.querySelector(arguments[0]).closest('li')"
-        wd.js(f"{extra_row}.querySelector('input[type=checkbox]').click(); return true;", extra)
-        check("the extra account can be selected on first run", wait_for(lambda: wd.js(
+        switch = f"{extra_row}.querySelector('[role=switch]')"
+        check("an unshared login shows Share Off", wd.js(
+            f"return {switch}.getAttribute('aria-checked') === 'false' && {switch}.textContent.includes('Off');", extra))
+        wd.js(f"{switch}.click(); return true;", extra)
+        check("the extra account can be switched On", wait_for(lambda: wd.js(
+            f"return {switch}.getAttribute('aria-checked') === 'true' && {switch}.textContent.includes('On') && !{extra_row}.querySelector('input[type=range]').disabled;", extra)))
+        wd.js(f"{switch}.click(); return true;", extra)
+        check("switching the login Off disables its controls", wait_for(lambda: wd.js(
+            f"return {switch}.getAttribute('aria-checked') === 'false' && {extra_row}.querySelector('input[type=range]').disabled;", extra)))
+        wd.js(f"{switch}.click(); return true;", extra)
+        check("the extra login can be switched back On", wait_for(lambda: wd.js(
             f"return !{extra_row}.querySelector('input[type=range]').disabled;", extra)))
         wd.js(f"""const r = {extra_row}.querySelector('input[data-w="5h"]');
                    r.value = 85; r.dispatchEvent(new Event('input', {{bubbles: true}}));
