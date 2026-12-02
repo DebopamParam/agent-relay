@@ -231,7 +231,7 @@ export function initPeople(ctx) {
           </div>` : null}
         </div>
         <div class="role">
-          <div class="role-head"><${Switch} on=${s.uses} label="Uses" onChange=${(v) => set({ uses: v })} /><b>Uses</b><span class="hint">Runs Codex and Claude Code on the group’s plans.</span></div>
+          <div class="role-head"><${Switch} on=${s.uses} label="Uses" onChange=${(v) => set({ uses: v })} /><b>Uses</b><span class="hint">Runs Codex, Claude Code and Antigravity on the group’s plans.</span></div>
           ${s.uses ? html`<div class="limits">
             <label class="limit"><span>Tokens per hour</span><span class="in"><input class="input num" inputmode="decimal" value=${s.hour} onInput=${(e) => set({ hour: e.target.value })} /><em>M</em></span></label>
             <label class="limit"><span>Tokens per day</span><span class="in"><input class="input num" inputmode="decimal" value=${s.day} onInput=${(e) => set({ day: e.target.value })} /><em>M</em></span></label>

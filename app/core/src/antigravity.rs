@@ -2,17 +2,33 @@
 
 use crate::{
     config,
-    donor::{Donor, Login},
+    donor::{Donor, Identity, Login},
     net,
 };
 use bytes::{Bytes, BytesMut};
 use policy::spec::{antigravity_route, split_query};
 use provider::antigravity::{AntigravityQuota, AntigravityUsageReading, MODELS};
 use serde_json::{json, Value};
-use std::{collections::HashSet, io, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 const RECHECK: Duration = Duration::from_secs(180);
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Default)]
+struct Poll {
+    next: Option<Instant>,
+    delay: Option<Duration>,
+    profile: Option<Profile>,
+}
+
+static POLLS: LazyLock<Mutex<HashMap<PathBuf, Poll>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(crate) const UNSET: &[&str] = &[
     "GEMINI_API_KEY",
@@ -36,48 +52,99 @@ pub(crate) fn gateway_env(local: &str, key: &str) -> Vec<(&'static str, String)>
     ]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestError {
+    Invalid,
+    ModelUnavailable,
+}
+
 #[derive(Clone)]
 pub(crate) struct Profile {
     project: String,
     models: HashSet<String>,
+    account: Option<String>,
     fingerprint: String,
     pub reading: AntigravityUsageReading,
 }
 
+fn account_key(identity: &Identity) -> Option<String> {
+    identity.email.as_deref().map(|e| e.to_ascii_lowercase())
+}
+
 impl Profile {
-    pub fn accepts(&self, login: &Login) -> bool {
+    /// True when `login` belongs to the same Google account (including after an hourly
+    /// access-token rotation) so requests can continue without waiting for a quota poll.
+    pub fn accepts(&self, login: &Login, project: Option<&str>, identity: &Identity) -> bool {
+        if self.fingerprint == crate::donor::fingerprint(&login.headers) {
+            return true;
+        }
+        let Some(expected) = self.account.as_deref() else {
+            return false;
+        };
+        let same_email = account_key(identity).as_deref() == Some(expected);
+        let same_project = project.is_none_or(|p| p == self.project);
+        same_email && same_project
+    }
+
+    pub fn token_matches(&self, login: &Login) -> bool {
         self.fingerprint == crate::donor::fingerprint(&login.headers)
     }
 
-    pub fn request(&self, path: &str, body: &[u8]) -> Option<(&'static str, Bytes)> {
+    fn resolve_model(&self, base: &str, thinking: Option<&str>) -> Option<String> {
+        if let Some(level) = thinking {
+            let lower = level.to_ascii_lowercase();
+            let exact = format!("{base}-{lower}");
+            if self.models.contains(&exact) {
+                return Some(exact);
+            }
+            // If this model uses effort-suffixed catalog IDs (e.g. `-low` / `-high` without
+            // `-medium`), pick the highest advertised tier at or below the requested effort,
+            // or the lowest advertised tier when all advertised tiers are above it.
+            if let Some(rank) = policy::consts::EFFORTS.iter().position(|&e| e == lower) {
+                let advertised: Vec<(usize, String)> = policy::consts::EFFORTS
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, effort)| {
+                        let name = format!("{base}-{effort}");
+                        self.models.contains(&name).then_some((i, name))
+                    })
+                    .collect();
+                if !advertised.is_empty() {
+                    return advertised
+                        .iter()
+                        .rev()
+                        .find(|(i, _)| *i <= rank)
+                        .or_else(|| advertised.first())
+                        .map(|(_, name)| name.clone());
+                }
+            }
+            return self.models.contains(base).then(|| base.to_owned());
+        }
+        if self.models.contains(base) {
+            return Some(base.to_owned());
+        }
+        // If no level was sent, choose the lowest advertised effort variant.
+        ["low", "medium", "high", "xhigh", "minimal", "max"]
+            .into_iter()
+            .map(|level| format!("{base}-{level}"))
+            .find(|model| self.models.contains(model))
+    }
+
+    pub fn request(&self, path: &str, body: &[u8]) -> Result<(&'static str, Bytes), RequestError> {
         let (path, query) = split_query(path);
-        let (base, streaming) = antigravity_route(path, query)?;
-        let mut inner: Value = serde_json::from_slice(body).ok()?;
-        let request = inner.as_object_mut()?;
+        let (base, streaming) = antigravity_route(path, query).ok_or(RequestError::Invalid)?;
+        let mut inner: Value = serde_json::from_slice(body).map_err(|_| RequestError::Invalid)?;
+        let request = inner.as_object_mut().ok_or(RequestError::Invalid)?;
         if request.remove("model").as_ref().and_then(Value::as_str) != Some(base) {
-            return None;
+            return Err(RequestError::Invalid);
         }
         let thinking = inner
             .pointer("/generationConfig/thinkingConfig/thinkingLevel")
             .and_then(Value::as_str);
         // Gateway-mode agy sends a bare model path and puts the effort in thinkingLevel.
-        let variant = thinking.map(|level| format!("{base}-{}", level.to_ascii_lowercase()));
-        let model = variant
-            .as_deref()
-            .filter(|m| self.models.contains(*m))
-            .or_else(|| self.models.contains(base).then_some(base))
-            .or_else(|| {
-                // If no level was sent, choose the lowest advertised effort variant.
-                thinking
-                    .is_none()
-                    .then(|| {
-                        ["low", "medium", "high", "xhigh"]
-                            .into_iter()
-                            .map(|level| format!("{base}-{level}"))
-                            .find_map(|model| self.models.get(&model).map(String::as_str))
-                    })
-                    .flatten()
-            })?;
+        let model = self
+            .resolve_model(base, thinking)
+            .ok_or(RequestError::ModelUnavailable)?;
         let search = inner["tools"]
             .as_array()
             .is_some_and(|tools| tools.iter().any(|t| t.get("googleSearch").is_some()));
@@ -94,7 +161,7 @@ impl Profile {
             "requestType": if search { "web_search" } else { "agent" },
             "request": inner,
         });
-        Some((endpoint, Bytes::from(body.to_string())))
+        Ok((endpoint, Bytes::from(body.to_string())))
     }
 }
 
@@ -118,13 +185,22 @@ async fn json_call(target: &net::Target, login: &Login, path: &str, body: Value)
     serde_json::from_slice(&raw).ok()
 }
 
-async fn refresh(donor: &Donor, login: Login, project: Option<String>) -> Option<Profile> {
+async fn refresh(
+    donor: &Donor,
+    login: Login,
+    project: Option<String>,
+    identity: Identity,
+) -> Option<Profile> {
     let target = donor.antigravity_target();
     let project = match project {
         Some(project) => project,
         None => json_call(target, &login, "/v1internal:loadCodeAssist", json!({
             "metadata": {"ideType": "ANTIGRAVITY", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"}
-        })).await?["cloudaicompanionProject"].as_str()?.to_owned(),
+        }))
+        .await?["cloudaicompanionProject"]
+            .as_str()
+            .filter(|s| !s.is_empty())?
+            .to_owned(),
     };
     let models = json_call(
         target,
@@ -158,6 +234,7 @@ async fn refresh(donor: &Donor, login: Login, project: Option<String>) -> Option
     Some(Profile {
         project,
         models,
+        account: account_key(&identity),
         fingerprint: crate::donor::fingerprint(&login.headers),
         reading: AntigravityUsageReading {
             read_at: config::now(),
@@ -166,28 +243,93 @@ async fn refresh(donor: &Donor, login: Login, project: Option<String>) -> Option
     })
 }
 
+async fn sleep_or_wake(donor: &Donor, duration: Duration) {
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => {}
+        _ = donor.antigravity_wake.notified() => {}
+    }
+}
+
 pub(crate) async fn watch(donor: Arc<Donor>) {
-    let mut delay = RECHECK;
+    let folder = donor
+        .logins
+        .antigravity_dir
+        .canonicalize()
+        .unwrap_or_else(|_| donor.logins.antigravity_dir.clone());
     loop {
         if !donor.shares_antigravity() {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            sleep_or_wake(&donor, Duration::from_secs(2)).await;
             continue;
         }
-        let Ok((login, project)) = donor.logins.antigravity() else {
-            delay = RECHECK;
-            tokio::time::sleep(Duration::from_secs(30)).await;
+        let Ok((login, project, identity)) = donor.logins.antigravity() else {
+            sleep_or_wake(&donor, Duration::from_secs(30)).await;
             continue;
         };
-        if let Ok(Some(profile)) =
-            tokio::time::timeout(Duration::from_secs(20), refresh(&donor, login, project)).await
-        {
-            donor.set_antigravity(profile);
-            delay = RECHECK;
-            tokio::time::sleep(delay).await;
-        } else {
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(MAX_BACKOFF);
+        let now = Instant::now();
+        let (wait, cached) = {
+            let mut polls = POLLS.lock().unwrap_or_else(|e| e.into_inner());
+            let poll = polls.entry(folder.clone()).or_default();
+            let same_token = poll
+                .profile
+                .as_ref()
+                .is_some_and(|p| p.token_matches(&login));
+            let cached = same_token.then(|| poll.profile.clone()).flatten();
+            let wait = if same_token {
+                poll.next.and_then(|n| n.checked_duration_since(now))
+            } else {
+                None
+            };
+            (wait, cached)
+        };
+        if let Some(profile) = cached {
+            if donor.antigravity_usage().is_none() {
+                donor.set_antigravity(profile);
+            }
         }
+        if let Some(remaining) = wait {
+            sleep_or_wake(&donor, remaining).await;
+            continue;
+        }
+        let refreshed = tokio::time::timeout(
+            Duration::from_secs(20),
+            refresh(&donor, login, project, identity),
+        )
+        .await
+        .ok()
+        .flatten();
+        let delay = {
+            let mut polls = POLLS.lock().unwrap_or_else(|e| e.into_inner());
+            let poll = polls.entry(folder.clone()).or_default();
+            let next_delay = if refreshed.is_some() {
+                poll.delay = None;
+                RECHECK
+            } else {
+                let d = poll
+                    .delay
+                    .map_or(RECHECK, |prev| (prev * 2).min(MAX_BACKOFF));
+                poll.delay = Some(d);
+                d
+            };
+            poll.next = Some(Instant::now() + next_delay);
+            if let Some(ref profile) = refreshed {
+                poll.profile = Some(profile.clone());
+            }
+            next_delay
+        };
+        if let Some(profile) = refreshed {
+            // Guard against an account switch while refresh() was in flight.
+            let still_matches =
+                donor
+                    .logins
+                    .antigravity()
+                    .is_ok_and(|(cur_login, cur_project, cur_identity)| {
+                        profile.accepts(&cur_login, cur_project.as_deref(), &cur_identity)
+                    });
+            if still_matches {
+                donor.set_antigravity(profile);
+            }
+        }
+        sleep_or_wake(&donor, delay).await;
     }
 }
 
@@ -258,5 +400,163 @@ impl Stream {
         event.extend_from_slice(&json);
         event.extend_from_slice(b"\n\n");
         Ok(Some(event.into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity_with_email(email: Option<&str>) -> Identity {
+        let mut identity = Identity::default();
+        identity.email = email.map(str::to_owned);
+        identity
+    }
+
+    fn profile(models: &[&str], email: Option<&str>, token: &str) -> Profile {
+        let login = Login {
+            headers: vec![("Authorization".into(), format!("Bearer {token}"))],
+            secrets: vec![],
+            expires: None,
+        };
+        let identity = identity_with_email(email);
+        Profile {
+            project: "proj-1".into(),
+            models: models.iter().map(|s| (*s).to_owned()).collect(),
+            account: account_key(&identity),
+            fingerprint: crate::donor::fingerprint(&login.headers),
+            reading: AntigravityUsageReading {
+                read_at: 1_800_000_000.0,
+                quota: AntigravityQuota::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn profile_request_maps_effort_tiers_and_separates_missing_models() {
+        let p = profile(
+            &[
+                "gemini-4-neon-low",
+                "gemini-4-neon-high",
+                "gemini-3-flash",
+                "gemini-3.5-flash-lite",
+            ],
+            Some("user@example.test"),
+            "tok-1",
+        );
+        let path = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse";
+
+        // Exact effort match.
+        let (ep, raw) = p
+            .request(
+                path,
+                br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"LOW"}}}"#,
+            )
+            .unwrap();
+        assert_eq!(ep, "/v1internal:streamGenerateContent?alt=sse");
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["model"], "gemini-4-neon-low");
+        assert_eq!(v["project"], "proj-1");
+        assert_eq!(v["requestType"], "agent");
+
+        // Down-tiering under RELAY_MAX_EFFORT=medium (no -medium in catalog -> -low).
+        let (_, raw) = p
+            .request(
+                path,
+                br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"MEDIUM"}}}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw).unwrap()["model"],
+            "gemini-4-neon-low"
+        );
+
+        // Above highest advertised effort (XHIGH -> -high) and below lowest (MINIMAL -> -low).
+        let (_, raw) = p
+            .request(
+                path,
+                br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"XHIGH"}}}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw).unwrap()["model"],
+            "gemini-4-neon-high"
+        );
+        let (_, raw) = p
+            .request(
+                path,
+                br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"MINIMAL"}}}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw).unwrap()["model"],
+            "gemini-4-neon-low"
+        );
+
+        // No thinkingLevel picks lowest advertised effort variant.
+        let (_, raw) = p.request(path, br#"{"model":"gemini-4-neon"}"#).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw).unwrap()["model"],
+            "gemini-4-neon-low"
+        );
+
+        // Bare model + web_search.
+        let (ep, raw) = p
+            .request(
+                "/v1beta/models/gemini-3.5-flash-lite:generateContent",
+                br#"{"model":"gemini-3.5-flash-lite","tools":[{"googleSearch":{}}]}"#,
+            )
+            .unwrap();
+        assert_eq!(ep, "/v1internal:generateContent");
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["model"], "gemini-3.5-flash-lite");
+        assert_eq!(v["requestType"], "web_search");
+
+        // Missing model returns ModelUnavailable (not donor fault).
+        assert_eq!(
+            p.request(
+                "/v1beta/models/gemini-99-unknown:generateContent",
+                br#"{"model":"gemini-99-unknown"}"#,
+            ),
+            Err(RequestError::ModelUnavailable)
+        );
+        // Mismatched body model returns Invalid.
+        assert_eq!(
+            p.request(path, br#"{"model":"gemini-3-flash"}"#),
+            Err(RequestError::Invalid)
+        );
+    }
+
+    #[test]
+    fn profile_accepts_same_account_after_token_rotation_and_rejects_switch() {
+        let p = profile(&["gemini-3-flash"], Some("Alice@Example.Test"), "tok-1");
+        let rotated = Login {
+            headers: vec![("Authorization".into(), "Bearer tok-2".into())],
+            secrets: vec![],
+            expires: None,
+        };
+        let same = identity_with_email(Some("alice@example.test"));
+        let other = identity_with_email(Some("bob@example.test"));
+        assert!(p.accepts(&rotated, None, &same));
+        assert!(!p.token_matches(&rotated));
+        assert!(!p.accepts(&rotated, None, &other));
+    }
+
+    #[test]
+    fn stream_unwraps_split_crlf_chunks_and_flushes_eof_without_blank_line() {
+        let mut s = Stream::default();
+        assert!(s.feed(b"data: {\"response\":{\"ok\":").unwrap().is_empty());
+        let out = s
+            .feed(b"1}}\r\n\r\ndata: {\"response\":{\"ok\":2}}\r\n")
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].as_ref(), b"data: {\"ok\":1}\n\n");
+        let last = s.finish().unwrap().expect("final event flushed on EOF");
+        assert_eq!(last.as_ref(), b"data: {\"ok\":2}\n\n");
+        assert!(unwrap(br#"{"not_response":1}"#).is_err());
+
+        let mut big = Stream::default();
+        let huge = vec![b'x'; provider::UsageScanner::LIMIT + 1];
+        assert!(big.feed(&huge).is_err());
     }
 }

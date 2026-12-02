@@ -700,8 +700,11 @@ async fn cmd_status(mut args: Args, paths: &Paths) -> ExitCode {
     }
 }
 
-/// The agents named on the command line (`claude`, `codex`), or both.
-fn agents(args: &mut Args) -> Result<Vec<provider::Provider>, String> {
+/// The agents named on the command line (`claude`, `codex`, `antigravity`), or the defaults.
+fn agents(
+    args: &mut Args,
+    default: &[provider::Provider],
+) -> Result<Vec<provider::Provider>, String> {
     let mut out = Vec::new();
     while let Some(i) = args
         .rest
@@ -714,7 +717,7 @@ fn agents(args: &mut Args) -> Result<Vec<provider::Provider>, String> {
         }
     }
     if out.is_empty() {
-        out = vec![provider::Provider::Claude, provider::Provider::Codex];
+        out = default.to_vec();
     }
     Ok(out)
 }
@@ -728,7 +731,14 @@ async fn cmd_account(mut args: Args, paths: &Paths) -> ExitCode {
     let parsed = (|| -> Result<_, String> {
         let json = args.flag("--json");
         let port: Option<u16> = args.parsed("--port")?;
-        let agents = agents(&mut args)?;
+        let agents = agents(
+            &mut args,
+            &[
+                provider::Provider::Claude,
+                provider::Provider::Codex,
+                provider::Provider::Antigravity,
+            ],
+        )?;
         args.done()?;
         Ok((json, port, agents))
     })();
@@ -787,7 +797,10 @@ async fn cmd_account_check(mut args: Args, paths: &Paths) -> ExitCode {
         let json = args.flag("--json");
         let port: Option<u16> = args.parsed("--port")?;
         let name = args.value("--client-name")?;
-        let agents = agents(&mut args)?;
+        let agents = agents(
+            &mut args,
+            &[provider::Provider::Claude, provider::Provider::Codex],
+        )?;
         args.done()?;
         Ok((json, port, name, agents))
     })();

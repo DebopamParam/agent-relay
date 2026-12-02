@@ -261,13 +261,14 @@ export function Logins({ v, act, preview }) {
   const [adding, setAdding] = useState(false);
   const addable = Object.keys(v.admin || {}).length ? Object.keys(v.admin) : ['claude', 'codex'];
   const [provider, setProvider] = useState(() => addable[0] || 'codex');
+  const selected = addable.includes(provider) ? provider : addable[0];
   const [path, setPath] = useState('');
   const [message, setMessage] = useState('');
   const [pending, setPending] = useState(null);
   const [idleOpen, setIdleOpen] = useState(false);
   const add = async (e) => {
     e.preventDefault();
-    const answer = await act('add_login', { provider, path });
+    const answer = await act('add_login', { provider: selected, path });
     if (answer) { setMessage(answer); setPath(''); setAdding(false); }
   };
   const row = (l) => {
@@ -312,10 +313,10 @@ export function Logins({ v, act, preview }) {
     : html`<ul class="list login-list">${folded.map(row)}</ul>`) : null}
   <div class="row">
     <button type="button" class="small" onClick=${() => { setAdding(!adding); setMessage(''); }} aria-expanded=${adding}>Add a folder…</button>
-    <${Copy} label="Copy prompt" text=${`Read the Find login folders section of the Agent Relay skill at "${v.skill}". Find the folders where my Claude Code and Codex logins live, including custom homes in environment variables, shell setup and CLI wrappers. Report the agent and absolute path for each folder so I can add it in Agent Relay. Do not open, print, copy or refresh any credentials.`} />
+    <${Copy} label="Copy prompt" text=${`Read the Find login folders section of the Agent Relay skill at "${v.skill}". Find the folders where my Claude Code, Codex and Antigravity logins live, including custom homes in environment variables, shell setup and CLI wrappers. Report the agent and absolute path for each folder so I can add it in Agent Relay. Do not open, print, copy or refresh any credentials.`} />
   </div>
   ${adding && html`<form class="login-folder" onSubmit=${add}>
-    <label>Agent <select value=${provider} onChange=${(e) => setProvider(e.target.value)}>
+    <label>Agent <select value=${selected} onChange=${(e) => setProvider(e.target.value)}>
       ${addable.map((id) => html`<option value=${id}>${NAMES[id] ?? id}</option>`)}
     </select></label>
     <label>Login folder <input type="text" value=${path} required onInput=${(e) => setPath(e.target.value)} /></label>
@@ -353,9 +354,9 @@ function Welcome({ v }) {
     ${d.uses && html`<section class="card"><header><h2>Relay account</h2></header>
       <p class="note">A second account from the pool for when your own limit runs out. Start it in a terminal with:</p>
       <div class="cmds"><${Cmd} text="relay claude" /><${Cmd} text="relay codex" /><${Cmd} text="relay antigravity" /></div>
-      <p class="note">Your own claude and codex keep using your own account.</p></section>`}
+      <p class="note">Your own claude, codex and agy keep using your own account.</p></section>`}
     <section class="card checks">
-      ${d.shares && html`<label class="check"><span><b>Keep logins fresh</b><span class="sub">so sharing keeps working when nobody opens Claude Code or Codex</span></span>
+      ${d.shares && html`<label class="check"><span><b>Keep logins fresh</b><span class="sub">so sharing keeps working when nobody opens Claude Code, Codex or Antigravity</span></span>
         <input type="checkbox" id="keep-fresh" checked=${fresh} onChange=${(e) => setFresh(e.target.checked)} /></label>`}
       <label class="check"><span><b>Start with this computer</b><span class="sub">Agent Relay waits in the tray.</span></span>
         <input type="checkbox" id="autostart" checked=${auto} onChange=${(e) => setAuto(e.target.checked)} /></label></section>
@@ -455,7 +456,7 @@ function RelayAccount({ v, act, setTab }) {
         : cli.bundled ? html`<p class="note">The relay command is not installed yet.</p>
           <button onClick=${() => act('install_cli')}>Install the relay command</button>`
         : html`<p class="note">The relay command is not on this computer's PATH.</p>`}
-      <p class="note">Your own claude and codex keep using your own account.</p></section>
+      <p class="note">Your own claude, codex and agy keep using your own account.</p></section>
     <section class="card"><header class="card-head"><h2>In other apps</h2><span class="grow"></span>
       <${Pill} tone=${v.proxy.running ? 'ok' : 'warn'} id="proxy-state">${v.proxy.running ? 'Running' : 'Off'}<//></header>
       <p class="note">T3 Code, herdr, Zed and other apps can use the relay as a separate account, next to your own.</p>
@@ -530,7 +531,7 @@ function AccountCheck({ v, act, client }) {
     ${v.proxy_error && html`<p class="err">${v.proxy_error}</p>`}
     ${!v.proxy.running && html`<button id="retry-proxy" onClick=${() => act('retry_proxy')}>Turn on the local address</button>`}
     <div class="row check-row"><span class="grow note" id="check-result" data-ok=${r ? String(r.ok) : ''}>${busy && !r ? 'Checking…'
-      : !r ? '' : r.ok ? `Everything works for Claude Code and Codex${client ? ` (as "${client}")` : ''}. No tokens used.` : `${bad.length} thing${bad.length > 1 ? 's' : ''} to fix`}</span>
+      : !r ? '' : r.ok ? `Everything works for Claude Code, Codex and Antigravity${client ? ` (as "${client}")` : ''}. No tokens used.` : `${bad.length} thing${bad.length > 1 ? 's' : ''} to fix`}</span>
       <button class="small" id="run-check" disabled=${busy} onClick=${run}>${busy ? 'Checking…' : 'Check again'}</button></div>
     ${bad.length > 0 && html`<ul class="list" id="check-list">${bad.map((c) => html`<li><span class=${`dot ${c.status === 'fail' ? 'bad' : 'warn'}`}></span>
       <div class="what"><b>${c.detail.charAt(0).toUpperCase() + c.detail.slice(1)}</b><span>${c.hint}</span></div></li>`)}</ul>`}

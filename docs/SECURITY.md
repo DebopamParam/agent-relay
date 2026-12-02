@@ -124,4 +124,6 @@ The threats that applied only to these (a leaked setup key, a captured signed re
 The sharing app uses the login's existing Codex authorization headers to read `https://chatgpt.com/backend-api/wham/usage` over TLS on the donor. It sends only numeric usage and reset times, the sample time, and the limit flag to the joined gateway, through the sharing socket's login report. The app neither logs nor persists the provider's response, and the gateway never receives it or the credentials.
 
 
+### Antigravity
+
 Antigravity keeps its Google sign-in and project on the sharing device. The Relay credential goes only to the local gateway proxy, and authenticated Google requests use only the donor's access token. The gateway and donor allowlist the Gemini paths, body fields, and tool types, and refuse other model families. The app does not forward Cloud Code Assist error bodies that may contain account metadata. Keep logins fresh calls the official Antigravity ACP client in the original profile after expiry. Provider uses the already locked `time` crate directly for validated RFC 3339 quota and expiry timestamps (S4).

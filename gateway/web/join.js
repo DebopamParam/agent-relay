@@ -35,7 +35,7 @@
     if (v.uses) {
       const b = v.budget || {};
       const caps = [b.hour && `${tokens(b.hour)} tokens an hour`, b.day && `${tokens(b.day)} a day`].filter(Boolean);
-      roles.append(li(`It gets a relay account for Codex and Claude Code${caps.length ? `, up to ${caps.join(' and ')}` : ''}. Its requests never go to your own computers.`));
+      roles.append(li(`It gets a relay account for Codex, Claude Code and Antigravity${caps.length ? `, up to ${caps.join(' and ')}` : ''}. Its requests never go to your own computers.`));
     }
     const link = `relay://join/${encodeURIComponent(token)}?gateway=${encodeURIComponent(gateway)}`;
     $('openlink').href = link;

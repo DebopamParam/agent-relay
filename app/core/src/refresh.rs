@@ -253,6 +253,10 @@ impl Renewer {
             }
             Ok(())
         }).await;
+        #[cfg(windows)]
+        if let Some(pid) = child.id() {
+            crate::windows::kill_tree(pid);
+        }
         let _ = child.kill().await;
     }
 }
@@ -286,7 +290,9 @@ pub async fn watch(donor: Arc<Donor>) {
             if p == Provider::Antigravity && !donor.shares_antigravity() {
                 continue;
             }
-            renewer.check(p, crate::config::now()).await;
+            if renewer.check(p, crate::config::now()).await == Outcome::Renewed {
+                donor.login_renewed(p);
+            }
         }
         donor.set_renew_failed(renewer.failed());
         tokio::time::sleep(CHECK).await;

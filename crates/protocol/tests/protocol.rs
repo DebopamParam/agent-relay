@@ -302,6 +302,7 @@ fn every_message_round_trips() {
                 muted: false,
                 muted_until: None,
             }),
+            providers: vec!["codex".into(), "claude".into(), "antigravity".into()],
         },
         Control::Refused {
             reason: "unknown_device".into(),

@@ -1049,3 +1049,84 @@ pub fn parse_logins(header: &str) -> Vec<Provider> {
     found.sort_by_key(|p| p.as_str());
     found
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use provider::antigravity::{AntigravityShareReading, FRESH_SECONDS};
+    use provider::Quota;
+
+    #[test]
+    fn antigravity_usage_staleness_missing_buckets_and_early_reset() {
+        let cfg = Config::default();
+        let t = 1_800_000_000.0;
+        let mut shares = BTreeMap::new();
+        shares.insert(
+            Provider::Antigravity,
+            BTreeMap::from([(Window::FiveHour, 40.0), (Window::Week, 40.0)]),
+        );
+        let mut donor = Donor::new("d1", "Desk", "sha", t, shares);
+        donor.logins = Some(vec![Provider::Antigravity]);
+
+        // No sample yet -> Unreachable.
+        assert_eq!(
+            donor.provider_state(&cfg, Provider::Antigravity, t, false),
+            ProviderState::Unreachable
+        );
+
+        // Partial/missing Gemini buckets -> Unreachable.
+        assert!(donor.note_antigravity_usage(
+            &AntigravityShareReading {
+                read_at: t,
+                gemini: None,
+            },
+            t
+        ));
+        assert_eq!(
+            donor.provider_state(&cfg, Provider::Antigravity, t, false),
+            ProviderState::Unreachable
+        );
+
+        // Fresh reading with both windows -> Ok.
+        assert!(donor.note_antigravity_usage(
+            &AntigravityShareReading {
+                read_at: t + 1.0,
+                gemini: Some(Quota {
+                    primary_pct: Some(50.0),
+                    primary_reset_at: Some(t + 3600.0),
+                    secondary_pct: Some(20.0),
+                    secondary_reset_at: Some(t + 86400.0),
+                }),
+            },
+            t + 1.0
+        ));
+        assert_eq!(
+            donor.provider_state(&cfg, Provider::Antigravity, t + 10.0, false),
+            ProviderState::Ok
+        );
+
+        // Early reset (resetTime omitted at 0% used) starts a clean window.
+        assert!(donor.note_antigravity_usage(
+            &AntigravityShareReading {
+                read_at: t + 20.0,
+                gemini: Some(Quota {
+                    primary_pct: Some(0.0),
+                    primary_reset_at: None,
+                    secondary_pct: Some(0.0),
+                    secondary_reset_at: None,
+                }),
+            },
+            t + 20.0
+        ));
+        assert_eq!(
+            donor.windows[&Provider::Antigravity][&Window::FiveHour].pct,
+            0.0
+        );
+
+        // Stale sample (>= FRESH_SECONDS) -> Unreachable.
+        assert_eq!(
+            donor.provider_state(&cfg, Provider::Antigravity, t + 20.0 + FRESH_SECONDS, false),
+            ProviderState::Unreachable
+        );
+    }
+}

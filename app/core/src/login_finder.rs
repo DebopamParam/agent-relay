@@ -224,14 +224,15 @@ fn discover_in(
     siblings.sort();
     folders.extend(siblings.into_iter().map(explicit));
     if provider == Provider::Antigravity {
-        folders.extend(
+        let mut t3_profiles: Vec<PathBuf> =
             std::fs::read_dir(home.join(".t3/userdata/providers/antigravity"))
                 .into_iter()
                 .flatten()
                 .flatten()
                 .map(|entry| entry.path().join("antigravity-acp"))
-                .map(explicit),
-        );
+                .collect();
+        t3_profiles.sort();
+        folders.extend(t3_profiles.into_iter().map(explicit));
     }
 
     let mut seen = HashSet::new();

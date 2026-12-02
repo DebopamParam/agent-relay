@@ -274,4 +274,20 @@ mod tests {
         s.feed(&vec![b'x'; UsageScanner::LIMIT + 1]);
         assert!(s.buffer.is_empty());
     }
+
+    #[test]
+    fn antigravity_sse_and_unary_usage_include_thoughts_and_finish_reason() {
+        let mut sse = UsageScanner::new(Provider::Antigravity);
+        sse.feed(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":120,\"cachedContentTokenCount\":30,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":15}}\n\n");
+        assert!(!sse.finished());
+        sse.feed(b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":120,\"cachedContentTokenCount\":30,\"candidatesTokenCount\":25,\"thoughtsTokenCount\":40}}\n\n");
+        assert!(sse.finished());
+        assert_eq!(sse.tokens(), (120, 30, 65));
+
+        let mut unary = UsageScanner::new(Provider::Antigravity);
+        unary.feed(b"{\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"cachedContentTokenCount\":10,\"candidatesTokenCount\":8,\"thoughtsTokenCount\":12}}");
+        unary.finish_json();
+        assert!(unary.finished());
+        assert_eq!(unary.tokens(), (50, 10, 20));
+    }
 }

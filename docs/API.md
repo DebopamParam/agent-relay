@@ -38,7 +38,7 @@ The dashboard, the deck and the Agent Relay app (the desktop app and `relay`, sh
 }
 ```
 
-`providers` has one entry per agent the donor shares: `codex` and/or `claude`. Each has its own share, usage and limits.
+`providers` has one entry per agent the donor shares: `codex`, `claude`, and/or `antigravity`. Each has its own share, usage and limits.
 
 `state` is one of `ready`, `busy`, `exhausted`, `ceiling`, `paused`, `offline`, `login_rejected`, `unreachable`, `no_login`. When no agent it shares is `ok`: if every one is `login_rejected`, `unreachable` or `no_login`, the donor takes the first of those that any agent has, in that order; otherwise it is `ceiling` when some agent is at the ceiling and none is `exhausted`, and `exhausted` when the relay used a share or hit a limit. Each agent's own `state` is:
 
@@ -592,4 +592,4 @@ The loopback proxy accepts authenticated `POST /antigravity/v1beta/models/<gemin
 
 The donor checks the request again before wrapping it for Cloud Code Assist. It resolves the project and model catalog with its own Google sign-in, maps a thinking level to a catalog model ID, and puts the project only in the upstream JSON body. It unwraps streaming events and unary responses, preserving tool calls, thought signatures, and search grounding. Only function declarations and Google web search are allowed as tools.
 
-A sharing socket may include `antigravity_usage` on an Antigravity account in `status.accounts`. It contains `read_at` (Unix seconds) and `gemini` with the two normalized Gemini percentages and optional reset times. The native quota groups stay on the sharing device. The gateway uses the fresh `gemini-5h` and `gemini-weekly` buckets for sharing limits. A donor without a fresh reading for both Gemini buckets is ineligible. Other groups are shown in the local Logins card.
+A sharing socket may include `antigravity_usage` on an Antigravity account in `status.accounts` (emitted only when `welcome.shares` enables `antigravity`, keeping 0.1.6 apps compatible with 0.1.5 gateways). It contains `read_at` (Unix seconds) and `gemini` with the two normalized Gemini percentages and optional reset times. The native quota groups stay on the sharing device. The gateway uses the fresh `gemini-5h` and `gemini-weekly` buckets for sharing limits. A donor without a fresh reading for both Gemini buckets is ineligible. Other groups are shown in the local Logins card. `welcome` also includes an optional `providers` list (`["codex", "claude", "antigravity"]`) so newer clients know whether the gateway accepts Antigravity requests.

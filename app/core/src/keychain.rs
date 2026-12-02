@@ -296,15 +296,23 @@ pub fn json(secret: &[u8]) -> Option<serde_json::Value> {
     if let Ok(v) = serde_json::from_slice(secret) {
         return Some(v);
     }
-    let text = std::str::from_utf8(secret).ok()?.trim();
-    if let Some(encoded) = text.strip_prefix("go-keyring-base64:") {
+    let decode_go_keyring = |text: &str| {
+        let encoded = text.strip_prefix("go-keyring-base64:")?;
         use base64::Engine as _;
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .ok()?;
-        return serde_json::from_slice(&decoded).ok();
+        serde_json::from_slice(&decoded).ok()
+    };
+    let text = std::str::from_utf8(secret).ok()?.trim();
+    if let Some(v) = decode_go_keyring(text) {
+        return Some(v);
     }
-    serde_json::from_slice(&unhex(text)?).ok()
+    let raw = unhex(text)?;
+    if let Ok(v) = serde_json::from_slice(&raw) {
+        return Some(v);
+    }
+    decode_go_keyring(std::str::from_utf8(&raw).ok()?.trim())
 }
 
 pub fn hex(data: &[u8]) -> String {
@@ -490,5 +498,24 @@ pub(crate) mod tests {
         assert_eq!(kc.find_cached(svc, None), Err(Error::NotFound));
         assert_eq!(kc.find(svc, Some(acct)), Err(Error::NotFound));
         kc.delete(svc, acct).unwrap();
+    }
+
+    #[test]
+    fn json_decodes_go_keyring_base64_plain_and_hex_wrapped() {
+        use base64::Engine as _;
+        let payload = br#"{"auth_method":"consumer","token":{"access_token":"tok-1"}}"#;
+        let encoded = format!(
+            "go-keyring-base64:{}",
+            base64::engine::general_purpose::STANDARD.encode(payload)
+        );
+        assert_eq!(
+            json(encoded.as_bytes()).unwrap()["token"]["access_token"],
+            "tok-1"
+        );
+        let hex_wrapped = hex(format!("{encoded}\n").as_bytes());
+        assert_eq!(
+            json(hex_wrapped.as_bytes()).unwrap()["token"]["access_token"],
+            "tok-1"
+        );
     }
 }

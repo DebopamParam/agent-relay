@@ -856,14 +856,17 @@ impl Engine {
     /// `client_name` when the person picked an app that sends its own. No model call.
     pub async fn account_check(&self, client_name: Option<String>) -> Value {
         let name = client_name.filter(|n| !n.trim().is_empty() && n.len() <= 64);
-        account::check(
-            &self.paths,
-            None,
-            &[Provider::Claude, Provider::Codex, Provider::Antigravity],
-            name.as_deref(),
-        )
-        .await
-        .to_json()
+        let mut agents = vec![Provider::Claude, Provider::Codex];
+        let include_antigravity =
+            self.lock().session.as_ref().is_none_or(|s| {
+                s.link.welcome().is_none() || s.link.supports(Provider::Antigravity)
+            });
+        if include_antigravity {
+            agents.push(Provider::Antigravity);
+        }
+        account::check(&self.paths, None, &agents, name.as_deref())
+            .await
+            .to_json()
     }
 
     /// Turns the local proxy on again: a session without it (its port was taken) restarts,

@@ -126,7 +126,8 @@ impl AntigravityQuota {
 
 pub fn timestamp(value: &str) -> Option<f64> {
     let date = OffsetDateTime::parse(value, &Rfc3339).ok()?;
-    Some(date.unix_timestamp() as f64 + f64::from(date.nanosecond()) / 1e9)
+    let ts = date.unix_timestamp() as f64 + f64::from(date.nanosecond()) / 1e9;
+    (ts.is_finite() && ts > 0.0).then_some(ts)
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -162,5 +163,39 @@ impl AntigravityShareReading {
                             .is_none_or(|t| t.is_finite() && t > 0.0)
                 })
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_rejects_epoch_and_pre_epoch() {
+        assert!(timestamp("1970-01-01T00:00:00Z").is_none());
+        assert!(timestamp("1969-12-31T23:59:59Z").is_none());
+        assert!(timestamp("not-a-timestamp").is_none());
+        assert!(timestamp("2026-12-08T08:33:41Z").is_some_and(|t| t > 1_700_000_000.0));
+    }
+
+    #[test]
+    fn quota_validation_matches_share_reading_validation() {
+        let bad: AntigravityQuota = serde_json::from_value(serde_json::json!({
+            "groups": [{
+                "displayName": "Gemini Models",
+                "buckets": [{
+                    "bucketId": "gemini-5h",
+                    "displayName": "Five Hour",
+                    "window": "5h",
+                    "remainingFraction": 0.5,
+                    "resetTime": "1970-01-01T00:00:00Z"
+                }]
+            }]
+        }))
+        .unwrap();
+        assert!(
+            !bad.valid(),
+            "zero-value protobuf timestamp must be rejected"
+        );
     }
 }

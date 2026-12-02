@@ -381,4 +381,64 @@ mod tests {
         let long = "x".repeat(2049);
         assert!(clean_headers(Provider::Claude, &[("x-app", long.as_str())]).is_none());
     }
+
+    #[test]
+    fn antigravity_routes_and_cross_provider_model_isolation() {
+        assert_eq!(
+            antigravity_route(
+                "/v1beta/models/gemini-4-neon:streamGenerateContent",
+                "alt=sse"
+            ),
+            Some(("gemini-4-neon", true))
+        );
+        assert_eq!(
+            antigravity_route("/v1beta/models/gemini-3.5-flash-lite:generateContent", ""),
+            Some(("gemini-3.5-flash-lite", false))
+        );
+        // Reject effort suffixes, wrong query, colons, and non-gemini models.
+        assert_eq!(
+            antigravity_route(
+                "/v1beta/models/gemini-4-neon-high:streamGenerateContent",
+                "alt=sse"
+            ),
+            None
+        );
+        assert_eq!(
+            antigravity_route("/v1beta/models/gemini-4-neon:streamGenerateContent", ""),
+            None
+        );
+        assert_eq!(
+            antigravity_route("/v1beta/models/gemini-3-flash:generateContent", "alt=sse"),
+            None
+        );
+        assert_eq!(
+            antigravity_route("/v1beta/models/claude-opus-5-5:generateContent", ""),
+            None
+        );
+        // Cross-provider model isolation.
+        assert!(model_allowed(
+            Provider::Antigravity,
+            Some(&Json::Str("gemini-4-neon".into()))
+        ));
+        assert!(!model_allowed(
+            Provider::Antigravity,
+            Some(&Json::Str("claude-opus-5-5".into()))
+        ));
+        assert!(!model_allowed(
+            Provider::Antigravity,
+            Some(&Json::Str("gpt-5".into()))
+        ));
+        assert!(!model_allowed(
+            Provider::Codex,
+            Some(&Json::Str("gemini-4-neon".into()))
+        ));
+        assert!(!model_allowed(
+            Provider::Codex,
+            Some(&Json::Str("GEMINI-3-flash".into()))
+        ));
+        assert!(!model_allowed(
+            Provider::Claude,
+            Some(&Json::Str("gemini-3-flash".into()))
+        ));
+    }
 }

@@ -268,6 +268,10 @@ pub enum Control {
         /// every change.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alerts: Option<Alerts>,
+        /// Providers the gateway supports (e.g. `["codex", "claude", "antigravity"]`).
+        /// Omitted by gateways before 0.1.6, which support `codex` and `claude` only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        providers: Vec<String>,
     },
     /// gw → app: the socket closes.
     Refused { reason: String },
@@ -507,10 +511,15 @@ impl Control {
                 person,
                 roles,
                 warning,
+                providers,
                 ..
             } => {
                 check(short(person, MAX_SHORT), "person")?;
                 check(roles.len() <= 2, "roles")?;
+                check(
+                    providers.len() <= 16 && providers.iter().all(|p| short(p, MAX_SHORT)),
+                    "providers",
+                )?;
                 check(
                     warning.as_deref().is_none_or(|w| w.len() <= MAX_NOTICE),
                     "warning",

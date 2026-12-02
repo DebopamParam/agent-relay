@@ -77,7 +77,7 @@ impl std::fmt::Display for StartError {
                 "This device was not invited to use the pool. Ask the admin for an invite that does.",
             ),
             StartError::NoLogins => f.write_str(
-                "No Codex or Claude Code login on this device. Sign in to at least one first.",
+                "No Codex, Claude Code, or Antigravity login on this device. Sign in to at least one first.",
             ),
             StartError::Port(port, e) => write!(
                 f,

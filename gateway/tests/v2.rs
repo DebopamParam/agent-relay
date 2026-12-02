@@ -296,6 +296,7 @@ enum Msg {
 }
 
 /// How a connection attempt ended.
+#[allow(clippy::large_enum_variant)]
 enum Hello {
     Welcome(Box<(Control, Ws)>),
     /// The last control message before the close, and the close code.

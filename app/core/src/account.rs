@@ -391,11 +391,10 @@ pub fn account_text(v: &Value, accounts: &[Account]) -> String {
         out.push_str(&format!("  → {h}\n"));
     }
     for a in accounts {
-        out.push_str(&format!(
-            "\n{}\n  home    {}\n",
-            a.label(),
-            a.home.display()
-        ));
+        out.push_str(&format!("\n{}\n", a.label()));
+        if !a.home_env().is_empty() {
+            out.push_str(&format!("  home    {}\n", a.home.display()));
+        }
         for (i, (k, x)) in a.env.iter().enumerate() {
             let lead = if i == 0 { "env     " } else { "        " };
             let shown = if x.is_empty() {
@@ -832,15 +831,24 @@ pub async fn check(
                     Provider::Antigravity => "the gateway accepts Antigravity".to_string(),
                 },
             ),
-            Client::Refused(_) => {
-                let line = format!("RELAY_CODEX_CLIENTS={name}");
-                r.fail(
-                    &id,
-                    format!("the gateway refuses Codex client name \"{name}\""),
-                    format!("Send your relay admin this line to add to the gateway's settings (next to any names already there, comma-separated), then restart the gateway: {line}"),
-                    exit::CLIENT_REFUSED,
-                );
-                r.admin_line = Some(line);
+            Client::Refused(msg) => {
+                if agent == Provider::Codex {
+                    let line = format!("RELAY_CODEX_CLIENTS={name}");
+                    r.fail(
+                        &id,
+                        format!("the gateway refuses Codex client name \"{name}\""),
+                        format!("Send your relay admin this line to add to the gateway's settings (next to any names already there, comma-separated), then restart the gateway: {line}"),
+                        exit::CLIENT_REFUSED,
+                    );
+                    r.admin_line = Some(line);
+                } else {
+                    r.fail(
+                        &id,
+                        format!("the gateway refuses {} client: {msg}", agent.name()),
+                        "Update the Agent Relay app or gateway and run `relay account check` again.",
+                        exit::CLIENT_REFUSED,
+                    );
+                }
             }
             Client::Unknown(status, m) => r.fail(
                 &id,

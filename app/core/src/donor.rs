@@ -247,7 +247,7 @@ impl Logins {
     pub fn read(&self, provider: Provider) -> Result<Login, String> {
         match provider {
             Provider::Codex => self.codex(),
-            Provider::Antigravity => self.antigravity().map(|(login, _)| login),
+            Provider::Antigravity => self.antigravity().map(|(login, _, _)| login),
             Provider::Claude => self.claude(),
         }
     }
@@ -292,11 +292,12 @@ impl Logins {
         }
     }
 
-    pub(crate) fn antigravity(&self) -> Result<(Login, Option<String>), String> {
+    pub(crate) fn antigravity(&self) -> Result<(Login, Option<String>, Identity), String> {
         let data = self.json(Provider::Antigravity)?;
         if data.get("auth_method").and_then(Value::as_str) != Some("consumer") {
             return Err("Antigravity sharing requires a personal Google sign-in.".into());
         }
+        let identity = antigravity_identity(&data);
         let token = &data["token"];
         let access = token["access_token"]
             .as_str()
@@ -327,6 +328,7 @@ impl Logins {
                 expires,
             },
             project,
+            identity,
         ))
     }
 
@@ -711,6 +713,8 @@ pub struct Donor {
     st: Mutex<State>,
     /// A change the gateway should hear now (the link sends `status`).
     pub changed: Arc<Notify>,
+    /// Wakes `antigravity::watch` immediately when the login changes or renews.
+    pub(crate) antigravity_wake: Arc<Notify>,
 }
 
 impl Donor {
@@ -798,6 +802,7 @@ impl Donor {
                 renew_failed: Vec::new(),
             }),
             changed: Arc::new(Notify::new()),
+            antigravity_wake: Arc::new(Notify::new()),
         })
     }
 
@@ -862,15 +867,51 @@ impl Donor {
     }
 
     pub(crate) fn set_antigravity(&self, profile: crate::antigravity::Profile) {
-        self.lock().antigravity = Some(profile);
+        let mut st = self.lock();
+        let read_at = profile.reading.read_at;
+        let weekly = profile.reading.quota.gemini();
+        st.antigravity = Some(profile);
+        let p = Provider::Antigravity;
+        if st
+            .weekly_usage
+            .get(&p)
+            .is_none_or(|usage| usage.2 <= read_at)
+        {
+            match weekly.and_then(|q| q.secondary_pct.map(|pct| (pct, q.secondary_reset_at))) {
+                Some((pct, reset)) => {
+                    st.weekly_usage.insert(p, (pct, reset, read_at));
+                }
+                None => {
+                    st.weekly_usage.remove(&p);
+                }
+            }
+        }
+        drop(st);
         self.changed.notify_one();
     }
 
     pub fn antigravity_usage(&self) -> Option<provider::antigravity::AntigravityUsageReading> {
-        self.lock()
-            .antigravity
-            .as_ref()
-            .map(|profile| profile.reading.clone())
+        let profile = self.lock().antigravity.clone()?;
+        if let Ok((login, project, identity)) = self.logins.antigravity() {
+            if !profile.accepts(&login, project.as_deref(), &identity) {
+                return None;
+            }
+        }
+        Some(profile.reading)
+    }
+
+    /// Clears the cached login scan after in-place renewal so the renewed token is picked up
+    /// immediately (and wakes the Antigravity poller without waiting for its 3-minute timer).
+    pub(crate) fn login_renewed(&self, provider: Provider) {
+        {
+            let mut st = self.lock();
+            st.logins.0 = None;
+            st.rejected.remove(&provider);
+        }
+        if provider == Provider::Antigravity {
+            self.antigravity_wake.notify_one();
+        }
+        self.changed.notify_one();
     }
 
     pub(crate) fn codex_usage(&self) -> Option<CodexUsageReading> {
@@ -929,8 +970,23 @@ impl Donor {
                 .filter_map(|p| Some((*p, fingerprint(&self.logins.read(*p).ok()?.headers))))
                 .collect();
             let mut back = Vec::new();
+            let mut wake_antigravity = false;
             {
                 let mut st = self.lock();
+                if st.logins.1.get(&Provider::Antigravity) != found.get(&Provider::Antigravity) {
+                    wake_antigravity = true;
+                    if let Some(profile) = st.antigravity.as_ref() {
+                        let still_same =
+                            self.logins
+                                .antigravity()
+                                .is_ok_and(|(login, project, identity)| {
+                                    profile.accepts(&login, project.as_deref(), &identity)
+                                });
+                        if !still_same {
+                            st.antigravity = None;
+                        }
+                    }
+                }
                 st.logins = (Some(Instant::now()), found.clone());
                 let rejected: Vec<(Provider, String)> =
                     st.rejected.iter().map(|(p, m)| (*p, m.clone())).collect();
@@ -948,6 +1004,9 @@ impl Donor {
                     "the {} login changed. Offering it again.",
                     p.name()
                 ));
+            }
+            if wake_antigravity {
+                self.antigravity_wake.notify_one();
             }
         }
         let st = self.lock();
@@ -1018,9 +1077,13 @@ impl Donor {
             .weekly_usage
             .get(&provider)
             .and_then(|(pct, reset, read)| {
-                let fresh = provider != Provider::Codex
-                    || self.codex_usage_target.is_none()
-                    || now - read <= CODEX_USAGE_FRESH_SECONDS;
+                let fresh = match provider {
+                    Provider::Codex => {
+                        self.codex_usage_target.is_none() || now - read <= CODEX_USAGE_FRESH_SECONDS
+                    }
+                    Provider::Antigravity => now - read <= provider::antigravity::FRESH_SECONDS,
+                    Provider::Claude => true,
+                };
                 (fresh && reset.is_none_or(|at| now < at)).then_some(*pct)
             });
         donor_side::limited_locally(self.settings.stop_at, pct)
@@ -1317,53 +1380,96 @@ impl JobRun {
             });
             return self.refuse(provider, decline).await;
         }
-        let login = match d.logins.read(provider) {
-            Ok(l) => l,
-            Err(e) => {
-                crate::say(&format!("✗ cannot read the {name} login: {e}"));
-                d.lock().logins.0 = None; // report it missing at once
-                d.changed.notify_one();
-                let mut meta = Meta::new();
-                meta.insert("relay-reason".into(), "login_unavailable".into());
-                return self
-                    .answer(
-                        503,
-                        meta,
-                        &error_body("Donor login unavailable", "api_error"),
-                    )
-                    .await;
+        let antigravity = provider == Provider::Antigravity;
+        let (login, agy_project, agy_identity) = if antigravity {
+            match d.logins.antigravity() {
+                Ok((l, p, id)) => (l, p, Some(id)),
+                Err(e) => {
+                    crate::say(&format!("✗ cannot read the {name} login: {e}"));
+                    d.lock().logins.0 = None; // report it missing at once
+                    d.changed.notify_one();
+                    let mut meta = Meta::new();
+                    meta.insert("relay-reason".into(), "login_unavailable".into());
+                    return self
+                        .answer(
+                            503,
+                            meta,
+                            &error_body("Donor login unavailable", "api_error"),
+                        )
+                        .await;
+                }
+            }
+        } else {
+            match d.logins.read(provider) {
+                Ok(l) => (l, None, None),
+                Err(e) => {
+                    crate::say(&format!("✗ cannot read the {name} login: {e}"));
+                    d.lock().logins.0 = None; // report it missing at once
+                    d.changed.notify_one();
+                    let mut meta = Meta::new();
+                    meta.insert("relay-reason".into(), "login_unavailable".into());
+                    return self
+                        .answer(
+                            503,
+                            meta,
+                            &error_body("Donor login unavailable", "api_error"),
+                        )
+                        .await;
+                }
             }
         };
         if let Err(decline) = donor_side::check_body(provider, &body) {
             crate::say(&format!("✗ {id}  refused: {}", decline.message(provider)));
             return self.refuse(provider, decline).await;
         }
-        let antigravity = provider == Provider::Antigravity;
         let (path, send_headers, body) = if antigravity {
-            let attempt = d
-                .lock()
-                .antigravity
-                .as_ref()
-                .filter(|profile| profile.accepts(&login))
-                .filter(|profile| {
-                    config::now() - profile.reading.read_at < provider::antigravity::FRESH_SECONDS
-                })
-                .and_then(|profile| profile.request(path, &body));
-            let Some((path, body)) = attempt else {
+            let identity = agy_identity.as_ref().expect("antigravity identity");
+            let profile = {
+                let st = d.lock();
+                st.antigravity
+                    .as_ref()
+                    .filter(|profile| {
+                        profile.accepts(&login, agy_project.as_deref(), identity)
+                            && config::now() - profile.reading.read_at
+                                < provider::antigravity::FRESH_SECONDS
+                    })
+                    .cloned()
+            };
+            let Some(profile) = profile else {
+                d.antigravity_wake.notify_one();
                 let mut meta = Meta::new();
                 meta.insert("relay-reason".into(), "unreachable".into());
                 return self
                     .answer(
                         503,
                         meta,
-                        &error_body(
-                            "This Antigravity login has no matching model or current quota",
-                            "api_error",
-                        ),
+                        &error_body("This Antigravity login has no current quota", "api_error"),
                     )
                     .await;
             };
-            (path, login.headers.clone(), body)
+            if !profile.token_matches(&login) {
+                // Same account with a rotated access token: continue serving, refresh in background.
+                d.antigravity_wake.notify_one();
+            }
+            match profile.request(path, &body) {
+                Ok((path, body)) => (path, login.headers.clone(), body),
+                Err(crate::antigravity::RequestError::ModelUnavailable) => {
+                    let mut meta = Meta::new();
+                    meta.insert("content-type".into(), "application/json".into());
+                    let raw = json!({"error":{"code":404,"status":"NOT_FOUND","message":"Requested Gemini model is not available on this donor"}})
+                        .to_string()
+                        .into_bytes();
+                    return self.answer(404, meta, &raw).await;
+                }
+                Err(crate::antigravity::RequestError::Invalid) => {
+                    let mut meta = Meta::new();
+                    meta.insert("content-type".into(), "application/json".into());
+                    let raw = json!({"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Invalid Antigravity request"}})
+                        .to_string()
+                        .into_bytes();
+                    return self.answer(400, meta, &raw).await;
+                }
+            }
         } else {
             (
                 path,
@@ -1471,6 +1577,8 @@ impl JobRun {
                 cached: cached.max(0) as u64,
                 output: output.max(0) as u64,
             };
+            meta.entry("content-type".into())
+                .or_insert_with(|| "application/json".into());
             if self
                 .send(Control::ResHead {
                     id: self.id,

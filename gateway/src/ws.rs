@@ -1502,6 +1502,10 @@ fn welcome_for(
         warning,
         errors: crate::obs::enabled(),
         alerts: Some(crate::slack::alerts_for(inner, device, crate::now())),
+        providers: Provider::ALL
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect(),
     }
 }
 
