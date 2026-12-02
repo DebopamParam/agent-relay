@@ -531,7 +531,7 @@ function AccountCheck({ v, act, client }) {
     ${v.proxy_error && html`<p class="err">${v.proxy_error}</p>`}
     ${!v.proxy.running && html`<button id="retry-proxy" onClick=${() => act('retry_proxy')}>Turn on the local address</button>`}
     <div class="row check-row"><span class="grow note" id="check-result" data-ok=${r ? String(r.ok) : ''}>${busy && !r ? 'Checking…'
-      : !r ? '' : r.ok ? `Everything works for Claude Code, Codex and Antigravity${client ? ` (as "${client}")` : ''}. No tokens used.` : `${bad.length} thing${bad.length > 1 ? 's' : ''} to fix`}</span>
+      : !r ? '' : r.ok ? `Everything works for ${r.checks?.some((c) => c.id === 'client:agy') ? 'Claude Code, Codex and Antigravity' : 'Claude Code and Codex'}${client ? ` (as "${client}")` : ''}. No tokens used.` : `${bad.length} thing${bad.length > 1 ? 's' : ''} to fix`}</span>
       <button class="small" id="run-check" disabled=${busy} onClick=${run}>${busy ? 'Checking…' : 'Check again'}</button></div>
     ${bad.length > 0 && html`<ul class="list" id="check-list">${bad.map((c) => html`<li><span class=${`dot ${c.status === 'fail' ? 'bad' : 'warn'}`}></span>
       <div class="what"><b>${c.detail.charAt(0).toUpperCase() + c.detail.slice(1)}</b><span>${c.hint}</span></div></li>`)}</ul>`}

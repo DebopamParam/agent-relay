@@ -293,3 +293,24 @@ impl Job {
         self.meta.clear();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn donor_fault_triggers_failover_on_502_unreachable_and_not_on_consumer_404() {
+        let mut unreachable = Meta::new();
+        unreachable.insert("relay-reason".into(), "unreachable".into());
+        assert_eq!(
+            donor_fault(502, &unreachable),
+            Some(DonorFault::Unreachable)
+        );
+        assert_eq!(donor_fault(503, &unreachable), None);
+
+        let mut not_found = Meta::new();
+        not_found.insert("content-type".into(), "application/json".into());
+        assert_eq!(donor_fault(404, &not_found), None);
+        assert_eq!(donor_fault(400, &not_found), None);
+    }
+}

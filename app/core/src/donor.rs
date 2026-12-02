@@ -892,12 +892,10 @@ impl Donor {
 
     pub fn antigravity_usage(&self) -> Option<provider::antigravity::AntigravityUsageReading> {
         let profile = self.lock().antigravity.clone()?;
-        if let Ok((login, project, identity)) = self.logins.antigravity() {
-            if !profile.accepts(&login, project.as_deref(), &identity) {
-                return None;
-            }
-        }
-        Some(profile.reading)
+        let (login, project, identity) = self.logins.antigravity().ok()?;
+        profile
+            .accepts(&login, project.as_deref(), &identity)
+            .then_some(profile.reading)
     }
 
     /// Clears the cached login scan after in-place renewal so the renewed token is picked up
@@ -984,6 +982,7 @@ impl Donor {
                                 });
                         if !still_same {
                             st.antigravity = None;
+                            st.weekly_usage.remove(&Provider::Antigravity);
                         }
                     }
                 }
@@ -1441,7 +1440,7 @@ impl JobRun {
                 meta.insert("relay-reason".into(), "unreachable".into());
                 return self
                     .answer(
-                        503,
+                        502,
                         meta,
                         &error_body("This Antigravity login has no current quota", "api_error"),
                     )

@@ -183,6 +183,8 @@ pub enum ReqError {
     Offline,
     /// This device does not use the pool.
     NotUser,
+    /// The connected gateway does not support this provider yet.
+    Unsupported,
 }
 
 impl Link {
@@ -709,15 +711,19 @@ impl Link {
         Ok(code)
     }
 
-    /// Whether the connected gateway accepts requests for `provider`.
-    pub fn supports(&self, provider: Provider) -> bool {
+    fn supports_locked(st: &State, provider: Provider) -> bool {
         if provider != Provider::Antigravity {
             return true;
         }
-        self.lock().welcome.as_ref().is_some_and(|w| {
+        st.welcome.as_ref().is_some_and(|w| {
             w.providers.iter().any(|p| p == provider.as_str())
                 || w.shares.get(provider.as_str()).is_some()
         })
+    }
+
+    /// Whether the connected gateway accepts requests for `provider`.
+    pub fn supports(&self, provider: Provider) -> bool {
+        Self::supports_locked(&self.lock(), provider)
     }
 
     /// The `status` for now.
@@ -967,6 +973,9 @@ impl Link {
         let (tx, rx) = mpsc::unbounded_channel();
         let out = {
             let mut s = self.lock();
+            if !Self::supports_locked(&s, provider) {
+                return Err(ReqError::Unsupported);
+            }
             let Some(out) = s.out.clone() else {
                 return Err(ReqError::Offline);
             };

@@ -144,12 +144,6 @@ async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
     let Some((provider, upstream, query)) = route else {
         return fail(404, "Not relayed");
     };
-    if p.link.welcome().is_some() && !p.link.supports(provider) {
-        return fail(
-            501,
-            "This relay gateway does not support Antigravity yet. Ask the admin to update it.",
-        );
-    }
     // One id for the request on every side: this proxy's log, the gateway's (and
     // VictoriaLogs), the donor's, error reports, and the response header.
     let rid = protocol::new_request_id();
@@ -175,6 +169,11 @@ async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
                         .into(),
                 ),
                 ReqError::Offline => (502, "Cannot reach the relay gateway".into()),
+                ReqError::Unsupported => (
+                    501,
+                    "This relay gateway does not support Antigravity yet. Ask the admin to update it."
+                        .into(),
+                ),
             };
             crate::say(&format!("✗ {rid}  {name}  not sent ({code})"));
             return with_rid(fail(code, &message), &rid);

@@ -24,7 +24,53 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 struct Poll {
     next: Option<Instant>,
     delay: Option<Duration>,
+    attempted_fingerprint: Option<String>,
     profile: Option<Profile>,
+}
+
+impl Poll {
+    fn schedule_check(
+        &self,
+        current_fp: &str,
+        now: Instant,
+    ) -> (Option<Duration>, Option<Profile>) {
+        let same_token = self
+            .profile
+            .as_ref()
+            .is_some_and(|p| p.fingerprint == current_fp);
+        let cached = same_token.then(|| self.profile.clone()).flatten();
+        let already_attempted = self.attempted_fingerprint.as_deref() == Some(current_fp);
+        let wait = if same_token || already_attempted {
+            self.next.and_then(|n| n.checked_duration_since(now))
+        } else {
+            None
+        };
+        (wait, cached)
+    }
+
+    fn record_attempt(
+        &mut self,
+        current_fp: String,
+        refreshed: Option<&Profile>,
+        now: Instant,
+    ) -> Duration {
+        self.attempted_fingerprint = Some(current_fp);
+        let next_delay = if refreshed.is_some() {
+            self.delay = None;
+            RECHECK
+        } else {
+            let d = self
+                .delay
+                .map_or(RECHECK, |prev| (prev * 2).min(MAX_BACKOFF));
+            self.delay = Some(d);
+            d
+        };
+        self.next = Some(now + next_delay);
+        if let Some(profile) = refreshed {
+            self.profile = Some(profile.clone());
+        }
+        next_delay
+    }
 }
 
 static POLLS: LazyLock<Mutex<HashMap<PathBuf, Poll>>> =
@@ -266,20 +312,11 @@ pub(crate) async fn watch(donor: Arc<Donor>) {
             continue;
         };
         let now = Instant::now();
+        let current_fp = crate::donor::fingerprint(&login.headers);
         let (wait, cached) = {
             let mut polls = POLLS.lock().unwrap_or_else(|e| e.into_inner());
             let poll = polls.entry(folder.clone()).or_default();
-            let same_token = poll
-                .profile
-                .as_ref()
-                .is_some_and(|p| p.token_matches(&login));
-            let cached = same_token.then(|| poll.profile.clone()).flatten();
-            let wait = if same_token {
-                poll.next.and_then(|n| n.checked_duration_since(now))
-            } else {
-                None
-            };
-            (wait, cached)
+            poll.schedule_check(&current_fp, now)
         };
         if let Some(profile) = cached {
             if donor.antigravity_usage().is_none() {
@@ -300,21 +337,7 @@ pub(crate) async fn watch(donor: Arc<Donor>) {
         let delay = {
             let mut polls = POLLS.lock().unwrap_or_else(|e| e.into_inner());
             let poll = polls.entry(folder.clone()).or_default();
-            let next_delay = if refreshed.is_some() {
-                poll.delay = None;
-                RECHECK
-            } else {
-                let d = poll
-                    .delay
-                    .map_or(RECHECK, |prev| (prev * 2).min(MAX_BACKOFF));
-                poll.delay = Some(d);
-                d
-            };
-            poll.next = Some(Instant::now() + next_delay);
-            if let Some(ref profile) = refreshed {
-                poll.profile = Some(profile.clone());
-            }
-            next_delay
+            poll.record_attempt(current_fp, refreshed.as_ref(), Instant::now())
         };
         if let Some(profile) = refreshed {
             // Guard against an account switch while refresh() was in flight.
@@ -558,5 +581,33 @@ mod tests {
         let mut big = Stream::default();
         let huge = vec![b'x'; provider::UsageScanner::LIMIT + 1];
         assert!(big.feed(&huge).is_err());
+    }
+
+    #[test]
+    fn failed_refresh_after_token_rotation_honors_backoff_on_wakeup() {
+        let mut poll = Poll::default();
+        let t0 = Instant::now();
+        let p = profile(&["gemini-3-flash"], Some("alice@example.test"), "tok-1");
+        let fp1 = p.fingerprint.clone();
+        let fp2 = crate::donor::fingerprint(&[("Authorization".into(), "Bearer tok-2".into())]);
+
+        // Initial poll succeeds with tok-1.
+        assert_eq!(poll.schedule_check(&fp1, t0).0, None);
+        poll.record_attempt(fp1.clone(), Some(&p), t0);
+        assert!(poll
+            .schedule_check(&fp1, t0 + Duration::from_secs(1))
+            .0
+            .is_some());
+
+        // Token rotates to tok-2 -> immediate poll is allowed once.
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(poll.schedule_check(&fp2, t1).0, None);
+
+        // Refresh fails for tok-2 -> backoff MUST be honored even if woken immediately!
+        let delay = poll.record_attempt(fp2.clone(), None, t1);
+        assert_eq!(delay, RECHECK);
+        let (wait, cached) = poll.schedule_check(&fp2, t1 + Duration::from_secs(1));
+        assert!(cached.is_none());
+        assert!(wait.is_some_and(|w| w > Duration::from_secs(170)));
     }
 }
