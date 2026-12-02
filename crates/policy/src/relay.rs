@@ -684,5 +684,8 @@ pub fn bench(donor: &mut Donor, provider: Provider, meta: &Meta, t: f64) -> f64 
         .limit_strikes
         .insert(provider, strikes.saturating_add(1));
     donor.limited_until.insert(provider, until);
+    if provider == Provider::Codex {
+        donor.codex_benched_at = Some(t);
+    }
     until
 }

@@ -1,6 +1,6 @@
 # Agent Relay
 
-Use Codex or Claude Code on one computer with the login of another. A gateway on a VPS sits in the middle and enforces the rules. The computer that shares its login only relays requests; it never runs prompts or tools.
+Use Codex, Claude Code, or Antigravity on one computer with the login of another. A gateway on a VPS sits in the middle and enforces the rules. The computer that shares its login only relays requests; it never runs prompts or tools.
 
 ![Dashboard with live traffic: consumers and donors joined through the gateway, one donor selected so only the consumers it serves stay lit, with its shares, relations and activity beside the map](docs/images/dashboard.png)
 
@@ -29,7 +29,7 @@ Each computer runs the **Agent Relay** app (or its terminal twin, `relay`) and k
 - **Busy donors queue, they do not fail.** Each donor serves as many requests at once as it has slots (2 by default). When every donor is full, requests wait for the next free slot, oldest first, up to `RELAY_QUEUE_SECONDS` (240 by default). A session waits for a slot on its own donor, where its cache is, for up to `RELAY_PIN_WAIT_SECONDS` (30) before it moves to a free one. A computer that goes offline is noticed within seconds and its requests go elsewhere.
 - **A broken donor login does not reach the user.** If the provider rejects a donor's login, or the app cannot read it or reach the provider, the request goes to another donor and that donor is set aside until its login changes. The app keeps logins fresh with the agent's own CLI before they expire.
 - **Separate profiles.** The using computer gets its own Codex and Claude Code profiles for the relay. Its personal `~/.codex` and `~/.claude` are not touched.
-- **One provider per agent.** Codex takes only OpenAI models and Claude Code only Claude models. The gateway and the sharing app both refuse anything else.
+- **One provider per agent.** Codex takes OpenAI models, Claude Code takes Claude models, and Antigravity takes Gemini models. The gateway and the sharing app both refuse anything else.
 - **The gateway trusts nothing the user's client sends:**
   - It accepts only the request fields the real agents send, and caps effort and output size.
   - It refuses provider-hosted tools other than search.
@@ -74,7 +74,7 @@ On the dashboard, **Add person** asks for their name and the computer's, then wh
 
 **People** lists everyone with their computers, roles, online state, app version, logins that could not be renewed, and what they used from and gave to the pool in the last hour and day; there the admin changes a computer's share caps or budgets, revokes an invite, asks a computer for its logs, or removes it. **Settings** sets the minimum app version (now, in 24 hours, or a warning only), shows the models seen per agent, and can limit each agent to a list of models.
 
-**Settings → Show the pool in the apps** (off by default) gives every app a read-only **Pool** tab: who is sharing each agent and in what state, what is left of each share and when it resets, the person's own budget, and below that the dashboard's main view. Each shared account has its own row under its agent, labeled with the person's and computer's names. **Left for you** leaves out all the accounts on your computers. The view omits account emails, login folders, keys, invites, addresses and prompts. `relay pool` prints the same summary in a terminal (`--json` for scripts). Turning it off hides the tab at once.
+**Settings → Show the pool in the apps** (off by default) gives every app a read-only **Pool** tab: who is sharing each agent and in what state, what is left of each share and when it resets, the person's own budget, and below that the dashboard's main view. Each shared account has its own row under its agent, labeled with the person's and computer's names. **Left for you** leaves out all the accounts on your computers. The view omits account emails, login folders, keys, invites, addresses and prompts. `relay pool` prints the same summary in a terminal (`--json` for scripts). The Pool map keeps consumers and donors connected to the gateway in a small window, with smaller cards and meters. Turning it off hides the tab at once.
 
 ### Slack alerts (optional)
 
@@ -96,6 +96,10 @@ On Windows the installer is for the person only: it needs no administrator and i
 From then on the app starts with the computer, sits in the tray (sharing, paused, needs attention, offline) and keeps logins fresh (on by default; **Settings → Keep logins fresh**). The owner can pause an agent or change its 5-hour and weekly shares under **This computer**. If the owner has never chosen a share, the device shares 70%, even when an admin's saved cap is higher. A lower cap reduces the default, and the gateway reduces any saved cap above 90% to 90%. Closing the window keeps it running; Quit in the tray menu stops it.
 
 In a wide window, **This computer** shows active logins side by side. Each login shows its last reported usage. Open **Adjust shares** for its controls or **Login details** for its folder and renewal time.
+
+When sharing Codex, Agent Relay checks each enabled login’s usage directly with OpenAI every three minutes, including while it is idle or stopped. Errors increase the wait between checks. The Logins card shows the percentages OpenAI last reported and explains when a window has no current reading.
+
+With the Antigravity CLI installed, run `relay antigravity` to use Gemini through the pool. The admin enables Antigravity share caps on the donor. The donor uses its personal Google sign-in from Antigravity or an Antigravity profile in T3 Code. **This computer → Logins** shows Google's own groups, remaining quota and resets. **Keep logins fresh** asks Antigravity to renew an expired sign-in in place. If the CLI is missing or renewal fails, open Antigravity and sign in on the donor.
 
 With Google Antigravity CLI installed on the PATH, `relay agy [args]` starts the official CLI locally with its usual profile. It works before joining a gateway. **Settings → Local Antigravity CLI** has the terminal command.
 

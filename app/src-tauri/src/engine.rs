@@ -752,6 +752,13 @@ impl Engine {
                     "renew_failed": state["renew_failed"].as_array().is_some_and(|a| a.iter().any(|r| r == p.as_str())),
                     "shared": admin.contains_key(&p), "enabled": enabled,
                     "shares": shares,
+                    "quota": if p == Provider::Antigravity {
+                        active.and_then(|d| d.antigravity_usage()).map(|reading| {
+                            json!({"groups": reading.quota.groups, "buckets": reading.quota.buckets, "stale": config::now() - reading.read_at >= provider::antigravity::FRESH_SECONDS})
+                        })
+                    } else {
+                        None
+                    },
                     "view": account_view,
                 })
             }).collect()
@@ -832,7 +839,11 @@ impl Engine {
                     "env": a.env, "command": a.command(), "launcher": format!("relay {}", p.as_str()),
                 })
             };
-            v["accounts"] = json!({"claude": one(Provider::Claude), "codex": one(Provider::Codex)});
+            v["accounts"] = json!({
+                "claude": one(Provider::Claude),
+                "codex": one(Provider::Codex),
+                "antigravity": one(Provider::Antigravity),
+            });
             v["local_key"] = json!(key);
         }
         // The skill the person's coding agent reads, kept current by boot().
@@ -845,14 +856,17 @@ impl Engine {
     /// `client_name` when the person picked an app that sends its own. No model call.
     pub async fn account_check(&self, client_name: Option<String>) -> Value {
         let name = client_name.filter(|n| !n.trim().is_empty() && n.len() <= 64);
-        account::check(
-            &self.paths,
-            None,
-            &[Provider::Claude, Provider::Codex],
-            name.as_deref(),
-        )
-        .await
-        .to_json()
+        let mut agents = vec![Provider::Claude, Provider::Codex];
+        let include_antigravity =
+            self.lock().session.as_ref().is_none_or(|s| {
+                s.link.welcome().is_none() || s.link.supports(Provider::Antigravity)
+            });
+        if include_antigravity {
+            agents.push(Provider::Antigravity);
+        }
+        account::check(&self.paths, None, &agents, name.as_deref())
+            .await
+            .to_json()
     }
 
     /// Turns the local proxy on again: a session without it (its port was taken) restarts,
@@ -1215,7 +1229,7 @@ mod tests {
         assert!(e.paused());
         let saved: Value = config::read_json(&paths.owner()).unwrap();
         assert_eq!(saved["key"], "k".repeat(30));
-        assert_eq!(saved["paused"], json!(["claude", "codex"]));
+        assert_eq!(saved["paused"], json!(["antigravity", "claude", "codex"]));
         assert!(e.set_share("claude", "5h", 5.0).is_err());
         e.set_paused(false).unwrap();
         assert!(!e.paused());

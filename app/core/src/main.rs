@@ -7,10 +7,10 @@
 //! relay codex [codex arguments]      relay claude [claude arguments]
 //! relay status [--json]
 //! relay pool [--json]
-//! relay account [claude|codex] [--json] [--port P]
-//! relay account check [claude|codex] [--client-name NAME] [--json] [--port P]
+//! relay account [claude|codex|antigravity] [--json] [--port P]
+//! relay account check [claude|codex|antigravity] [--client-name NAME] [--json] [--port P]
 //! relay skill path | print
-//! relay owner [pause|resume <codex|claude>]
+//! relay owner [pause|resume <codex|claude|antigravity>]
 //! ```
 //!
 //! One process may share and serve at once, over one socket.
@@ -36,22 +36,23 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
                        keep the local proxy running for apps that start the CLI themselves
   relay codex [args]   start Codex through the relay (arguments pass through)
   relay claude [args]  start Claude Code through the relay
+  relay antigravity [args]  use Gemini through the pool
   relay agy [args]     start Google Antigravity locally with your own sign-in
   relay status [--json]
   relay pool [--json]  who shares each agent right now and what is left, if the admin shows
                        the pool in the apps
-  relay account [claude|codex] [--json] [--port P]
+  relay account [claude|codex|antigravity] [--json] [--port P]
                        the relay as a separate account for other apps: home, env, proxy state
-  relay account check [claude|codex] [--client-name NAME] [--json] [--port P]
+  relay account check [claude|codex|antigravity] [--client-name NAME] [--json] [--port P]
                        check that account end to end, without spending tokens
   relay skill path     the folder of the skill a coding agent reads to set the account up in
                        an app (kept current in the app's home); relay skill print: its text
   relay send-logs      send this device's log to the relay admin
   relay ask-donors     ask donors on the relay's Slack channel to come online (at most once
                        per 12 hours; the admin can pause it)
-  relay owner [pause|resume <codex|claude>]
+  relay owner [pause|resume <codex|claude|antigravity>]
 
-Share extra login folders with repeatable --codex-home <dir> and --claude-home <dir>.
+Share extra login folders with repeatable --codex-home <dir>, --claude-home <dir> and --antigravity-home <dir>.
 
 Files live in $RELAY_APP_HOME (default ~/.config/agent-relay; on macOS ~/Library/Application
 Support/Agent Relay; on Windows %APPDATA%\\Agent Relay).";
@@ -151,7 +152,7 @@ fn main() -> ExitCode {
     let _errors = relay_core::obs::init(&paths.home, "relay");
     if matches!(
         command.as_str(),
-        "share" | "serve" | "codex" | "run" | "claude" | "send-logs"
+        "share" | "serve" | "codex" | "run" | "claude" | "antigravity" | "send-logs"
     ) {
         // The log "Send logs" uploads: the same lines as on the terminal.
         let _ = relay_core::log_to(&paths.relay_log());
@@ -161,6 +162,7 @@ fn main() -> ExitCode {
             // Everything after the agent name goes to the agent untouched, flags included.
             "codex" | "run" => run_agent("codex", rest, &paths).await,
             "claude" => run_agent("claude", rest, &paths).await,
+            "antigravity" => run_agent("agy", rest, &paths).await,
             "join" => cmd_join(Args { rest }, &paths).await,
             "share" => cmd_share(Args { rest }, &paths, true).await,
             "serve" => cmd_share(Args { rest }, &paths, false).await,
@@ -271,6 +273,7 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
         for (provider, flag) in [
             (provider::Provider::Codex, "--codex-home"),
             (provider::Provider::Claude, "--claude-home"),
+            (provider::Provider::Antigravity, "--antigravity-home"),
         ] {
             while let Some(value) = args.value(flag)? {
                 let folder = relay_core::login_finder::Folder::manual(provider, &value)
@@ -697,8 +700,11 @@ async fn cmd_status(mut args: Args, paths: &Paths) -> ExitCode {
     }
 }
 
-/// The agents named on the command line (`claude`, `codex`), or both.
-fn agents(args: &mut Args) -> Result<Vec<provider::Provider>, String> {
+/// The agents named on the command line (`claude`, `codex`, `antigravity`), or the defaults.
+fn agents(
+    args: &mut Args,
+    default: &[provider::Provider],
+) -> Result<Vec<provider::Provider>, String> {
     let mut out = Vec::new();
     while let Some(i) = args
         .rest
@@ -711,7 +717,7 @@ fn agents(args: &mut Args) -> Result<Vec<provider::Provider>, String> {
         }
     }
     if out.is_empty() {
-        out = vec![provider::Provider::Claude, provider::Provider::Codex];
+        out = default.to_vec();
     }
     Ok(out)
 }
@@ -725,7 +731,14 @@ async fn cmd_account(mut args: Args, paths: &Paths) -> ExitCode {
     let parsed = (|| -> Result<_, String> {
         let json = args.flag("--json");
         let port: Option<u16> = args.parsed("--port")?;
-        let agents = agents(&mut args)?;
+        let agents = agents(
+            &mut args,
+            &[
+                provider::Provider::Claude,
+                provider::Provider::Codex,
+                provider::Provider::Antigravity,
+            ],
+        )?;
         args.done()?;
         Ok((json, port, agents))
     })();
@@ -784,7 +797,10 @@ async fn cmd_account_check(mut args: Args, paths: &Paths) -> ExitCode {
         let json = args.flag("--json");
         let port: Option<u16> = args.parsed("--port")?;
         let name = args.value("--client-name")?;
-        let agents = agents(&mut args)?;
+        let agents = agents(
+            &mut args,
+            &[provider::Provider::Claude, provider::Provider::Codex],
+        )?;
         args.done()?;
         Ok((json, port, name, agents))
     })();
@@ -852,7 +868,7 @@ fn cmd_owner(rest: Vec<String>, paths: &Paths) -> ExitCode {
         [] | ["show"] => {}
         [verb @ ("pause" | "resume"), agent] => {
             let Some(p) = provider::Provider::parse(agent) else {
-                return fail("The agent is codex or claude.");
+                return fail("The agent is codex, claude or antigravity.");
             };
             owner.paused.retain(|x| *x != p);
             if *verb == "pause" {
@@ -869,7 +885,7 @@ fn cmd_owner(rest: Vec<String>, paths: &Paths) -> ExitCode {
         }
         _ => {
             return fail(format!(
-                "usage: relay owner [pause|resume <codex|claude>]\n\n{HELP}"
+                "usage: relay owner [pause|resume <codex|claude|antigravity>]\n\n{HELP}"
             ))
         }
     }

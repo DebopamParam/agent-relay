@@ -96,6 +96,7 @@ impl Config {
         for (provider, var) in [
             (Provider::Codex, "RELAY_CODEX_MODELS"),
             (Provider::Claude, "RELAY_CLAUDE_MODELS"),
+            (Provider::Antigravity, "RELAY_ANTIGRAVITY_MODELS"),
         ] {
             let list = ModelAllowlist::parse(&get(var).unwrap_or_default())
                 .map_err(|e| ConfigError::Models(var, e))?;

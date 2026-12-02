@@ -821,6 +821,27 @@ impl Session {
             .find(|d| d.id == base)
             .expect("just found");
         let mut changed = crate::donor::apply_report(main, cfg, t, logins, slots, owner);
+        let default_codex = reports.iter().find(|r| {
+            r.key.is_none()
+                && r.provider == Provider::Codex
+                && shares.contains_key(&Provider::Codex)
+        });
+        let (usage_changed, mut usage_sampled) = crate::donor::apply_codex_usage(
+            main,
+            default_codex.and_then(|r| r.codex_usage.as_ref()),
+            t,
+        );
+        changed |= usage_changed;
+        if shares.contains_key(&Provider::Antigravity) {
+            if let Some(sample) = reports
+                .iter()
+                .find(|r| r.key.is_none() && r.provider == Provider::Antigravity)
+                .and_then(|r| r.antigravity_usage.as_ref())
+            {
+                usage_sampled |= main.note_antigravity_usage(sample, t);
+                changed |= usage_sampled;
+            }
+        }
         let view = main.public(cfg, t);
         let mut active = BTreeMap::from([(base.clone(), None)]);
         let mut account_views = BTreeMap::new();
@@ -859,6 +880,15 @@ impl Session {
                     .into_iter()
                     .collect();
                 changed |= crate::donor::apply_report(d, cfg, t, logins, slots, report.owner);
+                let (usage_changed, sampled) =
+                    crate::donor::apply_codex_usage(d, report.codex_usage.as_ref(), t);
+                changed |= usage_changed;
+                usage_sampled |= sampled;
+                if let Some(sample) = &report.antigravity_usage {
+                    let sampled = d.note_antigravity_usage(sample, t);
+                    changed |= sampled;
+                    usage_sampled |= sampled;
+                }
                 active.insert(id, Some(key.clone()));
                 account_views.insert(key.clone(), d.public(cfg, t));
             }
@@ -907,7 +937,7 @@ impl Session {
                 d.last_seen = 0.0;
             }
         }
-        if created {
+        if created || usage_sampled {
             self.relay.save(inner);
         }
         drop(guard);
@@ -1472,6 +1502,10 @@ fn welcome_for(
         warning,
         errors: crate::obs::enabled(),
         alerts: Some(crate::slack::alerts_for(inner, device, crate::now())),
+        providers: Provider::ALL
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect(),
     }
 }
 

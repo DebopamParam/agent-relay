@@ -97,6 +97,8 @@ pub struct Welcomed {
     /// Slack alerts for this device's person; None from a gateway without them (do not send
     /// `ask_donors` then).
     pub alerts: Option<Alerts>,
+    /// Providers the gateway advertised in `welcome`. Empty on gateways before 0.1.6.
+    pub providers: Vec<String>,
 }
 
 /// The gateway's answer to `ask_donors`.
@@ -181,6 +183,8 @@ pub enum ReqError {
     Offline,
     /// This device does not use the pool.
     NotUser,
+    /// The connected gateway does not support this provider yet.
+    Unsupported,
 }
 
 impl Link {
@@ -573,6 +577,7 @@ impl Link {
                     shares,
                     errors,
                     alerts,
+                    providers,
                     ..
                 }))) => {
                     break Welcomed {
@@ -582,6 +587,7 @@ impl Link {
                         shares,
                         errors,
                         alerts,
+                        providers,
                     }
                 }
                 Ok(Ok(Ok(Control::Refused { reason }))) => {
@@ -705,18 +711,47 @@ impl Link {
         Ok(code)
     }
 
+    fn supports_locked(st: &State, provider: Provider) -> bool {
+        if provider != Provider::Antigravity {
+            return true;
+        }
+        st.welcome.as_ref().is_some_and(|w| {
+            w.providers.iter().any(|p| p == provider.as_str())
+                || w.shares.get(provider.as_str()).is_some()
+        })
+    }
+
+    /// Whether the connected gateway accepts requests for `provider`.
+    pub fn supports(&self, provider: Provider) -> bool {
+        Self::supports_locked(&self.lock(), provider)
+    }
+
     /// The `status` for now.
     fn status(&self) -> Control {
-        let replaced = self.lock().replaced;
+        let (replaced, share_antigravity) = {
+            let st = self.lock();
+            (
+                st.replaced,
+                st.welcome
+                    .as_ref()
+                    .is_some_and(|w| w.shares.get(Provider::Antigravity.as_str()).is_some()),
+            )
+        };
+        let include = |p: Provider| p != Provider::Antigravity || share_antigravity;
         let share = self.donor.is_some() && self.device.shares() && !replaced;
-        let (logins, slots, owner, renew_failed) = match (&self.donor, share) {
+        let (mut logins, slots, owner, mut renew_failed) = match (&self.donor, share) {
             (Some(d), true) => d.report(),
             _ => (Vec::new(), 1, serde_json::Value::Null, Vec::new()),
         };
+        logins.retain(|&p| include(p));
+        renew_failed.retain(|&p| include(p));
         let mut accounts = Vec::new();
         if let Some(donor) = self.donor.as_ref().filter(|_| share) {
             let owner_paused = donor.owner().paused;
             for &p in &donor.providers {
+                if !include(p) {
+                    continue;
+                }
                 let folder = crate::login_finder::primary_folder(&donor.logins, p);
                 accounts.push(account_status(
                     donor,
@@ -730,6 +765,9 @@ impl Link {
             for (key, account) in &self.accounts {
                 let folder = account.folder.as_ref().expect("extra account");
                 let p = folder.provider;
+                if !include(p) {
+                    continue;
+                }
                 let (logins, _, _, renew_failed) = account.report();
                 let mut owner = account.owner();
                 if owner_paused.contains(&p) && !owner.paused.contains(&p) {
@@ -842,6 +880,7 @@ impl Link {
                 shares,
                 errors,
                 alerts,
+                providers,
                 ..
             } => {
                 self.lock().welcome = Some(Welcomed {
@@ -851,7 +890,9 @@ impl Link {
                     shares,
                     errors,
                     alerts,
+                    providers,
                 });
+                self.changed.notify_one();
             }
             Control::AskDonorsResult {
                 outcome,
@@ -932,6 +973,9 @@ impl Link {
         let (tx, rx) = mpsc::unbounded_channel();
         let out = {
             let mut s = self.lock();
+            if !Self::supports_locked(&s, provider) {
+                return Err(ReqError::Unsupported);
+            }
             let Some(out) = s.out.clone() else {
                 return Err(ReqError::Offline);
             };
@@ -1083,5 +1127,97 @@ fn account_status(
             .identity(folder.provider)
             .email
             .filter(|e| e.len() <= 254),
+        antigravity_usage: (folder.provider == Provider::Antigravity)
+            .then(|| donor.antigravity_usage())
+            .flatten()
+            .map(|reading| provider::antigravity::AntigravityShareReading {
+                read_at: reading.read_at,
+                gemini: reading.quota.gemini(),
+            }),
+        codex_usage: (folder.provider == Provider::Codex && donor.codex_usage_target.is_some())
+            .then(|| protocol::messages::CodexUsageReport {
+                reading: donor.codex_usage(),
+            }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Device, Paths};
+    use crate::donor::{Donor, Logins, Settings};
+    use protocol::DeviceKey;
+
+    #[test]
+    fn status_omits_antigravity_for_older_gateways_until_welcome_enables_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().join("relay"),
+        };
+        let agy_dir = dir.path().join("agy");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        std::fs::write(
+            agy_dir.join("antigravity-oauth-token"),
+            r#"{"auth_method":"consumer","token":{"access_token":"tok-1","expiry":"2099-01-01T00:00:00Z"}}"#,
+        )
+        .unwrap();
+        let logins = Logins {
+            codex_home: dir.path().join("codex"),
+            claude_dir: dir.path().join("claude"),
+            claude_json: dir.path().join(".claude.json"),
+            antigravity_dir: agy_dir,
+            items: None,
+        };
+        let donor = Arc::new(
+            Donor::new(
+                paths.clone(),
+                "http://127.0.0.1:8787".into(),
+                logins,
+                Settings {
+                    slots: 1,
+                    stop_at: 100.0,
+                },
+            )
+            .unwrap(),
+        );
+        let device = Device {
+            gateway: "http://127.0.0.1:8787".into(),
+            device_id: "dev_1".into(),
+            person: "Ada".into(),
+            roles: vec![Role::Shares],
+            own_donor: None,
+        };
+        let link = Link::new(device, DeviceKey::generate(), Some(donor)).unwrap();
+
+        // 0.1.5 gateway welcome: no `providers`, `shares` has only codex/claude.
+        link.lock().welcome = Some(Welcomed {
+            person: "Ada".into(),
+            roles: vec![Role::Shares],
+            warning: None,
+            shares: serde_json::json!({"codex": {"5h": 20, "week": 20}}),
+            errors: false,
+            alerts: None,
+            providers: vec![],
+        });
+        assert!(!link.supports(Provider::Antigravity));
+        let encoded = link.status().encode();
+        assert!(
+            !encoded.contains("antigravity"),
+            "0.1.5-compatible status must not emit antigravity: {encoded}"
+        );
+
+        // 0.1.6 gateway welcome with antigravity share enabled.
+        link.lock().welcome = Some(Welcomed {
+            person: "Ada".into(),
+            roles: vec![Role::Shares],
+            warning: None,
+            shares: serde_json::json!({"antigravity": {"5h": 20, "week": 20}}),
+            errors: false,
+            alerts: None,
+            providers: vec!["codex".into(), "claude".into(), "antigravity".into()],
+        });
+        assert!(link.supports(Provider::Antigravity));
+        let encoded = link.status().encode();
+        assert!(encoded.contains("\"antigravity\""), "{encoded}");
     }
 }

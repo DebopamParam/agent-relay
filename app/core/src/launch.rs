@@ -24,6 +24,7 @@ pub const SCRUB: &[&str] = &[
 pub const INSTALL: &[(&str, &str)] = &[
     ("codex", "npm install -g @openai/codex"),
     ("claude", "npm install -g @anthropic-ai/claude-code"),
+    ("agy", "https://antigravity.google/download"),
 ];
 
 const BASE_URL_NOTE: &str = "# relay sets base_url to its local proxy each time it starts Codex.";
@@ -300,6 +301,11 @@ pub fn agent_command(
             .env(TOKEN_ENV, key)
             .arg("-c")
             .arg(format!("model_providers.relay.base_url=\"{local}/v1\""));
+    } else if agent == "agy" {
+        for var in crate::antigravity::UNSET {
+            cmd.env_remove(var);
+        }
+        cmd.envs(crate::antigravity::gateway_env(local, key));
     } else {
         cmd.env("CLAUDE_CONFIG_DIR", paths.claude())
             .env("ANTHROPIC_BASE_URL", format!("{local}/anthropic"))

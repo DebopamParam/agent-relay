@@ -30,7 +30,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;p
 <p class="note">You can adjust your shares up to the relay admin's limits. Pausing applies within a second, and requests already running finish.</p>
 <p class="err" id="err"></p>
 </main><script>
-const KEY = location.hash.slice(1), NAMES = {codex: 'Codex', claude: 'Claude Code'};
+const KEY = location.hash.slice(1), NAMES = {codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity'};
 const WIN = {'5h': '5-hour', week: 'Weekly'};
 let state = null, dragging = false;
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));

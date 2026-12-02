@@ -5,10 +5,10 @@ import { html, render, useState, useEffect, useRef, useMemo } from './preact.js'
 // The dashboard's main view (gateway/web/board.js, copied byte for byte): the Pool tab draws it.
 import * as Board from './board.js';
 
-const NAMES = { claude: 'Claude Code', codex: 'Codex' };
+const NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
 const WINDOWS = [['5h', '5-hour'], ['week', 'Weekly']];
 
-const tauri = window.__TAURI__;
+const tauri = typeof window !== 'undefined' ? window.__TAURI__ : null;
 const call = (cmd, args = {}) => tauri.core.invoke(cmd, args);
 const midnight = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime() / 1000; };
 
@@ -21,6 +21,7 @@ const ago = (t) => {
 const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 // A time up to a week ahead, in local time: "Tue 09:30".
 const when = (t) => new Date(t * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+const dateWhen = (t) => new Date(t * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* fall back */ }
@@ -62,9 +63,9 @@ function Intro({ id, title, children }) {
   return html`<header class="intro"><${Brand} /><h1 id=${id}>${title}</h1>${children && html`<p class="lede">${children}</p>`}</header>`;
 }
 
-// An agent's name with its colour: Claude Code orange, Codex grey, as on the dashboard.
+// An agent's name with its colour: Claude Code orange, Codex grey, Antigravity blue.
 function Agent({ p, name }) {
-  return html`<span class=${`agent ${p}`}><i></i>${name ?? NAMES[p]}</span>`;
+  return html`<span class=${`agent ${p}`}><i></i>${name ?? NAMES[p] ?? p}</span>`;
 }
 
 function Pill({ tone, id, state, children }) {
@@ -117,10 +118,10 @@ function Email({ text }) {
   </button>`;
 }
 
-function LoginShares({ login: l, admin, act, preview }) {
+function LoginShares({ login: l, admin, act, preview, hideWindows = false }) {
   const [draft, setDraft] = useState({});
   const p = l.provider;
-  const windows = WINDOWS.filter(([w]) => admin[w] != null);
+  const windows = WINDOWS.filter(([w]) => admin?.[w] != null);
   const slider = ([w, label]) => {
     const cap = admin[w], val = Math.min(draft[w] ?? l.shares[w], cap);
     return html`<div class="win" key=${w}><div class="win-top"><b>${label} share</b>
@@ -134,27 +135,140 @@ function LoginShares({ login: l, admin, act, preview }) {
         }} /></div>`;
   };
   if (preview) return windows.map(slider);
-  return html`${l.enabled && windows.map(([w, label]) => {
+  return html`${!hideWindows && l.enabled && windows.map(([w, label]) => {
     const d = l.view?.donation?.[w];
-    const stop = stopsAt(d, l.shares[w]);
+    const stop = d?.stale ? null : stopsAt(d, l.shares[w]);
     return html`<div class="usage-window" key=${w}><div class="win-top"><b>${label}</b>
       <span class="val num">${usedText(d, stop, l.shares[w])}</span></div>
       ${reportedPct(d) != null && html`<${Bar} d=${d} stop=${stop} />`}</div>`;
   })}
-  ${l.enabled && html`<details class="login-options"><summary>Adjust shares</summary>${windows.map(slider)}</details>`}`;
+  ${l.enabled && windows.length > 0 && html`<details class="login-options"><summary>Adjust shares</summary>${windows.map(slider)}</details>`}`;
 
 }
 
-function Logins({ v, act, preview }) {
+function parseTimestamp(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v > 1e12 ? v / 1000 : v;
+  if (typeof v === 'string' && v.trim()) {
+    const ms = Date.parse(v);
+    if (Number.isFinite(ms)) return ms / 1000;
+  }
+  return null;
+}
+
+export function formatResetTime(resetAt, nowSec = Date.now() / 1000) {
+  const ts = parseTimestamp(resetAt);
+  if (ts == null) return null;
+  const delta = ts - nowSec;
+  if (delta >= 0 && delta < 20 * 3600) return clock(ts);
+  if (delta >= 0 && delta < 6 * 86400) return when(ts);
+  return dateWhen(ts);
+}
+
+function normalizeQuotaBucket(b, parentStale) {
+  if (!b || typeof b !== 'object') return null;
+  const rawFrac = b.remainingFraction ?? b.remaining_fraction;
+  const rawAmt = b.remainingAmount ?? b.remaining_amount;
+  const remainingFraction = typeof rawFrac === 'number' && Number.isFinite(rawFrac) ? rawFrac : null;
+  const amount = (typeof rawAmt === 'number' && Number.isSafeInteger(rawAmt)) ||
+    (typeof rawAmt === 'string' && /^\d{1,19}$/.test(rawAmt));
+  const remainingAmount = remainingFraction == null && amount ? rawAmt : null;
+  const windowLabel = (b.window || '').trim();
+  const displayName = (b.displayName ?? b.display_name ?? '').trim();
+  const bucketId = (b.bucketId ?? b.bucket_id ?? '').trim();
+  return {
+    id: bucketId || windowLabel || displayName || 'bucket',
+    label: displayName || windowLabel || bucketId || 'Quota',
+    window: windowLabel,
+    description: (b.description || '').trim(),
+    remainingFraction,
+    remainingAmount,
+    tokenType: (b.tokenType ?? b.token_type ?? '').trim(),
+    resetAt: parseTimestamp(b.resetTime ?? b.reset_time ?? b.reset_at),
+    disabled: Boolean(b.disabled),
+    stale: Boolean(b.stale ?? parentStale),
+  };
+}
+
+export function normalizeQuotaSummary(quota) {
+  if (!quota || typeof quota !== 'object') return null;
+  const stale = Boolean(quota.stale);
+  const groups = [];
+  if (Array.isArray(quota.groups)) {
+    for (const g of quota.groups) {
+      if (!g || typeof g !== 'object') continue;
+      const buckets = Array.isArray(g.buckets) ? g.buckets.map((b) => normalizeQuotaBucket(b, stale)).filter(Boolean) : [];
+      if (!buckets.length) continue;
+      groups.push({
+        displayName: (g.displayName ?? g.display_name ?? '').trim(),
+        description: (g.description || '').trim(),
+        buckets,
+      });
+    }
+  }
+  const topBuckets = Array.isArray(quota.buckets) ? quota.buckets.map((b) => normalizeQuotaBucket(b, stale)).filter(Boolean) : [];
+  if (topBuckets.length) {
+    groups.push({ displayName: '', description: '', buckets: topBuckets });
+  }
+  return {
+    groups,
+    stale,
+    unavailable: typeof quota.unavailable === 'string' ? quota.unavailable : null,
+  };
+}
+
+export function quotaBucketText(b, nowSec = Date.now() / 1000) {
+  const reset = formatResetTime(b.resetAt, nowSec);
+  if (b.disabled) return reset ? `disabled · resets ${reset}` : 'disabled';
+  if (b.remainingFraction != null) {
+    const remPct = Math.max(0, Math.min(1, b.remainingFraction)) * 100;
+    const base = `${pct(remPct)} left`;
+    if (b.stale) return `${base} · reading is out of date`;
+    return reset ? `${base} · resets ${reset}` : base;
+  }
+  if (b.remainingAmount != null) {
+    const unit = b.tokenType === 'REQUESTS' ? ' requests left' : ' left';
+    const base = `${BigInt(b.remainingAmount).toLocaleString('en-US')}${unit}`;
+    if (b.stale) return `${base} · reading is out of date`;
+    return reset ? `${base} · resets ${reset}` : base;
+  }
+  return reset ? `no reading yet · resets ${reset}` : 'no reading yet';
+}
+
+function QuotaBar({ b }) {
+  if (b.disabled || b.remainingFraction == null) return null;
+  const rem = Math.max(0, Math.min(100, b.remainingFraction * 100));
+  const tone = rem <= 0 ? ' bad' : rem <= 20 ? ' warn' : '';
+  return html`<div class="bar"><i class=${`rem${tone}`} style=${`width:${rem}%`}></i></div>`;
+}
+
+export function QuotaSummary({ quota, nowSec }) {
+  const summary = normalizeQuotaSummary(quota);
+  if (!summary) return null;
+  if (!summary.groups.length) {
+    return html`<p class="note quota-empty">${summary.unavailable || 'no quota reading yet'}</p>`;
+  }
+  return html`<div class="quota-groups">${summary.groups.map((g, gi) => html`
+    <div class="quota-group" key=${g.displayName || `g-${gi}`}>
+      ${g.displayName && html`<div class="quota-group-head"><b>${g.displayName}</b>
+        ${g.description && html`<span class="sub quota-group-desc">${g.description}</span>`}</div>`}
+      ${g.buckets.map((b) => html`<div class="usage-window quota-bucket" key=${b.id} data-bucket=${b.id} data-window=${b.window}>
+        <div class="win-top"><b>${b.label}</b><span class="val num">${quotaBucketText(b, nowSec)}</span></div>
+        <${QuotaBar} b=${b} /></div>`)}
+    </div>`)}</div>`;
+}
+
+export function Logins({ v, act, preview }) {
   const [adding, setAdding] = useState(false);
-  const [provider, setProvider] = useState(() => Object.keys(v.admin)[0] || 'codex');
+  const addable = Object.keys(v.admin || {}).length ? Object.keys(v.admin) : ['claude', 'codex'];
+  const [provider, setProvider] = useState(() => addable[0] || 'codex');
+  const selected = addable.includes(provider) ? provider : addable[0];
   const [path, setPath] = useState('');
   const [message, setMessage] = useState('');
   const [pending, setPending] = useState(null);
   const [idleOpen, setIdleOpen] = useState(false);
   const add = async (e) => {
     e.preventDefault();
-    const answer = await act('add_login', { provider, path });
+    const answer = await act('add_login', { provider: selected, path });
     if (answer) { setMessage(answer); setPath(''); setAdding(false); }
   };
   const row = (l) => {
@@ -163,6 +277,8 @@ function Logins({ v, act, preview }) {
       : l.found ? (l.expires ? `signed in · fresh until ${clock(l.expires)}` : 'login found')
       : 'not signed in';
     const state = l.view && DONOR_STATES[l.view.state];
+    const quota = l.quota ?? l.view?.quota;
+    const usesNativeQuota = l.provider === 'antigravity';
     return html`<li key=${l.id}><div class="what">
       <div class="row"><span class="grow"><${Agent} p=${l.provider} /></span>
         ${!preview && state && html`<${Pill} tone=${state[0]}>${state[1]}<//>`}
@@ -179,7 +295,8 @@ function Logins({ v, act, preview }) {
         ${l.email && html`<${Email} key=${l.email} text=${l.email} />`}${l.email && l.plan ? ' · ' : ''}${l.plan?.includes('@') ? html`<${Email} key=${l.plan} text=${l.plan} />` : l.plan}</span>`}
       ${l.found && !l.email && !l.plan && html`<span class="acct">${l.folder.includes('@') ? html`<${Email} text=${l.folder} />` : l.folder}</span>`}
       ${(!l.found || l.renew_failed) && html`<p class=${`t-${tone}`}>${text}</p>`}
-      ${l.shared && html`<${LoginShares} login=${l} admin=${v.admin[l.provider]} act=${act} preview=${preview} />`}
+      ${!preview && usesNativeQuota && (l.found || quota) && html`<${QuotaSummary} quota=${quota || {}} />`}
+      ${l.shared && html`<${LoginShares} login=${l} admin=${v.admin[l.provider]} act=${act} preview=${preview} hideWindows=${usesNativeQuota} />`}
       <details class="login-options"><summary>Login details</summary>
       ${l.found && !l.renew_failed && html`<p class="note">${text}</p>`}
       <span class="sub">${l.folder.includes('@') ? html`<${Email} key=${l.folder} text=${l.folder} />` : l.folder}
@@ -196,11 +313,11 @@ function Logins({ v, act, preview }) {
     : html`<ul class="list login-list">${folded.map(row)}</ul>`) : null}
   <div class="row">
     <button type="button" class="small" onClick=${() => { setAdding(!adding); setMessage(''); }} aria-expanded=${adding}>Add a folder…</button>
-    <${Copy} label="Copy prompt" text=${`Read the Find login folders section of the Agent Relay skill at "${v.skill}". Find the folders where my Claude Code and Codex logins live, including custom homes in environment variables, shell setup and CLI wrappers. Report the agent and absolute path for each folder so I can add it in Agent Relay. Do not open, print, copy or refresh any credentials.`} />
+    <${Copy} label="Copy prompt" text=${`Read the Find login folders section of the Agent Relay skill at "${v.skill}". Find the folders where my Claude Code, Codex and Antigravity logins live, including custom homes in environment variables, shell setup and CLI wrappers. Report the agent and absolute path for each folder so I can add it in Agent Relay. Do not open, print, copy or refresh any credentials.`} />
   </div>
   ${adding && html`<form class="login-folder" onSubmit=${add}>
-    <label>Agent <select value=${provider} onChange=${(e) => setProvider(e.target.value)}>
-      ${Object.entries(NAMES).map(([id, name]) => html`<option value=${id}>${name}</option>`)}
+    <label>Agent <select value=${selected} onChange=${(e) => setProvider(e.target.value)}>
+      ${addable.map((id) => html`<option value=${id}>${NAMES[id] ?? id}</option>`)}
     </select></label>
     <label>Login folder <input type="text" value=${path} required onInput=${(e) => setPath(e.target.value)} /></label>
     <button type="submit">Add</button>
@@ -236,10 +353,10 @@ function Welcome({ v }) {
       <${Logins} v=${v} act=${act} preview=${true} /></section>`}
     ${d.uses && html`<section class="card"><header><h2>Relay account</h2></header>
       <p class="note">A second account from the pool for when your own limit runs out. Start it in a terminal with:</p>
-      <div class="cmds"><${Cmd} text="relay claude" /><${Cmd} text="relay codex" /></div>
-      <p class="note">Your own claude and codex keep using your own account.</p></section>`}
+      <div class="cmds"><${Cmd} text="relay claude" /><${Cmd} text="relay codex" /><${Cmd} text="relay antigravity" /></div>
+      <p class="note">Your own claude, codex and agy keep using your own account.</p></section>`}
     <section class="card checks">
-      ${d.shares && html`<label class="check"><span><b>Keep logins fresh</b><span class="sub">so sharing keeps working when nobody opens Claude Code or Codex</span></span>
+      ${d.shares && html`<label class="check"><span><b>Keep logins fresh</b><span class="sub">so sharing keeps working when nobody opens Claude Code, Codex or Antigravity</span></span>
         <input type="checkbox" id="keep-fresh" checked=${fresh} onChange=${(e) => setFresh(e.target.checked)} /></label>`}
       <label class="check"><span><b>Start with this computer</b><span class="sub">Agent Relay waits in the tray.</span></span>
         <input type="checkbox" id="autostart" checked=${auto} onChange=${(e) => setAuto(e.target.checked)} /></label></section>
@@ -266,9 +383,21 @@ function reportedPct(d) {
   return d && 'reported_pct' in d ? d.reported_pct : d?.account_pct;
 }
 
-function usedText(d, stop, val) {
-  if (reportedPct(d) == null) return `no reading yet · share ${pct(val)}`;
-  return stop == null ? `${pct(reportedPct(d))} used` : `${pct(reportedPct(d))} used · stops at ${pct(stop)}`;
+export function usedText(d, stop, val) {
+  const used = reportedPct(d);
+  if (used != null && d?.stale) return `${used}% last reported · reading is out of date`;
+  if (used != null) return stop == null ? `${used}% used` : `${used}% used · stops at ${pct(stop)}`;
+  let reason = 'no reading yet';
+  if (d?.blocked_by) {
+    reason = `not used while the ${d.blocked_by === 'week' ? 'weekly' : '5-hour'} sharing limit is reached`;
+  } else if (d?.not_reported) {
+    reason = 'provider did not report this window';
+  } else if (d?.reset_at) {
+    reason = `reset at ${clock(d.reset_at)} · not read since`;
+  } else if (d?.has_reading) {
+    reason = 'no current reading';
+  }
+  return `${reason} · share ${pct(val)}`;
 }
 
 function Bar({ d, stop }) {
@@ -280,7 +409,7 @@ function Bar({ d, stop }) {
 }
 
 const DONOR_STATES = {
-  ok: ['ok', 'ready'], paused: ['warn', 'paused'], exhausted: ['warn', 'limit used'], ceiling: ['warn', 'your own use is high'],
+  ok: ['ok', 'ready'], paused: ['warn', 'paused'], exhausted: ['warn', 'limit used'], ceiling: ['warn', 'account sharing ceiling reached'],
   login_rejected: ['bad', 'login rejected'], unreachable: ['bad', 'provider unreachable'], no_login: ['mute', 'not signed in'], off: ['mute', 'not shared'],
 };
 
@@ -322,12 +451,12 @@ function RelayAccount({ v, act, setTab }) {
       <p class="note">A second account from the pool, for when your own limit runs out.</p></section>
     <${AskDonors} v=${v} />
     <section class="card"><header><h2>Use it in a terminal</h2></header>
-      <div class="cmds"><${Cmd} text="relay claude" /><${Cmd} text="relay codex" /></div>
+      <div class="cmds"><${Cmd} text="relay claude" /><${Cmd} text="relay codex" /><${Cmd} text="relay antigravity" /></div>
       ${cli.installed ? html`<p class="note">The relay command is at <code>${cli.path}</code>.${cli.note ? ` ${cli.note}` : ''}</p>`
         : cli.bundled ? html`<p class="note">The relay command is not installed yet.</p>
           <button onClick=${() => act('install_cli')}>Install the relay command</button>`
         : html`<p class="note">The relay command is not on this computer's PATH.</p>`}
-      <p class="note">Your own claude and codex keep using your own account.</p></section>
+      <p class="note">Your own claude, codex and agy keep using your own account.</p></section>
     <section class="card"><header class="card-head"><h2>In other apps</h2><span class="grow"></span>
       <${Pill} tone=${v.proxy.running ? 'ok' : 'warn'} id="proxy-state">${v.proxy.running ? 'Running' : 'Off'}<//></header>
       <p class="note">T3 Code, herdr, Zed and other apps can use the relay as a separate account, next to your own.</p>
@@ -402,7 +531,7 @@ function AccountCheck({ v, act, client }) {
     ${v.proxy_error && html`<p class="err">${v.proxy_error}</p>`}
     ${!v.proxy.running && html`<button id="retry-proxy" onClick=${() => act('retry_proxy')}>Turn on the local address</button>`}
     <div class="row check-row"><span class="grow note" id="check-result" data-ok=${r ? String(r.ok) : ''}>${busy && !r ? 'Checking…'
-      : !r ? '' : r.ok ? `Everything works for Claude Code and Codex${client ? ` (as "${client}")` : ''}. No tokens used.` : `${bad.length} thing${bad.length > 1 ? 's' : ''} to fix`}</span>
+      : !r ? '' : r.ok ? `Everything works for ${r.checks?.some((c) => c.id === 'client:agy') ? 'Claude Code, Codex and Antigravity' : 'Claude Code and Codex'}${client ? ` (as "${client}")` : ''}. No tokens used.` : `${bad.length} thing${bad.length > 1 ? 's' : ''} to fix`}</span>
       <button class="small" id="run-check" disabled=${busy} onClick=${run}>${busy ? 'Checking…' : 'Check again'}</button></div>
     ${bad.length > 0 && html`<ul class="list" id="check-list">${bad.map((c) => html`<li><span class=${`dot ${c.status === 'fail' ? 'bad' : 'warn'}`}></span>
       <div class="what"><b>${c.detail.charAt(0).toUpperCase() + c.detail.slice(1)}</b><span>${c.hint}</span></div></li>`)}</ul>`}
@@ -425,7 +554,7 @@ function OtherApps({ v, act }) {
   const cli = v.cli;
   const a = v.accounts?.[agent];
   const hide = (t) => (reveal || !v.local_key ? t : t.split(v.local_key).join(MASK));
-  const block = a ? [`home ${a.home}`, ...a.env.map(([k, x]) => `${k}=${x}`)].join('\n') : '';
+  const block = a ? [...(agent === 'antigravity' ? [] : [`home ${a.home}`]), ...a.env.map(([k, x]) => `${k}=${x}`)].join('\n') : '';
   return html`
     <section class="card"><header><h2>Ask your coding agent</h2></header>
       <p class="note">Give this to Claude Code, Codex or another agent on this computer. It adds the relay as a separate account in your app; your own accounts stay as they are.</p>
@@ -440,11 +569,12 @@ function OtherApps({ v, act }) {
     <${AccountCheck} v=${v} act=${act} client=${client} />
     <section class="card"><header class="card-head"><h2>Set it up by hand</h2><span class="grow"></span>
       ${a && html`<button class="small" id="reveal" onClick=${() => setReveal(!reveal)}>${reveal ? 'Hide key' : 'Show key'}</button>`}</header>
-      <${Chips} id="agent-chips" items=${[['claude', NAMES.claude], ['codex', NAMES.codex]]} value=${agent} set=${setAgent} />
-      ${a ? html`<p class="note">Add an account named <b>${a.name}</b> with this home folder and environment.</p>
+      <${Chips} id="agent-chips" items=${[['claude', NAMES.claude], ['codex', NAMES.codex], ['antigravity', NAMES.antigravity]]} value=${agent} set=${setAgent} />
+      ${a ? html`<p class="note">Add an account named <b>${a.name}</b> with ${agent === 'antigravity' ? 'these gateway environment variables' : 'this home folder and environment'}.</p>
         <${Cmd} id="account-block" block text=${block} shown=${hide(block)} />
         <p class="lab">Or start it in a terminal</p>
         <${Cmd} id="account-command" text=${a.command} shown=${hide(a.command)} />
+        ${agent === 'antigravity' && html`<p class="note">In T3 Code, add a separate Antigravity provider instance and select Google account. The gateway variables let it start without a sign-in.</p>`}
         ${agent === 'codex' && html`<p class="note">Apps that run Codex themselves send their own name. Your relay admin allows it; the check above shows whether it is.</p>`}
         <p class="note">The key only opens the relay on this computer. Keep it out of chats and shared files.</p>`
         : html`<p class="note">The account appears once the local address is on.</p>`}</section>`;
@@ -684,4 +814,5 @@ function phaseView(v) {
   return html`<${Main} v=${v} />`;
 }
 
-render(html`<${App} />`, document.getElementById('root'));
+const root = typeof document !== 'undefined' && document.getElementById('root');
+if (root) render(html`<${App} />`, root);

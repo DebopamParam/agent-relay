@@ -19,3 +19,6 @@ Or the file `~/.t3/userdata/settings.json` (`$T3CODE_HOME/userdata/…`): add to
 ```
 
 Verify: both appear in the model picker; `relay account check --client-name 'T3 Code' --json`.
+
+
+For Antigravity, add a separate Antigravity provider instance in T3 Code. Choose **Google account** and copy the `accounts.antigravity.env` values from `relay account antigravity --json` into that instance's environment. Those gateway variables use the local Relay key, so the instance can start without signing in. Include the Flash tiers for built-in web search. Run `relay account check antigravity --json` to check that the local proxy and the gateway are reachable through this account.

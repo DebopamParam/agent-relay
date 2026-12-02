@@ -218,6 +218,16 @@ pub struct AccountStatus {
     pub renew_failed: bool,
     pub folder: String,
     pub email: Option<String>,
+    /// Presence advertises passive Codex polling, even before the first successful reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_usage: Option<CodexUsageReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_usage: Option<provider::antigravity::AntigravityShareReading>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodexUsageReport {
+    pub reading: Option<provider::CodexUsageReading>,
 }
 
 /// One control message.
@@ -258,6 +268,10 @@ pub enum Control {
         /// every change.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alerts: Option<Alerts>,
+        /// Providers the gateway supports (e.g. `["codex", "claude", "antigravity"]`).
+        /// Omitted by gateways before 0.1.6, which support `codex` and `claude` only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        providers: Vec<String>,
     },
     /// gw → app: the socket closes.
     Refused { reason: String },
@@ -497,10 +511,15 @@ impl Control {
                 person,
                 roles,
                 warning,
+                providers,
                 ..
             } => {
                 check(short(person, MAX_SHORT), "person")?;
                 check(roles.len() <= 2, "roles")?;
+                check(
+                    providers.len() <= 16 && providers.iter().all(|p| short(p, MAX_SHORT)),
+                    "providers",
+                )?;
                 check(
                     warning.as_deref().is_none_or(|w| w.len() <= MAX_NOTICE),
                     "warning",
@@ -544,7 +563,14 @@ impl Control {
                                     && e.contains('@')
                                     && !e.chars().any(|c| c.is_control() || c.is_whitespace())
                             })
-                            && (a.owner.is_null() || a.owner.to_string().len() <= MAX_OWNER),
+                            && (a.owner.is_null() || a.owner.to_string().len() <= MAX_OWNER)
+                            && a.codex_usage.as_ref().is_none_or(|usage| {
+                                a.provider == Provider::Codex
+                                    && usage.reading.as_ref().is_none_or(|r| r.valid())
+                            })
+                            && a.antigravity_usage.as_ref().is_none_or(|usage| {
+                                a.provider == Provider::Antigravity && usage.valid()
+                            }),
                         "accounts",
                     )?;
                 }

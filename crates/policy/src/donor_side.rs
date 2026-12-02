@@ -98,6 +98,11 @@ pub fn check_body(provider: Provider, body: &[u8]) -> Result<(), Decline> {
             if !model_allowed(provider, obj.get("model")) {
                 return Err(Decline::Model);
             }
+            if provider == Provider::Antigravity
+                && crate::request::check_tools(provider, obj.get("tools"), "tools").is_err()
+            {
+                return Err(Decline::Field);
+            }
             Ok(())
         }
         Some(_) => Err(Decline::Field),

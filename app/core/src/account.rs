@@ -53,6 +53,11 @@ pub struct Account {
 /// The accounts for a proxy at `url` (`http://127.0.0.1:PORT`) with `key`.
 pub fn account(paths: &Paths, agent: Provider, url: &str, key: &str) -> Account {
     match agent {
+        Provider::Antigravity => Account {
+            agent,
+            home: paths.home.join("antigravity"),
+            env: crate::antigravity::gateway_env(url, key),
+        },
         Provider::Claude => {
             let home = paths.claude();
             let env = vec![
@@ -76,11 +81,20 @@ pub fn account(paths: &Paths, agent: Provider, url: &str, key: &str) -> Account 
 }
 
 impl Account {
+    fn cli(&self) -> &'static str {
+        if self.agent == Provider::Antigravity {
+            "agy"
+        } else {
+            self.agent.as_str()
+        }
+    }
+
     /// The name to give the account in an app.
     pub fn label(&self) -> &'static str {
         match self.agent {
             Provider::Claude => "Claude (relay)",
             Provider::Codex => "Codex (relay)",
+            Provider::Antigravity => "Antigravity (relay)",
         }
     }
 
@@ -89,6 +103,7 @@ impl Account {
         match self.agent {
             Provider::Claude => "CLAUDE_CONFIG_DIR",
             Provider::Codex => "CODEX_HOME",
+            Provider::Antigravity => "",
         }
     }
 
@@ -96,6 +111,7 @@ impl Account {
     /// credential or endpoint would take the account away from the relay.
     pub fn unset(&self) -> Vec<&'static str> {
         let own: &[&str] = match self.agent {
+            Provider::Antigravity => return crate::antigravity::UNSET.to_vec(),
             Provider::Claude => &[
                 "CLAUDE_CODE_OAUTH_TOKEN",
                 "CLAUDE_CODE_USE_BEDROCK",
@@ -132,7 +148,7 @@ impl Account {
         for (k, v) in &self.env {
             parts.push(format!("{k}={}", sh_quote(v)));
         }
-        parts.push(self.agent.as_str().to_string());
+        parts.push(self.cli().to_string());
         parts.join(" ")
     }
 
@@ -155,7 +171,7 @@ impl Account {
                 set.push(format!("$env:{k} = {}", ps_quote(v)));
             }
         }
-        set.push(self.agent.as_str().to_string());
+        set.push(self.cli().to_string());
         let list: Vec<String> = names.iter().map(|n| ps_quote(n)).collect();
         format!(
             "& {{ $keep = @{{}}; foreach ($n in {}) {{ $keep[$n] = [Environment]::GetEnvironmentVariable($n) }}; \
@@ -171,6 +187,7 @@ impl Account {
             self.agent.name()
         )];
         match self.agent {
+            Provider::Antigravity => out.push("In T3 Code add a separate Antigravity instance, keep its Google account mode, and give it these gateway environment variables. Its relay key supplies access.".into()),
             Provider::Claude => {
                 out.push("Claude models only: the relay refuses other providers' models.".into());
                 out.push("Needs no /login: the account's home has no login of its own, and the person's own ~/.claude stays as it is.".into());
@@ -195,7 +212,7 @@ impl Account {
             .collect();
         let install = launch::INSTALL
             .iter()
-            .find(|(a, _)| *a == self.agent.as_str())
+            .find(|(a, _)| *a == self.cli())
             .map(|(_, h)| *h);
         json!({
             "agent": self.agent.as_str(),
@@ -204,7 +221,7 @@ impl Account {
             "home_env": self.home_env(),
             "env": env,
             "unset": self.unset(),
-            "cli": {"name": self.agent.as_str(), "path": cli, "install": install},
+            "cli": {"name": self.cli(), "path": cli, "install": install},
             "command": self.command(),
             "launcher": format!("relay {}", self.agent.as_str()),
             "caveats": self.caveats(),
@@ -374,11 +391,10 @@ pub fn account_text(v: &Value, accounts: &[Account]) -> String {
         out.push_str(&format!("  → {h}\n"));
     }
     for a in accounts {
-        out.push_str(&format!(
-            "\n{}\n  home    {}\n",
-            a.label(),
-            a.home.display()
-        ));
+        out.push_str(&format!("\n{}\n", a.label()));
+        if !a.home_env().is_empty() {
+            out.push_str(&format!("  home    {}\n", a.home.display()));
+        }
         for (i, (k, x)) in a.env.iter().enumerate() {
             let lead = if i == 0 { "env     " } else { "        " };
             let shown = if x.is_empty() {
@@ -530,6 +546,7 @@ pub fn check_client_name(agent: Provider, name: Option<&str>) -> String {
         (Provider::Codex, Some(n)) => n.to_string(),
         (Provider::Codex, None) => "codex_exec".into(),
         (Provider::Claude, _) => "claude-cli".into(),
+        (Provider::Antigravity, _) => "antigravity".into(),
     }
 }
 
@@ -542,6 +559,10 @@ pub async fn check_client(url: &str, key: &str, agent: Provider, name: &str) -> 
         (CHECK_HEADER.into(), "client".into()),
     ];
     let path = match agent {
+        Provider::Antigravity => {
+            headers.push(("user-agent".into(), format!("antigravity/cli/{version}")));
+            "/antigravity/v1beta/models/gemini-3-flash:generateContent"
+        }
         Provider::Codex => {
             headers.push(("originator".into(), name.to_string()));
             headers.push((
@@ -775,7 +796,11 @@ pub async fn check(
         return r;
     }
     for &agent in agents {
-        let a = agent.as_str();
+        let a = if agent == Provider::Antigravity {
+            "agy"
+        } else {
+            agent.as_str()
+        };
         match launch::which(a) {
             Some(found) => r.ok(&format!("cli:{a}"), found.display().to_string()),
             None => {
@@ -803,17 +828,27 @@ pub async fn check(
                     Provider::Codex if client_name.is_none() => format!("the gateway accepts Codex as \"{name}\" (the CLI); for an app, add --client-name '<name>'"),
                     Provider::Codex => format!("the gateway accepts Codex as \"{name}\""),
                     Provider::Claude => "the gateway accepts Claude Code".to_string(),
+                    Provider::Antigravity => "the gateway accepts Antigravity".to_string(),
                 },
             ),
-            Client::Refused(_) => {
-                let line = format!("RELAY_CODEX_CLIENTS={name}");
-                r.fail(
-                    &id,
-                    format!("the gateway refuses Codex client name \"{name}\""),
-                    format!("Send your relay admin this line to add to the gateway's settings (next to any names already there, comma-separated), then restart the gateway: {line}"),
-                    exit::CLIENT_REFUSED,
-                );
-                r.admin_line = Some(line);
+            Client::Refused(msg) => {
+                if agent == Provider::Codex {
+                    let line = format!("RELAY_CODEX_CLIENTS={name}");
+                    r.fail(
+                        &id,
+                        format!("the gateway refuses Codex client name \"{name}\""),
+                        format!("Send your relay admin this line to add to the gateway's settings (next to any names already there, comma-separated), then restart the gateway: {line}"),
+                        exit::CLIENT_REFUSED,
+                    );
+                    r.admin_line = Some(line);
+                } else {
+                    r.fail(
+                        &id,
+                        format!("the gateway refuses {} client: {msg}", agent.name()),
+                        "Update the Agent Relay app or gateway and run `relay account check` again.",
+                        exit::CLIENT_REFUSED,
+                    );
+                }
             }
             Client::Unknown(status, m) => r.fail(
                 &id,

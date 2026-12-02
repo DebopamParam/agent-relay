@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub mod antigravity;
 mod scanner;
 pub mod scrub;
 pub use scanner::UsageScanner;
@@ -20,15 +21,17 @@ pub use scrub::{scrub_text, scrub_text_with};
 pub enum Provider {
     Codex,
     Claude,
+    Antigravity,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 2] = [Provider::Codex, Provider::Claude];
+    pub const ALL: [Provider; 3] = [Provider::Codex, Provider::Claude, Provider::Antigravity];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Provider::Codex => "codex",
             Provider::Claude => "claude",
+            Provider::Antigravity => "antigravity",
         }
     }
 
@@ -37,6 +40,7 @@ impl Provider {
         match name {
             "codex" => Some(Provider::Codex),
             "claude" => Some(Provider::Claude),
+            "antigravity" => Some(Provider::Antigravity),
             _ => None,
         }
     }
@@ -46,6 +50,7 @@ impl Provider {
         match self {
             Provider::Codex => "Codex",
             Provider::Claude => "Claude Code",
+            Provider::Antigravity => "Antigravity",
         }
     }
 }
@@ -131,6 +136,7 @@ pub fn meta_prefixes(provider: Provider) -> &'static [&'static str] {
     match provider {
         Provider::Codex => &["x-codex-"],
         Provider::Claude => &["anthropic-ratelimit-unified-", "retry-after"],
+        Provider::Antigravity => &["retry-after"],
     }
 }
 
@@ -158,9 +164,9 @@ where
 }
 
 /// quota field -> (response header, multiplier to percent), as `PROVIDERS[p]["quota"]`.
-pub fn quota_headers(provider: Provider) -> [(QuotaField, &'static str, f64); 4] {
+pub fn quota_headers(provider: Provider) -> &'static [(QuotaField, &'static str, f64)] {
     match provider {
-        Provider::Codex => [
+        Provider::Codex => &[
             (QuotaField::PrimaryPct, "x-codex-primary-used-percent", 1.0),
             (
                 QuotaField::SecondaryPct,
@@ -174,7 +180,7 @@ pub fn quota_headers(provider: Provider) -> [(QuotaField, &'static str, f64); 4]
                 1.0,
             ),
         ],
-        Provider::Claude => [
+        Provider::Claude => &[
             (
                 QuotaField::PrimaryPct,
                 "anthropic-ratelimit-unified-5h-utilization",
@@ -196,6 +202,7 @@ pub fn quota_headers(provider: Provider) -> [(QuotaField, &'static str, f64); 4]
                 1.0,
             ),
         ],
+        Provider::Antigravity => &[],
     }
 }
 
@@ -214,6 +221,35 @@ pub struct Quota {
     pub secondary_pct: Option<f64>,
     pub primary_reset_at: Option<f64>,
     pub secondary_reset_at: Option<f64>,
+}
+
+/// Minimum time between passive Codex usage requests, including retries.
+pub const CODEX_USAGE_INTERVAL: u64 = 180;
+/// A reading can stop sharing for one polling interval plus time for a retry/check.
+pub const CODEX_USAGE_FRESH_SECONDS: f64 = 240.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CodexUsageReading {
+    pub read_at: f64,
+    pub quota: Quota,
+    pub limit_reached: bool,
+}
+
+impl CodexUsageReading {
+    pub fn valid(&self) -> bool {
+        self.read_at.is_finite()
+            && self.read_at > 0.0
+            && Window::ALL.iter().any(|&w| self.quota.pct(w).is_some())
+            && Window::ALL
+                .iter()
+                .all(|&w| match (self.quota.pct(w), self.quota.reset_at(w)) {
+                    (Some(pct), Some(reset)) => {
+                        (0.0..=100.0).contains(&pct) && reset.is_finite() && reset > 0.0
+                    }
+                    (None, None) => true,
+                    _ => false,
+                })
+    }
 }
 
 impl Quota {
@@ -275,7 +311,7 @@ pub fn py_round(x: f64, ndigits: usize) -> f64 {
 /// or None when it sent none of them.
 pub fn quota_from_meta(provider: Provider, meta: &Meta) -> Option<Quota> {
     let mut quota = Quota::default();
-    for (field, header, scale) in quota_headers(provider) {
+    for &(field, header, scale) in quota_headers(provider) {
         let value = meta
             .get(header)
             .and_then(|v| py_float(v))
@@ -292,6 +328,7 @@ pub fn weekly_pct(provider: Provider, meta: &Meta) -> Option<f64> {
     let (header, scale) = match provider {
         Provider::Codex => ("x-codex-secondary-used-percent", 1.0),
         Provider::Claude => ("anthropic-ratelimit-unified-7d-utilization", 100.0),
+        Provider::Antigravity => return None,
     };
     meta.get(header)
         .and_then(|v| py_float(v))

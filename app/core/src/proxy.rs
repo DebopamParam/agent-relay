@@ -132,6 +132,9 @@ async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
         (&Method::POST, "/v1/responses") => {
             Some((Provider::Codex, "/responses".to_string(), String::new()))
         }
+        (&Method::POST, rest) if rest.starts_with("/antigravity/") => rest
+            .strip_prefix("/antigravity")
+            .map(|r| (Provider::Antigravity, r.to_string(), query.clone())),
         (&Method::POST, rest) => rest
             .strip_prefix("/anthropic")
             .filter(|r| r.starts_with('/'))
@@ -166,6 +169,11 @@ async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
                         .into(),
                 ),
                 ReqError::Offline => (502, "Cannot reach the relay gateway".into()),
+                ReqError::Unsupported => (
+                    501,
+                    "This relay gateway does not support Antigravity yet. Ask the admin to update it."
+                        .into(),
+                ),
             };
             crate::say(&format!("✗ {rid}  {name}  not sent ({code})"));
             return with_rid(fail(code, &message), &rid);

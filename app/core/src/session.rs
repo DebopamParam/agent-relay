@@ -77,7 +77,7 @@ impl std::fmt::Display for StartError {
                 "This device was not invited to use the pool. Ask the admin for an invite that does.",
             ),
             StartError::NoLogins => f.write_str(
-                "No Codex or Claude Code login on this device. Sign in to at least one first.",
+                "No Codex, Claude Code, or Antigravity login on this device. Sign in to at least one first.",
             ),
             StartError::Port(port, e) => write!(
                 f,
@@ -240,8 +240,21 @@ impl Session {
         }
 
         for donor in link.donor.iter().chain(link.accounts.values()) {
+            if donor.providers.contains(&Provider::Antigravity) {
+                tasks.push(tokio::spawn(crate::antigravity::watch(donor.clone())));
+            }
             if opts.refresh {
                 tasks.push(tokio::spawn(refresh::watch(donor.clone())));
+            }
+            if let Some(target) = donor
+                .codex_usage_target
+                .as_ref()
+                .filter(|_| donor.providers.contains(&Provider::Codex))
+            {
+                tasks.push(tokio::spawn(crate::codex_usage::watch(
+                    donor.clone(),
+                    target.clone(),
+                )));
             }
             let donor = donor.clone();
             tasks.push(tokio::spawn(async move {

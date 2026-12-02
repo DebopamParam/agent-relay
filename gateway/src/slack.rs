@@ -485,12 +485,17 @@ fn short(p: Provider) -> &'static str {
     match p {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
+        Provider::Antigravity => "Antigravity",
     }
 }
 
 fn agents_phrase(missing: &[Provider]) -> String {
     let names: Vec<&str> = missing.iter().map(|p| short(*p)).collect();
-    names.join(" or ")
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [head @ .., last] => format!("{} or {last}", head.join(", ")),
+    }
 }
 
 /// What the ask says, in plain text (for the apps' notice).
@@ -551,15 +556,17 @@ fn renew_notice(p: Provider) -> String {
 // --- The pool, for an ask ----------------------------------------------------------------
 
 /// Agents no donor can take a request for right now (none online, free and within its share).
+/// Only considers agents at least one donor in the pool is configured to share.
 fn missing(inner: &Inner, t: f64) -> Vec<Provider> {
     let pool = &inner.pool;
     Provider::ALL
         .into_iter()
         .filter(|p| {
-            !pool
-                .donors
-                .iter()
-                .any(|d| d.eligible(&pool.cfg, *p, t) && d.free_slots() > 0)
+            pool.donors.iter().any(|d| d.shares.contains_key(p))
+                && !pool
+                    .donors
+                    .iter()
+                    .any(|d| d.eligible(&pool.cfg, *p, t) && d.free_slots() > 0)
         })
         .collect()
 }

@@ -86,6 +86,7 @@ fn window_from(v: &Value) -> Option<WindowState> {
         reported_pct: f(m.get("reported_pct")),
         reset_at: f(m.get("reset_at")),
         read_at: f(m.get("read_at")),
+        endpoint: m.get("source").and_then(Value::as_str) == Some("endpoint"),
         since: f(m.get("since")),
         pre: f(m.get("pre")).unwrap_or(0.0),
         recent: pairs("recent"),
@@ -104,6 +105,9 @@ fn window_json(w: &WindowState) -> Value {
     m.insert("reset_at".into(), json!(w.reset_at));
     if let Some(t) = w.read_at {
         m.insert("read_at".into(), json!(t));
+    }
+    if w.endpoint {
+        m.insert("source".into(), json!("endpoint"));
     }
     if let Some(t) = w.since {
         m.insert("since".into(), json!(t));
@@ -132,6 +136,11 @@ pub fn donor_from(v: &Value) -> Result<Donor, String> {
     d.requests = i(m.get("requests"));
     d.paused = m.get("paused").and_then(Value::as_bool).unwrap_or(false);
     d.limited_until = per_provider(m.get("limited_until"), Value::as_f64);
+    d.codex_benched_at = f(m.get("codex_benched_at"));
+    d.codex_usage = m
+        .get("codex_usage")
+        .and_then(|v| serde_json::from_value::<provider::CodexUsageReading>(v.clone()).ok())
+        .filter(|r| r.valid());
     d.windows = per_provider(m.get("windows"), |w| per_window(w, window_from));
     d.tokens = per_provider(m.get("tokens"), |v| Some(i(Some(v))));
     Ok(d)
@@ -177,6 +186,12 @@ pub fn donor_json(d: &Donor) -> Value {
     });
     if let Some(base) = &d.account_of {
         value["account_of"] = json!(base);
+    }
+    if let Some(at) = d.codex_benched_at {
+        value["codex_benched_at"] = json!(at);
+    }
+    if let Some(usage) = d.codex_usage {
+        value["codex_usage"] = json!(usage);
     }
     value
 }
