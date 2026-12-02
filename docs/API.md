@@ -584,3 +584,12 @@ Platforms are `linux-<arch>-appimage`, `linux-<arch>-deb` and `linux-<arch>` fro
 
 `latest.json` in the folder has the same form with bare file names as `url`. `signature` is the base64 of the minisign `.sig` the Tauri CLI writes, whose trusted comment names the file and the version. The app's updater (Tauri's updater plugin, `requireSignedVersion`) checks the signature against the public key built into the app and that it was made for the version announced, before it replaces anything. The app asks at launch, every 6 hours, from **Settings → Updates**, and at once when a minimum version applies.
 
+
+
+## Antigravity
+
+The loopback proxy accepts authenticated `POST /antigravity/v1beta/models/<gemini-model>:streamGenerateContent?alt=sse` and `POST /antigravity/v1beta/models/<gemini-model>:generateContent`. The v2 socket carries provider `antigravity` and the path without `/antigravity`. The gateway canonically re-encodes the allowed fields and sets `model` from the path. `labels.root_cascade_id` identifies the session and a distinct `labels.cascade_id` identifies a sub-agent.
+
+The donor checks the request again before wrapping it for Cloud Code Assist. It resolves the project and model catalog with its own Google sign-in, maps a thinking level to a catalog model ID, and puts the project only in the upstream JSON body. It unwraps streaming events and unary responses, preserving tool calls, thought signatures, and search grounding. Only function declarations and Google web search are allowed as tools.
+
+A sharing socket may include `antigravity_usage` on an Antigravity account in `status.accounts`. It contains `read_at` (Unix seconds) and `gemini` with the two normalized Gemini percentages and optional reset times. The native quota groups stay on the sharing device. The gateway uses the fresh `gemini-5h` and `gemini-weekly` buckets for sharing limits. A donor without a fresh reading for both Gemini buckets is ineligible. Other groups are shown in the local Logins card.

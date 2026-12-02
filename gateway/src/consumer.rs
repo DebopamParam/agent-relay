@@ -220,7 +220,7 @@ async fn check_client<'a>(
     let ok = policy::client_allowed(&cfg, provider, headers);
     let client: String = match provider {
         Provider::Codex => header("originator").chars().take(40).collect(),
-        Provider::Claude => header("user-agent")
+        Provider::Claude | Provider::Antigravity => header("user-agent")
             .split('/')
             .next()
             .unwrap_or("")
@@ -890,6 +890,13 @@ impl Flow {
         }
         // The consumer may send its next request as soon as this one ends: free its slot first.
         self.slot.free();
+        if ok
+            && complete
+            && self.provider == Provider::Antigravity
+            && content_type.starts_with("application/json")
+        {
+            scanner.finish_json();
+        }
         let usage = scanner.tokens();
         sink.finish(sent, complete, usage, first_byte_ms).await;
         let ms = (self.began.elapsed().as_secs_f64() * 1000.0).round() as i64;

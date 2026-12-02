@@ -140,7 +140,11 @@ pub async fn set_models(relay: Arc<Relay>, mut req: Req) -> Response {
         .and_then(Value::as_str)
         .and_then(Provider::parse)
     else {
-        return api_error(400, "provider is codex or claude", "relay_error");
+        return api_error(
+            400,
+            "provider is codex, claude or antigravity",
+            "relay_error",
+        );
     };
     let Some(list) = data.get("models").and_then(Value::as_array) else {
         return api_error(400, "models is a list of names", "relay_error");
@@ -162,11 +166,19 @@ pub async fn set_models(relay: Arc<Relay>, mut req: Req) -> Response {
     };
     let wrong_family = allow.patterns.iter().find(|p| {
         let stem = p.trim_end_matches('*');
-        !stem.is_empty() && (provider == Provider::Claude) != stem.starts_with("claude")
+        if stem.is_empty() {
+            return false;
+        }
+        let lower = stem.to_ascii_lowercase();
+        match provider {
+            Provider::Claude => !stem.starts_with("claude"),
+            Provider::Antigravity => !stem.starts_with("gemini"),
+            Provider::Codex => lower.starts_with("claude") || lower.starts_with("gemini"),
+        }
     });
     if let Some(p) = wrong_family {
         let message = format!(
-            "{p} is not a {} model: the Claude Code route takes claude-* names only, the Codex route any other",
+            "{p} is not a {} model: Claude Code takes claude-*, Antigravity takes gemini-*, and Codex takes OpenAI models",
             provider.name()
         );
         return api_error(400, &message, "relay_error");

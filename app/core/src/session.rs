@@ -240,6 +240,9 @@ impl Session {
         }
 
         for donor in link.donor.iter().chain(link.accounts.values()) {
+            if donor.providers.contains(&Provider::Antigravity) {
+                tasks.push(tokio::spawn(crate::antigravity::watch(donor.clone())));
+            }
             if opts.refresh {
                 tasks.push(tokio::spawn(refresh::watch(donor.clone())));
             }

@@ -127,16 +127,66 @@ pub const CLAUDE: Spec = Spec {
     local_tools: &["custom", "bash_", "text_editor_"],
 };
 
+pub const ANTIGRAVITY: Spec = Spec {
+    provider: Provider::Antigravity,
+    name: "Antigravity",
+    headers: &["user-agent", "accept"],
+    errors: Errors {
+        limit: "RESOURCE_EXHAUSTED",
+        auth: "UNAUTHENTICATED",
+        server: "UNAVAILABLE",
+    },
+    subagent: "",
+    family: "Gemini",
+    paths: &[],
+    fields: &[
+        "model",
+        "contents",
+        "generationConfig",
+        "labels",
+        "sessionId",
+        "systemInstruction",
+        "tools",
+        "toolConfig",
+        "safetySettings",
+    ],
+    hosted_tools: &["googleSearch"],
+    local_tools: &["functionDeclarations"],
+};
+
+/// A Gemini model and whether the HTTP request is streaming.
+pub fn antigravity_route<'a>(path: &'a str, query: &str) -> Option<(&'a str, bool)> {
+    let (model, method) = path.strip_prefix("/v1beta/models/")?.split_once(':')?;
+    if !model_well_formed(model)
+        || !model.starts_with("gemini-")
+        || model.contains(':')
+        || model
+            .rsplit_once('-')
+            .is_some_and(|(_, suffix)| crate::consts::EFFORTS.contains(&suffix))
+    {
+        return None;
+    }
+    match (method, query) {
+        ("streamGenerateContent", "alt=sse") => Some((model, true)),
+        ("generateContent", "") => Some((model, false)),
+        _ => None,
+    }
+}
+
 pub fn spec(provider: Provider) -> &'static Spec {
     match provider {
         Provider::Codex => &CODEX,
         Provider::Claude => &CLAUDE,
+        Provider::Antigravity => &ANTIGRAVITY,
     }
 }
 
 impl Spec {
     /// Is `path` (no query) with `query` (no `?`) a relayed endpoint?
     pub fn path_allowed(&self, path: &str, query: &str) -> bool {
+        if self.provider == Provider::Antigravity {
+            return antigravity_route(path, query).is_some();
+        }
         self.paths
             .iter()
             .any(|(p, queries)| *p == path && queries.contains(&query))
@@ -185,7 +235,8 @@ pub fn model_allowed(provider: Provider, model: Option<&Json>) -> bool {
     let claude = model.as_bytes()[..model.len().min(7)].eq_ignore_ascii_case(b"claude-");
     match provider {
         Provider::Claude => model.starts_with("claude-"),
-        Provider::Codex => !claude,
+        Provider::Codex => !claude && !model.to_ascii_lowercase().starts_with("gemini-"),
+        Provider::Antigravity => model.starts_with("gemini-") && !model.contains(':'),
     }
 }
 
@@ -265,6 +316,7 @@ pub fn client_allowed(cfg: &Config, provider: Provider, headers: &(impl Headers 
             let known = codex_originator(origin) || cfg.codex_clients.iter().any(|c| c == origin);
             known && agent.starts_with(&format!("{origin}/"))
         }
+        Provider::Antigravity => agent.starts_with("antigravity/cli/"),
         Provider::Claude => {
             agent.starts_with("claude-cli/") && headers.header("x-app") == Some("cli")
         }

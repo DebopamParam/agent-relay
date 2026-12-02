@@ -85,6 +85,7 @@ fn env_name(p: Provider) -> &'static str {
     match p {
         Provider::Claude => "CLAUDE_CONFIG_DIR",
         Provider::Codex => "CODEX_HOME",
+        Provider::Antigravity => "GEMINI_HOME",
     }
 }
 
@@ -93,6 +94,7 @@ pub fn primary_folder(logins: &Logins, p: Provider) -> Folder {
         provider: p,
         path: match p {
             Provider::Codex => logins.codex_home.clone(),
+            Provider::Antigravity => logins.antigravity_dir.clone(),
             Provider::Claude => logins.claude_dir.clone(),
         },
         implicit_claude: p == Provider::Claude
@@ -109,12 +111,12 @@ pub fn discover(manual: &[Folder]) -> Vec<Candidate> {
     let logins = Logins::from_env();
     Provider::ALL
         .into_iter()
-        .zip(shell)
-        .flat_map(|(p, shell)| {
+        .enumerate()
+        .flat_map(|(i, p)| {
             discover_in(
                 &home,
                 primary_folder(&logins, p),
-                shell.as_deref(),
+                shell.get(i).and_then(Option::as_deref),
                 manual,
                 cfg!(target_os = "macos"),
             )
@@ -194,6 +196,7 @@ fn discover_in(
     let provider = primary.provider;
     let implicit = match provider {
         Provider::Codex => ".codex",
+        Provider::Antigravity => ".gemini/antigravity-cli",
         Provider::Claude => ".claude",
     };
     let explicit = |path| Folder {
@@ -220,6 +223,16 @@ fn discover_in(
         .collect();
     siblings.sort();
     folders.extend(siblings.into_iter().map(explicit));
+    if provider == Provider::Antigravity {
+        folders.extend(
+            std::fs::read_dir(home.join(".t3/userdata/providers/antigravity"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path().join("antigravity-acp"))
+                .map(explicit),
+        );
+    }
 
     let mut seen = HashSet::new();
     let mut candidates: Vec<Candidate> = Vec::new();

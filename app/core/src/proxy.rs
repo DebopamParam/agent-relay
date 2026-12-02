@@ -132,6 +132,9 @@ async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
         (&Method::POST, "/v1/responses") => {
             Some((Provider::Codex, "/responses".to_string(), String::new()))
         }
+        (&Method::POST, rest) if rest.starts_with("/antigravity/") => rest
+            .strip_prefix("/antigravity")
+            .map(|r| (Provider::Antigravity, r.to_string(), query.clone())),
         (&Method::POST, rest) => rest
             .strip_prefix("/anthropic")
             .filter(|r| r.starts_with('/'))

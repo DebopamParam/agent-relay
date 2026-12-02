@@ -221,6 +221,8 @@ pub struct AccountStatus {
     /// Presence advertises passive Codex polling, even before the first successful reading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_usage: Option<CodexUsageReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_usage: Option<provider::antigravity::AntigravityShareReading>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -556,6 +558,9 @@ impl Control {
                             && a.codex_usage.as_ref().is_none_or(|usage| {
                                 a.provider == Provider::Codex
                                     && usage.reading.as_ref().is_none_or(|r| r.valid())
+                            })
+                            && a.antigravity_usage.as_ref().is_none_or(|usage| {
+                                a.provider == Provider::Antigravity && usage.valid()
                             }),
                         "accounts",
                     )?;

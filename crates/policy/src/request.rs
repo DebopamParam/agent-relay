@@ -94,7 +94,11 @@ fn cap_effort(cfg: &Config, value: &Json, adjusted: &mut Vec<String>, label: &st
     value.clone()
 }
 
-fn check_tools(provider: Provider, tools: Option<&Json>, where_: &str) -> Result<(), Refused> {
+pub(crate) fn check_tools(
+    provider: Provider,
+    tools: Option<&Json>,
+    where_: &str,
+) -> Result<(), Refused> {
     let tools = match tools {
         None | Some(Json::Null) => return Ok(()),
         Some(Json::Array(tools)) => tools,
@@ -115,6 +119,25 @@ fn check_tools(provider: Provider, tools: Option<&Json>, where_: &str) -> Result
                 "tools",
             ));
         };
+        if provider == Provider::Antigravity {
+            let allowed = tool.len() == 1
+                && tool.iter().all(|(key, value)| {
+                    if s.local_tools.contains(&key) {
+                        matches!(value, Json::Array(_))
+                    } else {
+                        s.hosted_tools.contains(&key)
+                            && value.as_object().is_some_and(|o| o.is_empty())
+                    }
+                });
+            if !allowed {
+                return Err(Refused::new(
+                    400,
+                    "Antigravity tool is not relayed",
+                    "tools",
+                ));
+            }
+            continue;
+        }
         let kind = tool.get("type");
         if provider == Provider::Claude && matches!(kind, None | Some(Json::Null)) {
             continue; // an ordinary tool Claude Code runs on the consumer's machine
@@ -191,6 +214,43 @@ pub fn apply_policy(
     }
     let mut adjusted: Vec<String> = Vec::new();
     match provider {
+        Provider::Antigravity => {
+            check_tools(provider, body.get("tools"), "tools")?;
+            if let Some(Json::Object(generation)) = body.get_mut("generationConfig") {
+                let cap = Int::from_u64(cfg.max_output_tokens);
+                if cfg.max_output_tokens > 0
+                    && generation
+                        .get("maxOutputTokens")
+                        .and_then(Json::py_int)
+                        .is_none_or(|n| n > cap)
+                {
+                    generation.insert("maxOutputTokens", Json::Int(cap));
+                    adjusted.push("maxOutputTokens capped".into());
+                }
+                if let Some(Json::Object(thinking)) = generation.get_mut("thinkingConfig") {
+                    if let Some(level) = thinking.get("thinkingLevel").and_then(Json::as_str) {
+                        let lower = Json::Str(level.to_ascii_lowercase());
+                        let capped = cap_effort(cfg, &lower, &mut adjusted, "effort");
+                        if capped != lower {
+                            if let Some(level) = capped.as_str() {
+                                thinking
+                                    .insert("thinkingLevel", Json::Str(level.to_ascii_uppercase()));
+                            }
+                        }
+                    }
+                    if !cfg.max_effort.is_empty() {
+                        thinking.remove("thinkingBudget");
+                    }
+                }
+            } else if cfg.max_output_tokens > 0 {
+                let mut generation = Object::default();
+                generation.insert(
+                    "maxOutputTokens",
+                    Json::Int(Int::from_u64(cfg.max_output_tokens)),
+                );
+                body.insert("generationConfig", Json::Object(generation));
+            }
+        }
         Provider::Codex => {
             if body.get("stream") != Some(&Json::Bool(true)) {
                 return Err(Refused::new(400, "Codex requests must stream", "stream"));
@@ -325,6 +385,7 @@ pub fn anomalies(
                 found.push("no_system");
             }
         }
+        Provider::Antigravity => {}
         Provider::Claude => {
             if !set("x-claude-code-session-id") {
                 found.push("no_session");
@@ -375,6 +436,20 @@ pub fn session_ids(
             .filter(|v| !v.is_empty())
             .map(|v| (v.to_string(), true))
     };
+    if provider == Provider::Antigravity {
+        let label = |key| {
+            body?
+                .get("labels")?
+                .as_object()?
+                .get(key)?
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 128 && printable_ascii(s))
+                .map(str::to_owned)
+        };
+        let root = label("root_cascade_id");
+        let sub = label("cascade_id").filter(|id| Some(id) != root.as_ref());
+        return (root, sub);
+    }
     let body = body.filter(|b| !b.is_empty());
     let raw = match provider {
         Provider::Codex => h("session_id")
@@ -384,6 +459,7 @@ pub fn session_ids(
                 body.and_then(|b| b.get("prompt_cache_key"))
                     .and_then(id_text)
             }),
+        Provider::Antigravity => None,
         Provider::Claude => {
             h("x-claude-code-session-id").or_else(|| match body.and_then(|b| b.get("metadata")) {
                 Some(Json::Object(m)) => m.get("user_id").and_then(id_text),
@@ -455,6 +531,11 @@ pub fn prefix_chain(provider: Provider, body: Option<&Object>) -> Vec<(Mark, f64
             parts.push(get("instructions"));
             parts.push(get("tools"));
             parts.extend(items("input"));
+        }
+        Provider::Antigravity => {
+            parts.push(get("systemInstruction"));
+            parts.push(get("tools"));
+            parts.extend(items("contents"));
         }
         Provider::Claude => {
             parts.push(get("tools"));
@@ -559,6 +640,21 @@ pub fn vet_request(
             "body",
         )
     })?;
+    if provider == Provider::Antigravity {
+        let (model, _) = spec::antigravity_route(path, query)
+            .ok_or_else(|| Refused::new(404, "Endpoint not relayed", "path"))?;
+        if parsed
+            .get("model")
+            .is_some_and(|m| m.as_str() != Some(model))
+        {
+            return Err(Refused::new(
+                400,
+                "Model does not match the endpoint",
+                "model",
+            ));
+        }
+        parsed.insert("model", Json::Str(model.to_owned()));
+    }
     let model = parsed.get("model").cloned();
     if !model_allowed(provider, model.as_ref()) {
         let shown = model

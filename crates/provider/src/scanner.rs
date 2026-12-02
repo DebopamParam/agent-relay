@@ -30,6 +30,7 @@ impl UsageScanner {
         match self.provider {
             Provider::Codex => &[b"response.completed", b"response.incomplete"],
             Provider::Claude => &[b"message_start", b"message_delta", b"message_stop"],
+            Provider::Antigravity => &[b"usageMetadata", b"finishReason"],
         }
     }
 
@@ -64,7 +65,12 @@ impl UsageScanner {
             .map(|line| strip(&line[5..]))
             .collect();
         let data = data.join(&b'\n');
-        let Ok(Value::Object(event)) = serde_json::from_slice::<Value>(&data) else {
+        self.parse_json(&data);
+    }
+
+    /// Records quota usage in a non-streaming Gemini reply.
+    pub fn parse_json(&mut self, data: &[u8]) {
+        let Ok(Value::Object(event)) = serde_json::from_slice::<Value>(data) else {
             return;
         };
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
@@ -75,6 +81,16 @@ impl UsageScanner {
                 "response.completed" | "response.incomplete"
             ) | (Provider::Claude, "message_stop")
         ) {
+            self.finished = true;
+        }
+        if self.provider == Provider::Antigravity
+            && event
+                .get("candidates")
+                .and_then(Value::as_array)
+                .is_some_and(|candidates| {
+                    candidates.iter().any(|c| c.get("finishReason").is_some())
+                })
+        {
             self.finished = true;
         }
         let usage = match self.provider {
@@ -91,6 +107,7 @@ impl UsageScanner {
                 }
             }
             Provider::Claude => event.get("usage"),
+            Provider::Antigravity => event.get("usageMetadata"),
         };
         if let Some(Value::Object(usage)) = usage {
             // Claude sends input counts at the start and the final output count at the end.
@@ -98,6 +115,12 @@ impl UsageScanner {
                 self.usage.insert(k.clone(), v.clone());
             }
         }
+    }
+
+    /// On a complete non-streaming response, parse the body buffered by feed.
+    pub fn finish_json(&mut self) {
+        let body = std::mem::take(&mut self.buffer);
+        self.parse_json(&body);
     }
 
     /// Whether the provider's last event of an answer passed (`response.completed` or
@@ -111,6 +134,11 @@ impl UsageScanner {
     pub fn tokens(&self) -> (i64, i64, i64) {
         let n = |key: &str| py_int(self.usage.get(key)).unwrap_or(0);
         match self.provider {
+            Provider::Antigravity => (
+                n("promptTokenCount"),
+                n("cachedContentTokenCount"),
+                n("candidatesTokenCount").saturating_add(n("thoughtsTokenCount")),
+            ),
             Provider::Codex => {
                 let cached = match self.usage.get("input_tokens_details") {
                     Some(Value::Object(details)) => py_int_cast(details.get("cached_tokens")),

@@ -44,6 +44,7 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Clone, Debug)]
 pub struct Logins {
     pub codex_home: PathBuf,
+    pub antigravity_dir: PathBuf,
     pub claude_dir: PathBuf,
     /// Claude Code's own settings file, which names the login's account:
     /// `$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`. Read only for [`Identity`].
@@ -100,6 +101,7 @@ impl Logins {
         });
         Logins {
             codex_home,
+            antigravity_dir: home.join(".gemini/antigravity-cli"),
             claude_dir,
             claude_json,
             items,
@@ -109,12 +111,14 @@ impl Logins {
     pub fn for_folder(folder: &crate::login_finder::Folder, keychain: bool) -> Self {
         let mut logins = Self {
             codex_home: PathBuf::new(),
+            antigravity_dir: PathBuf::new(),
             claude_dir: PathBuf::new(),
             claude_json: PathBuf::new(),
             items: None,
         };
         match folder.provider {
             Provider::Codex => logins.codex_home = folder.path.clone(),
+            Provider::Antigravity => logins.antigravity_dir = folder.path.clone(),
             Provider::Claude => {
                 logins.claude_dir = folder.path.clone();
                 let config_dir = if folder.implicit_claude {
@@ -154,12 +158,20 @@ impl Logins {
                     .keychain
                     .contains(&items.codex.0, Some(&items.codex.1)),
                 Provider::Claude => items.keychain.contains(&items.claude, None),
+                Provider::Antigravity => {
+                    self.antigravity_primary()
+                        && items.keychain.contains("antigravity", Some("gemini"))
+                }
             })
     }
 
     /// Finder may read display claims from files, and only checks existence in Keychain.
     pub fn finder_identity(&self, provider: Provider) -> Identity {
         match provider {
+            Provider::Antigravity => config::read_json::<Value>(&self.file(provider))
+                .as_ref()
+                .map(antigravity_identity)
+                .unwrap_or_default(),
             Provider::Codex => {
                 #[derive(serde::Deserialize)]
                 struct Auth {
@@ -216,9 +228,18 @@ impl Logins {
         self
     }
 
+    pub(crate) fn antigravity_primary(&self) -> bool {
+        let primary = config::home_dir().join(".gemini/antigravity-cli");
+        self.antigravity_dir == primary
+            || primary
+                .canonicalize()
+                .is_ok_and(|p| p == self.antigravity_dir)
+    }
+
     pub fn file(&self, provider: Provider) -> PathBuf {
         match provider {
             Provider::Codex => self.codex_home.join("auth.json"),
+            Provider::Antigravity => self.antigravity_dir.join("antigravity-oauth-token"),
             Provider::Claude => self.claude_dir.join(".credentials.json"),
         }
     }
@@ -226,6 +247,7 @@ impl Logins {
     pub fn read(&self, provider: Provider) -> Result<Login, String> {
         match provider {
             Provider::Codex => self.codex(),
+            Provider::Antigravity => self.antigravity().map(|(login, _)| login),
             Provider::Claude => self.claude(),
         }
     }
@@ -251,6 +273,11 @@ impl Logins {
                 None => (items.codex.0.as_str(), Some(items.codex.1.as_str())),
             },
             Provider::Claude => (items.claude.as_str(), None),
+            Provider::Antigravity => match file() {
+                Some(found) => return found,
+                None if self.antigravity_primary() => ("antigravity", Some("gemini")),
+                None => return Err("no Antigravity login in this folder".into()),
+            },
         };
         match items.keychain.find_cached(service, account) {
             Ok(secret) => crate::keychain::json(&secret)
@@ -263,6 +290,44 @@ impl Logins {
                 ))
             }),
         }
+    }
+
+    pub(crate) fn antigravity(&self) -> Result<(Login, Option<String>), String> {
+        let data = self.json(Provider::Antigravity)?;
+        if data.get("auth_method").and_then(Value::as_str) != Some("consumer") {
+            return Err("Antigravity sharing requires a personal Google sign-in.".into());
+        }
+        let token = &data["token"];
+        let access = token["access_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("Antigravity has no access token.")?;
+        let expires = token["expiry"]
+            .as_str()
+            .and_then(provider::antigravity::timestamp);
+        if expires.is_none_or(|at| at <= config::now()) {
+            return Err(
+                "The Antigravity login has expired. Open Antigravity to refresh it.".into(),
+            );
+        }
+        let project = data["project_id"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        let mut secrets = secrets_of(token);
+        secrets.extend(project.iter().cloned());
+        Ok((
+            Login {
+                headers: vec![
+                    ("Authorization".into(), format!("Bearer {access}")),
+                    ("User-Agent".into(), "antigravity/cli".into()),
+                    ("Content-Type".into(), "application/json".into()),
+                ],
+                secrets,
+                expires,
+            },
+            project,
+        ))
     }
 
     fn codex(&self) -> Result<Login, String> {
@@ -319,6 +384,9 @@ impl Logins {
         let data = self.json(provider).ok()?;
         match provider {
             Provider::Codex => jwt_exp(data.get("tokens")?.get("access_token")?.as_str()?),
+            Provider::Antigravity => data["token"]["expiry"]
+                .as_str()
+                .and_then(provider::antigravity::timestamp),
             Provider::Claude => data
                 .get("claudeAiOauth")?
                 .get("expiresAt")?
@@ -333,6 +401,11 @@ impl Logins {
     /// Plans stay on this device.
     pub fn identity(&self, provider: Provider) -> Identity {
         match provider {
+            Provider::Antigravity => self
+                .json(provider)
+                .as_ref()
+                .map(antigravity_identity)
+                .unwrap_or_default(),
             Provider::Codex => self
                 .json(Provider::Codex)
                 .map(|d| codex_identity(&d))
@@ -357,6 +430,20 @@ impl Logins {
             .iter()
             .filter_map(|p| Some((*p, fingerprint(&self.read(*p).ok()?.headers))))
             .collect()
+    }
+}
+
+fn antigravity_identity(data: &Value) -> Identity {
+    Identity {
+        email: data["id_token_email"]
+            .as_str()
+            .filter(|s| {
+                s.contains('@')
+                    && s.len() <= 254
+                    && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+            .map(str::to_owned),
+        ..Identity::default()
     }
 }
 
@@ -600,6 +687,7 @@ struct State {
     owner_stamp: Option<std::time::SystemTime>,
     weekly_usage: HashMap<Provider, (f64, Option<f64>, f64)>,
     codex_usage: Option<CodexUsageReading>,
+    antigravity: Option<crate::antigravity::Profile>,
     logins: (Option<Instant>, HashMap<Provider, String>),
     rejected: HashMap<Provider, String>,
     view: Value,
@@ -673,6 +761,11 @@ impl Donor {
                 "AGENT_RELAY_CLAUDE_UPSTREAM",
                 "https://api.anthropic.com",
             ),
+            (
+                Provider::Antigravity,
+                "AGENT_RELAY_ANTIGRAVITY_UPSTREAM",
+                provider::antigravity::UPSTREAM,
+            ),
         ] {
             let url = std::env::var(var).unwrap_or_else(|_| default.to_string());
             upstream.insert(p, Target::parse(&url)?);
@@ -695,6 +788,7 @@ impl Donor {
                 owner_stamp: stamp,
                 weekly_usage: HashMap::new(),
                 codex_usage: None,
+                antigravity: None,
                 logins: (None, HashMap::new()),
                 rejected: HashMap::new(),
                 view: Value::Null,
@@ -756,6 +850,27 @@ impl Donor {
         let mut st = self.lock();
         st.view = view;
         st.view_at = config::now();
+    }
+
+    pub(crate) fn shares_antigravity(&self) -> bool {
+        let state = self.lock();
+        config::now() - state.view_at < 20.0 && state.view["providers"]["antigravity"].is_object()
+    }
+
+    pub(crate) fn antigravity_target(&self) -> &Target {
+        &self.upstream[&Provider::Antigravity]
+    }
+
+    pub(crate) fn set_antigravity(&self, profile: crate::antigravity::Profile) {
+        self.lock().antigravity = Some(profile);
+        self.changed.notify_one();
+    }
+
+    pub fn antigravity_usage(&self) -> Option<provider::antigravity::AntigravityUsageReading> {
+        self.lock()
+            .antigravity
+            .as_ref()
+            .map(|profile| profile.reading.clone())
     }
 
     pub(crate) fn codex_usage(&self) -> Option<CodexUsageReading> {
@@ -1223,7 +1338,39 @@ impl JobRun {
             crate::say(&format!("✗ {id}  refused: {}", decline.message(provider)));
             return self.refuse(provider, decline).await;
         }
-        let send_headers = donor_side::provider_headers(provider, headers, &login.headers);
+        let antigravity = provider == Provider::Antigravity;
+        let (path, send_headers, body) = if antigravity {
+            let attempt = d
+                .lock()
+                .antigravity
+                .as_ref()
+                .filter(|profile| profile.accepts(&login))
+                .filter(|profile| {
+                    config::now() - profile.reading.read_at < provider::antigravity::FRESH_SECONDS
+                })
+                .and_then(|profile| profile.request(path, &body));
+            let Some((path, body)) = attempt else {
+                let mut meta = Meta::new();
+                meta.insert("relay-reason".into(), "unreachable".into());
+                return self
+                    .answer(
+                        503,
+                        meta,
+                        &error_body(
+                            "This Antigravity login has no matching model or current quota",
+                            "api_error",
+                        ),
+                    )
+                    .await;
+            };
+            (path, login.headers.clone(), body)
+        } else {
+            (
+                path,
+                donor_side::provider_headers(provider, headers, &login.headers),
+                body,
+            )
+        };
         let target = &d.upstream[&provider];
         let started = Instant::now();
         let resp = tokio::time::timeout(
@@ -1260,16 +1407,29 @@ impl JobRun {
             *usage = (pct, reset.or(previous_reset), config::now());
         }
         if resp.status != 200 {
-            let raw = tokio::time::timeout(
-                UPSTREAM_TIMEOUT,
-                resp.read_limited(provider::ERROR_BODY_LIMIT),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
-            let secrets: Vec<&str> = login.secrets.iter().map(String::as_str).collect();
-            let raw = provider::redact(&raw, &secrets);
+            let raw = if antigravity {
+                meta.insert("content-type".into(), "application/json".into());
+                let kind = match resp.status {
+                    400 => "INVALID_ARGUMENT",
+                    401 => "UNAUTHENTICATED",
+                    403 => "PERMISSION_DENIED",
+                    404 => "NOT_FOUND",
+                    429 => "RESOURCE_EXHAUSTED",
+                    _ => "UNAVAILABLE",
+                };
+                json!({"error":{"code":resp.status,"status":kind,"message":"Antigravity refused the request"}}).to_string().into_bytes()
+            } else {
+                let raw = tokio::time::timeout(
+                    UPSTREAM_TIMEOUT,
+                    resp.read_limited(provider::ERROR_BODY_LIMIT),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+                let secrets: Vec<&str> = login.secrets.iter().map(String::as_str).collect();
+                provider::redact(&raw, &secrets)
+            };
             match resp.status {
                 429 => {
                     meta.insert("relay-reason".into(), "upstream_limit".into());
@@ -1286,6 +1446,50 @@ impl JobRun {
             }
             return self.answer(resp.status, meta, &raw).await;
         }
+        if antigravity && path == "/v1internal:generateContent" {
+            const LIMIT: usize = provider::UsageScanner::LIMIT;
+            let body = tokio::time::timeout(UPSTREAM_TIMEOUT, resp.read_limited(LIMIT + 1))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .filter(|raw| raw.len() <= LIMIT)
+                .and_then(|raw| crate::antigravity::unwrap(&raw).ok());
+            let Some(body) = body else {
+                return self
+                    .answer(
+                        502,
+                        Meta::new(),
+                        &error_body("Invalid Antigravity response", "api_error"),
+                    )
+                    .await;
+            };
+            let mut scanner = UsageScanner::new(provider);
+            scanner.parse_json(&body);
+            let (input, cached, output) = scanner.tokens();
+            let usage = Usage {
+                input: input.max(0) as u64,
+                cached: cached.max(0) as u64,
+                output: output.max(0) as u64,
+            };
+            if self
+                .send(Control::ResHead {
+                    id: self.id,
+                    status: 200,
+                    meta,
+                })
+                .await
+                && self.data(&body).await
+            {
+                self.send(Control::ResEnd {
+                    id: self.id,
+                    usage,
+                    first_byte_ms: Some(started.elapsed().as_millis() as u64),
+                })
+                .await;
+                crate::usage::record_served(&d.paths, usage);
+            }
+            return 200;
+        }
         if !self
             .send(Control::ResHead {
                 id: self.id,
@@ -1299,17 +1503,56 @@ impl JobRun {
         let mut scanner = UsageScanner::new(provider);
         let mut first: Option<Duration> = None;
         let mut bytes = 0usize;
+        let mut events = crate::antigravity::Stream::default();
         loop {
             match tokio::time::timeout(UPSTREAM_TIMEOUT, resp.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
                     first.get_or_insert_with(|| started.elapsed());
                     bytes += chunk.len();
-                    scanner.feed(&chunk);
-                    if !self.data(&chunk).await {
-                        return 200; // cancelled or the socket went
+                    if antigravity {
+                        let Ok(unwrapped) = events.feed(&chunk) else {
+                            self.send(Control::ResAbort {
+                                id: self.id,
+                                reason: "upstream_broke".into(),
+                            })
+                            .await;
+                            return 200;
+                        };
+                        for event in unwrapped {
+                            scanner.feed(&event);
+                            if !self.data(&event).await {
+                                return 200;
+                            }
+                        }
+                    } else {
+                        scanner.feed(&chunk);
+                        if !self.data(&chunk).await {
+                            return 200;
+                        }
                     }
                 }
-                Ok(Ok(None)) => break,
+                Ok(Ok(None)) => {
+                    if antigravity {
+                        match events.finish() {
+                            Ok(Some(event)) => {
+                                scanner.feed(&event);
+                                if !self.data(&event).await {
+                                    return 200;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                self.send(Control::ResAbort {
+                                    id: self.id,
+                                    reason: "upstream_broke".into(),
+                                })
+                                .await;
+                                return 200;
+                            }
+                        }
+                    }
+                    break;
+                }
                 _ => {
                     crate::say(&format!("✗ {id}  transport error"));
                     self.send(Control::ResAbort {
@@ -1359,6 +1602,7 @@ mod tests {
     fn logins(dir: &std::path::Path) -> Logins {
         Logins {
             codex_home: dir.join("codex"),
+            antigravity_dir: dir.join("antigravity"),
             claude_dir: dir.join("claude"),
             claude_json: dir.join("claude").join(".claude.json"),
             items: None,

@@ -45,8 +45,8 @@ export const Fmt = {
   host(url) { try { return new URL(url).host; } catch { return url || DASH; } },
 };
 
-export const AGENTS = { codex: 'Codex', claude: 'Claude Code' };
-export const SHORT = { codex: 'Codex', claude: 'Claude' };
+export const AGENTS = { codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity' };
+export const SHORT = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
 export const STATE_TEXT = {
   ready: 'Ready', busy: 'Serving', exhausted: 'Share used', paused: 'Paused', offline: 'Offline', no_login: 'Not signed in',
   owner_off: 'Not shared by owner', login_rejected: 'Login rejected', unreachable: 'Provider unreachable', ceiling: 'At ceiling', ok: 'Ready', limited: 'Limit reached',

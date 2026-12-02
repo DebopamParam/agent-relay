@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+time = { version = "=0.3.55", features = ["parsing"] }
 
 [lints]
 workspace = true

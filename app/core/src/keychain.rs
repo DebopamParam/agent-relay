@@ -296,7 +296,15 @@ pub fn json(secret: &[u8]) -> Option<serde_json::Value> {
     if let Ok(v) = serde_json::from_slice(secret) {
         return Some(v);
     }
-    serde_json::from_slice(&unhex(std::str::from_utf8(secret).ok()?.trim())?).ok()
+    let text = std::str::from_utf8(secret).ok()?.trim();
+    if let Some(encoded) = text.strip_prefix("go-keyring-base64:") {
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .ok()?;
+        return serde_json::from_slice(&decoded).ok();
+    }
+    serde_json::from_slice(&unhex(text)?).ok()
 }
 
 pub fn hex(data: &[u8]) -> String {

@@ -8,7 +8,7 @@
   const token = decodeURIComponent(location.hash.slice(1)).trim();
   // The gateway's address as the app must reach it: this page lives at <gateway>/join.
   const gateway = location.origin + location.pathname.replace(/\/(join|get\/app)(\/.*)?$/, '');
-  const AGENTS = { codex: 'Codex', claude: 'Claude Code' };
+  const AGENTS = { codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity' };
   const WINDOWS = { '5h': '5-hour', week: 'weekly' };
 
   const days = (t) => {

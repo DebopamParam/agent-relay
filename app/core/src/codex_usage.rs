@@ -244,6 +244,7 @@ mod tests {
             },
             "http://127.0.0.1:1".into(),
             Logins {
+                antigravity_dir: Default::default(),
                 codex_home: dir.path().into(),
                 claude_dir: dir.path().into(),
                 claude_json: dir.path().join(".claude.json"),

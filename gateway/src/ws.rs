@@ -832,6 +832,16 @@ impl Session {
             t,
         );
         changed |= usage_changed;
+        if shares.contains_key(&Provider::Antigravity) {
+            if let Some(sample) = reports
+                .iter()
+                .find(|r| r.key.is_none() && r.provider == Provider::Antigravity)
+                .and_then(|r| r.antigravity_usage.as_ref())
+            {
+                usage_sampled |= main.note_antigravity_usage(sample, t);
+                changed |= usage_sampled;
+            }
+        }
         let view = main.public(cfg, t);
         let mut active = BTreeMap::from([(base.clone(), None)]);
         let mut account_views = BTreeMap::new();
@@ -874,6 +884,11 @@ impl Session {
                     crate::donor::apply_codex_usage(d, report.codex_usage.as_ref(), t);
                 changed |= usage_changed;
                 usage_sampled |= sampled;
+                if let Some(sample) = &report.antigravity_usage {
+                    let sampled = d.note_antigravity_usage(sample, t);
+                    changed |= sampled;
+                    usage_sampled |= sampled;
+                }
                 active.insert(id, Some(key.clone()));
                 account_views.insert(key.clone(), d.public(cfg, t));
             }

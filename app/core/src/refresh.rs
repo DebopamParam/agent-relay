@@ -34,6 +34,7 @@ pub const CHECK: Duration = Duration::from_secs(30);
 pub struct Commands {
     pub codex: PathBuf,
     pub claude: PathBuf,
+    pub antigravity: PathBuf,
 }
 
 impl Commands {
@@ -47,6 +48,7 @@ impl Commands {
         Commands {
             codex: get("RELAY_CODEX_BIN", "codex"),
             claude: get("RELAY_CLAUDE_BIN", "claude"),
+            antigravity: get("RELAY_AGY_BIN", "agy"),
         }
     }
 }
@@ -104,7 +106,11 @@ impl Renewer {
             }
             self.failed.remove(&provider); // the file changed: the person or the agent renewed it
         }
-        if before - now > WINDOW_SECONDS {
+        // ACP refreshes expired access tokens, so checking an unexpired Antigravity
+        // login would mark it as failed before the CLI has a reason to renew it.
+        if (provider == Provider::Antigravity && before > now)
+            || (provider != Provider::Antigravity && before - now > WINDOW_SECONDS)
+        {
             return Outcome::Fine;
         }
         crate::say(&format!(
@@ -134,7 +140,14 @@ impl Renewer {
         let Ok(empty) = tempdir() else {
             return;
         };
+        if provider == Provider::Antigravity {
+            self.refresh_antigravity(&empty).await;
+            let _ = std::fs::remove_dir_all(&empty);
+            crate::keychain::forget_reads();
+            return;
+        }
         let mut cmd = match provider {
+            Provider::Antigravity => unreachable!("handled by ACP renewal"),
             Provider::Codex => {
                 let mut c =
                     tokio::process::Command::new(crate::launch::resolve(&self.commands.codex));
@@ -184,6 +197,64 @@ impl Renewer {
         let _ = std::fs::remove_dir_all(&empty);
         crate::keychain::forget_reads(); // the CLI may have renewed the keychain's copy
     }
+    async fn refresh_antigravity(&self, cwd: &std::path::Path) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = &self.logins.antigravity_dir;
+        let Some((parent, subdir)) = dir.parent().zip(dir.file_name()) else {
+            return;
+        };
+        let mut command =
+            tokio::process::Command::new(crate::launch::resolve(&self.commands.antigravity));
+        command
+            .args(["acp", "--disable-telemetry", "--gemini-dir"])
+            .arg(parent)
+            .arg("--app-data-dir")
+            .arg(subdir)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        for (var, _) in crate::antigravity::gateway_env("", "") {
+            command.env_remove(var);
+        }
+        for var in crate::antigravity::UNSET {
+            command.env_remove(var);
+        }
+        if self.logins.file(Provider::Antigravity).is_file() {
+            command.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
+        } else {
+            command.env_remove("AGY_ACP_FORCE_FILE_STORAGE");
+        }
+        #[cfg(windows)]
+        command.creation_flags(crate::windows::NO_WINDOW);
+        let Ok(mut child) = command.spawn() else {
+            return;
+        };
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return;
+        };
+        let mut stdout = BufReader::new(stdout);
+        let _ = tokio::time::timeout(COMMAND_TIMEOUT, async {
+            let init = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#;
+            let list = br#"{"jsonrpc":"2.0","id":2,"method":"session/list","params":{}}"#;
+            for (id, request) in [(1, init.as_slice()), (2, list.as_slice())] {
+                stdin.write_all(request).await?;
+                stdin.write_all(b"\n").await?;
+                loop {
+                    let mut line = String::new();
+                    if stdout.read_line(&mut line).await? == 0 {
+                        return Ok::<_, std::io::Error>(());
+                    }
+                    if serde_json::from_str::<serde_json::Value>(&line).is_ok_and(|v| v["id"].as_u64() == Some(id)) {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        }).await;
+        let _ = child.kill().await;
+    }
 }
 
 /// The `CLAUDE_CONFIG_DIR` to run Claude Code with: none for the default `~/.claude` when the
@@ -212,6 +283,9 @@ pub async fn watch(donor: Arc<Donor>) {
     renewer.claude_implicit = donor.folder.as_ref().map(|f| f.implicit_claude);
     loop {
         for &p in &donor.providers {
+            if p == Provider::Antigravity && !donor.shares_antigravity() {
+                continue;
+            }
             renewer.check(p, crate::config::now()).await;
         }
         donor.set_renew_failed(renewer.failed());
@@ -268,6 +342,55 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn antigravity_renews_the_original_profile_after_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("antigravity-acp");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::write(profile.join("antigravity-oauth-token"),
+            br#"{"auth_method":"consumer","token":{"access_token":"fixture","expiry":"2026-01-01T00:00:00Z"}}"#).unwrap();
+        let agy = script(
+            dir.path(),
+            "agy-fixture",
+            r#"
+[ "$1" = acp ] && [ "$2" = --disable-telemetry ] && [ "$3" = --gemini-dir ] && [ "$5" = --app-data-dir ] || exit 3
+[ "$AGY_ACP_FORCE_FILE_STORAGE" = 1 ] || exit 4
+read -r line
+case "$line" in *initialize*) ;; *) exit 6 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+read -r line
+case "$line" in *session/list*) ;; *) exit 7 ;; esac
+printf '%s\n' '{"auth_method":"consumer","token":{"access_token":"renewed","expiry":"2099-01-01T00:00:00Z"}}' >"$4/$6/antigravity-oauth-token"
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+"#,
+        );
+        let logins = Logins {
+            codex_home: dir.path().join("unused-codex"),
+            claude_dir: dir.path().join("unused-claude"),
+            claude_json: dir.path().join("unused.json"),
+            antigravity_dir: profile,
+            items: None,
+        };
+        let expires = logins.expiry(Provider::Antigravity).unwrap();
+        let mut renewer = Renewer::new(
+            logins.clone(),
+            Commands {
+                antigravity: agy,
+                codex: PathBuf::new(),
+                claude: PathBuf::new(),
+            },
+        );
+        assert_eq!(
+            renewer.check(Provider::Antigravity, expires - 60.0).await,
+            Outcome::Fine
+        );
+        assert_eq!(
+            renewer.check(Provider::Antigravity, expires).await,
+            Outcome::Renewed
+        );
+        assert!(logins.expiry(Provider::Antigravity).unwrap() > expires);
+    }
+
     /// Fake CLIs in a throwaway home: one renews (rewrites the file with a later expiry, as
     /// the real CLI would), one does nothing. The real logins are never touched.
     #[tokio::test]
@@ -290,6 +413,7 @@ printf '{{"claudeAiOauth":{{"accessToken":"sk-ant-oat-test-456","expiresAt":{lat
         );
         let stuck = script(dir.path(), "claude-stuck", "exit 0");
         let logins = Logins {
+            antigravity_dir: Default::default(),
             codex_home: dir.path().join("codex-home"),
             claude_dir: claude_dir.clone(),
             claude_json: claude_dir.join(".claude.json"),
@@ -299,6 +423,7 @@ printf '{{"claudeAiOauth":{{"accessToken":"sk-ant-oat-test-456","expiresAt":{lat
         let mut r = Renewer::new(
             logins.clone(),
             Commands {
+                antigravity: dir.path().join("none"),
                 codex: dir.path().join("none"),
                 claude: renew,
             },
@@ -312,6 +437,7 @@ printf '{{"claudeAiOauth":{{"accessToken":"sk-ant-oat-test-456","expiresAt":{lat
         let mut r = Renewer::new(
             logins.clone(),
             Commands {
+                antigravity: dir.path().join("none"),
                 codex: dir.path().join("none"),
                 claude: stuck,
             },

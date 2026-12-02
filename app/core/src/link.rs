@@ -1083,6 +1083,13 @@ fn account_status(
             .identity(folder.provider)
             .email
             .filter(|e| e.len() <= 254),
+        antigravity_usage: (folder.provider == Provider::Antigravity)
+            .then(|| donor.antigravity_usage())
+            .flatten()
+            .map(|reading| provider::antigravity::AntigravityShareReading {
+                read_at: reading.read_at,
+                gemini: reading.quota.gemini(),
+            }),
         codex_usage: (folder.provider == Provider::Codex && donor.codex_usage_target.is_some())
             .then(|| protocol::messages::CodexUsageReport {
                 reading: donor.codex_usage(),

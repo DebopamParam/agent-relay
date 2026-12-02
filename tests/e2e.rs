@@ -2192,3 +2192,204 @@ fn end_to_end() {
     drop(tmp);
     c.finish();
 }
+
+#[test]
+fn antigravity_routes_streams_and_grounded_search_with_donor_quota() {
+    use std::sync::{Arc, Mutex};
+
+    let (gateway, relay) = binaries();
+    let tmp = Scratch::new("relay-antigravity-");
+    let procs = Procs::default();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let upstream = relay_tests::http::serve("127.0.0.1", 0, Arc::new(move |req, out| {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        if req.header("authorization") != Some("Bearer fixture-antigravity-login")
+            || req.header("x-goog-user-project").is_some()
+        {
+            out.json(403, &[], &json!({}));
+            return;
+        }
+        if req.path() != "/v1internal:loadCodeAssist" && body["project"] != "fixture-project" {
+            out.json(400, &[], &json!({}));
+            return;
+        }
+        match req.target.as_str() {
+            "/v1internal:loadCodeAssist" => out.json(200, &[], &json!({"cloudaicompanionProject":"fixture-project"})),
+            "/v1internal:fetchAvailableModels" => out.json(200, &[], &json!({"models":{
+                "gemini-4-neon-low":{}, "gemini-3.5-flash-lite":{}, "claude-opus-5-5":{}
+            }})),
+            "/v1internal:retrieveUserQuotaSummary" => out.json(200, &[], &json!({"groups":[
+                {"displayName":"Gemini Models","buckets":[
+                    {"bucketId":"gemini-5h","displayName":"Five hour","window":"5h","remainingFraction":0.6},
+                    {"bucketId":"gemini-weekly","displayName":"Weekly","window":"weekly","remainingFraction":0.8}
+                ]},
+                {"displayName":"Third party","buckets":[
+                    {"bucketId":"third-party","displayName":"Weekly","window":"weekly","remainingFraction":0}
+                ]}
+            ]})),
+            "/v1internal:streamGenerateContent?alt=sse" => {
+                seen.lock().unwrap().push(body.clone());
+                if body["model"] != "gemini-4-neon-low" || body["requestType"] != "agent"
+                    || body["request"].get("model").is_some()
+                {
+                    out.json(400, &[], &json!({}));
+                    return;
+                }
+                let reply = json!({"response":{
+                    "candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file","args":{"path":"synthetic.txt"}},"thoughtSignature":"fixture-signature"}]},"finishReason":"STOP"}],
+                    "usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":3,"candidatesTokenCount":6,"thoughtsTokenCount":2}
+                }});
+                out.send(200, &[("Content-Type","text/event-stream")], format!("data: {reply}\r\n\r\n").as_bytes());
+            }
+            "/v1internal:generateContent" if body["requestType"] == "web_search" && body["model"] == "gemini-3.5-flash-lite" => {
+                seen.lock().unwrap().push(body);
+                out.json(200, &[], &json!({"response":{
+                    "candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"title":"Fixture","uri":"https://example.test/"}}]}}],
+                    "usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}
+                }}));
+            }
+            _ => out.json(404, &[], &json!({})),
+        }
+    })).unwrap();
+    let gw = GW + 3;
+    let proxy_port = GW + 46;
+    let env = clean_env(&tmp.0);
+    let genv = with(
+        &env,
+        &[
+            ("RELAY_ADMIN_TOKEN", ADMIN.into()),
+            ("RELAY_PORT", gw.to_string()),
+            ("RELAY_DATA", s(tmp.join("data").display())),
+            ("RELAY_PUBLIC_URL", format!("http://127.0.0.1:{gw}")),
+        ],
+    );
+    procs.spawn(
+        command(&gateway, &[], &genv),
+        Some(&tmp.join("gateway.log")),
+    );
+    assert!(wait_for(10.0, || get(gw, "/health", &[]).status == 200));
+    let cookie = login(gw);
+    let headers = [("Cookie", cookie.as_str())];
+    let join = |home: &Path, name: &str, owner: &str, shares: Value, uses: bool| {
+        let r = post(
+            gw,
+            "/api/invites",
+            &json!({"name":name,"person":owner,"shares":shares,"uses":uses}),
+            &headers,
+        );
+        assert_eq!(r.status, 201, "{}", r.text());
+        let invite = r.json();
+        let env = with(
+            &env,
+            &[
+                ("HOME", s(home.display())),
+                ("RELAY_APP_HOME", s(home.join("relay").display())),
+            ],
+        );
+        let result = run(
+            command(&relay, &["join", invite["link"].as_str().unwrap()], &env),
+            20,
+        );
+        assert!(result.ok(), "{}", result.tail());
+        env
+    };
+    let donor_home = tmp.join("donor");
+    write(donor_home.join(".gemini/antigravity-cli/antigravity-oauth-token"), json!({
+        "auth_method":"consumer", "token":{"access_token":"fixture-antigravity-login","expiry":"2099-01-01T00:00:00Z"},
+        "id_token_email":"agd@example.test"
+    }).to_string());
+    let donor = join(
+        &donor_home,
+        "agd-donor",
+        "Share",
+        json!({"antigravity":{"5h":40,"week":40}}),
+        false,
+    );
+    let donor = with(
+        &donor,
+        &[(
+            "AGENT_RELAY_ANTIGRAVITY_UPSTREAM",
+            format!("http://127.0.0.1:{upstream}"),
+        )],
+    );
+    procs.spawn(
+        command(&relay, &["share", "--no-panel"], &donor),
+        Some(&tmp.join("donor.log")),
+    );
+    let user_home = tmp.join("consumer");
+    let user = join(&user_home, "agd-client", "Use", json!(null), true);
+    let port = proxy_port.to_string();
+    procs.spawn(
+        command(&relay, &["serve", "--port", &port], &user),
+        Some(&tmp.join("serve.log")),
+    );
+    let keyfile = user_home.join("relay/local.json");
+    assert!(wait_for(10.0, || keyfile.exists()));
+    let key = format!(
+        "Bearer {}",
+        read_json(&keyfile)["local_key"].as_str().unwrap()
+    );
+    let auth = [
+        ("Authorization", key.as_str()),
+        ("User-Agent", "antigravity/cli/1.5.21"),
+    ];
+    let state = || get(gw, "/api/state", &headers).json();
+    assert!(
+        wait_for(12.0, || {
+            state()["donors"].as_array().is_some_and(|d| {
+                d.iter().any(|d| {
+                    d["providers"]["antigravity"]["state"] == "ok"
+                        && d["providers"]["antigravity"]["donation"]["5h"]["reported_pct"] == 40.0
+                })
+            })
+        }),
+        "{}",
+        state()
+    );
+
+    let turn = json!({
+        "contents":[{"role":"user","parts":[{"text":"Read the synthetic file"}]}],
+        "generationConfig":{"thinkingConfig":{"thinkingLevel":"LOW"}},
+        "labels":{"root_cascade_id":"fixture-root","cascade_id":"fixture-tool"},
+        "tools":[{"functionDeclarations":[{"name":"read_file"}]}]
+    });
+    let streaming = "/antigravity/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse";
+    let r = post(proxy_port, streaming, &turn, &auth);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(r.text().contains("fixture-signature") && r.text().contains("read_file"));
+    assert!(!r.text().contains("\"response\":"));
+    let r = post(
+        proxy_port,
+        "/antigravity/v1beta/models/gemini-3.5-flash-lite:generateContent",
+        &json!({"contents":[{"role":"user","parts":[{"text":"Find a synthetic reference"}]}],"tools":[{"googleSearch":{}}]}),
+        &auth,
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(
+        r.json()["candidates"][0]["groundingMetadata"]["groundingChunks"][0]["web"]["uri"],
+        "https://example.test/"
+    );
+    assert_eq!(
+        post(
+            proxy_port,
+            streaming,
+            &json!({"tools":[{"codeExecution":{}}]}),
+            &auth
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        post(
+            proxy_port,
+            "/antigravity/v1beta/models/claude-opus-5-5:generateContent",
+            &turn,
+            &auth
+        )
+        .status,
+        404
+    );
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert!(wait_for(5.0, || state()["totals"]["output_tokens"] == 10));
+}

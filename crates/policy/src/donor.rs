@@ -261,6 +261,7 @@ pub struct Donor {
     pub codex_usage: Option<CodexUsageReading>,
     /// The connected app can check usage without sending model requests.
     pub codex_polling: bool,
+    antigravity_sample: Option<(f64, bool)>,
     /// provider -> limits in a row without a full window. In memory only.
     pub limit_strikes: BTreeMap<Provider, u32>,
     pub windows: BTreeMap<Provider, BTreeMap<Window, WindowState>>,
@@ -323,6 +324,7 @@ impl Donor {
             codex_benched_at: None,
             codex_usage: None,
             codex_polling: false,
+            antigravity_sample: None,
             limit_strikes: BTreeMap::new(),
             windows: BTreeMap::new(),
             tokens: BTreeMap::new(),
@@ -576,8 +578,29 @@ impl Donor {
         true
     }
 
+    pub fn note_antigravity_usage(
+        &mut self,
+        reading: &provider::antigravity::AntigravityShareReading,
+        now: f64,
+    ) -> bool {
+        if !(now - provider::antigravity::FRESH_SECONDS..=now + 30.0).contains(&reading.read_at)
+            || self
+                .antigravity_sample
+                .is_some_and(|(at, _)| at >= reading.read_at)
+        {
+            return false;
+        }
+        let quota = reading.gemini;
+        self.antigravity_sample = Some((reading.read_at, quota.is_some()));
+        if let Some(quota) = quota {
+            self.note_reading(Provider::Antigravity, &quota, reading.read_at, true);
+        }
+        true
+    }
+
     fn note_reading(&mut self, provider: Provider, quota: &Quota, t: f64, endpoint: bool) {
-        let exact = provider == Provider::Codex && (endpoint || self.codex_polling);
+        let exact = provider == Provider::Antigravity
+            || (provider == Provider::Codex && (endpoint || self.codex_polling));
         self.windows.entry(provider).or_default();
         for window in Window::ALL {
             let Some(pct) = quota.pct(window) else {
@@ -595,7 +618,11 @@ impl Donor {
             let fresh = match self.current(provider, window, t) {
                 None => true,
                 Some(w) => {
-                    (!endpoint && pct < w.pct - 1.0)
+                    (provider == Provider::Antigravity
+                        && w.reset_at.is_some()
+                        && reset.is_none()
+                        && pct == 0.0)
+                        || (!endpoint && pct < w.pct - 1.0)
                         || (endpoint
                             && reset
                                 .zip(w.reset_at)
@@ -754,6 +781,13 @@ impl Donor {
         if self.logins.as_ref().is_some_and(|l| !l.contains(&provider)) {
             return ProviderState::NoLogin;
         }
+        if provider == Provider::Antigravity
+            && self.antigravity_sample.is_none_or(|(at, available)| {
+                !available || t - at >= provider::antigravity::FRESH_SECONDS
+            })
+        {
+            return ProviderState::Unreachable;
+        }
         if self.limited_until.get(&provider).copied().unwrap_or(0.0) > t
             || (provider == Provider::Codex && self.active_endpoint_limit(t))
         {
@@ -829,6 +863,7 @@ impl Donor {
     /// window's end. One request at a time, with a growing wait while the account stays full.
     pub fn probe_due(&self, cfg: &Config, provider: Provider, t: f64) -> bool {
         if (provider == Provider::Codex && self.codex_polling)
+            || provider == Provider::Antigravity
             || self.paused_by().is_some()
             || !self.alive(t)
             || Window::ALL.iter().any(|w| self.share(provider, *w) <= 0.0)

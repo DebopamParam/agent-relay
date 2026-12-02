@@ -3333,6 +3333,7 @@ async fn legacy_status_and_an_extra_account_share_the_original_device_socket() {
         pool: false,
         accounts: vec![
             AccountStatus {
+                antigravity_usage: None,
                 codex_usage: usage(16.0),
                 key: Some(key.clone()),
                 provider: Provider::Codex,
@@ -3343,6 +3344,7 @@ async fn legacy_status_and_an_extra_account_share_the_original_device_socket() {
                 email: Some(email.into()),
             },
             AccountStatus {
+                antigravity_usage: None,
                 codex_usage: usage(28.0),
                 key: None,
                 provider: Provider::Codex,
@@ -3477,6 +3479,7 @@ async fn withdrawing_an_extra_login_makes_room_for_its_replacement() {
             pool: false,
             accounts: (first..first + MAX_ACCOUNTS)
                 .map(|i| AccountStatus {
+                    antigravity_usage: None,
                     codex_usage: None,
                     key: Some(format!("{i:032x}")),
                     provider: Provider::Codex,

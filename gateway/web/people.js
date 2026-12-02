@@ -138,7 +138,7 @@ export function initPeople(ctx) {
   const fresh = (o) => ({
     step: 0, person: o.person || '', name: '', err: '', busy: false, result: null,
     shares: !!o.shares, uses: o.uses !== false,
-    agents: { codex: { on: true, h: String(MAX_SHARE), w: String(MAX_SHARE) }, claude: { on: true, h: String(MAX_SHARE), w: String(MAX_SHARE) } },
+    agents: { codex: { on: true, h: String(MAX_SHARE), w: String(MAX_SHARE) }, claude: { on: true, h: String(MAX_SHARE), w: String(MAX_SHARE) }, antigravity: { on: false, h: String(MAX_SHARE), w: String(MAX_SHARE) } },
     hour: '5', day: '10', par: '30',
   });
 
@@ -310,7 +310,7 @@ export function initPeople(ctx) {
   function ShareEditor({ device, donor }) {
     const current = () => {
       const out = {};
-      for (const p of ['codex', 'claude']) {
+      for (const p of ['codex', 'claude', 'antigravity']) {
         const a = donor && donor.providers && donor.providers[p];
         out[p] = a ? { on: true, h: String(a.donation['5h'].admin_share), w: String(a.donation.week.admin_share) } : { on: false, h: String(MAX_SHARE), w: String(MAX_SHARE) };
       }
@@ -592,13 +592,13 @@ export function initPeople(ctx) {
       setText((list.includes(m) ? list.filter((x) => x !== m) : [...list, m]).join(', '));
     };
     return html`<section class="block share" key=${provider}>
-      <header><${Chip} p=${provider} /><span class="sub">${allowed.length ? `Only ${allowed.length} allowed` : `Any ${provider === 'claude' ? 'claude-*' : 'OpenAI'} model`}</span></header>
+      <header><${Chip} p=${provider} /><span class="sub">${allowed.length ? `Only ${allowed.length} allowed` : `Any ${provider === 'claude' ? 'claude-*' : provider === 'antigravity' ? 'Gemini' : 'OpenAI'} model`}</span></header>
       ${seen.length ? html`<ul class="models">${seen.map((m) => html`<li key=${m.model} class=${match(m.model) ? '' : 'refused'}>
         <button type="button" class="model" title="Add to or take from the allowlist" onClick=${() => toggle(m.model)}><code>${m.model}</code></button>
         <span class="num">${Fmt.int(m.requests)}</span><span class="when">${Fmt.ago(m.last_at)}</span></li>`)}</ul>`
         : html`<p class="none">No requests in the last 7 days</p>`}
       <div class="field"><label>Allow only (optional)</label>
-        <div class="row-acts left"><input class="input mono" value=${text} placeholder=${provider === 'claude' ? 'claude-sonnet-*, claude-opus-4-1' : 'gpt-5-codex, gpt-5*'} onInput=${(e) => setText(e.target.value)} />
+        <div class="row-acts left"><input class="input mono" value=${text} placeholder=${provider === 'claude' ? 'claude-sonnet-*, claude-opus-4-1' : provider === 'antigravity' ? 'gemini-*' : 'gpt-5-codex, gpt-5*'} onInput=${(e) => setText(e.target.value)} />
           <button class="btn btn-sm" type="button" onClick=${() => save(fromText())}>Save</button></div>
         <p class="hint">${msg ? html`<span class="err">${msg}</span>` : 'Names, or a prefix ending in *. Empty allows every model of the agent. Refused requests show as Wrong model.'}</p>
       </div>
@@ -655,6 +655,7 @@ export function initPeople(ctx) {
         <h3 class="pane-sub">Models seen in the last 7 days</h3>
         <${Models} snap=${snap} provider="claude" />
         <${Models} snap=${snap} provider="codex" />
+        <${Models} snap=${snap} provider="antigravity" />
       </div>
     </div>`;
   }
