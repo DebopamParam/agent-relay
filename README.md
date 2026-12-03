@@ -128,12 +128,15 @@ Repeat either flag for more folders. The flags add to the logins the command nor
 shares. Each login is renewed in its own folder. Select an email in the app or the admin
 dashboard to reveal it, and select it again to hide it.
 
-### In a terminal
+### In a terminal (or on a headless Linux VPS over SSH)
 
-`relay` (crate `app/core`, installed with the app) does the same without a window:
+`relay` (crate `app/core`, installed with the desktop app or downloaded standalone as `relay_<version>_linux_<arch>.tar.gz` from `/get/app`) runs without a GUI:
 
 ```bash
 relay join 'https://relay.example.com/join#inv_…'  # once per computer; key in ~/.config/agent-relay (mode 600)
+relay web install                                  # install & start 24/7 systemd user service + web UI on 127.0.0.1:47900
+relay web                                          # run the full web app in foreground (forward via ssh -L 47900:127.0.0.1:47900 <host>)
+relay web url   /   relay web status               # show the browser link + SSH command, or check the service
 relay share                                        # share this computer's logins; --slots, --stop-at PCT, owner page on 127.0.0.1:47900
 relay codex …   /   relay claude …                 # run an agent through the pool (arguments pass through)
 relay serve                                        # local proxy on 127.0.0.1:47800 for apps that start the CLI

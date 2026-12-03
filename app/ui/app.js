@@ -9,7 +9,19 @@ const NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity
 const WINDOWS = [['5h', '5-hour'], ['week', 'Weekly']];
 
 const tauri = typeof window !== 'undefined' ? window.__TAURI__ : null;
-const call = (cmd, args = {}) => tauri.core.invoke(cmd, args);
+const webKey = () => (typeof location !== 'undefined' ? decodeURIComponent(location.hash.slice(1)).trim() : '');
+const call = async (cmd, args = {}) => {
+  if (tauri) return tauri.core.invoke(cmd, args);
+  const res = await fetch('/api/call', {
+    method: 'POST',
+    credentials: 'omit',
+    headers: { 'Content-Type': 'application/json', 'X-Relay-Key': webKey() },
+    body: JSON.stringify({ cmd, args }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw data.error || `Relay answered ${res.status}`;
+  return data.result;
+};
 const midnight = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime() / 1000; };
 
 const pct = (v) => (v == null ? '-' : `${Math.round(v * 10) / 10}%`);
@@ -355,11 +367,11 @@ function Welcome({ v }) {
       <p class="note">A second account from the pool for when your own limit runs out. Start it in a terminal with:</p>
       <div class="cmds"><${Cmd} text="relay claude" /><${Cmd} text="relay codex" /><${Cmd} text="relay antigravity" /></div>
       <p class="note">Your own claude, codex and agy keep using your own account.</p></section>`}
-    <section class="card checks">
+    ${(d.shares || !v.headless) && html`<section class="card checks">
       ${d.shares && html`<label class="check"><span><b>Keep logins fresh</b><span class="sub">so sharing keeps working when nobody opens Claude Code, Codex or Antigravity</span></span>
         <input type="checkbox" id="keep-fresh" checked=${fresh} onChange=${(e) => setFresh(e.target.checked)} /></label>`}
-      <label class="check"><span><b>Start with this computer</b><span class="sub">Agent Relay waits in the tray.</span></span>
-        <input type="checkbox" id="autostart" checked=${auto} onChange=${(e) => setAuto(e.target.checked)} /></label></section>
+      ${!v.headless && html`<label class="check"><span><b>Start with this computer</b><span class="sub">Agent Relay waits in the tray.</span></span>
+        <input type="checkbox" id="autostart" checked=${auto} onChange=${(e) => setAuto(e.target.checked)} /></label>`}</section>`}
     <button class="main big" id="start" disabled=${busy || v.starting || (d.shares && !v.welcomed && !v.fatal)} onClick=${start}>Start</button>
     ${(err || v.start_error) && html`<p class="err">${err || v.start_error}</p>`}
   </main>`;
@@ -616,11 +628,11 @@ function Settings({ v, act }) {
   const [logs, setLogs] = useState('');
   const d = v.device;
   return html`
-    <section class="card"><header><h2>This app</h2></header>
-      <label class="check ruled"><span><b>Start with this computer</b><span class="sub">Agent Relay waits in the tray.</span></span>
-        <input type="checkbox" id="set-autostart" checked=${v.settings.autostart} onChange=${(e) => act('set_autostart', { on: e.target.checked })} /></label>
+    ${(!v.headless || d.shares) && html`<section class="card"><header><h2>This app</h2></header>
+      ${!v.headless && html`<label class="check ruled"><span><b>Start with this computer</b><span class="sub">Agent Relay waits in the tray.</span></span>
+        <input type="checkbox" id="set-autostart" checked=${v.settings.autostart} onChange=${(e) => act('set_autostart', { on: e.target.checked })} /></label>`}
       ${d.shares && html`<label class="check ruled"><span><b>Keep logins fresh</b><span class="sub">on by default</span></span>
-        <input type="checkbox" checked=${v.settings.keep_fresh} onChange=${(e) => act('set_keep_fresh', { on: e.target.checked })} /></label>`}</section>
+        <input type="checkbox" checked=${v.settings.keep_fresh} onChange=${(e) => act('set_keep_fresh', { on: e.target.checked })} /></label>`}</section>`}
     <section class="card"><header><h2>Relay</h2></header>
       <dl class="kv"><div><dt>Gateway</dt><dd id="gateway" class="code">${d.gateway}</dd></div><div><dt>Person</dt><dd>${d.person}</dd></div>
         <div><dt>Computer</dt><dd>${d.name}</dd></div><div><dt>Device</dt><dd class="code">${d.device_id}</dd></div>

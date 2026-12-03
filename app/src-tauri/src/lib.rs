@@ -16,12 +16,10 @@
 //! alpha only, which macOS tints for a light or dark menu bar), the Dock icon shows only
 //! while the window is open, and clicking the app in Finder or the Dock opens the window.
 
-pub mod engine;
-pub mod logic;
 #[cfg(debug_assertions)]
 mod testhook;
 pub mod update;
-pub use relay_core::zip;
+pub use relay_core::{engine, logic, zip};
 
 use engine::Engine;
 use relay_core::config::{self, Paths};

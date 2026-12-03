@@ -76,11 +76,12 @@ if [ $build = 1 ]; then
 fi
 mkdir -p "$out"
 python3 - "$here/../target/release/bundle" "$out" "$version" "$notes" "$macos" "$windows" <<'PY'
-import datetime, hashlib, json, os, platform, shutil, sys
+import datetime, hashlib, json, os, platform, shutil, sys, tarfile
 from pathlib import Path
 
 bundle, out, version, notes, macos, windows = (Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4],
                                                sys.argv[5], sys.argv[6])
+generated_cli = None
 if windows:
     # One per-user NSIS installer: the download, and the updater's file (Tauri runs it with /UPDATE).
     system, arch = "windows", "x86_64"
@@ -108,6 +109,19 @@ else:
         "appimage": (appimage, f"agent-relay_{version}_{arch}.AppImage"),
         "deb": (bundle / "deb" / f"Agent Relay_{version}_{debarch}.deb", f"agent-relay_{version}_{debarch}.deb"),
     }
+    cli_bin = bundle.parent / "relay"
+    if cli_bin.is_file():
+        cli_name = f"relay_{version}_linux_{arch}.tar.gz"
+        cli_tar = out / cli_name
+        with tarfile.open(cli_tar, "w:gz") as tf:
+            info = tf.gettarinfo(str(cli_bin), arcname="relay")
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            info.mode = 0o755
+            with cli_bin.open("rb") as f:
+                tf.addfile(info, f)
+        generated_cli = cli_tar
+        found["cli"] = (cli_tar, cli_name)
     updater_keys = {"appimage": [f"linux-{arch}-appimage", f"linux-{arch}"], "deb": [f"linux-{arch}-deb"]}
     signed = {"appimage", "deb"}
 manifest_path = out / "latest.json"
@@ -131,7 +145,8 @@ for kind, (src, name) in found.items():
         trusted = base64.b64decode(signature).decode().splitlines()[2]
         if f"version:{version}" not in trusted:
             sys.exit(f"{sig} was not signed for version {version}: {trusted}")
-    shutil.copyfile(src, out / name)
+    if src.resolve() != (out / name).resolve():
+        shutil.copyfile(src, out / name)
     data = (out / name).read_bytes()
     for key in updater_keys.get(kind, []):
         platforms[key] = {"url": name, "signature": signature}

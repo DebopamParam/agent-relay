@@ -3,7 +3,7 @@ resolver = "2"
 members = ["app/core", "app/src-tauri", "crates/policy", "crates/protocol", "crates/provider", "gateway", "tests"]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 rust-version = "1.82"
 publish = false

@@ -3,14 +3,14 @@
 //! only read [`Engine::view`] and call the methods here; nothing in this file knows about
 //! Tauri.
 
+use crate::config::{self, Device, Paths};
+use crate::donor::{Donor, Logins};
+use crate::link::{Fatal, Link};
 use crate::logic::{self, Shares};
+use crate::login_finder::{self, Candidate, Folder};
+use crate::session::{Options, Session, StartError};
+use crate::{account, join, launch, usage};
 use policy::{Owner, Provider, Window};
-use relay_core::config::{self, Device, Paths};
-use relay_core::donor::{Donor, Logins};
-use relay_core::link::{Fatal, Link};
-use relay_core::login_finder::{self, Candidate, Folder};
-use relay_core::session::{Options, Session, StartError};
-use relay_core::{account, join, launch, usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -147,7 +147,7 @@ impl Engine {
     /// At launch: carry on where the person left off.
     pub async fn boot(self: &Arc<Self>) {
         // The skill in the app's home matches this version (Other apps names its path).
-        let _ = relay_core::skill::ensure(&self.paths);
+        let _ = crate::skill::ensure(&self.paths);
         #[cfg(windows)]
         if self.app_file().relay_command {
             restore_windows_cli();
@@ -219,7 +219,7 @@ impl Engine {
                 f.name = name.clone();
                 f.started = false;
                 let _ = self.save_app_file(&f);
-                relay_core::say(&format!(
+                crate::say(&format!(
                     "joined {} as {} (device {})",
                     device.gateway, name, device.device_id
                 ));
@@ -369,7 +369,7 @@ impl Engine {
             }
         };
         drop(st);
-        relay_core::say(if out.is_ok() {
+        crate::say(if out.is_ok() {
             "● app session started"
         } else {
             "! app session did not start"
@@ -403,7 +403,7 @@ impl Engine {
 
     pub fn set_paused(&self, paused: bool) -> Result<(), String> {
         let owner = logic::set_paused(&self.owner(), &self.shared_agents(), paused);
-        relay_core::say(if paused {
+        crate::say(if paused {
             "■ sharing paused by the owner"
         } else {
             "● sharing resumed by the owner"
@@ -847,7 +847,7 @@ impl Engine {
             v["local_key"] = json!(key);
         }
         // The skill the person's coding agent reads, kept current by boot().
-        v["skill"] = json!(relay_core::skill::dir(&self.paths).join("SKILL.md"));
+        v["skill"] = json!(crate::skill::dir(&self.paths).join("SKILL.md"));
         v["cli"] = cli_state();
         v
     }
@@ -937,7 +937,7 @@ impl Engine {
         let stamp = config::now() as u64;
         let path = dir.join(format!("agent-relay-logs-{stamp}.zip"));
         config::private_write(&path, &zip).map_err(|e| format!("Cannot save the logs: {e}"))?;
-        relay_core::say("logs collected for sending");
+        crate::say("logs collected for sending");
         Ok(path)
     }
 }
@@ -1048,7 +1048,7 @@ fn windows_cli_state() -> Option<Value> {
     let mut seen = ON_PATH.lock().unwrap_or_else(|e| e.into_inner());
     let on = match *seen {
         Some((at, on)) if at.elapsed() < Duration::from_secs(10) => on,
-        _ => relay_core::windows::on_user_path(dir),
+        _ => crate::windows::on_user_path(dir),
     };
     *seen = Some((Instant::now(), on));
     Some(if on {
@@ -1064,7 +1064,7 @@ fn windows_cli_state() -> Option<Value> {
 #[cfg(windows)]
 fn install_windows_cli(from: &std::path::Path) -> Result<PathBuf, String> {
     let dir = from.parent().ok_or("No folder for the relay command.")?;
-    relay_core::windows::add_to_path(dir)
+    crate::windows::add_to_path(dir)
         .map_err(|e| format!("Cannot add the relay command to your PATH: {e}"))?;
     *ON_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), true));
     Ok(from.to_path_buf())
@@ -1089,10 +1089,10 @@ fn restore_windows_cli() {
     let Some(dir) = bundled_cli().and_then(|p| p.parent().map(PathBuf::from)) else {
         return;
     };
-    match relay_core::windows::add_to_path(&dir) {
-        Ok(true) => relay_core::say("the relay command is on the PATH again"),
+    match crate::windows::add_to_path(&dir) {
+        Ok(true) => crate::say("the relay command is on the PATH again"),
         Ok(false) => {}
-        Err(e) => relay_core::say(&format!("✗ cannot put the relay command on the PATH: {e}")),
+        Err(e) => crate::say(&format!("✗ cannot put the relay command on the PATH: {e}")),
     }
 }
 
