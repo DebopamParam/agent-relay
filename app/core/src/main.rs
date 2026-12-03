@@ -911,13 +911,14 @@ async fn cmd_status(mut args: Args, paths: &Paths) -> ExitCode {
     let owner: serde_json::Value =
         config::read_json(&paths.owner()).unwrap_or(serde_json::Value::Null);
     let owner = policy::clean_owner(&owner).to_json();
-    // Which account each agent's login belongs to, for the person reading this. Files only:
-    // a status must not make macOS ask for the keychain.
-    let logins = Logins::from_env().files_only();
+    // Which account each agent's login belongs to, for the person reading this. Uses
+    // `finder_identity`: never touches Codex/Claude Keychain items (so macOS never prompts),
+    // while still reading Antigravity's `/usr/bin/security`-owned Keychain item.
+    let logins = Logins::from_env();
     let _ = relay_core::skill::ensure(paths);
     let accounts: Vec<(provider::Provider, relay_core::donor::Identity)> = provider::Provider::ALL
         .iter()
-        .map(|p| (*p, logins.identity(*p)))
+        .map(|p| (*p, logins.finder_identity(*p)))
         .filter(|(_, id)| !id.is_empty())
         .collect();
     if as_json {

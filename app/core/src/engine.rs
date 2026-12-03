@@ -335,13 +335,24 @@ impl Engine {
             st.starting = true;
         }
         let f = self.app_file();
+        let candidates = self.candidates(&f);
+        let folders: Vec<Folder> = f
+            .shared_folders
+            .iter()
+            .filter(|folder| {
+                candidates
+                    .iter()
+                    .any(|c| !c.primary && c.folder == **folder)
+            })
+            .cloned()
+            .collect();
         let mut opts = Options {
             share: device.shares(),
             serve: device.uses(),
             refresh: f.keep_fresh,
             require_login: false,
             disabled_defaults: f.disabled_defaults,
-            folders: f.shared_folders,
+            folders,
             ..Options::default()
         };
         let mut proxy_error = None;

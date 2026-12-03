@@ -292,3 +292,46 @@ test('Logins card renders Antigravity native quota alongside untouched Codex/Cla
   assert.equal(usedText({ reported_pct: 0 }, 90, 90), '0% used · stops at 90%');
   assert.match(usedText({ blocked_by: 'week' }, null, 90), /^not used while the weekly sharing limit/);
 });
+
+test('Logins card shows expired wording when expires timestamp is in the past', () => {
+  const past = Math.floor(Date.now() / 1000) - 1800;
+  const future = Math.floor(Date.now() / 1000) + 1800;
+  const viewFixture = {
+    skill: '/tmp/skill/SKILL.md',
+    admin: { antigravity: { '5h': 50, week: 50 } },
+    logins: [
+      {
+        id: 'ag-expired',
+        provider: 'antigravity',
+        name: 'Antigravity',
+        folder: 'antigravity-acp',
+        found: true,
+        shared: true,
+        enabled: true,
+        email: 'user@example.com',
+        expires: past,
+        shares: { '5h': 50, week: 50 },
+        view: { state: 'no_login' },
+      },
+      {
+        id: 'ag-fresh',
+        provider: 'antigravity',
+        name: 'Antigravity',
+        folder: 'antigravity-cli',
+        found: true,
+        shared: true,
+        enabled: true,
+        email: 'other@example.com',
+        expires: future,
+        shares: { '5h': 50, week: 50 },
+        view: { state: 'ok' },
+      },
+    ],
+  };
+  const root = renderToDom(html`<${Logins} v=${viewFixture} act=${() => {}} preview=${false} />`);
+  const items = root.findAll((n) => n.tagName === 'li');
+  assert.equal(items.length, 2);
+  assert.match(items[0].textContent, /expired at /);
+  assert.doesNotMatch(items[0].textContent, /fresh until/);
+  assert.match(items[1].textContent, /signed in · fresh until /);
+});

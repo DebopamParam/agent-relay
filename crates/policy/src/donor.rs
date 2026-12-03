@@ -767,6 +767,23 @@ impl Donor {
         self.slots - self.active_jobs - self.jobs.len() as i64
     }
 
+    /// Whether this donor is healthy enough to serve `provider` right now (no active fault,
+    /// and for Antigravity, a fresh available quota/model reading). Used by duplicate
+    /// arbitration so an unreachable/broken donor never shadows a healthy one.
+    pub fn duplicate_healthy(&self, provider: Provider, t: f64) -> bool {
+        if self.faults.get(&provider).is_some_and(|f| f.until > t) {
+            return false;
+        }
+        if provider == Provider::Antigravity
+            && self.antigravity_sample.is_none_or(|(at, available)| {
+                !available || t - at >= provider::antigravity::FRESH_SECONDS
+            })
+        {
+            return false;
+        }
+        true
+    }
+
     pub fn provider_state(
         &self,
         cfg: &Config,

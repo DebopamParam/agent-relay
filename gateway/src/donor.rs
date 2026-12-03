@@ -107,7 +107,12 @@ pub fn reconcile_duplicates(inner: &mut crate::relay::Inner, now: f64) -> Vec<St
     }
 
     // Update `sharing_since` on every donor and gather active (provider, email) contenders.
-    let mut groups: BTreeMap<(Provider, String), Vec<(f64, String)>> = BTreeMap::new();
+    struct Contender {
+        healthy: bool,
+        since: f64,
+        donor_id: String,
+    }
+    let mut groups: BTreeMap<(Provider, String), Vec<Contender>> = BTreeMap::new();
     for donor in &mut inner.pool.donors {
         let entry = dispatched.get(&donor.id);
         let online = entry.is_some() && donor.alive(now);
@@ -120,12 +125,17 @@ pub fn reconcile_duplicates(inner: &mut crate::relay::Inner, now: f64) -> Vec<St
                 && donor.logins.as_ref().is_some_and(|l| l.contains(&p));
             if actively_donating {
                 let since = *donor.sharing_since.entry(p).or_insert(now);
+                let healthy = donor.duplicate_healthy(p, now);
                 if let Some((_, emails)) = entry {
                     if let Some(email) = emails.get(&p) {
                         groups
                             .entry((p, email.clone()))
                             .or_default()
-                            .push((since, donor.id.clone()));
+                            .push(Contender {
+                                healthy,
+                                since,
+                                donor_id: donor.id.clone(),
+                            });
                     }
                 }
             } else {
@@ -134,15 +144,23 @@ pub fn reconcile_duplicates(inner: &mut crate::relay::Inner, now: f64) -> Vec<St
         }
     }
 
-    // Earliest `sharing_since` wins; later donors are shadowed as duplicates.
+    // Earliest healthy donor wins and shadows all other contenders (including unhealthy ones).
+    // If no contender is healthy yet (e.g. an older client is unreachable while a newer client
+    // hasn't finished its initial quota poll), nobody shadows anyone so a healthy client can
+    // complete its poll and take over.
     let mut shadowed: BTreeMap<String, BTreeSet<Provider>> = BTreeMap::new();
     for ((provider, _email), mut contenders) in groups {
-        if contenders.len() <= 1 {
+        if contenders.len() <= 1 || !contenders.iter().any(|c| c.healthy) {
             continue;
         }
-        contenders.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, donor_id) in contenders.into_iter().skip(1) {
-            shadowed.entry(donor_id).or_default().insert(provider);
+        contenders.sort_by(|a, b| {
+            b.healthy
+                .cmp(&a.healthy)
+                .then_with(|| a.since.total_cmp(&b.since))
+                .then_with(|| a.donor_id.cmp(&b.donor_id))
+        });
+        for c in contenders.into_iter().skip(1) {
+            shadowed.entry(c.donor_id).or_default().insert(provider);
         }
     }
 

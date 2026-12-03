@@ -3690,3 +3690,164 @@ async fn duplicate_account_keeps_earliest_donor_and_hands_over() {
     ws1.close().await;
     user.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unhealthy_antigravity_donor_does_not_shadow_healthy_donor() {
+    use protocol::messages::AccountStatus;
+    use provider::antigravity::AntigravityShareReading;
+    use provider::Quota;
+
+    let gw = Gateway::start("dup-ag-health", &[]);
+    assert_eq!(
+        gw.json("POST", "/api/pool-view", json!({"on": true})).0,
+        200
+    );
+    let shares = json!({"shares": {"antigravity": {"5h": 50, "week": 50}}});
+    let old_donor = gw.member("Old", "OldDevice", shares.clone());
+    let new_donor = gw.member("New", "NewDevice", shares);
+    let consumer = gw.consumer("Carol");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let fresh_usage = || {
+        Some(AntigravityShareReading {
+            read_at: now,
+            gemini: Some(Quota {
+                primary_pct: Some(20.0),
+                primary_reset_at: Some(now + 3600.0),
+                secondary_pct: Some(30.0),
+                secondary_reset_at: Some(now + 86400.0),
+            }),
+        })
+    };
+
+    let make_status = |has_login: bool, usage: Option<AntigravityShareReading>| Control::Status {
+        logins: if has_login {
+            vec![Provider::Antigravity]
+        } else {
+            Vec::new()
+        },
+        slots: 2,
+        owner: Value::Null,
+        version: VERSION.into(),
+        share: true,
+        renew_failed: Vec::new(),
+        pool: false,
+        accounts: vec![AccountStatus {
+            key: None,
+            provider: Provider::Antigravity,
+            available: has_login,
+            owner: Value::Null,
+            renew_failed: false,
+            folder: "antigravity-cli".into(),
+            email: Some("shared@example.test".into()),
+            codex_usage: None,
+            antigravity_usage: usage,
+        }],
+    };
+
+    // Older donor connects first with NO Antigravity quota reading (stuck in `unreachable`).
+    let mut ws_old = connect(&gw, &old_donor).await;
+    ws_old.send(&make_status(true, None)).await;
+    let Msg::Text(Control::DonorView { view: v_old, .. }) = ws_old
+        .expect("old unreachable view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(v_old["providers"]["antigravity"]["state"], "unreachable");
+
+    // Newer donor connects later, initially before its first quota poll completes:
+    // the unhealthy older donor MUST NOT shadow it as `duplicate`, so it can complete its poll.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let mut ws_new = connect(&gw, &new_donor).await;
+    ws_new.send(&make_status(true, None)).await;
+    let Msg::Text(Control::DonorView {
+        view: v_new_init, ..
+    }) = ws_new
+        .expect("new initial view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        v_new_init["providers"]["antigravity"]["state"],
+        "unreachable"
+    );
+
+    // Newer donor finishes its quota poll -> immediately becomes `ok` and shadows the older donor.
+    ws_new.send(&make_status(true, fresh_usage())).await;
+    let Msg::Text(Control::DonorView { view: v_new_ok, .. }) = ws_new
+        .expect("new healthy view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { view, .. }) if view["providers"]["antigravity"]["state"] == "ok")
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(v_new_ok["providers"]["antigravity"]["state"], "ok");
+
+    let Msg::Text(Control::DonorView { view: v_old_dup, .. }) = ws_old
+        .expect("old shadowed by healthy new", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { view, .. }) if view["providers"]["antigravity"]["state"] == "duplicate")
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(v_old_dup["providers"]["antigravity"]["state"], "duplicate");
+
+    // Pool view lists only the healthy newer donor, not the unreachable older one.
+    let mut user = connect(&gw, &consumer).await;
+    user.send(&Control::Status {
+        logins: Vec::new(),
+        slots: 1,
+        owner: Value::Null,
+        version: VERSION.into(),
+        share: false,
+        renew_failed: Vec::new(),
+        accounts: Vec::new(),
+        pool: true,
+    })
+    .await;
+    let (_, pool) = next_pool(&mut user).await;
+    let pool = pool.unwrap();
+    let ag = pool
+        .agents
+        .iter()
+        .find(|a| a.agent == "antigravity")
+        .unwrap();
+    assert_eq!(ag.donors.len(), 1);
+    assert_eq!(ag.donors[0].name, "New");
+    assert_eq!(ag.donors[0].state, "ready");
+
+    // Simulate hourly renewal dip: newer donor drops login briefly, then returns with cached quota.
+    // The unreachable older donor still must NOT steal the slot permanently.
+    ws_new.send(&make_status(false, None)).await;
+    let _ = ws_new
+        .expect("new no_login view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { view, .. }) if view["providers"]["antigravity"]["state"] == "no_login")
+        })
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    ws_new.send(&make_status(true, None)).await;
+    let Msg::Text(Control::DonorView { view: v_new_back, .. }) = ws_new
+        .expect("new regains ok after renewal", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { view, .. }) if view["providers"]["antigravity"]["state"] == "ok")
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(v_new_back["providers"]["antigravity"]["state"], "ok");
+
+    ws_old.close().await;
+    ws_new.close().await;
+    user.close().await;
+}

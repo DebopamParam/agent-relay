@@ -225,12 +225,32 @@ fn merge_paths(login: &str, current: &str, home: &Path) -> String {
         .unwrap_or_else(|_| current.to_string())
 }
 
-/// The CLI on the PATH. On Windows a name is looked up with the extensions of `PATHEXT`
-/// (`claude.exe`, or npm's `claude.cmd` shim), never as the extensionless file npm also
-/// writes for Git Bash, which Windows cannot run.
+/// The CLI on the PATH, falling back to common installer folders ([`INSTALL_DIRS`]) on Unix
+/// so non-interactive shells still find CLIs like `~/.local/bin/agy`. On Windows a name is
+/// looked up with the extensions of `PATHEXT` (`claude.exe`, or npm's `claude.cmd` shim),
+/// never as the extensionless file npm also writes for Git Bash, which Windows cannot run.
 pub fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    which_in(name, &path, std::env::var("PATHEXT").ok().as_deref())
+    let pathext = std::env::var("PATHEXT").ok();
+    if let Some(path) = std::env::var_os("PATH") {
+        if let Some(found) = which_in(name, &path, pathext.as_deref()) {
+            return Some(found);
+        }
+    }
+    if !cfg!(windows) {
+        return which_in_install_dirs(name, &config::home_dir());
+    }
+    None
+}
+
+fn which_in_install_dirs(name: &str, home: &Path) -> Option<PathBuf> {
+    INSTALL_DIRS
+        .iter()
+        .map(|d| match d.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(d),
+        })
+        .map(|dir| dir.join(name))
+        .find(|p| is_executable(p))
 }
 
 fn which_in(name: &str, path: &std::ffi::OsStr, pathext: Option<&str>) -> Option<PathBuf> {
@@ -430,5 +450,19 @@ mod tests {
             resolve(Path::new("no-such-cli-x")),
             Path::new("no-such-cli-x")
         );
+        #[cfg(unix)]
+        {
+            let local_bin = dir.path().join(".local/bin");
+            std::fs::create_dir_all(&local_bin).unwrap();
+            let agy = local_bin.join("agy-fallback-test");
+            std::fs::write(&agy, "#!/bin/sh\n").unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                which_in_install_dirs("agy-fallback-test", dir.path()),
+                Some(agy)
+            );
+            assert_eq!(which_in_install_dirs("no-such-cli-x", dir.path()), None);
+        }
     }
 }

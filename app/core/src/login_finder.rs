@@ -446,4 +446,46 @@ mod tests {
         );
         assert!(found.iter().any(|c| c.folder == manual && !c.primary));
     }
+
+    #[test]
+    fn antigravity_t3_profile_deduplicates_matching_email_and_keeps_distinct_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let primary_dir = home.join(".gemini/antigravity-cli");
+        let same_t3 = home.join(".t3/userdata/providers/antigravity/prof-a/antigravity-acp");
+        let other_t3 = home.join(".t3/userdata/providers/antigravity/prof-b/antigravity-acp");
+        for (dir, email) in [
+            (&primary_dir, "Ada@Example.Invalid"),
+            (&same_t3, "ada@example.invalid"),
+            (&other_t3, "bob@example.invalid"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("antigravity-oauth-token"),
+                json!({
+                    "auth_method": "consumer",
+                    "id_token_email": email,
+                    "token": {"access_token": "tok", "expiry": "2099-01-01T00:00:00Z"}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let primary = Folder {
+            provider: Provider::Antigravity,
+            path: primary_dir,
+            implicit_claude: false,
+        };
+        let manual_same = Folder {
+            provider: Provider::Antigravity,
+            path: same_t3,
+            implicit_claude: false,
+        };
+        let found = discover_in(home, primary, None, &[manual_same], false);
+        assert_eq!(found.len(), 2);
+        assert!(found[0].primary);
+        assert_eq!(found[0].duplicates, 1);
+        assert!(!found[1].primary);
+        assert_eq!(found[1].folder.path, other_t3);
+    }
 }

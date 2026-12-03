@@ -284,9 +284,10 @@ export function Logins({ v, act, preview }) {
     if (answer) { setMessage(answer); setPath(''); setAdding(false); }
   };
   const row = (l) => {
-    const tone = l.renew_failed ? 'bad' : l.found ? 'ok' : 'warn';
+    const expired = l.expires != null && l.expires <= Date.now() / 1000;
+    const tone = l.renew_failed ? 'bad' : l.found && !expired ? 'ok' : 'warn';
     const text = l.renew_failed ? 'could not be renewed. Sign in again in this folder.'
-      : l.found ? (l.expires ? `signed in · fresh until ${clock(l.expires)}` : 'login found')
+      : l.found ? (l.expires ? (expired ? `expired at ${clock(l.expires)}` : `signed in · fresh until ${clock(l.expires)}`) : 'login found')
       : 'not signed in';
     const state = l.view && DONOR_STATES[l.view.state];
     const quota = l.quota ?? l.view?.quota;

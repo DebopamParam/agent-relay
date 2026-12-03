@@ -171,10 +171,24 @@ impl Logins {
             })
     }
 
-    /// Finder may read display claims from files, and only checks existence in Keychain.
+    /// Finder may read display claims from files, and only checks existence in Keychain
+    /// (except Antigravity's primary `("gemini", "antigravity")` item, which `agy` writes via
+    /// `/usr/bin/security` and therefore reads without prompting so Keychain-backed
+    /// `antigravity-cli` deduplicates against file-backed T3 Code `antigravity-acp` profiles).
     pub fn finder_identity(&self, provider: Provider) -> Identity {
         match provider {
             Provider::Antigravity => config::read_json::<Value>(&self.file(provider))
+                .or_else(|| {
+                    let items = self.items.as_ref()?;
+                    if !self.antigravity_primary() {
+                        return None;
+                    }
+                    let secret = items
+                        .keychain
+                        .find_cached(ANTIGRAVITY_KEYCHAIN.0, Some(ANTIGRAVITY_KEYCHAIN.1))
+                        .ok()?;
+                    crate::keychain::json(&secret)
+                })
                 .as_ref()
                 .map(antigravity_identity)
                 .unwrap_or_default(),
@@ -1893,6 +1907,10 @@ mod tests {
             .unwrap();
             crate::keychain::forget_reads();
             assert!(l.has_credential_source(Provider::Antigravity));
+            assert_eq!(
+                l.finder_identity(Provider::Antigravity).email.as_deref(),
+                Some("ada@example.invalid")
+            );
             assert_eq!(
                 l.read(Provider::Antigravity).unwrap().headers[0].1,
                 "Bearer ya29.antigravity-keychain-1"
