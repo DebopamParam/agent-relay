@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! relay join <invite link> [--name NAME] [--force]
+//! relay web [install | url | status | uninstall] [--port P] [--new-key] [--start]
 //! relay share [--slots N] [--stop-at PCT] [--serve [--port P]] [--panel-port P | --no-panel]
 //! relay serve [--port P] [--new-key] [--share ...]
 //! relay codex [codex arguments]      relay claude [claude arguments]
@@ -30,6 +31,9 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
 
   relay join <invite link> [--name NAME] [--force]
                        join the relay with the link the admin sent
+  relay web [install | url | status | uninstall] [--port P] [--new-key] [--start]
+                       run the full Agent Relay web app on loopback (default port 47900),
+                       or install it as a 24/7 systemd user service for SSH port forwarding
   relay share [--slots N] [--stop-at PCT] [--serve [--port P]] [--panel-port P | --no-panel]
                        share this device's logins with the pool
   relay serve [--port P] [--new-key] [--share]
@@ -164,6 +168,7 @@ fn main() -> ExitCode {
             "claude" => run_agent("claude", rest, &paths).await,
             "antigravity" => run_agent("agy", rest, &paths).await,
             "join" => cmd_join(Args { rest }, &paths).await,
+            "web" => cmd_web(Args { rest }, &paths).await,
             "share" => cmd_share(Args { rest }, &paths, true).await,
             "serve" => cmd_share(Args { rest }, &paths, false).await,
             "status" => cmd_status(Args { rest }, &paths).await,
@@ -394,6 +399,267 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
             ExitCode::SUCCESS
         }
     }
+}
+
+/// `relay web`: headless full Agent Relay web UI on loopback (`127.0.0.1`), backed by the same
+/// [`relay_core::engine::Engine`] as the desktop app. Reached from another computer over SSH
+/// port forwarding (`ssh -L <port>:127.0.0.1:<port> <host>`).
+async fn cmd_web(mut args: Args, paths: &Paths) -> ExitCode {
+    let sub = args
+        .rest
+        .first()
+        .filter(|a| matches!(a.as_str(), "install" | "url" | "status" | "uninstall"))
+        .cloned();
+    if sub.is_some() {
+        args.rest.remove(0);
+    }
+    match sub.as_deref() {
+        Some("install") => return cmd_web_install(args, paths),
+        Some("url") => return cmd_web_url(args, paths),
+        Some("status") => return cmd_web_status(args, paths),
+        Some("uninstall") => return cmd_web_uninstall(args),
+        _ => {}
+    }
+    let parsed = (|| -> Result<_, String> {
+        let port: Option<u16> = args.parsed("--port")?;
+        let new_key = args.flag("--new-key");
+        let auto_start = args.flag("--start");
+        args.done()?;
+        Ok((port, new_key, auto_start))
+    })();
+    let (port_arg, new_key, auto_start) = match parsed {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let engine = relay_core::engine::Engine::new(paths.clone());
+    let _ = relay_core::log_to(&engine.log_path());
+    say(&format!(
+        "Agent Relay {} web mode starting on {}",
+        config::version(),
+        config::os()
+    ));
+    let cfg = match relay_core::web::load_or_save_config(paths, port_arg, new_key) {
+        Ok(c) => c,
+        Err(e) => return fail(format!("Cannot save the web UI key: {e}")),
+    };
+    let port = port_arg.unwrap_or(cfg.port);
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(l) => l,
+        Err(e) => return fail(format!("Cannot listen on 127.0.0.1:{port}: {e}")),
+    };
+    let bound = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    if auto_start && config::load(paths).is_ok() && !engine.app_file().started {
+        let _ = relay_core::skill::ensure(paths);
+        if let Err(e) = engine.start(None, engine.app_file().keep_fresh).await {
+            say(&format!("! auto-start failed: {e}"));
+        }
+    } else {
+        engine.boot().await;
+    }
+    say(&format!("● web app listening on http://127.0.0.1:{bound}"));
+    // Print the secret URL to stdout only (never via `say`, so it stays out of uploaded logs).
+    print_web_guide(bound, &cfg.key, paths);
+    let server = tokio::spawn(relay_core::web::serve(listener, engine.clone(), cfg.key));
+    wait_for_stop().await;
+    say("■ stopping");
+    server.abort();
+    engine.stop().await;
+    ExitCode::SUCCESS
+}
+
+fn ssh_target_hint() -> String {
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "user".into());
+    format!("{user}@{}", config::host_name())
+}
+
+fn print_web_guide(port: u16, key: &str, paths: &Paths) {
+    let target = ssh_target_hint();
+    println!();
+    println!("  1. On your laptop, forward the web UI port over SSH:");
+    println!("     ssh -L {port}:127.0.0.1:{port} {target}");
+    println!();
+    println!("  2. Open this link in your browser:");
+    println!("     http://127.0.0.1:{port}/#{key}");
+    println!();
+    println!(
+        "  Key file: {} (rotate with: relay web --new-key)",
+        paths.home.join("web.json").display()
+    );
+}
+
+fn cmd_web_url(args: Args, paths: &Paths) -> ExitCode {
+    if let Err(e) = args.done() {
+        return fail(e);
+    }
+    let cfg = match relay_core::web::load_or_save_config(paths, None, false) {
+        Ok(c) => c,
+        Err(e) => return fail(format!("Cannot load the web UI key: {e}")),
+    };
+    print_web_guide(cfg.port, &cfg.key, paths);
+    ExitCode::SUCCESS
+}
+
+fn systemd_unit_path() -> std::path::PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        std::path::PathBuf::from(xdg).join("systemd/user/agent-relay.service")
+    } else {
+        config::home_dir().join(".config/systemd/user/agent-relay.service")
+    }
+}
+
+fn cmd_web_install(mut args: Args, paths: &Paths) -> ExitCode {
+    let parsed = (|| -> Result<_, String> {
+        let port: Option<u16> = args.parsed("--port")?;
+        let new_key = args.flag("--new-key");
+        args.done()?;
+        Ok((port, new_key))
+    })();
+    let (port_arg, new_key) = match parsed {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let cfg = match relay_core::web::load_or_save_config(paths, port_arg, new_key) {
+        Ok(c) => c,
+        Err(e) => return fail(format!("Cannot save the web UI key: {e}")),
+    };
+    let port = port_arg.unwrap_or(cfg.port);
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return fail(format!("Cannot locate this relay binary: {e}")),
+    };
+    if !cfg!(target_os = "linux") {
+        println!("Background systemd install is for Linux servers. Run directly instead:");
+        println!("  {} web --start --port {port}", exe.display());
+        print_web_guide(port, &cfg.key, paths);
+        return ExitCode::SUCCESS;
+    }
+    let unit_path = systemd_unit_path();
+    let app_home = std::env::var_os("RELAY_APP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let path_env = std::env::var("PATH").ok();
+    let unit = relay_core::web::systemd_unit(&exe, port, path_env.as_deref(), app_home.as_deref());
+    if let Some(parent) = unit_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return fail(format!("Cannot create {}: {e}", parent.display()));
+        }
+    }
+    if let Err(e) = std::fs::write(&unit_path, unit) {
+        return fail(format!("Cannot write {}: {e}", unit_path.display()));
+    }
+    let run_ctl = |sub: &[&str]| {
+        std::process::Command::new("systemctl")
+            .arg("--user")
+            .args(sub)
+            .output()
+    };
+    let ok = run_ctl(&["daemon-reload"]).is_ok_and(|o| o.status.success())
+        && run_ctl(&["enable", "agent-relay.service"]).is_ok_and(|o| o.status.success())
+        && run_ctl(&["restart", "agent-relay.service"]).is_ok_and(|o| o.status.success());
+    if !ok {
+        let _ = std::fs::remove_file(&unit_path);
+        println!(
+            "! systemd --user is not available in this session (for example inside a container)."
+        );
+        println!("  Start Agent Relay in tmux or screen instead:");
+        println!("    {} web --start --port {port}", exe.display());
+        print_web_guide(port, &cfg.key, paths);
+        return ExitCode::SUCCESS;
+    }
+    let mut linger_ok = false;
+    if let Ok(user) = std::env::var("USER") {
+        if !user.is_empty() {
+            linger_ok = std::process::Command::new("loginctl")
+                .args(["enable-linger", &user])
+                .output()
+                .is_ok_and(|o| o.status.success());
+        }
+    }
+    println!("● Agent Relay is running in the background (agent-relay.service).");
+    if linger_ok {
+        println!("  Lingering is enabled — it will keep running 24/7 after you close SSH.");
+    } else {
+        println!(
+            "  To keep it running after you close SSH, run once: sudo loginctl enable-linger $USER"
+        );
+    }
+    print_web_guide(port, &cfg.key, paths);
+    println!("  Helpful commands:");
+    println!(
+        "    {} web url         show the browser link again",
+        exe.display()
+    );
+    println!(
+        "    {} web status      check the background service",
+        exe.display()
+    );
+    println!(
+        "    {} web uninstall   stop and remove the background service",
+        exe.display()
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_web_status(args: Args, paths: &Paths) -> ExitCode {
+    if let Err(e) = args.done() {
+        return fail(e);
+    }
+    if cfg!(target_os = "linux") {
+        let out = std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "agent-relay.service"])
+            .output();
+        match out {
+            Ok(o) => {
+                let state = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                println!(
+                    "Service agent-relay.service: {}",
+                    if state.is_empty() { "inactive" } else { &state }
+                );
+            }
+            Err(_) => println!("Service agent-relay.service: systemd --user unavailable"),
+        }
+    }
+    if let Ok(cfg) = relay_core::web::load_or_save_config(paths, None, false) {
+        print_web_guide(cfg.port, &cfg.key, paths);
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_web_uninstall(args: Args) -> ExitCode {
+    if let Err(e) = args.done() {
+        return fail(e);
+    }
+    if !cfg!(target_os = "linux") {
+        return fail("systemd user service uninstall is only for Linux.");
+    }
+    let _ = std::process::Command::new("systemctl")
+        .args(["--user", "disable", "--now", "agent-relay.service"])
+        .status();
+    let unit_path = systemd_unit_path();
+    let _ = std::fs::remove_file(&unit_path);
+    let _ = std::process::Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status();
+    println!("● Stopped and removed agent-relay.service.");
+    ExitCode::SUCCESS
+}
+
+async fn wait_for_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 async fn run_agent(agent: &str, extra: Vec<String>, paths: &Paths) -> ExitCode {

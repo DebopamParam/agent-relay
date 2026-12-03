@@ -67,7 +67,7 @@
     }
   }
 
-  const KINDS = { deb: 'Debian, Ubuntu (.deb)', appimage: 'Any Linux (.AppImage)', dmg: 'macOS (.dmg)', msi: 'Windows (.msi)', exe: 'Windows (.exe)', nsis: 'Windows (.exe installer)' };
+  const KINDS = { deb: 'Debian, Ubuntu (.deb)', appimage: 'Any Linux (.AppImage)', cli: 'Linux server / SSH (CLI + Web UI, .tar.gz)', dmg: 'macOS (.dmg)', msi: 'Windows (.msi)', exe: 'Windows (.exe)', nsis: 'Windows (.exe installer)' };
   const ARCH = { x86_64: 'Intel/AMD 64-bit', aarch64: 'ARM 64-bit', universal: 'Apple Silicon and Intel' };
   // This computer's system. Chrome's user agent says x86_64 on every Linux, so ask its
   // client hints first; other browsers name the architecture in the user agent. Every Mac
@@ -139,6 +139,19 @@
     // first launch needs a step (see below).
     $('macfirst').hidden = !(mac && (me.os === 'macos' || !fits.length));
     $('winfirst').hidden = !(win && (me.os === 'windows' || !fits.length));
+    const cli = list.filter((d) => d.kind === 'cli' && d.os === 'linux');
+    if (cli.length) {
+      const hasBoth = cli.some((d) => d.arch === 'x86_64') && cli.some((d) => d.arch === 'aarch64');
+      const url = hasBoth
+        ? `${gateway}/get/app/relay_${rel.version}_linux_$(uname -m | sed 's/arm64/aarch64/;s/amd64/x86_64/').tar.gz`
+        : `${gateway}/get/app/${encodeURIComponent(cli[0].file)}`;
+      const joinStep = token && token.startsWith('inv_')
+        ? ` && ~/.local/bin/relay join '${gateway}/join#${token}'`
+        : '';
+      $('ssh-install').textContent = `mkdir -p ~/.local/bin && curl -fsSL "${url}" | tar -xz -C ~/.local/bin && chmod +x ~/.local/bin/relay${joinStep} && ~/.local/bin/relay web install`;
+      $('linuxssh').hidden = false;
+      if (me.os === 'linux') $('linuxssh').open = true;
+    }
   }
 
   const copyButton = (button, field) => $(button).addEventListener('click', async () => {
@@ -151,6 +164,8 @@
     }
   });
   copyButton('copy', 'paste');
+  copyButton('copy-ssh-install', 'ssh-install');
+  copyButton('copy-ssh-fwd', 'ssh-fwd');
   lookUp();
   downloads();
 })();

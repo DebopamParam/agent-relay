@@ -42,6 +42,6 @@ For a request to find login folders, start here. Check `CODEX_HOME`, `CLAUDE_CON
 in the environment, then look for their assignments in shell startup files, aliases, and
 CLI wrappers. Include the normal homes (`~/.codex`, `~/.claude`, `~/.gemini/antigravity-cli`), similar names such as `~/.codex-work`, and T3 Code Antigravity profiles under `~/.t3/userdata/providers/antigravity/*/antigravity-acp`.
 Check only whether `auth.json` (Codex), `.credentials.json` or `.claude.json` (Claude Code), or `antigravity-oauth-token` (Antigravity)
-exists. On macOS a Claude or Antigravity login may be in Keychain (`antigravity` / `gemini`). Never retrieve its value. Do not open,
+exists. On macOS a Claude or Antigravity login may be in Keychain (service `gemini`, account `antigravity`). Never retrieve its value. Do not open,
 print, copy, or refresh credential files, or run wrappers whose behavior is unclear.
 Report the agent and absolute folder path so the person can use **Add a folder…** in Logins.

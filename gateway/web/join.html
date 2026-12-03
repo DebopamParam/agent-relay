@@ -21,7 +21,7 @@
       <span class="name">Agent Relay</span>
     </div>
     <h1 id="title">Join Agent Relay</h1>
-    <p class="lede">Agent Relay lets a group share their Codex and Claude Code plans. Your computer runs a small app that lends some of your plan to the group, or lets you use theirs, and the gateway keeps everyone within the limits the admin set.</p>
+    <p class="lede">Agent Relay lets a group share their Codex, Claude Code and Antigravity plans. Your computer runs a small app that lends some of your plan to the group, or lets you use theirs, and the gateway keeps everyone within the limits the admin set.</p>
 
     <section id="invite" class="j-invite" hidden>
       <p class="j-for" id="for"></p>
@@ -53,6 +53,14 @@
           <li>Follow the installer. Agent Relay opens when it finishes and updates itself from then on.</li>
         </ol>
       </div>
+      <details class="j-more j-invite" id="linuxssh" hidden>
+        <summary class="j-for">Linux server or VPS (headless / over SSH)</summary>
+        <p class="hint">No desktop needed. Paste this once on your Linux server to install <code>relay</code>, join the pool, and start it 24/7 in the background:</p>
+        <div class="cmd"><code id="ssh-install"></code><button class="btn btn-sm copy" id="copy-ssh-install" type="button">Copy</button></div>
+        <p class="hint">Then forward port <code>47900</code> from your laptop and open the <code>http://127.0.0.1:47900/#…</code> link it printed (run <code>~/.local/bin/relay web url</code> anytime to print it again):</p>
+        <div class="cmd"><code id="ssh-fwd">ssh -L 47900:127.0.0.1:47900 &lt;your-server&gt;</code><button class="btn btn-sm copy" id="copy-ssh-fwd" type="button">Copy</button></div>
+        <p class="hint">Signing in on a headless server: <code>codex login --device-auth</code> · <code>claude</code> · <code>AGY_ACP_FORCE_FILE_STORAGE=1 agy</code>.</p>
+      </details>
     </section>
 
     <section class="j-step" id="open" hidden>

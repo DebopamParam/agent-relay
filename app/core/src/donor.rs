@@ -53,8 +53,12 @@ pub struct Logins {
     pub items: Option<LoginItems>,
 }
 
+/// macOS Keychain `(service, account)` written by `agy` via `zalando/go-keyring`:
+/// `keyring.Set("gemini", "antigravity", ...)` -> `security find-generic-password -s gemini -a antigravity`.
+const ANTIGRAVITY_KEYCHAIN: (&str, &str) = ("gemini", "antigravity");
+
 /// Where the agents keep their logins in the keychain, as they name the items themselves
-/// ([`crate::keychain::claude_service`], [`crate::keychain::codex_item`]).
+/// ([`crate::keychain::claude_service`], [`crate::keychain::codex_item`], [`ANTIGRAVITY_KEYCHAIN`]).
 #[derive(Clone, Debug)]
 pub struct LoginItems {
     pub keychain: crate::keychain::Keychain,
@@ -160,7 +164,9 @@ impl Logins {
                 Provider::Claude => items.keychain.contains(&items.claude, None),
                 Provider::Antigravity => {
                     self.antigravity_primary()
-                        && items.keychain.contains("antigravity", Some("gemini"))
+                        && items
+                            .keychain
+                            .contains(ANTIGRAVITY_KEYCHAIN.0, Some(ANTIGRAVITY_KEYCHAIN.1))
                 }
             })
     }
@@ -275,7 +281,9 @@ impl Logins {
             Provider::Claude => (items.claude.as_str(), None),
             Provider::Antigravity => match file() {
                 Some(found) => return found,
-                None if self.antigravity_primary() => ("antigravity", Some("gemini")),
+                None if self.antigravity_primary() => {
+                    (ANTIGRAVITY_KEYCHAIN.0, Some(ANTIGRAVITY_KEYCHAIN.1))
+                }
                 None => return Err("no Antigravity login in this folder".into()),
             },
         };
@@ -1843,6 +1851,41 @@ mod tests {
             l.read(Provider::Codex).unwrap().headers[0].1,
             "Bearer codex-file-456"
         );
+
+        // Antigravity primary login: go-keyring writes `-s gemini -a antigravity` with a
+        // `go-keyring-base64:` payload. Use the primary path so `antigravity_primary()` is true;
+        // skip only if this developer machine has a real token file at that path.
+        l.antigravity_dir = config::home_dir().join(".gemini/antigravity-cli");
+        if !l.file(Provider::Antigravity).is_file() {
+            use base64::Engine as _;
+            let agy = json!({
+                "auth_method": "consumer",
+                "id_token_email": "ada@example.invalid",
+                "token": {"access_token": "ya29.antigravity-keychain-1", "expiry": "2099-01-01T00:00:00Z"}
+            });
+            let encoded = format!(
+                "go-keyring-base64:{}",
+                base64::engine::general_purpose::STANDARD.encode(agy.to_string().as_bytes())
+            );
+            t.kc.set(
+                ANTIGRAVITY_KEYCHAIN.0,
+                ANTIGRAVITY_KEYCHAIN.1,
+                "x",
+                encoded.as_bytes(),
+            )
+            .unwrap();
+            crate::keychain::forget_reads();
+            assert!(l.has_credential_source(Provider::Antigravity));
+            assert_eq!(
+                l.read(Provider::Antigravity).unwrap().headers[0].1,
+                "Bearer ya29.antigravity-keychain-1"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_keychain_service_and_account_match_go_keyring() {
+        assert_eq!(ANTIGRAVITY_KEYCHAIN, ("gemini", "antigravity"));
     }
 
     #[test]
