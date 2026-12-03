@@ -67,7 +67,7 @@
     }
   }
 
-  const KINDS = { deb: 'Debian, Ubuntu (.deb)', appimage: 'Any Linux (.AppImage)', cli: 'Linux server / SSH (CLI + Web UI, .tar.gz)', dmg: 'macOS (.dmg)', msi: 'Windows (.msi)', exe: 'Windows (.exe)', nsis: 'Windows (.exe installer)' };
+  const KINDS = { deb: 'Debian, Ubuntu (.deb)', appimage: 'Any Linux (.AppImage)', dmg: 'macOS (.dmg)', msi: 'Windows (.msi)', exe: 'Windows (.exe)', nsis: 'Windows (.exe installer)' };
   const ARCH = { x86_64: 'Intel/AMD 64-bit', aarch64: 'ARM 64-bit', universal: 'Apple Silicon and Intel' };
   // This computer's system. Chrome's user agent says x86_64 on every Linux, so ask its
   // client hints first; other browsers name the architecture in the user agent. Every Mac
@@ -114,9 +114,11 @@
       a.append(b, em);
       return a;
     };
+    const gui = list.filter((d) => d.kind !== 'cli');
+    const cli = list.filter((d) => d.kind === 'cli' && d.os === 'linux');
     // The builds for this computer first; the rest folded away, unless none fits.
-    const fits = list.filter((d) => d.os === me.os && (d.arch === me.arch || d.arch === 'universal'));
-    const rest = list.filter((d) => !fits.includes(d));
+    const fits = gui.filter((d) => d.os === me.os && (d.arch === me.arch || d.arch === 'universal'));
+    const rest = gui.filter((d) => !fits.includes(d));
     fits.forEach((d, i) => box.append(button(d, i === 0)));
     if (!fits.length) rest.forEach((d) => box.append(button(d, false)));
     else if (rest.length) {
@@ -130,8 +132,8 @@
       more.append(sum, inner);
       box.append(more);
     }
-    const mac = list.some((d) => d.os === 'macos');
-    const win = list.some((d) => d.os === 'windows');
+    const mac = gui.some((d) => d.os === 'macos');
+    const win = gui.some((d) => d.os === 'windows');
     const missing = [!mac && 'macOS', !win && 'Windows'].filter(Boolean);
     $('others').textContent = missing.length ? `${missing.join(' and ')}: coming soon.` : '';
     $('others').hidden = !missing.length;
@@ -139,7 +141,6 @@
     // first launch needs a step (see below).
     $('macfirst').hidden = !(mac && (me.os === 'macos' || !fits.length));
     $('winfirst').hidden = !(win && (me.os === 'windows' || !fits.length));
-    const cli = list.filter((d) => d.kind === 'cli' && d.os === 'linux');
     if (cli.length) {
       const hasBoth = cli.some((d) => d.arch === 'x86_64') && cli.some((d) => d.arch === 'aarch64');
       const url = hasBoth
@@ -150,7 +151,6 @@
         : '';
       $('ssh-install').textContent = `mkdir -p ~/.local/bin && curl -fsSL "${url}" | tar -xz -C ~/.local/bin && chmod +x ~/.local/bin/relay${joinStep} && ~/.local/bin/relay web install`;
       $('linuxssh').hidden = false;
-      if (me.os === 'linux') $('linuxssh').open = true;
     }
   }
 
