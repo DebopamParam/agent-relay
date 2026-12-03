@@ -84,6 +84,37 @@ impl Conn {
     }
 }
 
+/// Pushes a fresh `DonorView` to every connected sharing device named in `device_ids` (for
+/// example when duplicate-account arbitration promotes or shadows another device).
+pub fn push_donor_views(inner: &Inner, device_ids: &[String], t: f64) {
+    for conn in inner
+        .conns
+        .values()
+        .filter(|c| c.share && device_ids.iter().any(|id| id == &c.device_id))
+    {
+        let Some(base) = inner
+            .v2
+            .device(&conn.device_id)
+            .and_then(|d| d.donor_id.as_deref())
+        else {
+            continue;
+        };
+        let Some(main) = inner.pool.donor(base) else {
+            continue;
+        };
+        let view = main.public(&inner.pool.cfg, t);
+        let mut accounts = BTreeMap::new();
+        for (donor_id, reg) in &conn.donors {
+            if let (Some(key), Some(d)) = (reg.account.as_ref(), inner.pool.donor(donor_id)) {
+                accounts.insert(key.clone(), d.public(&inner.pool.cfg, t));
+            }
+        }
+        let _ = conn
+            .out
+            .try_send(Out::Text(Control::DonorView { view, accounts }.encode()));
+    }
+}
+
 /// One dispatcher's registration for as long as its account is reported on this socket.
 struct Dispatch {
     account: Option<String>,
@@ -777,6 +808,10 @@ impl Session {
             };
             if was_sharing {
                 device.accounts.clear();
+                let dup_changed = crate::donor::reconcile_duplicates(inner, t);
+                if !dup_changed.is_empty() {
+                    push_donor_views(inner, &dup_changed, t);
+                }
                 self.relay.notify_all();
             }
             drop(guard);
@@ -842,9 +877,7 @@ impl Session {
                 changed |= usage_sampled;
             }
         }
-        let view = main.public(cfg, t);
         let mut active = BTreeMap::from([(base.clone(), None)]);
-        let mut account_views = BTreeMap::new();
         let mut accounts = Vec::new();
         let mut created = false;
         // The wire decoder caps extra accounts per report. Offline records retain usage.
@@ -890,7 +923,6 @@ impl Session {
                     usage_sampled |= sampled;
                 }
                 active.insert(id, Some(key.clone()));
-                account_views.insert(key.clone(), d.public(cfg, t));
             }
             accounts.push(account);
         }
@@ -912,6 +944,10 @@ impl Session {
         device.accounts = accounts;
         device.renew_failed = renew_failed;
 
+        let active_keys: Vec<(String, Option<String>)> = active
+            .iter()
+            .map(|(id, k)| (id.clone(), k.clone()))
+            .collect();
         if let Some(c) = inner.conns.get_mut(&self.conn) {
             c.donors = active
                 .into_iter()
@@ -936,6 +972,28 @@ impl Session {
                 changed |= d.note_logins(Vec::new(), t);
                 d.last_seen = 0.0;
             }
+        }
+        let dup_changed = crate::donor::reconcile_duplicates(inner, t);
+        if !dup_changed.is_empty() {
+            changed = true;
+        }
+        let view = inner
+            .pool
+            .donor(&base)
+            .map(|d| d.public(&inner.pool.cfg, t))
+            .unwrap_or(serde_json::Value::Null);
+        let mut account_views = BTreeMap::new();
+        for (id, key) in active_keys {
+            if let (Some(key), Some(d)) = (key, inner.pool.donor(&id)) {
+                account_views.insert(key, d.public(&inner.pool.cfg, t));
+            }
+        }
+        let other_changed: Vec<String> = dup_changed
+            .into_iter()
+            .filter(|id| id != &self.device_id)
+            .collect();
+        if !other_changed.is_empty() {
+            push_donor_views(inner, &other_changed, t);
         }
         if created || usage_sampled {
             self.relay.save(inner);
@@ -1233,6 +1291,11 @@ impl Session {
                 if let Some(d) = inner.pool.donor_mut(id) {
                     d.last_seen = 0.0;
                 }
+            }
+            let now = crate::now();
+            let dup_changed = crate::donor::reconcile_duplicates(inner, now);
+            if !dup_changed.is_empty() {
+                push_donor_views(inner, &dup_changed, now);
             }
         }
         let mine: Vec<RequestId> = inner

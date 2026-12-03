@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::consts::*;
 use crate::request::Mark;
 use provider::{py_round, CodexUsageReading, Provider, Quota, Window, CODEX_USAGE_FRESH_SECONDS};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 /// One usage window of one provider on one donor, as the relay last saw it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -187,6 +187,7 @@ pub fn clean_owner(data: &serde_json::Value) -> Owner {
 pub enum ProviderState {
     Off,
     Paused,
+    Duplicate,
     LoginRejected,
     Unreachable,
     NoLogin,
@@ -200,6 +201,7 @@ impl ProviderState {
         match self {
             ProviderState::Off => "off",
             ProviderState::Paused => "paused",
+            ProviderState::Duplicate => "duplicate",
             ProviderState::LoginRejected => "login_rejected",
             ProviderState::Unreachable => "unreachable",
             ProviderState::NoLogin => "no_login",
@@ -291,6 +293,12 @@ pub struct Donor {
     /// provider -> (no try before this time, wait after the next try) for a login kept out by
     /// readings that may be old. In memory only.
     pub probe: BTreeMap<Provider, (f64, f64)>,
+    /// When this donor started actively sharing each provider (in memory only, for duplicate
+    /// account arbitration: the earliest active donor wins).
+    pub sharing_since: BTreeMap<Provider, f64>,
+    /// Providers turned off because another donor started sharing the same account earlier.
+    /// In memory only.
+    pub duplicate: BTreeSet<Provider>,
 }
 
 fn get0(m: &BTreeMap<Provider, f64>, p: Provider) -> f64 {
@@ -343,6 +351,8 @@ impl Donor {
             warm: BTreeMap::new(),
             owner: Owner::default(),
             probe: BTreeMap::new(),
+            sharing_since: BTreeMap::new(),
+            duplicate: BTreeSet::new(),
         }
     }
 
@@ -781,6 +791,9 @@ impl Donor {
         if self.logins.as_ref().is_some_and(|l| !l.contains(&provider)) {
             return ProviderState::NoLogin;
         }
+        if self.duplicate.contains(&provider) {
+            return ProviderState::Duplicate;
+        }
         if provider == Provider::Antigravity
             && self.antigravity_sample.is_none_or(|(at, available)| {
                 !available || t - at >= provider::antigravity::FRESH_SECONDS
@@ -826,12 +839,23 @@ impl Donor {
             .map(|p| self.provider_state(cfg, *p, t, false))
             .collect();
         if !states.contains(&ProviderState::Ok) {
+            if states.contains(&ProviderState::Duplicate)
+                && states
+                    .iter()
+                    .all(|s| matches!(s, ProviderState::Duplicate | ProviderState::Paused))
+            {
+                return DonorState::Paused;
+            }
             let faults = [
                 (ProviderState::LoginRejected, DonorState::LoginRejected),
                 (ProviderState::Unreachable, DonorState::Unreachable),
                 (ProviderState::NoLogin, DonorState::NoLogin),
             ];
-            if !states.is_empty() && states.iter().all(|s| faults.iter().any(|(f, _)| f == s)) {
+            if !states.is_empty()
+                && states
+                    .iter()
+                    .all(|s| *s == ProviderState::Duplicate || faults.iter().any(|(f, _)| f == s))
+            {
                 // the most telling of them
                 if let Some((_, d)) = faults.iter().find(|(f, _)| states.contains(f)) {
                     return *d;
@@ -1128,5 +1152,50 @@ mod tests {
             donor.provider_state(&cfg, Provider::Antigravity, t + 20.0 + FRESH_SECONDS, false),
             ProviderState::Unreachable
         );
+    }
+
+    #[test]
+    fn duplicate_provider_is_ineligible_and_pauses_only_that_provider() {
+        let cfg = Config::default();
+        let t = 1_750_000_000.0;
+        let shares = BTreeMap::from([
+            (
+                Provider::Codex,
+                BTreeMap::from([(Window::FiveHour, 50.0), (Window::Week, 50.0)]),
+            ),
+            (
+                Provider::Claude,
+                BTreeMap::from([(Window::FiveHour, 50.0), (Window::Week, 50.0)]),
+            ),
+        ]);
+        let mut donor = Donor::new("d1", "Desk", "sha", t, shares);
+        donor.beats = true;
+        donor.last_seen = t;
+        donor.logins = Some(vec![Provider::Codex, Provider::Claude]);
+
+        // Marking Codex as duplicate keeps Claude ready and makes only Codex ineligible.
+        donor.duplicate.insert(Provider::Codex);
+        assert_eq!(
+            donor.provider_state(&cfg, Provider::Codex, t, false),
+            ProviderState::Duplicate
+        );
+        assert_eq!(
+            donor.provider_state(&cfg, Provider::Claude, t, false),
+            ProviderState::Ok
+        );
+        assert!(!donor.eligible(&cfg, Provider::Codex, t));
+        assert!(!donor.probe_due(&cfg, Provider::Codex, t));
+        assert!(donor.eligible(&cfg, Provider::Claude, t));
+        assert_eq!(donor.state(&cfg, t), DonorState::Ready);
+
+        // Marking all shared providers duplicate pauses the donor rather than reporting Exhausted.
+        donor.duplicate.insert(Provider::Claude);
+        assert_eq!(donor.state(&cfg, t), DonorState::Paused);
+        assert!(!donor.eligible(&cfg, Provider::Claude, t));
+
+        // Clearing duplicate immediately restores eligibility.
+        donor.duplicate.clear();
+        assert_eq!(donor.state(&cfg, t), DonorState::Ready);
+        assert!(donor.eligible(&cfg, Provider::Codex, t));
     }
 }

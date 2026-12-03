@@ -143,6 +143,10 @@ pub(crate) async fn watch(donor: Arc<Donor>, target: net::Target) {
         .canonicalize()
         .unwrap_or_else(|_| donor.logins.codex_home.clone());
     loop {
+        if donor.is_duplicate(Provider::Codex) {
+            tokio::time::sleep(LOGIN_CHECK).await;
+            continue;
+        }
         let Ok(login) = donor.logins.read(Provider::Codex) else {
             tokio::time::sleep(LOGIN_CHECK).await;
             continue;

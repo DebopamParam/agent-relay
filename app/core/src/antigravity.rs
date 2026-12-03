@@ -19,6 +19,104 @@ use std::{
 
 const RECHECK: Duration = Duration::from_secs(180);
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
+const FALLBACK_CLI_VERSION: &str = "1.5.21";
+
+/// Environment variable that tells Google Antigravity (`agy`) to read/write its OAuth token
+/// in the profile folder's `antigravity-oauth-token` file instead of the OS keyring.
+pub(crate) const FORCE_FILE_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+
+fn t3_platform_dir() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "darwin-arm64",
+        ("macos", "x86_64") => "darwin-x64",
+        ("linux", "aarch64") => "linux-arm64",
+        ("linux", "x86_64") => "linux-x64",
+        ("windows", "x86_64") => "win32-x64",
+        ("windows", "aarch64") => "win32-arm64",
+        _ => "",
+    }
+}
+
+fn t3_bundled_cli_in(home: &std::path::Path, platform: &str) -> Option<PathBuf> {
+    if platform.is_empty() {
+        return None;
+    }
+    let root = home.join(".t3/tools/antigravity-acp").join(platform);
+    let bin_name = if cfg!(windows) {
+        "antigravity.exe"
+    } else {
+        "antigravity"
+    };
+    let active: Value = config::read_json(&root.join("active.json"))?;
+    let release_id = active
+        .get("releaseId")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && !s.contains("..")
+        })?;
+    let path = root.join("versions").join(release_id).join(bin_name);
+    path.is_file().then_some(path)
+}
+
+/// Resolves the Antigravity CLI binary: uses an explicit path or `agy` on PATH first, then
+/// falls back to T3 Code's bundled `antigravity-acp` binary so T3-Code-only installs can renew.
+pub(crate) fn resolve_cli(configured: &std::path::Path) -> PathBuf {
+    let resolved = crate::launch::resolve(configured);
+    if resolved.is_file() {
+        return resolved;
+    }
+    if configured == std::path::Path::new("agy") {
+        if let Some(bundled) = t3_bundled_cli_in(&config::home_dir(), t3_platform_dir()) {
+            return bundled;
+        }
+    }
+    resolved
+}
+
+fn parse_cli_version(output: &str) -> Option<String> {
+    output.split_whitespace().find_map(|tok| {
+        let trimmed = tok.trim_start_matches('v');
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        (parts.len() == 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit())))
+        .then(|| trimmed.to_owned())
+    })
+}
+
+fn detect_cli_version() -> String {
+    let cli = resolve_cli(std::path::Path::new("agy"));
+    let mut cmd = std::process::Command::new(cli);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(crate::windows::NO_WINDOW);
+    }
+    cmd.output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_cli_version(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_else(|| FALLBACK_CLI_VERSION.to_owned())
+}
+
+static USER_AGENT: LazyLock<String> =
+    LazyLock::new(|| format!("antigravity/cli/{}", detect_cli_version()));
+
+/// Versioned `User-Agent` matching Google's official Antigravity CLI (`antigravity/cli/<ver>`).
+/// Cloud Code Assist gates the `Gemini Models` quota group on a versioned `antigravity/cli/<ver>`
+/// client header; unversioned `antigravity/cli` only receives third-party buckets.
+pub(crate) fn user_agent() -> String {
+    USER_AGENT.clone()
+}
 
 #[derive(Default)]
 struct Poll {
@@ -277,6 +375,24 @@ async fn refresh(
     if !quota.valid() {
         return None;
     }
+    if quota.gemini().is_none() {
+        let summary: Vec<String> = quota
+            .groups
+            .iter()
+            .map(|g| {
+                let ids: Vec<&str> = g.buckets.iter().map(|b| b.bucket_id.as_str()).collect();
+                format!("{}[{}]", g.display_name, ids.join(","))
+            })
+            .collect();
+        crate::say(&format!(
+            "! Antigravity quota response omitted gemini-5h/gemini-weekly (groups: {})",
+            if summary.is_empty() {
+                "none".into()
+            } else {
+                summary.join("; ")
+            }
+        ));
+    }
     Some(Profile {
         project,
         models,
@@ -305,6 +421,10 @@ pub(crate) async fn watch(donor: Arc<Donor>) {
     loop {
         if !donor.shares_antigravity() {
             sleep_or_wake(&donor, Duration::from_secs(2)).await;
+            continue;
+        }
+        if donor.is_duplicate(provider::Provider::Antigravity) {
+            sleep_or_wake(&donor, Duration::from_secs(15)).await;
             continue;
         }
         let Ok((login, project, identity)) = donor.logins.antigravity() else {
@@ -609,5 +729,46 @@ mod tests {
         let (wait, cached) = poll.schedule_check(&fp2, t1 + Duration::from_secs(1));
         assert!(cached.is_none());
         assert!(wait.is_some_and(|w| w > Duration::from_secs(170)));
+    }
+
+    #[test]
+    fn parse_cli_version_extracts_semver_and_rejects_junk() {
+        assert_eq!(parse_cli_version("1.5.21\n").as_deref(), Some("1.5.21"));
+        assert_eq!(
+            parse_cli_version("Antigravity CLI v1.6.0 (abc123)").as_deref(),
+            Some("1.6.0")
+        );
+        assert_eq!(parse_cli_version("antigravity 2.0").as_deref(), None);
+        assert_eq!(parse_cli_version("no version here").as_deref(), None);
+    }
+
+    #[test]
+    fn t3_bundled_cli_reads_active_release_and_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!("relay-agy-t3-{}", protocol::token_hex(8)));
+        let root = dir.join(".t3/tools/antigravity-acp/darwin-arm64");
+        let bin_name = if cfg!(windows) {
+            "antigravity.exe"
+        } else {
+            "antigravity"
+        };
+        let bin = root.join("versions/rel-1.5.21").join(bin_name);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(root.join("active.json"), r#"{"releaseId":"rel-1.5.21"}"#).unwrap();
+        assert_eq!(t3_bundled_cli_in(&dir, "darwin-arm64"), Some(bin));
+
+        // Path traversal in active.json must be rejected.
+        std::fs::write(root.join("active.json"), r#"{"releaseId":"../../escape"}"#).unwrap();
+        assert_eq!(t3_bundled_cli_in(&dir, "darwin-arm64"), None);
+        assert_eq!(t3_bundled_cli_in(&dir, ""), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_agent_uses_versioned_cli_format() {
+        let ua = user_agent();
+        assert!(ua.starts_with("antigravity/cli/"), "unexpected UA: {ua}");
+        let ver = ua.strip_prefix("antigravity/cli/").unwrap();
+        assert_eq!(parse_cli_version(ver).as_deref(), Some(ver));
     }
 }

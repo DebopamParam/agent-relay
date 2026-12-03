@@ -3525,3 +3525,168 @@ async fn withdrawing_an_extra_login_makes_room_for_its_replacement() {
     let retired = format!("{}~codex~{MAX_ACCOUNTS:032x}", desk.donor_id());
     assert_eq!(gw.donor_state(&retired)["state"], "offline");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_account_keeps_earliest_donor_and_hands_over() {
+    use protocol::messages::AccountStatus;
+
+    let gw = Gateway::start("dup-account", &[]);
+    assert_eq!(
+        gw.json("POST", "/api/pool-view", json!({"on": true})).0,
+        200
+    );
+    let shares = json!({"shares": {"codex": {"5h": 50, "week": 50}}});
+    let first = gw.member("Alice", "First", shares.clone());
+    let second = gw.member("Bob", "Second", shares);
+    let consumer = gw.consumer("Carol");
+
+    let make_status = |email: &str, paused: bool| Control::Status {
+        logins: vec![Provider::Codex],
+        slots: 2,
+        owner: if paused {
+            json!({"paused": ["codex"]})
+        } else {
+            Value::Null
+        },
+        version: VERSION.into(),
+        share: true,
+        renew_failed: Vec::new(),
+        pool: false,
+        accounts: vec![AccountStatus {
+            key: None,
+            provider: Provider::Codex,
+            available: true,
+            owner: Value::Null,
+            renew_failed: false,
+            folder: ".codex".into(),
+            email: Some(email.into()),
+            codex_usage: None,
+            antigravity_usage: None,
+        }],
+    };
+
+    let mut ws1 = connect(&gw, &first).await;
+    ws1.send(&make_status("Shared@Example.Test", false)).await;
+    let Msg::Text(Control::DonorView { view: v1, .. }) = ws1
+        .expect("first view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(v1["providers"]["codex"]["state"], "ok");
+
+    // Second device connects later with the same email (different case) and is turned off.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let mut ws2 = connect(&gw, &second).await;
+    ws2.send(&make_status("shared@example.test", false)).await;
+    let Msg::Text(Control::DonorView { view: v2, .. }) = ws2
+        .expect("second duplicate view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(v2["providers"]["codex"]["state"], "duplicate");
+
+    // Pool view omits the shadowed duplicate donor and never exposes the email.
+    let mut user = connect(&gw, &consumer).await;
+    user.send(&Control::Status {
+        logins: Vec::new(),
+        slots: 1,
+        owner: Value::Null,
+        version: VERSION.into(),
+        share: false,
+        renew_failed: Vec::new(),
+        accounts: Vec::new(),
+        pool: true,
+    })
+    .await;
+    let (pool_text, pool) = next_pool(&mut user).await;
+    let pool = pool.unwrap();
+    let codex = pool.agents.iter().find(|a| a.agent == "codex").unwrap();
+    assert_eq!(codex.donors.len(), 1);
+    assert_eq!(codex.donors[0].name, "Alice");
+    assert!(!pool_text
+        .to_ascii_lowercase()
+        .contains("shared@example.test"));
+
+    // Requests route to the earliest donor (ws1), not ws2.
+    let req1 = user.req(&codex_body("routed to first")).await;
+    let Msg::Text(Control::Job { id: j1, .. }) = ws1
+        .expect("job on first", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::Job { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    ws1.expect(
+        "job1 body",
+        5 * SECOND,
+        |m| matches!(m, Msg::Bin(w, _) if *w == j1),
+    )
+    .await;
+    ws1.answer(j1, b"from-first").await;
+    assert_eq!(user.response(req1, 5 * SECOND).await.0, 200);
+
+    // When the earliest donor pauses, the later donor automatically takes over and gets a view push.
+    ws1.send(&make_status("Shared@Example.Test", true)).await;
+    let Msg::Text(Control::DonorView { view: v2_promoted, .. }) = ws2
+        .expect("second promoted view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { view, .. }) if view["providers"]["codex"]["state"] == "ok")
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(v2_promoted["providers"]["codex"]["state"], "ok");
+
+    let req2 = user.req(&codex_body("routed to second")).await;
+    let Msg::Text(Control::Job { id: j2, .. }) = ws2
+        .expect("job on second", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::Job { .. }))
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    ws2.expect(
+        "job2 body",
+        5 * SECOND,
+        |m| matches!(m, Msg::Bin(w, _) if *w == j2),
+    )
+    .await;
+    ws2.answer(j2, b"from-second").await;
+    assert_eq!(user.response(req2, 5 * SECOND).await.0, 200);
+
+    // If First resumes while Second is already donating, First started later so First is duplicate.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    ws1.send(&make_status("Shared@Example.Test", false)).await;
+    let Msg::Text(Control::DonorView { view: v1_dup, .. }) = ws1
+        .expect("first now duplicate", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { view, .. }) if view["providers"]["codex"]["state"] == "duplicate")
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(v1_dup["providers"]["codex"]["state"], "duplicate");
+
+    // When Second disconnects, First immediately takes over again.
+    ws2.close().await;
+    let Msg::Text(Control::DonorView { view: v1_back, .. }) = ws1
+        .expect("first takes over on disconnect", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { view, .. }) if view["providers"]["codex"]["state"] == "ok")
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(v1_back["providers"]["codex"]["state"], "ok");
+
+    ws1.close().await;
+    user.close().await;
+}

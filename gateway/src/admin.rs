@@ -247,10 +247,15 @@ pub async fn toggle_donor(relay: Arc<Relay>, mut req: Req) -> axum::response::Re
             }
         });
         found.map(|()| {
+            let now = crate::now();
+            let dup_changed = crate::donor::reconcile_duplicates(&mut inner, now);
+            if !dup_changed.is_empty() {
+                crate::ws::push_donor_views(&inner, &dup_changed, now);
+            }
             relay.save(&inner);
             let pool = &inner.pool;
             pool.donor(donor_id)
-                .map(|d| d.public(&pool.cfg, crate::now()))
+                .map(|d| d.public(&pool.cfg, now))
                 .unwrap_or(Value::Null)
         })
     };

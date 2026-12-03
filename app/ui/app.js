@@ -307,7 +307,8 @@ export function Logins({ v, act, preview }) {
         ${l.email && html`<${Email} key=${l.email} text=${l.email} />`}${l.email && l.plan ? ' · ' : ''}${l.plan?.includes('@') ? html`<${Email} key=${l.plan} text=${l.plan} />` : l.plan}</span>`}
       ${l.found && !l.email && !l.plan && html`<span class="acct">${l.folder.includes('@') ? html`<${Email} text=${l.folder} />` : l.folder}</span>`}
       ${(!l.found || l.renew_failed) && html`<p class=${`t-${tone}`}>${text}</p>`}
-      ${!preview && usesNativeQuota && (l.found || quota) && html`<${QuotaSummary} quota=${quota || {}} />`}
+      ${!preview && l.view?.state === 'duplicate' && html`<p class="note">Paused here because another device started sharing this account earlier. It takes over automatically if that device stops.</p>`}
+      ${!preview && usesNativeQuota && (l.found || quota) && l.view?.state !== 'duplicate' && html`<${QuotaSummary} quota=${quota || {}} />`}
       ${l.shared && html`<${LoginShares} login=${l} admin=${v.admin[l.provider]} act=${act} preview=${preview} hideWindows=${usesNativeQuota} />`}
       <details class="login-options"><summary>Login details</summary>
       ${l.found && !l.renew_failed && html`<p class="note">${text}</p>`}
@@ -422,6 +423,7 @@ function Bar({ d, stop }) {
 
 const DONOR_STATES = {
   ok: ['ok', 'ready'], paused: ['warn', 'paused'], exhausted: ['warn', 'limit used'], ceiling: ['warn', 'account sharing ceiling reached'],
+  duplicate: ['mute', 'already shared elsewhere'],
   login_rejected: ['bad', 'login rejected'], unreachable: ['bad', 'provider unreachable'], no_login: ['mute', 'not signed in'], off: ['mute', 'not shared'],
 };
 

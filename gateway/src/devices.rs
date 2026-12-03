@@ -592,6 +592,9 @@ pub fn pool_donors(inner: &Inner, t: f64) -> Vec<(Provider, Vec<PoolEntry>)> {
                 };
                 let public = d.public(&pool.cfg, t);
                 let a = &public["providers"][p.as_str()];
+                if a["state"].as_str() == Some("duplicate") {
+                    continue;
+                }
                 let num = |v: &Value| v.as_f64().unwrap_or(0.0);
                 let window = |w: Window| {
                     let don = &a["donation"][w.as_str()];

@@ -49,11 +49,11 @@ export const AGENTS = { codex: 'Codex', claude: 'Claude Code', antigravity: 'Ant
 export const SHORT = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
 export const STATE_TEXT = {
   ready: 'Ready', busy: 'Serving', exhausted: 'Share used', paused: 'Paused', offline: 'Offline', no_login: 'Not signed in',
-  owner_off: 'Not shared by owner', login_rejected: 'Login rejected', unreachable: 'Provider unreachable', ceiling: 'At ceiling', ok: 'Ready', limited: 'Limit reached',
+  owner_off: 'Not shared by owner', duplicate: 'Already shared elsewhere', login_rejected: 'Login rejected', unreachable: 'Provider unreachable', ceiling: 'At ceiling', ok: 'Ready', limited: 'Limit reached',
 };
 // How loudly a state should show: ok, live, warn, bad or off.
 export const TONE = {
-  ready: 'ok', ok: 'ok', busy: 'live', exhausted: 'warn', ceiling: 'warn', limited: 'warn', paused: 'off', owner_off: 'off', offline: 'off',
+  ready: 'ok', ok: 'ok', busy: 'live', exhausted: 'warn', ceiling: 'warn', limited: 'warn', paused: 'off', owner_off: 'off', duplicate: 'off', offline: 'off',
   no_login: 'bad', login_rejected: 'bad', unreachable: 'bad',
 };
 export const tone = (s) => TONE[s] || 'off';

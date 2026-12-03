@@ -203,8 +203,9 @@ impl Renewer {
         let Some((parent, subdir)) = dir.parent().zip(dir.file_name()) else {
             return;
         };
-        let mut command =
-            tokio::process::Command::new(crate::launch::resolve(&self.commands.antigravity));
+        let mut command = tokio::process::Command::new(crate::antigravity::resolve_cli(
+            &self.commands.antigravity,
+        ));
         command
             .args(["acp", "--disable-telemetry", "--gemini-dir"])
             .arg(parent)
@@ -222,9 +223,9 @@ impl Renewer {
             command.env_remove(var);
         }
         if self.logins.file(Provider::Antigravity).is_file() {
-            command.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
+            command.env(crate::antigravity::FORCE_FILE_STORAGE_ENV, "1");
         } else {
-            command.env_remove("AGY_ACP_FORCE_FILE_STORAGE");
+            command.env_remove(crate::antigravity::FORCE_FILE_STORAGE_ENV);
         }
         #[cfg(windows)]
         command.creation_flags(crate::windows::NO_WINDOW);
@@ -287,7 +288,8 @@ pub async fn watch(donor: Arc<Donor>) {
     renewer.claude_implicit = donor.folder.as_ref().map(|f| f.implicit_claude);
     loop {
         for &p in &donor.providers {
-            if p == Provider::Antigravity && !donor.shares_antigravity() {
+            if (p == Provider::Antigravity && !donor.shares_antigravity()) || donor.is_duplicate(p)
+            {
                 continue;
             }
             if renewer.check(p, crate::config::now()).await == Outcome::Renewed {
@@ -360,7 +362,7 @@ mod tests {
             "agy-fixture",
             r#"
 [ "$1" = acp ] && [ "$2" = --disable-telemetry ] && [ "$3" = --gemini-dir ] && [ "$5" = --app-data-dir ] || exit 3
-[ "$AGY_ACP_FORCE_FILE_STORAGE" = 1 ] || exit 4
+[ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] || exit 4
 read -r line
 case "$line" in *initialize*) ;; *) exit 6 ;; esac
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'

@@ -329,7 +329,7 @@ impl Logins {
             Login {
                 headers: vec![
                     ("Authorization".into(), format!("Bearer {access}")),
-                    ("User-Agent".into(), "antigravity/cli".into()),
+                    ("User-Agent".into(), crate::antigravity::user_agent()),
                     ("Content-Type".into(), "application/json".into()),
                 ],
                 secrets,
@@ -860,9 +860,26 @@ impl Donor {
     }
 
     pub fn set_view(&self, view: Value) {
-        let mut st = self.lock();
-        st.view = view;
-        st.view_at = config::now();
+        let promoted_antigravity = {
+            let mut st = self.lock();
+            let was_dup =
+                st.view["providers"]["antigravity"]["state"].as_str() == Some("duplicate");
+            let now_dup = view["providers"]["antigravity"]["state"].as_str() == Some("duplicate");
+            st.view = view;
+            st.view_at = config::now();
+            was_dup && !now_dup
+        };
+        if promoted_antigravity {
+            self.antigravity_wake.notify_one();
+        }
+    }
+
+    /// True when the gateway turned this donor's provider off because another device started
+    /// sharing the same account earlier.
+    pub(crate) fn is_duplicate(&self, provider: Provider) -> bool {
+        let state = self.lock();
+        config::now() - state.view_at < 60.0
+            && state.view["providers"][provider.as_str()]["state"].as_str() == Some("duplicate")
     }
 
     pub(crate) fn shares_antigravity(&self) -> bool {

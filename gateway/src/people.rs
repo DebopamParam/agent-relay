@@ -100,9 +100,15 @@ pub async fn set_shares(relay: Arc<Relay>, mut req: Req, device_id: &str) -> Res
                                 .into_iter()
                                 .collect();
                         }
-                        let public = pool
+                        let now = crate::now();
+                        let dup_changed = crate::donor::reconcile_duplicates(inner, now);
+                        if !dup_changed.is_empty() {
+                            crate::ws::push_donor_views(inner, &dup_changed, now);
+                        }
+                        let public = inner
+                            .pool
                             .donor(&donor_id)
-                            .map(|d| d.public(&pool.cfg, crate::now()))
+                            .map(|d| d.public(&inner.pool.cfg, now))
                             .unwrap_or(Value::Null);
                         relay.save(inner);
                         crate::ws::rewelcome(inner, device_id);

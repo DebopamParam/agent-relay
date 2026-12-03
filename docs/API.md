@@ -48,6 +48,7 @@ The dashboard, the deck and the Agent Relay app (the desktop app and `relay`, sh
 - `ceiling`: the account's own total use (`account_pct`) reached `RELAY_ACCOUNT_CEILING` in a window, whatever the share says.
 - `login_rejected`: the provider refused the donor's login (401), or the donor could not read it. Cleared when the app lists that login again after leaving it out, which it does once the login on the device changes (renewed by the app, or by the owner opening the CLI).
 - `unreachable`: the donor could not reach the provider. Cleared after 60 seconds.
+- `duplicate`: another connected device started sharing the same `(provider, email)` account earlier, so the gateway keeps the earliest donor active and turns later duplicates off (and pauses their background polling/renewal) until the earlier donor stops, pauses, or disconnects.
 - `no_login`: the device does not report that login.
 
 `logins` is what the app last reported it can use (`status`), or `null` before its first report.

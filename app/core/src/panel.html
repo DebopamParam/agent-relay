@@ -74,7 +74,7 @@ function draw() {
         <input type="range" min="0" max="${cap}" step="${step}" value="${chosen}" data-p="${p}" data-w="${w}" aria-label="${WIN[w]} limit for ${NAMES[p]}" ${cap ? '' : 'disabled'}>
         <div class="note">Your limit <b class="num" id="v-${p}-${w}">${pct(chosen)}</b> of the account. The admin allows ${pct(cap)}.${d && d.account_pct != null ? ` Account use now ${pct(d.account_pct)}.` : ''}</div></div>`;
     }).join('');
-    const st = !signed ? 'Not signed in on this device' : on ? 'Paused by you' : a ? ({ok: 'Sharing', paused: 'Paused', exhausted: 'Limit used', ceiling: 'Your own use is high', login_rejected: 'Login rejected', unreachable: 'Provider unreachable', no_login: 'Not signed in', off: 'Not shared by the admin'}[a.state] || a.state) : '';
+    const st = !signed ? 'Not signed in on this device' : on ? 'Paused by you' : a ? ({ok: 'Sharing', paused: 'Paused', exhausted: 'Limit used', ceiling: 'Your own use is high', duplicate: 'Already shared on another device', login_rejected: 'Login rejected', unreachable: 'Provider unreachable', no_login: 'Not signed in', off: 'Not shared by the admin'}[a.state] || a.state) : '';
     return `<section class="card"><div class="row"><h2>${NAMES[p]}</h2><span class="pill ${on || !signed ? 'warn' : 'ok'}">${esc(st)}</span><span class="grow"></span>
       <button data-toggle="${p}">${on ? 'Resume' : 'Pause'}</button></div>${rows}
       ${Object.keys(own).length ? `<button class="link" data-reset="${p}">Use default shares</button>` : ''}</section>`;

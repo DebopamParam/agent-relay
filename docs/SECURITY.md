@@ -108,6 +108,16 @@ account emails and folder names. Its board uses salted donor aliases to group ac
 on the same computer. The share remaining excludes accounts on every computer of the
 person viewing the pool.
 
+### 2026-12-03 · Duplicate-account arbitration
+
+When more than one connected device actively donates the same `(provider, email)` account,
+the gateway keeps the donor that started sharing earliest active and marks later duplicates
+`duplicate` in memory (excluding them from routing and from the read-only Pool view, and
+signaling those clients to pause background quota polling and login renewal). Emails used
+for case-insensitive matching stay strictly in memory, are never logged or written to disk,
+and are not exposed to other pool members. When the earliest donor disconnects, pauses, or
+loses its login, the next donor automatically takes over.
+
 ## Retired with v1
 
 **Decided (M8):** the v1 Python gateway, donor and consumer scripts, and their HTTP protocol were retired; the code is kept for reference in `deprecated/` and is never run. With them went:
