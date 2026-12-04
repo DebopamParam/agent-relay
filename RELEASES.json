@@ -1,0 +1,20 @@
+{
+  "0.1.10": {
+    "summary": "Antigravity T3 Code & CLI fixes, in-app update notices, and automated Slack release alerts",
+    "changes": [
+      "Fixed duplicate Gemini 4 Neon model in T3 Code and restored Thinking Level pickers (Low / Medium / High / Extra) for Gemini 4 Neon, Carbon, and Hydrogen",
+      "Routed `relay agy` through the relay pool as a short alias for `relay antigravity` (bare `agy` stays on your own account)",
+      "Added `antigravity-relay` JSON recipe to the T3 Code setup skill so coding agents configure Claude, Codex, and Antigravity together",
+      "Added in-app update notice banner, dashboard Notify outdated button, and automatic gateway Slack announcements with release notes",
+      "Woke Antigravity login renewal immediately on startup/promotion instead of waiting 30s"
+    ]
+  },
+  "0.1.9": {
+    "summary": "Healthy-first duplicate donor arbitration and macOS Keychain Antigravity dedup",
+    "changes": [
+      "Preferred healthy donors over unhealthy duplicates sharing the same account",
+      "Deduplicated macOS Keychain Antigravity logins cleanly",
+      "Improved expired-token wording and ~/.local/bin CLI discovery"
+    ]
+  }
+}

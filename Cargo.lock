@@ -19,7 +19,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent-relay"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3268,7 +3268,7 @@ dependencies = [
 
 [[package]]
 name = "policy"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64 0.22.1",
  "protocol",
@@ -3402,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3416,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "provider"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -3676,7 +3676,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relay-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3701,7 +3701,7 @@ dependencies = [
 
 [[package]]
 name = "relay-gateway"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3723,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "relay-tests"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64 0.22.1",
  "rand 0.8.8",

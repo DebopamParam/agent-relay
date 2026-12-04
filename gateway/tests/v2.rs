@@ -3949,3 +3949,87 @@ async fn slack_update_notifies_outdated_devices_and_respects_cooldown() {
     ws_old.close().await;
     ws_cur.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slack_release_watcher_announces_new_release_with_notes_once() {
+    use protocol::messages::NoticeKind;
+
+    let (slack, slack_port) = StandInSlack::start();
+    let hook = format!("http://127.0.0.1:{slack_port}/services/T0/B0/relwatch");
+    let gw = Gateway::start(
+        "slack-release-watch",
+        &[
+            ("RELAY_SLACK_WEBHOOK", &hook),
+            ("RELAY_SLACK_RELEASE_POLL", "0.1"),
+            ("RELAY_SLACK_RELEASE_SETTLE", "0.2"),
+            ("RELAY_SLACK_RELEASE_STALE", "600"),
+        ],
+    );
+    let old_dev = gw.member("Om", "MacBook", json!({"uses": true}));
+    assert_eq!(
+        gw.json(
+            "POST",
+            "/api/slack/user",
+            json!({"person": "Om", "user": "U0OM123"})
+        )
+        .0,
+        200
+    );
+    let (_, mut ws_old) = hello(gw.port, &old_dev.id, &old_dev.key, "0.1.9", 0)
+        .await
+        .welcomed();
+
+    let rel_dir = gw.data.join("releases");
+    std::fs::create_dir_all(&rel_dir).unwrap();
+    std::fs::write(rel_dir.join("agent-relay_0.1.10_universal.dmg"), b"dmg").unwrap();
+    std::fs::write(
+        rel_dir.join("latest.json"),
+        serde_json::to_string(&json!({
+            "version": "0.1.10",
+            "notes": "- Fixed Gemini 4 Neon efforts\n- Added `relay agy` alias",
+            "pub_date": "2026-12-04T10:00:00Z",
+            "platforms": {},
+            "downloads": [{
+                "os": "macos",
+                "arch": "universal",
+                "kind": "dmg",
+                "file": "agent-relay_0.1.10_universal.dmg",
+                "size": 3,
+                "sha256": "abc"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    slack.wait_post("Agent Relay *0.1.10* is out");
+    let posts = slack.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let posted = &posts[0];
+    assert!(posted.contains("*What's new:*"), "{posted}");
+    assert!(posted.contains("• Fixed Gemini 4 Neon efforts"), "{posted}");
+    assert!(posted.contains("• Added `relay agy` alias"), "{posted}");
+    assert!(posted.contains("<@U0OM123>"), "{posted}");
+
+    ws_old
+        .expect("auto release notice", 5 * SECOND, |m| {
+            matches!(
+                m,
+                Msg::Text(Control::Notice {
+                    kind: NoticeKind::UpdateAvailable,
+                    text,
+                }) if text.contains("0.1.10")
+            )
+        })
+        .await;
+
+    // Subsequent watcher ticks must not double-post.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(slack.posts().len(), 1);
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(gw.data.join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["slack"]["announced_release"], "0.1.10");
+
+    ws_old.close().await;
+}

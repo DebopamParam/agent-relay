@@ -5,8 +5,12 @@ use serde::{Deserialize, Serialize};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 pub const UPSTREAM: &str = "https://daily-cloudcode-pa.googleapis.com";
-pub const MODELS: &str =
-    "gemini-4-neon-high,gemini-4-neon-medium,gemini-4-neon-low,gemini-4-neon-xhigh,gemini-3-flash,gemini-3.5-flash-lite";
+pub const MODELS: &str = concat!(
+    "gemini-4-neon-high,gemini-4-neon-medium,gemini-4-neon-low,gemini-4-neon-xhigh,",
+    "gemini-4-carbon-high,gemini-4-carbon-medium,gemini-4-carbon-low,",
+    "gemini-4-hydrogen-high,gemini-4-hydrogen-medium,gemini-4-hydrogen-low,gemini-4-hydrogen-xhigh,",
+    "gemini-3-flash,gemini-3.5-flash-lite",
+);
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct AntigravityQuota {
