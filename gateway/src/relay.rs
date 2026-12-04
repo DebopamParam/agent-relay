@@ -94,6 +94,8 @@ pub struct Inner {
     pub logs: crate::logs::Uploads,
     /// When the admin last pressed "Ask donors to come online" (kept in memory only).
     pub slack_admin_at: Option<f64>,
+    /// When the admin last pressed "Notify outdated on Slack" (kept in memory only).
+    pub slack_update_at: Option<f64>,
 }
 
 /// A message on the event bus: the SSE event name and its JSON text.
@@ -169,6 +171,7 @@ impl Relay {
                         .map_or_else(|| PathBuf::from("logs"), |p| p.join("logs")),
                 ),
                 slack_admin_at: None,
+                slack_update_at: None,
             }),
             changed: Notify::new(),
             dirty: Notify::new(),

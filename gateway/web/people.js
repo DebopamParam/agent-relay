@@ -541,14 +541,35 @@ export function initPeople(ctx) {
     const target = rel ? rel.version : newest;
     const [vText, setVText] = useState(min ? min.version : target || '');
     const [msg, setMsg] = useState('');
+    const [notifyMsg, setNotifyMsg] = useState('');
+    const [notifying, setNotifying] = useState(false);
     const current = !min ? '' : min.enforce === 'now' ? 'now' : min.enforce === 'never' ? 'never' : '24h';
     const behind = v2.devices.filter((d) => target && older(d.version, target));
+    const sl = v2.slack || { enabled: false };
+    const notifyWait = sl.update_next_at && sl.update_next_at > Date.now() / 1000;
     const pick = async (enforce) => {
       const version = (vText || target || '').trim();
       const r = await api('POST', '/api/min-version', enforce === 'off' ? { version: null } : { version, enforce });
       if (!r.ok) return setMsg(errText(r.data, `The gateway answered ${r.status}.`));
       setMsg('');
       patchSnap((sn) => { sn.v2.min_version = r.data && 'min_version' in r.data ? r.data.min_version : sn.v2.min_version; });
+    };
+    const notifyOutdated = async () => {
+      setNotifying(true);
+      setNotifyMsg('');
+      const r = await api('POST', '/api/slack/update', target ? { version: target } : {});
+      setNotifying(false);
+      const o = r.data && r.data.outcome;
+      if (o === 'sent') {
+        const n = r.data.devices || 0;
+        setNotifyMsg(`Sent on Slack for ${n} outdated ${n === 1 ? 'computer' : 'computers'}. Connected apps were notified too.`);
+      } else if (o === 'up_to_date') {
+        setNotifyMsg('Every computer is already up to date.');
+      } else if (o === 'cooldown') {
+        setNotifyMsg('Sent a moment ago. Wait a minute before sending again.');
+      } else {
+        setNotifyMsg(errText(r.data, o === 'failed' ? 'Slack did not take the message. See the gateway log for its error code.' : `The gateway answered ${r.status}.`));
+      }
     };
     const when = min && typeof min.enforce === 'number' ? (min.enforce > Date.now() / 1000 ? `from ${new Date(min.enforce * 1000).toLocaleString()}` : 'now') : '';
     return html`<section class="block share">
@@ -560,6 +581,12 @@ export function initPeople(ctx) {
       </dl>
       ${behind.length ? html`<ul class="rels">${behind.map((d) => html`<li key=${d.id}><div class="rel t-${min && older(d.version, min.version) ? minText(min).t : 'warn'}">
         <i class="dot"></i><span class="who"><b>${label(snap, d)}</b><em>${d.person} · ${d.version || 'unknown version'}</em></span><span class="when">${d.online ? 'Online' : Fmt.ago(d.last_seen)}</span></div></li>`)}</ul>` : null}
+      ${behind.length ? html`<div class="field">
+        <div class="row-acts left">
+          <button class="btn btn-sm" type="button" disabled=${!sl.enabled || notifyWait || notifying} onClick=${notifyOutdated}>${notifying ? 'Sending…' : `Notify outdated on Slack (${behind.length})`}</button>
+        </div>
+        <p class="hint">${notifyMsg || (!sl.enabled ? 'Set up Slack alerts to mention people on older versions.' : `Mentions everyone below ${target} on Slack and sends an in-app reminder.`)}</p>
+      </div>` : null}
       <div class="field"><label>Require version</label>
         <div class="row-acts left">
           <input class="input num ver" value=${vText} placeholder=${target || '0.2.0'} onInput=${(e) => setVText(e.target.value)} aria-label="Minimum app version" />

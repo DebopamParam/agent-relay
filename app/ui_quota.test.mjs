@@ -10,6 +10,7 @@ import {
   quotaBucketText,
   QuotaSummary,
   Logins,
+  UpdateNotice,
   usedText,
 } from './ui/app.js';
 
@@ -334,4 +335,26 @@ test('Logins card shows expired wording when expires timestamp is in the past', 
   assert.match(items[0].textContent, /expired at /);
   assert.doesNotMatch(items[0].textContent, /fresh until/);
   assert.match(items[1].textContent, /signed in · fresh until /);
+});
+
+test('UpdateNotice renders incompatible-version warning with direct Update or Settings action', () => {
+  const withUpdater = renderToDom(html`<${UpdateNotice} v=${{
+    warning: 'Incompatible version: update to Agent Relay 0.1.9 or newer in Settings to keep using it.',
+    update: { enabled: true, available: '0.1.9' },
+  }} act=${() => {}} setTab=${() => {}} />`);
+  assert.match(withUpdater.textContent, /Incompatible version/);
+  assert.match(withUpdater.textContent, /Update to 0\.1\.9/);
+
+  const manualBuild = renderToDom(html`<${UpdateNotice} v=${{
+    warning: 'Incompatible version: update to Agent Relay 0.1.9 or newer in Settings to keep using it.',
+    update: { enabled: false },
+  }} act=${() => {}} setTab=${() => {}} />`);
+  assert.match(manualBuild.textContent, /Open Settings/);
+
+  const softUpdate = renderToDom(html`<${UpdateNotice} v=${{
+    warning: null,
+    update: { enabled: true, available: '0.1.10' },
+  }} act=${() => {}} setTab=${() => {}} />`);
+  assert.match(softUpdate.textContent, /Agent Relay 0\.1\.10 is available/);
+  assert.match(softUpdate.textContent, /Update to 0\.1\.10/);
 });

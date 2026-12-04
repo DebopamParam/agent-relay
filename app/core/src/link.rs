@@ -288,7 +288,10 @@ impl Link {
     /// person to do something.
     fn notice(&self, kind: NoticeKind, text: String) {
         self.say(&text);
-        if matches!(kind, NoticeKind::ComeOnline | NoticeKind::LoginNotRenewed) {
+        if matches!(
+            kind,
+            NoticeKind::ComeOnline | NoticeKind::LoginNotRenewed | NoticeKind::UpdateAvailable
+        ) {
             let mut s = self.lock();
             if s.notices.len() >= NOTICES {
                 s.notices.pop_front();

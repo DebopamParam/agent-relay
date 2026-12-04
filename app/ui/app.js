@@ -517,13 +517,35 @@ function AskDonors({ v }) {
     ${said && html`<p class="note" id="ask-result">${said}</p>`}</section>`;
 }
 
-// Notices that ask the person to do something (come online, sign in again), until dismissed.
-function Notices({ v }) {
+// Notices that ask the person to do something (come online, sign in again, update), until dismissed.
+function Notices({ v, setTab }) {
   const [gone, setGone] = useState([]);
   const key = (n) => `${n.kind}:${n.at}`;
   return (v.notices || []).filter((n) => !gone.includes(key(n))).map((n) => html`<p class="notice" id=${`notice-${n.kind}`}>
     <span class="grow">${n.text} <span class="sub">${clock(n.at)}</span></span>
+    ${n.kind === 'update_available' && setTab && html`<button class="small" onClick=${() => setTab('settings')}>Settings</button>`}
     <button class="small" onClick=${() => setGone([...gone, key(n)])}>Dismiss</button></p>`);
+}
+
+// Persistent notice board for version warnings and available updates, with a direct update action.
+export function UpdateNotice({ v, act, setTab }) {
+  const u = v.update || {};
+  if (v.warning) {
+    return html`<div class="err update-banner" id="version-warning" role="alert">
+      <span class="grow">${v.warning}</span>
+      <span class="row">
+        ${u.enabled && u.available ? html`<${UpdateButton} v=${v} act=${act} />`
+          : setTab ? html`<button class="small" onClick=${() => setTab('settings')}>Open Settings</button>` : null}
+      </span>
+    </div>`;
+  }
+  if (u.enabled && u.available) {
+    return html`<div class="notice update-banner" id="update-available" role="status">
+      <span class="grow">Agent Relay <b>${u.available}</b> is available. Update in Settings to stay current.</span>
+      <${UpdateButton} v=${v} act=${act} />
+    </div>`;
+  }
+  return null;
 }
 
 // --- Other apps: the relay as a separate account -------------------------------------------
@@ -783,9 +805,9 @@ function Main({ v }) {
     <nav class="tabs" role="tablist">${tabs.map(([k, t]) => html`<button class=${tab === k ? 'on' : ''} id=${`tab-${k}`} role="tab" aria-selected=${tab === k} onClick=${() => setTab(k)}>${t}</button>`)}</nav></aside>
     <div class="workspace-body"><h2 class="page-title">${tabs.find(([key]) => key === tab)?.[1]}</h2>
     ${v.fatal && html`<p class="err">${v.fatal}</p>`}
-    ${v.warning && html`<p class="err">${v.warning}</p>`}
+    <${UpdateNotice} v=${v} act=${act} setTab=${setTab} />
     ${v.start_error && html`<p class="err">${v.start_error}</p>`}
-    <${Notices} v=${v} />
+    <${Notices} v=${v} setTab=${setTab} />
     <div class=${`tab-content tab-${tab}`}>
 
     ${tab === 'computer' && html`<${ThisComputer} v=${v} act=${act} />`}

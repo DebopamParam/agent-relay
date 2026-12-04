@@ -553,6 +553,90 @@ fn renew_notice(p: Provider) -> String {
     )
 }
 
+/// One outdated device for [`update_text`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutdatedDevice {
+    pub person: String,
+    pub mention_id: Option<String>,
+    pub device: String,
+    pub version: Option<String>,
+    pub os: Option<String>,
+}
+
+/// Friendly OS name from a device's `os` string (e.g. `macos-aarch64` → `macOS`).
+pub fn os_label(os: &str) -> String {
+    let lower = os.trim().to_ascii_lowercase();
+    if lower.starts_with("macos") || lower.starts_with("darwin") {
+        "macOS".into()
+    } else if lower.starts_with("linux") {
+        "Linux".into()
+    } else if lower.starts_with("windows") {
+        "Windows".into()
+    } else {
+        escape(os.trim())
+    }
+}
+
+/// The Slack message reminding outdated devices to update to `target`.
+pub fn update_text(
+    target: &protocol::Version,
+    entries: &[OutdatedDevice],
+    public_url: &str,
+) -> String {
+    let mut person_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for e in entries {
+        *person_counts.entry(e.person.as_str()).or_default() += 1;
+    }
+    let mut lines = Vec::with_capacity(entries.len() + 3);
+    lines.push(format!(
+        "Agent Relay *{target}* is out — please update your app:"
+    ));
+    for e in entries {
+        let who = match e.mention_id.as_deref().filter(|m| valid_member(m)) {
+            Some(m) => format!("<@{m}>"),
+            None => escape(&e.person),
+        };
+        let mut details = Vec::new();
+        if let Some(v) = e
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            details.push(format!("`{}`", escape(v).replace('`', "")));
+        } else {
+            details.push("unknown version".into());
+        }
+        if let Some(os) = e.os.as_deref().map(os_label).filter(|s| !s.is_empty()) {
+            details.push(os);
+        }
+        if person_counts.get(e.person.as_str()).copied().unwrap_or(0) > 1
+            && !e.device.trim().is_empty()
+        {
+            details.push(escape(&e.device));
+        }
+        lines.push(format!("• {who} ({})", details.join(", ")));
+    }
+    let dl = public_url.trim_end_matches('/');
+    lines.push(String::new());
+    if dl.is_empty() {
+        lines.push(format!(
+            "Open Agent Relay → *Settings* → *Check for updates / Update to {target}*."
+        ));
+    } else {
+        lines.push(format!(
+            "Open Agent Relay → *Settings* → *Check for updates / Update to {target}*, or download the latest build from {dl}/get/app"
+        ));
+    }
+    lines.join("\n")
+}
+
+fn update_notice(target: &protocol::Version) -> String {
+    format!(
+        "Agent Relay {target} is available. Open Settings to update to {target} and keep using the relay."
+    )
+}
+
 // --- The pool, for an ask ----------------------------------------------------------------
 
 /// Agents no donor can take a request for right now (none online, free and within its share).
@@ -1095,7 +1179,17 @@ pub fn snapshot(inner: &Inner, t: f64) -> Value {
         .map(|at| at + ADMIN_GUARD)
         .filter(|at| *at > t)
         .map(|at| at.ceil() as i64);
-    json!({"enabled": enabled(), "admin_next_at": admin_next_at, "people": people})
+    let update_next_at = inner
+        .slack_update_at
+        .map(|at| at + ADMIN_GUARD)
+        .filter(|at| *at > t)
+        .map(|at| at.ceil() as i64);
+    json!({
+        "enabled": enabled(),
+        "admin_next_at": admin_next_at,
+        "update_next_at": update_next_at,
+        "people": people,
+    })
 }
 
 fn person_known(inner: &Inner, name: &str) -> bool {
@@ -1132,6 +1226,157 @@ pub async fn admin_ask(relay: Arc<Relay>, mut req: Req) -> Response {
         _ => 502,
     };
     json_ok(code, reply.to_json())
+}
+
+/// `POST /api/slack/update`: notifies everyone running an older version than `version` (default:
+/// the latest uploaded release, else `min_version`, else the newest version seen on any device)
+/// on Slack with mentions, and sends an in-app `update_available` notice to connected outdated
+/// devices.
+pub async fn admin_update(relay: Arc<Relay>, mut req: Req) -> Response {
+    let data = match json_body(&mut req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let explicit = match data.get("version") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => {
+            match protocol::Version::parse(s.trim().trim_start_matches('v')) {
+                Some(v) => Some(v),
+                None => return api_error(400, "Not a version (major.minor.patch)", "relay_error"),
+            }
+        }
+        Some(_) => return api_error(400, "Not a version (major.minor.patch)", "relay_error"),
+    };
+    let Some(bot) = bot() else {
+        return json_ok(409, json!({"outcome": "not_set_up"}));
+    };
+    let release_version =
+        crate::releases::Release::load(&crate::releases::dir(&relay)).map(|r| r.version);
+    let t = crate::now();
+    let (target, entries, text, plain, outs, mentions_count) = {
+        let mut inner = relay.lock();
+        let target = explicit
+            .or(release_version)
+            .or_else(|| inner.v2.min_version.as_ref().map(|m| m.min.clone()))
+            .or_else(|| {
+                inner
+                    .v2
+                    .devices
+                    .iter()
+                    .filter_map(|d| d.version.as_deref().and_then(protocol::Version::parse))
+                    .max()
+            });
+        let Some(target) = target else {
+            return api_error(
+                400,
+                "No target version is known yet. Upload a release or pass a version.",
+                "relay_error",
+            );
+        };
+        let mut entries: Vec<(String, OutdatedDevice)> = inner
+            .v2
+            .devices
+            .iter()
+            .filter(|d| {
+                d.version
+                    .as_deref()
+                    .and_then(protocol::Version::parse)
+                    .is_none_or(|v| v < target)
+            })
+            .map(|d| {
+                let mention_id = inner
+                    .v2
+                    .slack
+                    .people
+                    .get(&d.person)
+                    .and_then(|p| p.user_id.clone())
+                    .filter(|id| valid_member(id));
+                (
+                    d.id.clone(),
+                    OutdatedDevice {
+                        person: d.person.clone(),
+                        mention_id,
+                        device: device_label(&inner, d),
+                        version: d.version.clone(),
+                        os: d.os.clone(),
+                    },
+                )
+            })
+            .collect();
+        if entries.is_empty() {
+            return json_ok(
+                200,
+                json!({"outcome": "up_to_date", "version": target.to_string(), "devices": 0, "mentions": 0}),
+            );
+        }
+        if let Some(at) = inner.slack_update_at.filter(|at| t - at < ADMIN_GUARD) {
+            return json_ok(
+                429,
+                json!({"outcome": "cooldown", "retry_at": (at + ADMIN_GUARD).ceil() as i64}),
+            );
+        }
+        inner.slack_update_at = Some(t);
+        entries.sort_by(|a, b| {
+            a.1.person
+                .to_ascii_lowercase()
+                .cmp(&b.1.person.to_ascii_lowercase())
+                .then_with(|| a.1.device.cmp(&b.1.device))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let outdated_ids: BTreeSet<String> = entries.iter().map(|(id, _)| id.clone()).collect();
+        let outs: Vec<Outbox> = inner
+            .conns
+            .values()
+            .filter(|c| outdated_ids.contains(&c.device_id))
+            .map(|c| c.out.clone())
+            .collect();
+        let entries: Vec<OutdatedDevice> = entries.into_iter().map(|(_, e)| e).collect();
+        let mentions_count = entries
+            .iter()
+            .filter_map(|e| e.mention_id.as_deref())
+            .collect::<BTreeSet<_>>()
+            .len();
+        let text = update_text(&target, &entries, &relay.public_url);
+        let plain = update_notice(&target);
+        (target, entries, text, plain, outs, mentions_count)
+    };
+    match post(bot, &text).await {
+        Ok(()) => {
+            notice(&outs, NoticeKind::UpdateAvailable, &plain);
+            tracing::info!(
+                event = "slack_sent",
+                kind = "update_reminder",
+                version = target.to_string().as_str(),
+                devices = entries.len(),
+                mentions = mentions_count,
+                notices = outs.len()
+            );
+            relay.mark_dirty();
+            json_ok(
+                200,
+                json!({
+                    "outcome": "sent",
+                    "version": target.to_string(),
+                    "devices": entries.len(),
+                    "mentions": mentions_count,
+                    "notices": outs.len(),
+                }),
+            )
+        }
+        Err(code) => {
+            tracing::info!(
+                event = "slack_failed",
+                kind = "update_reminder",
+                error = code.as_str()
+            );
+            let mut inner = relay.lock();
+            if inner.slack_update_at == Some(t) {
+                inner.slack_update_at = None;
+            }
+            json_ok(502, json!({"outcome": "failed"}))
+        }
+    }
 }
 
 /// `POST /api/slack/mute`: `{"person": "Ana", "mute": "24h" | "7d" | "on" | "off"}`.
@@ -1437,5 +1682,43 @@ mod tests {
         assert_eq!(find_member(&members, "old"), Err(Lookup::NotFound));
         assert_eq!(find_member(&members, "helper"), Err(Lookup::NotFound));
         assert_eq!(form_encode("dXNlcjpVMDY="), "dXNlcjpVMDY%3D");
+    }
+
+    #[test]
+    fn update_reminder_formats_mentions_os_labels_and_escapes_names() {
+        assert_eq!(os_label("macos-aarch64"), "macOS");
+        assert_eq!(os_label("linux-x86_64"), "Linux");
+        assert_eq!(os_label("windows-x86_64"), "Windows");
+        assert_eq!(os_label("freebsd <!here>"), "freebsd &lt;!here&gt;");
+
+        let target = protocol::Version::parse("0.1.9").unwrap();
+        let text = update_text(
+            &target,
+            &[
+                OutdatedDevice {
+                    person: "Om".into(),
+                    mention_id: Some("U08FRJMSSLF".into()),
+                    device: "MacBook".into(),
+                    version: Some("0.1.7".into()),
+                    os: Some("macos-aarch64".into()),
+                },
+                OutdatedDevice {
+                    person: "Eve <!channel>".into(),
+                    mention_id: Some("<!everyone>".into()),
+                    device: "Desk <b>".into(),
+                    version: None,
+                    os: Some("linux-x86_64".into()),
+                },
+            ],
+            "https://relay.example.com/",
+        );
+        assert!(text.contains("Agent Relay *0.1.9* is out"), "{text}");
+        assert!(text.contains("• <@U08FRJMSSLF> (`0.1.7`, macOS)"), "{text}");
+        assert!(
+            text.contains("• Eve &lt;!channel&gt; (unknown version, Linux)"),
+            "{text}"
+        );
+        assert!(!text.contains("<!everyone>") && !text.contains("<!channel>"));
+        assert!(text.contains("https://relay.example.com/get/app"), "{text}");
     }
 }
