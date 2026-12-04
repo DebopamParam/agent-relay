@@ -320,12 +320,21 @@ fn now_i64() -> i64 {
     crate::now() as i64
 }
 
+fn format_utc(at: i64) -> String {
+    let iso = crate::logging::rfc3339(at as f64);
+    let prefix = iso.get(..16).unwrap_or(&iso);
+    format!("{} UTC", prefix.replace('T', " "))
+}
+
 fn upgrade_text(min: &protocol::Version, deadline: Option<i64>) -> String {
     match deadline {
-        Some(at) => {
-            format!("Agent Relay {min} or newer is required from {at} (Unix time). Please update.")
-        }
-        None => format!("Agent Relay {min} or newer is available. Please update."),
+        Some(at) => format!(
+            "Incompatible version: update to Agent Relay {min} or newer in Settings by {} to keep using it.",
+            format_utc(at)
+        ),
+        None => format!(
+            "Incompatible version: update to Agent Relay {min} or newer in Settings to keep using it."
+        ),
     }
 }
 
@@ -1588,7 +1597,8 @@ pub fn rewelcome(inner: &mut Inner, device_id: &str) {
             .map_or(Verdict::Ok, |m| m.check(&c.version, t))
         {
             Verdict::Warn { min, deadline } => Some(upgrade_text(&min, deadline)),
-            _ => None,
+            Verdict::UpgradeRequired { .. } => continue,
+            Verdict::Ok => None,
         };
         let msg = welcome_for(inner, &device, warning);
         let _ = c.out.try_send(Out::Text(msg.encode()));

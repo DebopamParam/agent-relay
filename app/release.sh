@@ -35,6 +35,26 @@ out=$1
 notes=${2:-}
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$here/../Cargo.toml")
 [ -n "$version" ] || { echo "No version in Cargo.toml [workspace.package]" >&2; exit 1; }
+if [ -z "$notes" ] && [ -f "$here/../RELEASES.json" ]; then
+  notes=$(python3 - "$here/../RELEASES.json" "$version" <<'PY'
+import json, sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text())
+entry = data.get(sys.argv[2])
+if isinstance(entry, str):
+    print(entry.strip())
+elif isinstance(entry, dict):
+    lines = []
+    summary = (entry.get("summary") or "").strip()
+    changes = [str(c).strip() for c in entry.get("changes") or [] if str(c).strip()]
+    if changes:
+        lines.extend(f"- {c}" for c in changes)
+    elif summary:
+        lines.append(summary)
+    print("\n".join(lines))
+PY
+  )
+fi
 if [ -n "$macos$windows" ]; then
   [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || { echo "Set TAURI_SIGNING_PRIVATE_KEY (and _PASSWORD) to the updater's private key." >&2; exit 1; }
   if [ -n "$macos" ]; then

@@ -78,10 +78,11 @@ On the dashboard, **Add person** asks for their name and the computer's, then wh
 
 ### Slack alerts (optional)
 
-The gateway can post two kinds of message to one Slack channel, through a Slack bot:
+The gateway can post three kinds of message to one Slack channel, through a Slack bot:
 
 - **Ask donors to come online.** A person whose computer uses the pool presses **Ask donors to come online** on the app's **Relay account** tab (or runs `relay ask-donors`) when no donor is free. The message names them and the agents with no free donor, and mentions the people who could share one of those agents but are not sharing it now; those people's apps also show a notice. The admin has the same button under **Settings → Slack alerts**.
 - **Login could not be renewed.** When a computer reports that it could not renew a login and it is still not renewed 10 minutes later, the channel hears which computer and agent, with its owner mentioned, and the computer's app shows it too. At most once per computer and agent every 12 hours.
+- **Release announcements & update reminders.** When a new app release lands in `<RELAY_DATA>/releases/latest.json` (whose concise release notes `app/release.sh` reads automatically from `RELEASES.json`), the gateway automatically posts one Slack announcement once the upload settles, listing what changed, mentioning everyone on older versions, and pushing an in-app update notice to connected outdated computers (`announced_release` is persisted in `state.json` so restarts never double-post). Under **Settings → Updates**, the admin can also press **Notify outdated on Slack** manually (at most once a minute).
 
 Set it up: make a Slack app at api.slack.com/apps, give its bot the scopes `chat:write` and `users:read`, and install it in the workspace. Then, in `deploy/.env`, either set `RELAY_SLACK_WEBHOOK` to the app's incoming webhook for the channel, with `RELAY_SLACK_BOT_TOKEN` (the bot token, `xoxb-…`) so people can be found by their Slack name, or set `RELAY_SLACK_BOT_TOKEN` and `RELAY_SLACK_CHANNEL` (the channel id, `C0123ABCD`) and invite the bot to the channel. Then `deploy/relay up`. **Settings** shows whether Slack is set up. The webhook URL and the token are secrets: never logged, shown or saved in the state file. Messages carry names and counts only, never prompts or logins.
 
@@ -99,9 +100,7 @@ In a wide window, **This computer** shows active logins side by side. Each login
 
 When sharing Codex, Agent Relay checks each enabled login’s usage directly with OpenAI every three minutes, including while it is idle or stopped. Errors increase the wait between checks. The Logins card shows the percentages OpenAI last reported and explains when a window has no current reading.
 
-With the Antigravity CLI installed, run `relay antigravity` to use Gemini through the pool. The admin enables Antigravity share caps on the donor. The donor uses its personal Google sign-in from Antigravity or an Antigravity profile in T3 Code. **This computer → Logins** shows Google's own groups, remaining quota and resets. **Keep logins fresh** asks Antigravity to renew an expired sign-in in place. If the CLI is missing or renewal fails, open Antigravity and sign in on the donor.
-
-With Google Antigravity CLI installed on the PATH, `relay agy [args]` starts the official CLI locally with its usual profile. It works before joining a gateway. **Settings → Local Antigravity CLI** has the terminal command.
+With the Antigravity CLI installed, run `relay antigravity` (or `relay agy`) to use Gemini through the pool. Your own `agy` keeps using your personal Google sign-in. The admin enables Antigravity share caps on the donor. The donor uses its personal Google sign-in from Antigravity or an Antigravity profile in T3 Code. **This computer → Logins** shows Google's own groups, remaining quota and resets. **Keep logins fresh** asks Antigravity to renew an expired sign-in in place. If the CLI is missing or renewal fails, open Antigravity and sign in on the donor.
 
 The app reads logins where the CLIs keep them, and never copies them:
 

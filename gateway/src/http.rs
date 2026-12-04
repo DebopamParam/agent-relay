@@ -453,6 +453,9 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     if path == "/api/slack/ask" {
         return crate::slack::admin_ask(relay, req).await;
     }
+    if path == "/api/slack/update" {
+        return crate::slack::admin_update(relay, req).await;
+    }
     if path == "/api/slack/mute" {
         return crate::slack::set_mute(relay, req).await;
     }

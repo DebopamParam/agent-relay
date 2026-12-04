@@ -40,8 +40,7 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
                        keep the local proxy running for apps that start the CLI themselves
   relay codex [args]   start Codex through the relay (arguments pass through)
   relay claude [args]  start Claude Code through the relay
-  relay antigravity [args]  use Gemini through the pool
-  relay agy [args]     start Google Antigravity locally with your own sign-in
+  relay antigravity [args]  start Antigravity through the relay (alias: relay agy)
   relay status [--json]
   relay pool [--json]  who shares each agent right now and what is left, if the admin shows
                        the pool in the apps
@@ -117,26 +116,6 @@ impl Args {
 }
 
 fn main() -> ExitCode {
-    // A local Antigravity session needs only the user's terminal and the official CLI.
-    // Dispatch before opening the relay home, logging or connecting to a gateway.
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("agy")) {
-        let Some(path) = launch::which("agy") else {
-            return fail("Antigravity CLI (agy) was not found on PATH. Install it from https://antigravity.google/download and reopen this terminal.");
-        };
-        let mut cmd = std::process::Command::new(path);
-        cmd.args(args);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            return fail(cmd.exec());
-        }
-        #[cfg(not(unix))]
-        match cmd.status() {
-            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-            Err(e) => return fail(e),
-        }
-    }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = argv.first().cloned() else {
         println!("{HELP}");
@@ -156,7 +135,7 @@ fn main() -> ExitCode {
     let _errors = relay_core::obs::init(&paths.home, "relay");
     if matches!(
         command.as_str(),
-        "share" | "serve" | "codex" | "run" | "claude" | "antigravity" | "send-logs"
+        "share" | "serve" | "codex" | "run" | "claude" | "antigravity" | "agy" | "send-logs"
     ) {
         // The log "Send logs" uploads: the same lines as on the terminal.
         let _ = relay_core::log_to(&paths.relay_log());
@@ -166,7 +145,7 @@ fn main() -> ExitCode {
             // Everything after the agent name goes to the agent untouched, flags included.
             "codex" | "run" => run_agent("codex", rest, &paths).await,
             "claude" => run_agent("claude", rest, &paths).await,
-            "antigravity" => run_agent("agy", rest, &paths).await,
+            "antigravity" | "agy" => run_agent("agy", rest, &paths).await,
             "join" => cmd_join(Args { rest }, &paths).await,
             "web" => cmd_web(Args { rest }, &paths).await,
             "share" => cmd_share(Args { rest }, &paths, true).await,

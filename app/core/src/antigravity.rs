@@ -187,7 +187,7 @@ pub(crate) fn gateway_env(local: &str, key: &str) -> Vec<(&'static str, String)>
         ("AGY_LLM_GATEWAY_URL", format!("{local}/antigravity")),
         ("AGY_LLM_GATEWAY_API_KEY", key.to_owned()),
         ("AGY_LLM_GATEWAY_MODELS", MODELS.to_owned()),
-        ("AGY_LLM_GATEWAY_TIER_PRO", "gemini-4-neon".into()),
+        ("AGY_LLM_GATEWAY_TIER_PRO", "gemini-4-neon-high".into()),
         ("AGY_LLM_GATEWAY_TIER_FLASH", "gemini-3-flash".into()),
         (
             "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
@@ -770,5 +770,24 @@ mod tests {
         assert!(ua.starts_with("antigravity/cli/"), "unexpected UA: {ua}");
         let ver = ua.strip_prefix("antigravity/cli/").unwrap();
         assert_eq!(parse_cli_version(ver).as_deref(), Some(ver));
+    }
+
+    #[test]
+    fn gateway_env_tiers_are_listed_in_models() {
+        let env: HashMap<&str, String> = gateway_env("http://127.0.0.1:47821", "k")
+            .into_iter()
+            .collect();
+        let models: HashSet<&str> = env["AGY_LLM_GATEWAY_MODELS"].split(',').collect();
+        for tier in [
+            "AGY_LLM_GATEWAY_TIER_PRO",
+            "AGY_LLM_GATEWAY_TIER_FLASH",
+            "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
+        ] {
+            let val = env[tier].as_str();
+            assert!(
+                models.contains(val),
+                "{tier}={val} must appear in AGY_LLM_GATEWAY_MODELS so agy acp does not emit a duplicate model or drop thought_level"
+            );
+        }
     }
 }

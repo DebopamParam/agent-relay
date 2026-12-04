@@ -737,6 +737,8 @@ pub struct Donor {
     pub changed: Arc<Notify>,
     /// Wakes `antigravity::watch` immediately when the login changes or renews.
     pub(crate) antigravity_wake: Arc<Notify>,
+    /// Wakes `refresh::watch` immediately when Antigravity sharing begins or a duplicate is promoted.
+    pub(crate) refresh_wake: Arc<Notify>,
 }
 
 impl Donor {
@@ -825,6 +827,7 @@ impl Donor {
             }),
             changed: Arc::new(Notify::new()),
             antigravity_wake: Arc::new(Notify::new()),
+            refresh_wake: Arc::new(Notify::new()),
         })
     }
 
@@ -874,17 +877,31 @@ impl Donor {
     }
 
     pub fn set_view(&self, view: Value) {
-        let promoted_antigravity = {
+        let (wake_antigravity, wake_refresh) = {
             let mut st = self.lock();
-            let was_dup =
-                st.view["providers"]["antigravity"]["state"].as_str() == Some("duplicate");
-            let now_dup = view["providers"]["antigravity"]["state"].as_str() == Some("duplicate");
+            let had_agy = st.view_at > 0.0 && st.view["providers"]["antigravity"].is_object();
+            let has_agy = view["providers"]["antigravity"].is_object();
+            let is_dup = |p: Provider, v: &Value| {
+                v["providers"][p.as_str()]["state"].as_str() == Some("duplicate")
+            };
+            let promoted_antigravity =
+                is_dup(Provider::Antigravity, &st.view) && !is_dup(Provider::Antigravity, &view);
+            let promoted_any = self
+                .providers
+                .iter()
+                .any(|&p| is_dup(p, &st.view) && !is_dup(p, &view));
             st.view = view;
             st.view_at = config::now();
-            was_dup && !now_dup
+            (
+                (!had_agy && has_agy) || promoted_antigravity,
+                (!had_agy && has_agy) || promoted_any,
+            )
         };
-        if promoted_antigravity {
+        if wake_antigravity {
             self.antigravity_wake.notify_one();
+        }
+        if wake_refresh {
+            self.refresh_wake.notify_one();
         }
     }
 

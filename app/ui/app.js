@@ -368,7 +368,7 @@ function Welcome({ v }) {
     ${d.uses && html`<section class="card"><header><h2>Relay account</h2></header>
       <p class="note">A second account from the pool for when your own limit runs out. Start it in a terminal with:</p>
       <div class="cmds"><${Cmd} text="relay claude" /><${Cmd} text="relay codex" /><${Cmd} text="relay antigravity" /></div>
-      <p class="note">Your own claude, codex and agy keep using your own account.</p></section>`}
+      <p class="note">Your own claude, codex and agy keep using your own account. <code>relay agy</code> works as a short alias for <code>relay antigravity</code>.</p></section>`}
     ${(d.shares || !v.headless) && html`<section class="card checks">
       ${d.shares && html`<label class="check"><span><b>Keep logins fresh</b><span class="sub">so sharing keeps working when nobody opens Claude Code, Codex or Antigravity</span></span>
         <input type="checkbox" id="keep-fresh" checked=${fresh} onChange=${(e) => setFresh(e.target.checked)} /></label>`}
@@ -471,7 +471,7 @@ function RelayAccount({ v, act, setTab }) {
         : cli.bundled ? html`<p class="note">The relay command is not installed yet.</p>
           <button onClick=${() => act('install_cli')}>Install the relay command</button>`
         : html`<p class="note">The relay command is not on this computer's PATH.</p>`}
-      <p class="note">Your own claude, codex and agy keep using your own account.</p></section>
+      <p class="note">Your own claude, codex and agy keep using your own account. <code>relay agy</code> works as a short alias for <code>relay antigravity</code>.</p></section>
     <section class="card"><header class="card-head"><h2>In other apps</h2><span class="grow"></span>
       <${Pill} tone=${v.proxy.running ? 'ok' : 'warn'} id="proxy-state">${v.proxy.running ? 'Running' : 'Off'}<//></header>
       <p class="note">T3 Code, herdr, Zed and other apps can use the relay as a separate account, next to your own.</p>
@@ -517,13 +517,35 @@ function AskDonors({ v }) {
     ${said && html`<p class="note" id="ask-result">${said}</p>`}</section>`;
 }
 
-// Notices that ask the person to do something (come online, sign in again), until dismissed.
-function Notices({ v }) {
+// Notices that ask the person to do something (come online, sign in again, update), until dismissed.
+function Notices({ v, setTab }) {
   const [gone, setGone] = useState([]);
   const key = (n) => `${n.kind}:${n.at}`;
   return (v.notices || []).filter((n) => !gone.includes(key(n))).map((n) => html`<p class="notice" id=${`notice-${n.kind}`}>
     <span class="grow">${n.text} <span class="sub">${clock(n.at)}</span></span>
+    ${n.kind === 'update_available' && setTab && html`<button class="small" onClick=${() => setTab('settings')}>Settings</button>`}
     <button class="small" onClick=${() => setGone([...gone, key(n)])}>Dismiss</button></p>`);
+}
+
+// Persistent notice board for version warnings and available updates, with a direct update action.
+export function UpdateNotice({ v, act, setTab }) {
+  const u = v.update || {};
+  if (v.warning) {
+    return html`<div class="err update-banner" id="version-warning" role="alert">
+      <span class="grow">${v.warning}</span>
+      <span class="row">
+        ${u.enabled && u.available ? html`<${UpdateButton} v=${v} act=${act} />`
+          : setTab ? html`<button class="small" onClick=${() => setTab('settings')}>Open Settings</button>` : null}
+      </span>
+    </div>`;
+  }
+  if (u.enabled && u.available) {
+    return html`<div class="notice update-banner" id="update-available" role="status">
+      <span class="grow">Agent Relay <b>${u.available}</b> is available. Update in Settings to stay current.</span>
+      <${UpdateButton} v=${v} act=${act} />
+    </div>`;
+  }
+  return null;
 }
 
 // --- Other apps: the relay as a separate account -------------------------------------------
@@ -646,9 +668,6 @@ function Settings({ v, act }) {
         <${UpdateButton} v=${v} act=${act} />`
         : html`<p class="note">This build updates by hand: download the new version from the gateway's page.</p><${Cmd} text=${`${d.gateway.replace(/\/$/, '')}/get/app`} />`}
       ${v.update?.error && html`<p class="err">${v.update.error}</p>`}</section>
-    <section class="card"><details class="login-options"><summary id="local-agy">Local Antigravity CLI</summary>
-      <p class="note">Run Antigravity in your terminal with your own Google sign-in on this computer.</p>
-      <${Cmd} text="relay agy" /></details></section>
     <section class="card"><header><h2>Problems?</h2></header>
       <p class="note">Send logs sends this app's log to your relay admin. It holds ids and timings, never prompts or logins.</p>
       <button id="send-logs" onClick=${async () => { setLogs('Sending…'); try { setLogs(await call('send_logs')); } catch (x) { setLogs(String(x)); } }}>Send logs</button>
@@ -783,9 +802,9 @@ function Main({ v }) {
     <nav class="tabs" role="tablist">${tabs.map(([k, t]) => html`<button class=${tab === k ? 'on' : ''} id=${`tab-${k}`} role="tab" aria-selected=${tab === k} onClick=${() => setTab(k)}>${t}</button>`)}</nav></aside>
     <div class="workspace-body"><h2 class="page-title">${tabs.find(([key]) => key === tab)?.[1]}</h2>
     ${v.fatal && html`<p class="err">${v.fatal}</p>`}
-    ${v.warning && html`<p class="err">${v.warning}</p>`}
+    <${UpdateNotice} v=${v} act=${act} setTab=${setTab} />
     ${v.start_error && html`<p class="err">${v.start_error}</p>`}
-    <${Notices} v=${v} />
+    <${Notices} v=${v} setTab=${setTab} />
     <div class=${`tab-content tab-${tab}`}>
 
     ${tab === 'computer' && html`<${ThisComputer} v=${v} act=${act} />`}

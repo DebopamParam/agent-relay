@@ -31,7 +31,7 @@ description: Adds Agent Relay as a separate Claude Code, Codex, or Antigravity a
    | A terminal, or an app that takes a command | `references/shell.md` |
 
    Another app: find where it defines Claude Code or Codex accounts. If it takes a home folder and environment, use `home` and `env`; if only a command, use `references/shell.md`. Say it is untested.
-3. Add `Claude (relay)`, `Codex (relay)`, and/or `Antigravity (relay)` with `accounts.<agent>.home` (when `home_env` is non-empty) and every entry of `accounts.<agent>.env`, empty values included.
+3. Add `Claude (relay)`, `Codex (relay)`, and `Antigravity (relay)` (every agent the app's recipe covers, unless the person asked for a subset) with `accounts.<agent>.home` (when `home_env` is non-empty) and every entry of `accounts.<agent>.env`, empty values included.
 4. Run `relay account check --json` (or `relay account check antigravity --json` for Antigravity), adding `--client-name '<name>'` when the app runs `codex app-server` with its own name (the recipe says which). Exit 0: done. Otherwise follow the `hint` of the step in `failed`; for `client:codex`, give the person `admin_line` to send their relay admin.
 5. Report: what you added and where, the backups, the check result, and any line for the admin.
 

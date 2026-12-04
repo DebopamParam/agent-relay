@@ -297,7 +297,10 @@ pub async fn watch(donor: Arc<Donor>) {
             }
         }
         donor.set_renew_failed(renewer.failed());
-        tokio::time::sleep(CHECK).await;
+        tokio::select! {
+            _ = tokio::time::sleep(CHECK) => {}
+            _ = donor.refresh_wake.notified() => {}
+        }
     }
 }
 

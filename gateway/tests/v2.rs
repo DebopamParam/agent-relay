@@ -798,10 +798,30 @@ async fn an_old_app_is_warned_then_closed_with_4426() {
     let Control::Welcome { warning, .. } = welcome else {
         unreachable!()
     };
+    let warning = warning.expect("a warning before the deadline");
+    assert!(warning.contains("9.0.0"), "{warning}");
     assert!(
-        warning.unwrap().contains("9.0.0"),
-        "a warning before the deadline"
+        warning.contains("UTC") && !warning.contains("Unix time"),
+        "human-readable UTC deadline: {warning}"
     );
+    // Clearing min-version immediately pushes a fresh Welcome clearing the warning, and setting
+    // it again immediately pushes a fresh Welcome to the already-connected socket.
+    let (status, _) = gw.json("POST", "/api/min-version", json!({"version": null}));
+    assert_eq!(status, 200);
+    old.expect("warning cleared live", 5 * SECOND, |m| {
+        matches!(m, Msg::Text(Control::Welcome { warning: None, .. }))
+    })
+    .await;
+    let (status, _) = gw.json(
+        "POST",
+        "/api/min-version",
+        json!({"version": "9.0.0", "enforce": "24h"}),
+    );
+    assert_eq!(status, 200);
+    old.expect("warning pushed live", 5 * SECOND, |m| {
+        matches!(m, Msg::Text(Control::Welcome { warning: Some(w), .. }) if w.contains("9.0.0") && w.contains("UTC"))
+    })
+    .await;
     // The challenge itself names the minimum and its deadline.
     let mut sock = open(gw.port).await;
     let Some(Ok(Message::Text(t))) = sock.next().await else {
@@ -3197,6 +3217,7 @@ async fn a_device_cannot_use_any_admin_write_route() {
             json!({"provider": "codex", "models": ["gpt-x"]}),
         ),
         ("POST", "/api/slack/ask".into(), json!({})),
+        ("POST", "/api/slack/update".into(), json!({})),
         (
             "POST",
             "/api/slack/mute".into(),
@@ -3850,4 +3871,165 @@ async fn unhealthy_antigravity_donor_does_not_shadow_healthy_donor() {
     ws_old.close().await;
     ws_new.close().await;
     user.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slack_update_notifies_outdated_devices_and_respects_cooldown() {
+    use protocol::messages::NoticeKind;
+
+    let (slack, slack_port) = StandInSlack::start();
+    let hook = format!("http://127.0.0.1:{slack_port}/services/T0/B0/updtest");
+    let gw = Gateway::start("slack-update", &[("RELAY_SLACK_WEBHOOK", &hook)]);
+
+    let old_dev = gw.member("Om", "Om MacBook", json!({"uses": true}));
+    let cur_dev = gw.member("Deb", "Deb MacBook", json!({"uses": true}));
+    assert_eq!(
+        gw.json(
+            "POST",
+            "/api/slack/user",
+            json!({"person": "Om", "user": "U0OM123"})
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        gw.json(
+            "POST",
+            "/api/slack/user",
+            json!({"person": "Deb", "user": "U0DEB456"})
+        )
+        .0,
+        200
+    );
+
+    let (_, mut ws_old) = hello(gw.port, &old_dev.id, &old_dev.key, "0.1.7", 0)
+        .await
+        .welcomed();
+    let (_, ws_cur) = hello(gw.port, &cur_dev.id, &cur_dev.key, "0.1.9", 0)
+        .await
+        .welcomed();
+
+    // Target 0.1.9 -> mentions Om (`0.1.7`), skips Deb (`0.1.9`), sends in-app notice to Om.
+    let (status, got) = gw.json("POST", "/api/slack/update", json!({"version": "0.1.9"}));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["outcome"], "sent");
+    assert_eq!(got["devices"], 1);
+    assert_eq!(got["mentions"], 1);
+    assert_eq!(got["notices"], 1);
+
+    slack.wait_post("Agent Relay *0.1.9* is out");
+    let posted = slack.posts().pop().unwrap();
+    assert!(posted.contains("<@U0OM123>"), "{posted}");
+    assert!(posted.contains("`0.1.7`"), "{posted}");
+    assert!(!posted.contains("U0DEB456"), "{posted}");
+
+    ws_old
+        .expect("update notice to outdated device", 5 * SECOND, |m| {
+            matches!(
+                m,
+                Msg::Text(Control::Notice {
+                    kind: NoticeKind::UpdateAvailable,
+                    text,
+                }) if text.contains("0.1.9")
+            )
+        })
+        .await;
+
+    // Immediate second click hits the 60-second admin guard.
+    let (status, got) = gw.json("POST", "/api/slack/update", json!({"version": "0.1.9"}));
+    assert_eq!(status, 429, "{got}");
+    assert_eq!(got["outcome"], "cooldown");
+
+    // When target is <= every connected device, returns `up_to_date` without posting.
+    let (status, got) = gw.json("POST", "/api/slack/update", json!({"version": "0.1.7"}));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["outcome"], "up_to_date");
+    assert_eq!(got["devices"], 0);
+
+    ws_old.close().await;
+    ws_cur.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slack_release_watcher_announces_new_release_with_notes_once() {
+    use protocol::messages::NoticeKind;
+
+    let (slack, slack_port) = StandInSlack::start();
+    let hook = format!("http://127.0.0.1:{slack_port}/services/T0/B0/relwatch");
+    let gw = Gateway::start(
+        "slack-release-watch",
+        &[
+            ("RELAY_SLACK_WEBHOOK", &hook),
+            ("RELAY_SLACK_RELEASE_POLL", "0.1"),
+            ("RELAY_SLACK_RELEASE_SETTLE", "0.2"),
+            ("RELAY_SLACK_RELEASE_STALE", "600"),
+        ],
+    );
+    let old_dev = gw.member("Om", "MacBook", json!({"uses": true}));
+    assert_eq!(
+        gw.json(
+            "POST",
+            "/api/slack/user",
+            json!({"person": "Om", "user": "U0OM123"})
+        )
+        .0,
+        200
+    );
+    let (_, mut ws_old) = hello(gw.port, &old_dev.id, &old_dev.key, "0.1.9", 0)
+        .await
+        .welcomed();
+
+    let rel_dir = gw.data.join("releases");
+    std::fs::create_dir_all(&rel_dir).unwrap();
+    std::fs::write(rel_dir.join("agent-relay_0.1.10_universal.dmg"), b"dmg").unwrap();
+    std::fs::write(
+        rel_dir.join("latest.json"),
+        serde_json::to_string(&json!({
+            "version": "0.1.10",
+            "notes": "- Fixed Gemini 4 Neon efforts\n- Added `relay agy` alias",
+            "pub_date": "2026-12-04T10:00:00Z",
+            "platforms": {},
+            "downloads": [{
+                "os": "macos",
+                "arch": "universal",
+                "kind": "dmg",
+                "file": "agent-relay_0.1.10_universal.dmg",
+                "size": 3,
+                "sha256": "abc"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    slack.wait_post("Agent Relay *0.1.10* is out");
+    let posts = slack.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let posted = &posts[0];
+    assert!(posted.contains("*What's new:*"), "{posted}");
+    assert!(posted.contains("• Fixed Gemini 4 Neon efforts"), "{posted}");
+    assert!(posted.contains("• Added `relay agy` alias"), "{posted}");
+    assert!(posted.contains("<@U0OM123>"), "{posted}");
+
+    ws_old
+        .expect("auto release notice", 5 * SECOND, |m| {
+            matches!(
+                m,
+                Msg::Text(Control::Notice {
+                    kind: NoticeKind::UpdateAvailable,
+                    text,
+                }) if text.contains("0.1.10")
+            )
+        })
+        .await;
+
+    // Subsequent watcher ticks must not double-post.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(slack.posts().len(), 1);
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(gw.data.join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["slack"]["announced_release"], "0.1.10");
+
+    ws_old.close().await;
 }

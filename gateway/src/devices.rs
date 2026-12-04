@@ -529,9 +529,15 @@ pub async fn set_min_version(relay: Arc<Relay>, mut req: Req) -> Response {
         let mut inner = relay.lock();
         inner.v2.min_version = min;
         relay.save(&inner);
+        let connected: std::collections::BTreeSet<String> =
+            inner.conns.values().map(|c| c.device_id.clone()).collect();
+        for id in connected {
+            crate::ws::rewelcome(&mut inner, &id);
+        }
         inner.v2.min_version.as_ref().map(min_version_json)
     };
-    // Apps already connected learn it when the minimum applies (see ws::enforce_versions).
+    // Apps already connected get an updated `welcome` immediately (or close with 4426 on
+    // their next standing check when enforcement applies).
     relay.notify_all();
     relay.mark_dirty();
     tracing::info!(event = "min_version", x_json = %json!(view));

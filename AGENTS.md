@@ -22,6 +22,7 @@ Reproduce a bug before you fix it, fix the root cause, keep changes small, and v
 | `docs/ARCHITECTURE.md` | Diagrams of the parts, one request hop by hop, routing, and use from other apps. |
 | `docs/API.md` | Wire contract between all parts. |
 | `docs/SECURITY.md` | Threat model and decisions log. |
+| `docs/CHECKS.md` | Pre-PR checklist: small-model whole-repo sweep, skill/doc/UI sync, provider invariants, and test gates. |
 | `deprecated/` | The v1 Python (gateway, donor and consumer scripts, their tests and deployment files), kept for reference. See the rule below. |
 
 ## Commands
@@ -56,7 +57,8 @@ These hold the security model together. A change that breaks one needs an explic
 - **Trust nothing the consumer sends.** Requests are rebuilt from an allowlist of fields, capped, and re-encoded by the gateway. If a new CLI release sends a new field, add it to the provider's `fields` in `crates/policy/src/spec.rs` (the sharing app checks with the same crate), with a test.
 - **No secrets or prompt bodies in logs, state or errors.** Logs carry ids, counts and timings, and each request's id as `rid`. Error reports pass the scrubber in `crates/provider/src/scrub.rs` before they leave a gateway or an app; a new error site with new kinds of values needs a test there. The e2e test checks the gateway log for keys, and `gateway/tests/v2.rs` and the compose drill check what reaches Bugsink and VictoriaLogs.
 - **`deprecated/` is never edited, run or imported.** Nothing outside it may import, run, build or serve a file in it; tests do not depend on it. Read it to answer a question about how v1 behaved, nothing more.
-- **Keep the docs in step.** A wire change updates `docs/API.md`. A change to what is protected updates `docs/SECURITY.md`. A user-facing change updates `README.md`.
+- **Keep skills and docs in step.** Any change to CLI commands/aliases, env vars, provider setup, `relay account`, or login discovery must update `skills/agent-relay-account/` (`SKILL.md` and `references/*.md`, with concrete JSON/config snippets matching sibling providers), `README.md`, CLI `HELP`, and smoke tests. A wire change updates `docs/API.md`; a change to what is protected updates `docs/SECURITY.md`.
+- **Pre-PR whole-repo sweep (`docs/CHECKS.md`).** Before creating any PR, run `docs/CHECKS.md` — including having a small, fast model (e.g., Haiku, Luna, Gemini Hydrogen / Flash) audit the diff against the entire repo to catch any missed skill, doc, UI, CLI, or test updates.
 
 ## Gotchas
 
