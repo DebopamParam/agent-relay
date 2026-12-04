@@ -368,7 +368,7 @@ function Welcome({ v }) {
     ${d.uses && html`<section class="card"><header><h2>Relay account</h2></header>
       <p class="note">A second account from the pool for when your own limit runs out. Start it in a terminal with:</p>
       <div class="cmds"><${Cmd} text="relay claude" /><${Cmd} text="relay codex" /><${Cmd} text="relay antigravity" /></div>
-      <p class="note">Your own claude, codex and agy keep using your own account.</p></section>`}
+      <p class="note">Your own claude, codex and agy keep using your own account. <code>relay agy</code> works as a short alias for <code>relay antigravity</code>.</p></section>`}
     ${(d.shares || !v.headless) && html`<section class="card checks">
       ${d.shares && html`<label class="check"><span><b>Keep logins fresh</b><span class="sub">so sharing keeps working when nobody opens Claude Code, Codex or Antigravity</span></span>
         <input type="checkbox" id="keep-fresh" checked=${fresh} onChange=${(e) => setFresh(e.target.checked)} /></label>`}
@@ -471,7 +471,7 @@ function RelayAccount({ v, act, setTab }) {
         : cli.bundled ? html`<p class="note">The relay command is not installed yet.</p>
           <button onClick=${() => act('install_cli')}>Install the relay command</button>`
         : html`<p class="note">The relay command is not on this computer's PATH.</p>`}
-      <p class="note">Your own claude, codex and agy keep using your own account.</p></section>
+      <p class="note">Your own claude, codex and agy keep using your own account. <code>relay agy</code> works as a short alias for <code>relay antigravity</code>.</p></section>
     <section class="card"><header class="card-head"><h2>In other apps</h2><span class="grow"></span>
       <${Pill} tone=${v.proxy.running ? 'ok' : 'warn'} id="proxy-state">${v.proxy.running ? 'Running' : 'Off'}<//></header>
       <p class="note">T3 Code, herdr, Zed and other apps can use the relay as a separate account, next to your own.</p>
@@ -668,9 +668,6 @@ function Settings({ v, act }) {
         <${UpdateButton} v=${v} act=${act} />`
         : html`<p class="note">This build updates by hand: download the new version from the gateway's page.</p><${Cmd} text=${`${d.gateway.replace(/\/$/, '')}/get/app`} />`}
       ${v.update?.error && html`<p class="err">${v.update.error}</p>`}</section>
-    <section class="card"><details class="login-options"><summary id="local-agy">Local Antigravity CLI</summary>
-      <p class="note">Run Antigravity in your terminal with your own Google sign-in on this computer.</p>
-      <${Cmd} text="relay agy" /></details></section>
     <section class="card"><header><h2>Problems?</h2></header>
       <p class="note">Send logs sends this app's log to your relay admin. It holds ids and timings, never prompts or logins.</p>
       <button id="send-logs" onClick=${async () => { setLogs('Sending…'); try { setLogs(await call('send_logs')); } catch (x) { setLogs(String(x)); } }}>Send logs</button>

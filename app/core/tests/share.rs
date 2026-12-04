@@ -67,21 +67,30 @@ fn shares_an_active_claude_home_when_the_default_is_signed_out() {
 
 #[cfg(unix)]
 #[test]
-fn agy_uses_the_current_terminal_without_creating_a_relay_profile() {
+fn agy_routes_through_the_relay_like_antigravity() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
     let cli = tmp.path().join("agy");
     let relay_home = tmp.path().join("relay");
-    fs::write(&cli, "#!/bin/sh\nprintf '%s\\n' \"$1\" \"$2\"\nexit 7\n").unwrap();
+    fs::write(&cli, "#!/bin/sh\necho local-bypass\nexit 0\n").unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_relay"))
-        .args(["agy", "--prompt", "a local prompt"])
+
+    let agy_out = Command::new(env!("CARGO_BIN_EXE_relay"))
+        .args(["agy", "--prompt", "hi"])
         .env("PATH", tmp.path())
         .env("RELAY_APP_HOME", &relay_home)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(7));
-    assert_eq!(output.stdout, b"--prompt\na local prompt\n");
-    assert!(!relay_home.exists());
+    let antigravity_out = Command::new(env!("CARGO_BIN_EXE_relay"))
+        .args(["antigravity", "--prompt", "hi"])
+        .env("PATH", tmp.path())
+        .env("RELAY_APP_HOME", &relay_home)
+        .output()
+        .unwrap();
+
+    assert!(!agy_out.status.success());
+    assert!(!String::from_utf8_lossy(&agy_out.stdout).contains("local-bypass"));
+    assert_eq!(agy_out.status.code(), antigravity_out.status.code());
+    assert_eq!(agy_out.stderr, antigravity_out.stderr);
 }

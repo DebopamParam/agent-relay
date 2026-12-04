@@ -99,9 +99,7 @@ In a wide window, **This computer** shows active logins side by side. Each login
 
 When sharing Codex, Agent Relay checks each enabled login’s usage directly with OpenAI every three minutes, including while it is idle or stopped. Errors increase the wait between checks. The Logins card shows the percentages OpenAI last reported and explains when a window has no current reading.
 
-With the Antigravity CLI installed, run `relay antigravity` to use Gemini through the pool. The admin enables Antigravity share caps on the donor. The donor uses its personal Google sign-in from Antigravity or an Antigravity profile in T3 Code. **This computer → Logins** shows Google's own groups, remaining quota and resets. **Keep logins fresh** asks Antigravity to renew an expired sign-in in place. If the CLI is missing or renewal fails, open Antigravity and sign in on the donor.
-
-With Google Antigravity CLI installed on the PATH, `relay agy [args]` starts the official CLI locally with its usual profile. It works before joining a gateway. **Settings → Local Antigravity CLI** has the terminal command.
+With the Antigravity CLI installed, run `relay antigravity` (or `relay agy`) to use Gemini through the pool. Your own `agy` keeps using your personal Google sign-in. The admin enables Antigravity share caps on the donor. The donor uses its personal Google sign-in from Antigravity or an Antigravity profile in T3 Code. **This computer → Logins** shows Google's own groups, remaining quota and resets. **Keep logins fresh** asks Antigravity to renew an expired sign-in in place. If the CLI is missing or renewal fails, open Antigravity and sign in on the donor.
 
 The app reads logins where the CLIs keep them, and never copies them:
 

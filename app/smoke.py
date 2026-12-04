@@ -574,11 +574,6 @@ def main():
         check("the login's email stays out of gateway logs and disk",
               EMAIL not in (tmp / "gateway.log").read_text(errors="replace")
               and all(EMAIL not in f.read_text(errors="replace") for f in (tmp / "data").rglob("*.json")))
-        wd.click("#local-agy")
-        check("Settings shows the local Antigravity command", wd.js(
-            "return document.querySelector('#local-agy').parentElement.open && " +
-            "document.querySelector('#local-agy + p + .cmd code').textContent === 'relay agy'"))
-        wd.click("#local-agy")
         wd.shot("6-settings")
 
         # Two colleagues' Codex seats in one ChatGPT workspace share its account_id but are two

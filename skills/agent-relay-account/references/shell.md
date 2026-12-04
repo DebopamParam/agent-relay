@@ -2,7 +2,7 @@
 
 Tested in Agent Relay's end-to-end test.
 
-- Terminal: `relay claude` and `relay codex` start the agent on the relay (arguments pass through). Optional aliases in the shell's rc file: `alias claude-relay='relay claude'`.
+- Terminal: `relay claude`, `relay codex`, and `relay antigravity` (or `relay agy`) start the agent on the relay (arguments pass through). Optional aliases in the shell's rc file: `alias claude-relay='relay claude'`.
 - An app that takes a binary path: a wrapper script, `chmod 755`, set as the app's Claude Code or Codex binary:
 
   ```sh
