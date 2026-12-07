@@ -158,6 +158,8 @@ pub struct V2 {
     pub slack: crate::slack::Book,
     /// "Show the pool in the apps": every app gets the read-only `pool` summary.
     pub pool_view: bool,
+    /// Global maintenance pause: refuses all new consumer requests while keeping the dashboard up.
+    pub paused: bool,
 }
 
 impl V2 {
@@ -263,6 +265,10 @@ pub fn load(data: &Value) -> V2 {
         .get("pool_view")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    v2.paused = data
+        .get("relay_paused")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     v2.slack = crate::slack::load(data.get("slack"));
     if let Some(models) = data.get("model_allowlist").and_then(Value::as_object) {
         for (p, list) in models {
@@ -351,6 +357,9 @@ pub fn saved(v2: &V2) -> Map<String, Value> {
     if v2.pool_view {
         out.insert("pool_view".into(), json!(true));
     }
+    if v2.paused {
+        out.insert("relay_paused".into(), json!(true));
+    }
     out
 }
 
@@ -389,6 +398,7 @@ pub fn snapshot(inner: &Inner, t: f64) -> Value {
         "invite_history": history,
         "min_version": inner.v2.min_version.as_ref().map(min_version_json),
         "pool_view": inner.v2.pool_view,
+        "paused": inner.v2.paused,
         "usage": inner.usage.usage_view(t),
         "models": inner.usage.models_view(t),
         "slack": crate::slack::snapshot(inner, t),
@@ -563,6 +573,26 @@ pub async fn set_pool_view(relay: Arc<Relay>, mut req: Req) -> Response {
     relay.mark_dirty();
     tracing::info!(event = "pool_view", on = on);
     json_ok(200, json!({"pool_view": on}))
+}
+
+/// `POST /api/relay/pause`: `{"paused": true}` stops routing new consumer requests across the
+/// whole relay while keeping the admin dashboard reachable; `{"paused": false}` resumes routing.
+pub async fn set_relay_paused(relay: Arc<Relay>, mut req: Req) -> Response {
+    let data = match json_body(&mut req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let Some(paused) = data.get("paused").and_then(Value::as_bool) else {
+        return api_error(400, "paused is true or false", "relay_error");
+    };
+    {
+        let mut inner = relay.lock();
+        inner.v2.paused = paused;
+        relay.save(&inner);
+    }
+    relay.mark_dirty();
+    tracing::info!(event = "relay_paused", paused = paused);
+    json_ok(200, json!({"paused": paused}))
 }
 
 // --- The pool in the apps -----------------------------------------------------------------

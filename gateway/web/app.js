@@ -319,6 +319,7 @@ function App() {
   const [nav, setNav] = useState(readHash);
   const [relFilter, setRelFilter] = useState('all');
   const [pf, setPf] = useState('');
+  const [relayBusy, setRelayBusy] = useState(false);
 
   useEffect(() => { store.subs.add(setV); return () => store.subs.delete(setV); }, []);
   useEffect(() => { const t = setInterval(() => { if (!document.hidden) tick(); }, 1000); return () => clearInterval(t); }, []);
@@ -352,6 +353,14 @@ function App() {
   const events = store.recent.filter((e) => (!pf || e.provider === pf) && (!sel || (sel.kind === 'donor' ? donorDevice(view.donors, e.donor_id) === sel.id : e.consumer_id === sel.id)));
   const relProps = { filter: relFilter, setFilter: setRelFilter, onSelect: select, warmFor };
   const offered = new Set(snap.donors.flatMap((d) => Object.keys(d.providers || {})));
+  const relayPaused = !!(snap.v2 && snap.v2.paused);
+  const toggleRelay = async () => {
+    setRelayBusy(true);
+    try {
+      const r = await api('POST', '/api/relay/pause', { paused: !relayPaused });
+      if (r.ok && r.data && 'paused' in r.data) patchSnap((sn) => { if (sn.v2) sn.v2.paused = !!r.data.paused; });
+    } finally { setRelayBusy(false); }
+  };
 
   return html`<div class="app">
     <header class="top">
@@ -360,12 +369,13 @@ function App() {
           <path class="out" d="M3.6 12.2A8.5 8.5 0 0 1 17.8 5.6" /><path class="back" d="M20.4 11.8A8.5 8.5 0 0 1 6.2 18.4" /></svg>
         <h1>Agent Relay</h1>
       </a>
-      <div class="status ${store.live ? 'on' : 'off'}" role="status">
-        <i class="dot"></i><span>${store.live ? 'Live' : 'Reconnecting'}</span>
+      <div class="status ${store.live && !relayPaused ? 'on' : 'off'}" role="status">
+        <i class="dot"></i><span>${!store.live ? 'Reconnecting' : relayPaused ? 'Paused' : 'Live'}</span>
         <span class="sep">·</span><span class="num">up ${Fmt.span(nowS() - snap.gateway.started_at)}</span>
       </div>
       ${offered.size > 1 ? html`<${Seg} label="Agent" value=${pf} onChange=${setPf} options=${[['', 'All'], ...[...offered].map((p) => [p, SHORT[p] || p])]} />` : null}
       <span class="grow"></span>
+      ${snap.v2 ? html`<button class="btn ${relayPaused ? 'btn-primary' : ''}" type="button" disabled=${relayBusy} onClick=${toggleRelay}>${relayPaused ? Icon.play() : Icon.pause()}${relayPaused ? 'Resume relay' : 'Pause relay'}</button>` : null}
       <a class="btn btn-quiet" href="/present">Present</a>
       <button class="btn ${page === 'settings' ? 'on' : ''}" type="button" onClick=${() => go(page === 'settings' ? null : { page: 'settings' })}>Settings</button>
       <button class="btn ${page === 'people' || page === 'person' ? 'on' : ''}" type="button" onClick=${() => go(page === 'people' ? null : { page: 'people' })}>People</button>

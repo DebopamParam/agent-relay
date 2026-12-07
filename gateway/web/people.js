@@ -632,6 +632,24 @@ export function initPeople(ctx) {
     </section>`;
   }
 
+  /* Pause or resume routing across the whole relay while keeping the dashboard reachable. */
+  function RelayControl({ snap }) {
+    const paused = !!snap.v2.paused;
+    const [msg, setMsg] = useState('');
+    const set = async (v) => {
+      const r = await api('POST', '/api/relay/pause', { paused: v === 'paused' });
+      if (!r.ok) return setMsg(errText(r.data, `The gateway answered ${r.status}.`));
+      setMsg('');
+      patchSnap((sn) => { sn.v2.paused = !!(r.data && r.data.paused); });
+    };
+    return html`<section class="block share">
+      <header><h3>Relay</h3><${Seg} label="Relay status" value=${paused ? 'paused' : 'running'} onChange=${set} options=${[['running', 'Running'], ['paused', 'Paused']]} /></header>
+      <p class="hint">${paused ? 'The relay is paused. All new requests are refused while this dashboard stays reachable so you can resume any time.'
+        : 'Pausing stops all new requests across the relay without taking the dashboard offline.'}</p>
+      ${msg ? html`<p class="hint err">${msg}</p>` : null}
+    </section>`;
+  }
+
   /* Show the pool in the apps: one switch for everyone. Read-only for members. */
   function PoolInApps({ snap }) {
     const on = !!snap.v2.pool_view;
@@ -675,6 +693,7 @@ export function initPeople(ctx) {
         <span class="acts"><button class="btn btn-sm btn-icon" type="button" aria-label="Close" title="Close (Esc)" onClick=${onClose}>${Icon.close()}</button></span>
       </header>
       <div class="pane-body">
+        <${RelayControl} snap=${snap} />
         <${Updates} snap=${snap} />
         <${PoolInApps} snap=${snap} />
         <${Observability} snap=${snap} />

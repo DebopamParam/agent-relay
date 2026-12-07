@@ -1238,12 +1238,16 @@ impl Session {
         };
         // None: the device was removed (its socket is closing); Some(None): it does not use
         // the pool.
-        let consumer_id = self
-            .relay
-            .lock()
-            .v2
-            .device(&self.device_id)
-            .map(|d| d.consumer_id.clone());
+        let (consumer_id, relay_paused) = {
+            let inner = self.relay.lock();
+            (
+                inner
+                    .v2
+                    .device(&self.device_id)
+                    .map(|d| d.consumer_id.clone()),
+                inner.v2.paused,
+            )
+        };
         let relay = self.relay.clone();
         let ip = self.ip.clone();
         tokio::spawn(async move {
@@ -1267,6 +1271,12 @@ impl Session {
                     .await;
                 return;
             };
+            if relay_paused {
+                reply
+                    .error(503, "The relay is paused by the admin.", "relay_paused")
+                    .await;
+                return;
+            }
             consumer::admit(
                 relay,
                 consumer_id,

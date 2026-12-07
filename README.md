@@ -88,6 +88,8 @@ Set it up: make a Slack app at api.slack.com/apps, give its bot the scopes `chat
 
 Limits: a person may ask at most once every 12 hours, across all their computers (the app then says when the next ask is possible). The admin's own button is not limited, except one press a minute. In a person's panel on **People**, the admin sets their Slack user (a name as Slack shows it, `@name`, or a member id such as `U0123ABCD`; the gateway looks it up and shows who it found, never an email), and mutes their alerts for 24 hours, 7 days or until turned back on. A muted person's app says that the admin paused their Slack alerts, and until when.
 
+The admin can also pause or resume the whole relay with **Pause relay / Resume relay** in the dashboard's top bar (or **Settings → Relay**): new consumer requests receive 503 while the dashboard stays reachable so you can turn routing back on any time.
+
 ### 3. Join
 
 The link opens the invite page, which says who the invite is for and what it lets the computer do, offers the app for their system (Linux `.deb` and `.AppImage`, a macOS `.dmg` for Apple Silicon and Intel with the first-launch steps for an app not notarized yet, a Windows installer with the SmartScreen step for an installer not signed yet) and, once it is installed, an **Open in Agent Relay** button (a `relay://join/…` link), or the link to paste into the app. The app shows the gateway, their name and what they are invited to do, and starts each share at 70% or the admin's cap if it is lower. The owner can set each share from 0% to that cap before they press **Start**. Nothing is shared before that.

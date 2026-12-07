@@ -3211,6 +3211,7 @@ async fn a_device_cannot_use_any_admin_write_route() {
             json!({"version": "9.0.0", "enforce": "now"}),
         ),
         ("POST", "/api/pool-view".into(), json!({"on": true})),
+        ("POST", "/api/relay/pause".into(), json!({"paused": true})),
         (
             "POST",
             "/api/models".into(),
@@ -4032,4 +4033,67 @@ async fn slack_release_watcher_announces_new_release_with_notes_once() {
     assert_eq!(state["slack"]["announced_release"], "0.1.10");
 
     ws_old.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_pause_stops_new_requests_persists_and_resumes() {
+    let gw = Gateway::start("relay-pause", &[]);
+    let donor = gw.donor("Bo");
+    let consumer = gw.consumer("Ann");
+
+    let mut dws = connect(&gw, &donor).await;
+    dws.set_share(vec![Provider::Codex], 2).await;
+    let _ = dws
+        .expect("donor view", 5 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::DonorView { .. }))
+        })
+        .await;
+    let mut cws = connect(&gw, &consumer).await;
+
+    // Running by default: request routes to donor and succeeds.
+    let body = codex_body("hi");
+    let r1 = cws.req(&body).await;
+    let (j1, _) = dws.job(5 * SECOND).await;
+    dws.answer(j1, b"hello").await;
+    let (s1, d1, _) = cws.response(r1, 5 * SECOND).await;
+    assert_eq!((s1, d1.as_slice()), (200, b"hello".as_slice()));
+
+    // Bad payload rejected.
+    let (status, _) = gw.json("POST", "/api/relay/pause", json!({"paused": "yes"}));
+    assert_eq!(status, 400);
+
+    // Admin pauses the whole relay: persisted in state.json and visible in /api/state.
+    let (status, got) = gw.json("POST", "/api/relay/pause", json!({"paused": true}));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["paused"], true);
+    let snap = gw.state();
+    assert_eq!(snap["v2"]["paused"], true);
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(gw.data.join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["relay_paused"], true);
+
+    // New consumer request is immediately refused with 503 without touching the donor.
+    let r2 = cws.req(&body).await;
+    let (s2, d2, _) = cws.response(r2, 5 * SECOND).await;
+    assert_eq!(s2, 503);
+    assert!(
+        String::from_utf8_lossy(&d2).contains("paused by the admin"),
+        "{}",
+        String::from_utf8_lossy(&d2)
+    );
+    assert!(dws.next(Duration::from_millis(200)).await.is_none());
+
+    // Admin resumes the relay: new requests route cleanly again.
+    let (status, got) = gw.json("POST", "/api/relay/pause", json!({"paused": false}));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["paused"], false);
+    let r3 = cws.req(&body).await;
+    let (j3, _) = dws.job(5 * SECOND).await;
+    dws.answer(j3, b"back").await;
+    let (s3, d3, _) = cws.response(r3, 5 * SECOND).await;
+    assert_eq!((s3, d3.as_slice()), (200, b"back".as_slice()));
+
+    cws.close().await;
+    dws.close().await;
 }
