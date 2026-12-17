@@ -2,7 +2,26 @@
 
 How the parts fit together, and what happens to one request on its way from a consumer's CLI to the provider. [API.md](API.md) has the wire contract and [SECURITY.md](SECURITY.md) the threat model. This page is the picture.
 
-## The parts
+## Circles
+
+```mermaid
+flowchart LR
+  CLI[CLI or other app] --> P[Loopback proxy]
+  P --> R[Local trust list and sticky routing]
+  R <-->|Authenticated QUIC over direct UDP or an iroh relay| D[Friend's admission controller]
+  D --> L[Selected local provider login]
+  L --> U[Fixed provider endpoint]
+```
+
+Each app runs both sides in `app/core/src/circle/`. A circle is a collection of bilateral relationships. No node distributes a roster, forwards jobs, approves on somebody else's behalf or needs to remain online as leader. The same app home cannot join a gateway and a circle. The desktop and web commands use the same engine, and terminal commands contact the running owner over authenticated loopback HTTP.
+
+The consumer checks the request, hashes session and prefix marks locally, and ranks fresh offers with `policy::routing::peer_score`. It prefers a healthy session pin, then lower estimated work with prefix reuse and current load. Marks expire after five minutes. An explicit refusal for capacity, pause or a provider limit permits another approved recipient. A lost connection after the upload can mean the provider already started. The proxy ends that request without replaying it.
+
+The donor independently rechecks the full request. A single locked ledger reserves friend and aggregate limits before dispatch. The existing `Donor` runs the provider call and scanner with a bounded response channel. QUIC stream cancellation drops that future. The local control stream carries no inference data. See [the protocol](API.md#circle-protocol-v1) and [the trust boundary](SECURITY.md#circles).
+
+Run `cargo test --locked -p relay-core --lib circle::tests::ten_peers -- --nocapture` for ten concurrent endpoints, local provider stand-ins and real streaming. The test disables relay services and binds UDP to loopback.
+
+## Gateway components
 
 Every computer runs the same Agent Relay app: the desktop app (`app/src-tauri`, `app/ui`), or `relay` (`app/core`) in a terminal. What it does there, use the pool, share its logins, or both, is the role the admin gave it in the invite.
 

@@ -11,6 +11,7 @@ import {
   QuotaSummary,
   Logins,
   MODES,
+  CircleFriend,
   UpdateNotice,
   usedText,
 } from './ui/app.js';
@@ -405,4 +406,22 @@ test('Logins offer an honest Local machine vs Gateway-direct choice, then show t
 
   const pending = renderToDom(html`<${Logins} v=${{ ...v, connected: false, logins: [{ ...direct, wipe_pending: true }] }} act=${() => {}} preview=${false} />`).textContent;
   assert.match(pending, /Removal pending/);
+});
+
+test('Circles keep approval and prompt access separate from sharing', () => {
+  const peer = {
+    id: 'abc123456789', phrase: 'harbor mango velvet comet', status: 'Verify phrase',
+    may_consume: false, may_receive_prompts: false, approved: false, served: 0,
+    limits: { five_hours: 100000, week: 500000, slots: 1 },
+  };
+  const pending = renderToDom(html`<${CircleFriend} peer=${peer} />`);
+  assert.match(pending.textContent, /harbor mango velvet comet/);
+  assert.match(pending.textContent, /Can use my quota/);
+  assert.match(pending.textContent, /Can receive my prompts/);
+  assert.match(pending.textContent, /Revoke/);
+  const active = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: true, status: 'Ready · Direct' }} />`);
+  assert.doesNotMatch(active.textContent, /harbor mango/);
+  assert.match(active.textContent, /Ready · Direct/);
+  assert.match(active.textContent, /5-hour tokens/);
+  assert.match(active.textContent, /Weekly tokens/);
 });

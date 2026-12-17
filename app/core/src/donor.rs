@@ -797,6 +797,12 @@ pub struct Donor {
 }
 
 impl Donor {
+    #[cfg(test)]
+    pub(crate) fn use_standin(&mut self, target: Target) {
+        for value in self.upstream.values_mut() {
+            *value = target.clone();
+        }
+    }
     pub fn new(
         paths: Paths,
         gateway: String,
@@ -1145,6 +1151,30 @@ impl Donor {
             .collect()
     }
 
+    /// Read only an explicitly selected login. Do not probe the other keychain
+    /// items while a circle is active.
+    pub(crate) fn circle_ready(&self, provider: Provider) -> bool {
+        let Ok(login) = self.logins.read(provider) else {
+            return false;
+        };
+        let st = self.lock();
+        if st
+            .rejected
+            .get(&provider)
+            .is_some_and(|mark| *mark == fingerprint(&login.headers))
+        {
+            return false;
+        }
+        provider != Provider::Antigravity
+            || st.antigravity.as_ref().is_some_and(|profile| {
+                config::now() - profile.reading.read_at < provider::antigravity::FRESH_SECONDS
+                    && profile.reading.quota.gemini().is_some_and(|q| {
+                        q.primary_pct.is_some_and(|v| v < 85.)
+                            && q.secondary_pct.is_some_and(|v| v < 85.)
+                    })
+            })
+    }
+
     /// The provider refused this device's login: stop offering it until it changes.
     fn reject(&self, provider: Provider) {
         let mark = self
@@ -1190,7 +1220,7 @@ impl Donor {
         })
     }
 
-    fn paused(&self, provider: Provider) -> bool {
+    pub(crate) fn paused(&self, provider: Provider) -> bool {
         self.lock().owner.paused.contains(&provider)
             || self
                 .default_donor
@@ -1198,7 +1228,7 @@ impl Donor {
                 .is_some_and(|d| d.paused(provider))
     }
 
-    fn limited(&self, provider: Provider) -> bool {
+    pub(crate) fn limited(&self, provider: Provider) -> bool {
         let now = config::now();
         let st = self.lock();
         let pct = st
@@ -1331,7 +1361,7 @@ impl Donor {
             ));
             let job = JobRun {
                 donor: me.clone(),
-                out,
+                out: Output::Gateway(out),
                 id,
                 credit,
                 label,
@@ -1419,10 +1449,37 @@ fn load_owner(path: &Path) -> (policy::Owner, String, Option<std::time::SystemTi
     (owner, key, stamp(path))
 }
 
-/// One job being served.
+/// Gateway frames and peer streams share one provider execution path.
+enum Output {
+    Gateway(Out),
+    Circle(tokio::sync::mpsc::Sender<link::Event>),
+}
+
+impl Donor {
+    /// Use the same login, upstream request, filters and scanner on either transport.
+    /// The circle owns this future, so dropping its stream drops the provider call.
+    pub(crate) async fn serve_circle(
+        self: &Arc<Self>,
+        provider: Provider,
+        path: &str,
+        vetted: policy::request::Vetted,
+        out: tokio::sync::mpsc::Sender<link::Event>,
+    ) {
+        let job = JobRun {
+            donor: self.clone(),
+            out: Output::Circle(out),
+            id: RequestId::random(),
+            credit: Arc::new(Semaphore::new(0)),
+            label: protocol::new_request_id(),
+        };
+        job.serve(provider, path, &vetted.headers, vetted.body.into())
+            .await;
+    }
+}
+
 struct JobRun {
     donor: Arc<Donor>,
-    out: Out,
+    out: Output,
     id: RequestId,
     credit: Arc<Semaphore>,
     label: String,
@@ -1443,11 +1500,37 @@ fn normalize_codex_429(meta: &mut Meta, raw: &[u8], now: f64) -> Vec<u8> {
 
 impl JobRun {
     async fn send(&self, msg: Control) -> bool {
-        link::send(&self.out, &msg).await
+        match &self.out {
+            Output::Gateway(out) => link::send(out, &msg).await,
+            Output::Circle(out) => {
+                let event = match msg {
+                    Control::ResHead { status, meta, .. } => link::Event::Head { status, meta },
+                    Control::ResEnd { usage, .. } => link::Event::End(usage),
+                    Control::ResAbort { reason, .. } => link::Event::Abort(reason),
+                    _ => return false,
+                };
+                out.send(event).await.is_ok()
+            }
+        }
     }
 
     /// Data within the window: each frame waits for its credit.
     async fn data(&self, data: &[u8]) -> bool {
+        let out = match &self.out {
+            Output::Gateway(out) => out,
+            Output::Circle(out) => {
+                for chunk in data.chunks(MAX_CHUNK) {
+                    if out
+                        .send(link::Event::Data(Bytes::copy_from_slice(chunk)))
+                        .await
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        };
         for chunk in data.chunks(MAX_CHUNK) {
             let cost = frame::cost(chunk.len()) as u32;
             match self.credit.acquire_many(cost).await {
@@ -1457,12 +1540,7 @@ impl JobRun {
             let Ok(f) = frame::encode(self.id, chunk) else {
                 return false;
             };
-            if self
-                .out
-                .send(Message::Binary(Bytes::from(f)))
-                .await
-                .is_err()
-            {
+            if out.send(Message::Binary(Bytes::from(f))).await.is_err() {
                 return false;
             }
         }

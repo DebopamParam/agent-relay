@@ -189,6 +189,11 @@ async fn install_update(
 }
 
 #[tauri::command]
+async fn circle(engine: State<'_, Arc<Engine>>, action: Value) -> Result<Value, String> {
+    engine.circle(action).await
+}
+
+#[tauri::command]
 async fn join(engine: State<'_, Arc<Engine>>, link: String, name: String) -> Result<(), String> {
     engine.inner().clone().join(link, name).await
 }
@@ -378,6 +383,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             view,
             join,
+            circle,
             start,
             set_paused,
             set_share,

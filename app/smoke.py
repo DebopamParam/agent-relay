@@ -344,6 +344,9 @@ def main():
         check("the app opens on the join screen", wait_for(lambda: phase(wd) == "join"), phase(wd))
         check("the join screen asks for the invite link", wait_for(lambda: wd.text("#invite") is not None
                                                                      or wd.js("return !!document.querySelector('#invite')")))
+        check("Circles is available without a gateway", wd.js("return !!document.querySelector('#tab-circles')"))
+        wd.js("document.querySelector('#tab-circles').click()")
+        check("Circles offers local creation", wait_for(lambda: wd.js("return !!document.querySelector('#circle-create')")))
         wd.shot("1-join")
         wd.quit()
         wait_for(lambda: False, 1)
@@ -664,7 +667,9 @@ def main():
         check("the app reconnects", wait_for(lambda: tray(wd) == "sharing", 60, 1), tray(wd))
         status, raw, _ = call("POST", "/api/min-version", {"version": "99.0.0", "enforce": "now"}, admin)
         check("the admin requires a newer version", status == 200, raw[:200])
-        check("the app shows Update required", wait_for(lambda: wd.text("#update-required") == "Update required", 30),
+        # The gateway closes old links on its next sweep. A short-lived reconnect
+        # can still have up to 30 seconds of backoff before it gets the refusal.
+        check("the app shows Update required", wait_for(lambda: wd.text("#update-required") == "Update required", 55),
               wd.text("main"))
         page = wd.text("main") or ""
         check("the screen names the version and how to update", "99.0.0" in page and (

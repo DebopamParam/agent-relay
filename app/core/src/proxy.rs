@@ -58,7 +58,7 @@ pub async fn serve(listener: TcpListener, proxy: Arc<Proxy>) -> io::Result<()> {
     axum::serve(listener, app).await
 }
 
-fn fail(code: u16, message: &str) -> Response {
+pub(crate) fn fail(code: u16, message: &str) -> Response {
     let body = json!({"type": "error", "error": {"message": message, "type": "relay_error"}});
     let mut resp = (
         StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -117,16 +117,36 @@ pub fn pass_headers(headers: &HeaderMap) -> Vec<(String, String)> {
 }
 
 async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
+    request(&p.key, Some(&p), None, req).await
+}
+
+pub(crate) async fn circle(key: &str, node: &Arc<crate::circle::Node>, req: Request) -> Response {
+    request(key, None, Some(node), req).await
+}
+
+async fn request(
+    expected: &str,
+    gateway: Option<&Proxy>,
+    circle: Option<&Arc<crate::circle::Node>>,
+    req: Request,
+) -> Response {
     let (parts, body) = req.into_parts();
     // Only the agent this proxy was started for holds the local key.
     let key = local_key(&parts.headers);
-    if !protocol::ct_eq(key.as_bytes(), p.key.as_bytes()) {
+    if !protocol::ct_eq(key.as_bytes(), expected.as_bytes()) {
         return fail(401, "Unknown local key");
     }
     let path = parts.uri.path().to_string();
     let query = parts.uri.query().unwrap_or("").to_string();
     if parts.method == Method::GET && path == "/v1/whoami" {
-        return whoami(&p).await;
+        if let Some(node) = circle {
+            return (
+                [("content-type", "application/json")],
+                node.whoami().to_string(),
+            )
+                .into_response();
+        }
+        return whoami(gateway.expect("gateway proxy")).await;
     }
     let route = match (&parts.method, path.as_str()) {
         (&Method::POST, "/v1/responses") => {
@@ -153,6 +173,15 @@ async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
         return with_rid(fail(413, "Request too large"), &rid);
     };
     let headers = pass_headers(&parts.headers);
+    if let Some(node) = circle {
+        let path = if query.is_empty() {
+            upstream
+        } else {
+            format!("{upstream}?{query}")
+        };
+        return with_rid(node.dispatch(provider, path, headers, body).await, &rid);
+    }
+    let p = gateway.expect("gateway proxy");
     let started = Instant::now();
     let mut stream = match p
         .link

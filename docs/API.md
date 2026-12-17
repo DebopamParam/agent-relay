@@ -1,4 +1,15 @@
-# Gateway API
+# Agent Relay API
+
+## Circle protocol v1
+
+Circles use ALPN `agent-relay/circle/1` and mutual EndpointId authentication. Each control message is a big-endian u32 byte count followed by at most 64 KiB of UTF-8 JSON. A stream belongs to one authenticated connection. No gateway messages, remote admin commands or credentials are accepted.
+
+- A code is `circle1_` plus unpadded base64url of a 64-byte Ed25519 signature followed by the exact signed bytes. The message is `agent-relay/circle/1/invite`, a zero byte and JSON containing name, circle ID, inviter EndpointAddr, Unix expiry and random nonce. The joiner pins that ID. Its first bidirectional stream sends `{"Pair":{"code":"…","addr":…}}`. The inviter checks the joiner's authenticated ID, atomically consumes the in-memory code digest, persists a pending peer and replies with a boolean. Both derive four word indices from four TLS exporter bytes using label `EXPORTER-agent-relay-circle-v1` and SHA-256 of the code as context.
+- On reconnect the first stream starts with the JSON string `"Connect"`. Both sides send `{"approved":true,"offers":["codex"],"address":…}` every two seconds. Offers are recipient-specific free capacity. An empty list means no work is offered. Stale connections expire after 15 seconds. Addresses carry the endpoint key and default relay hints. Tests use loopback instead.
+- Each later bidirectional stream sends `{"provider":"codex","path":"/responses","headers":[["originator","codex_exec"],["user-agent","codex_exec/1"]],"len":123}`. Only after `"Upload"` does the client send exactly that many body bytes and FIN. Maximum 4 MiB, 15 seconds to assemble, eight concurrent uploads per node. The donor runs `vet_request` locally. It can return `{"Refused":400}`, `"Busy"`, `"Limited"` or `{"Stream":{"sse":true}}`. Success means HTTP 200 with SSE or JSON. Each response chunk has a big-endian u32 length bounded by the protocol's MAX_CHUNK. Zero ends a successful response. An early EOF or reset interrupts the stream. Provider headers and error bodies never cross the peer boundary.
+- The existing local proxy routes and key remain unchanged. `GET /v1/whoami` returns `gateway: "circle"`. CLI management uses loopback `POST /circle` with a loopback Host, JSON and a separate `X-Circle-Key`. The desktop and authenticated web command `circle` takes `{action: {op: …}}`. Operations are create, start, stop, invite, join, peers, approve, limits and revoke. Lifecycle operations belong to the process hosting the service. Only an invite action returns a code. Peer settings include `may_consume`, `may_receive_prompts` and `limits` with `five_hours`, `week` and `slots`. The limits action also selects `providers`.
+
+## Gateway API
 
 The dashboard, the deck and the Agent Relay app (the desktop app and `relay`, sharing and using) all talk to one gateway process, `relay-gateway`. This file is the contract between them.
 

@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 upstream = { path = "../../crates/upstream" }
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
 policy = { path = "../../crates/policy" }
 protocol = { path = "../../crates/protocol" }
 provider = { path = "../../crates/provider" }

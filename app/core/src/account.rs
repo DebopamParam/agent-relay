@@ -195,7 +195,7 @@ impl Account {
             Provider::Codex => {
                 out.push("OpenAI models only: the relay refuses other providers' models.".into());
                 out.push(
-                    "Apps that run `codex app-server` (T3 Code and others) send their own client name. The gateway accepts it only when the relay admin lists it in RELAY_CODEX_CLIENTS. Check with `relay account check codex --client-name '<name>'`; refused, Codex shows 403 \"This route only serves the Codex client\" and the gateway logs `client_unknown` with the name."
+                    "Apps that run `codex app-server` (T3 Code and others) send their own client name. In a circle, set RELAY_CODEX_CLIENTS to that name on both computers and restart the circle. With a gateway, the relay admin must list it in the gateway's RELAY_CODEX_CLIENTS. Check with `relay account check codex --client-name '<name>'`; refused, Codex shows 403 \"This route only serves the Codex client\" and the gateway logs `client_unknown` with the name."
                         .into(),
                 );
                 out.push("Codex in a terminal (`codex`, `codex exec`) needs nothing extra.".into());
@@ -747,8 +747,8 @@ pub async fn check(
     client_name: Option<&str>,
 ) -> Report {
     let mut r = Report::default();
-    let device = match config::load(paths) {
-        Ok((d, _)) => d,
+    let device = match crate::circle::device(paths) {
+        Ok(d) => d,
         Err(e) => {
             r.fail(
                 "joined",
@@ -789,7 +789,14 @@ pub async fn check(
     let p = probe(&url, &key).await;
     if let Probe::Ready { person, .. } = &p {
         r.ok("proxy", format!("{url} answers with this computer's key"));
-        r.ok("gateway", format!("connected, using the pool as {person}"));
+        if device.gateway == "circle" {
+            r.ok(
+                "circle",
+                "Local circle proxy is running. Check relay circle peers for availability.",
+            );
+        } else {
+            r.ok("gateway", format!("connected, using the pool as {person}"));
+        }
     } else {
         let (detail, hint, code) = probe_hint(&p, port);
         let id = if p.running() { "gateway" } else { "proxy" };
@@ -827,6 +834,9 @@ pub async fn check(
         let name = check_client_name(agent, client_name);
         let id = format!("client:{a}");
         match check_client(&url, &key, agent, &name).await {
+            Client::Accepted if device.gateway == "circle" => {
+                r.ok(&id, format!("the local circle policy accepts {name}"))
+            }
             Client::Accepted => r.ok(
                 &id,
                 match agent {
@@ -835,6 +845,16 @@ pub async fn check(
                     Provider::Claude => "the gateway accepts Claude Code".to_string(),
                     Provider::Antigravity => "the gateway accepts Antigravity".to_string(),
                 },
+            ),
+            Client::Refused(_) if device.gateway == "circle" => r.fail(
+                &id,
+                format!("the local circle policy refuses {} client \"{name}\"", agent.name()),
+                if agent == Provider::Codex {
+                    format!("Set RELAY_CODEX_CLIENTS={name} on both computers and restart the circle.")
+                } else {
+                    format!("Use the official {} client.", agent.name())
+                },
+                exit::CLIENT_REFUSED,
             ),
             Client::Refused(msg) => {
                 if agent == Provider::Codex {

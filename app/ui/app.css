@@ -614,3 +614,12 @@ button.email > .blurred { filter: blur(5px); }
   .navigation .tabs { grid-auto-columns: minmax(0, 1fr); }
   .navigation .tabs button { padding: 4px 2px; white-space: normal; height: auto; min-height: 36px; }
 }
+
+.join-tabs { max-width: 568px; margin: 18px auto 0; width: calc(100% - 32px); }
+.circles .circle-limits { display: grid; grid-template-columns: 1fr 1fr .55fr; gap: 10px; }
+.circle-limits input { width: 100%; min-width: 0; background: var(--inset); border: 1px solid var(--line-2); border-radius: 8px; padding: 8px; }
+.circle-verify { padding: 12px; border-radius: 10px; background: var(--inset); display: grid; gap: 10px; }
+.circle-verify strong { color: var(--live); font: 15px var(--mono); }
+.circles .revoke { color: var(--bad); }
+.circles h2 { overflow-wrap: anywhere; }
+.circles input[type=checkbox] { accent-color: var(--live); }

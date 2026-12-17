@@ -1,5 +1,7 @@
 # T3 Code
 
+For `"gateway": "circle"` in `relay account --json`, keep the same account settings. Check availability with `relay circle peers`. For Codex, start both the consumer and the selected donor with `RELAY_CODEX_CLIENTS='T3 Code' relay circle start` on POSIX. Run `relay account check codex --client-name 'T3 Code'` on the consumer.
+
 Verified with T3 Code 0.1.11–0.1.14. Codex's client name: `T3 Code`.
 
 In the app: Settings → Providers → Add provider, once per agent.
