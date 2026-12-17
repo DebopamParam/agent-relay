@@ -37,7 +37,7 @@ relay circle limits --providers codex,claude,antigravity --5h 1000000 --week 400
 relay circle approve 123456abcdef --phrase "harbor mango velvet comet" --receive
 relay codex
 relay claude
-relay antigravity   # or relay agy
+relay agy
 ```
 
 Use both flags to share both ways. Repeating `approve` replaces the permissions. Add `--label "Friend"` to give a friend a local display name, and `--5h 500000 --week 2000000 --slots 1` to change an individual friend's defaults. Use `--providers none` with the same limits command to stop new spending. Run `relay circle revoke <id>` to disconnect a friend. Use only one sharing device and app home per provider account.
