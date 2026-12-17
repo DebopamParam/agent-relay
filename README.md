@@ -40,7 +40,7 @@ relay claude
 relay antigravity   # or relay agy
 ```
 
-Use both flags to share both ways. Repeating `approve` replaces the permissions. Add `--5h 500000 --week 2000000 --slots 1` to change an individual friend's defaults. Use `--providers none` with the same limits command to stop new spending. Run `relay circle revoke <id>` to disconnect a friend. Use only one sharing device and app home per provider account.
+Use both flags to share both ways. Repeating `approve` replaces the permissions. Add `--label "Friend"` to give a friend a local display name, and `--5h 500000 --week 2000000 --slots 1` to change an individual friend's defaults. Use `--providers none` with the same limits command to stop new spending. Run `relay circle revoke <id>` to disconnect a friend. Use only one sharing device and app home per provider account.
 
 `relay serve` also starts an existing circle. Launchers reuse its loopback proxy or start it for the duration of the CLI. Bare agent commands keep using their own logins. `relay account --json` reports `"gateway": "circle"`. The client check tests local compatibility without spending quota. For an app with a custom Codex client name, set `RELAY_CODEX_CLIENTS` to the actual name on both computers before starting.
 

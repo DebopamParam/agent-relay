@@ -146,6 +146,8 @@ pub async fn start(paths: &Paths, port: u16, renew: bool, init: &Value) -> Resul
 }
 
 /// CLI edits go through the running owner. Never write a second copy of its ledger.
+/// When no circle process holds the lock, `peers` and `limits` can safely read/update
+/// `circle.json` under the same exclusive file lock.
 pub async fn command(paths: &Paths, args: &Value) -> Result<Value> {
     const OFF: &str =
         "Start the circle in another terminal with relay circle start, or open Circles in the app";
@@ -156,29 +158,37 @@ pub async fn command(paths: &Paths, args: &Value) -> Result<Value> {
     if args["op"] == "create" {
         return Err("You already have a circle".into());
     }
-    let admin: Admin = config::read_json(&paths.home.join("circle/admin.json")).ok_or(OFF)?;
-    let target = net::Target::parse(&format!("http://127.0.0.1:{}", admin.port))?;
-    let headers = vec![
-        ("x-circle-key".into(), admin.key),
-        ("content-type".into(), "application/json".into()),
-    ];
-    timeout(IO * 3, async {
-        let mut res = net::request(
-            &target,
-            "POST",
-            "/circle",
-            &headers,
-            serde_json::to_vec(args).map_err(failed)?.into(),
+    if let Some(admin) = config::read_json::<Admin>(&paths.home.join("circle/admin.json")) {
+        let target = net::Target::parse(&format!("http://127.0.0.1:{}", admin.port))?;
+        let headers = vec![
+            ("x-circle-key".into(), admin.key),
+            ("content-type".into(), "application/json".into()),
+        ];
+        let body = serde_json::to_vec(args).map_err(failed)?.into();
+        match timeout(
+            IO * 3,
+            net::request(&target, "POST", "/circle", &headers, body),
         )
         .await
-        .map_err(|_| OFF)?;
-        let raw = res.read_limited(65536).await.map_err(failed)?;
-        serde_json::from_slice::<Result<Value>>(&raw)
-            .map_err(|_| OFF)?
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(failed)?
+        {
+            Ok(Ok(mut res)) => {
+                let raw = timeout(IO, res.read_limited(65536))
+                    .await
+                    .map_err(failed)?
+                    .map_err(failed)?;
+                return serde_json::from_slice::<Result<Value>>(&raw)
+                    .map_err(|_| OFF.to_string())?;
+            }
+            Ok(Err(_)) if matches!(args["op"].as_str(), Some("peers" | "limits")) => {}
+            Ok(Err(_)) => return Err(OFF.into()),
+            Err(_) => return Err(failed(())),
+        }
+    }
+    if matches!(args["op"].as_str(), Some("peers" | "limits")) && configured(paths) {
+        let node = open(paths, &json!({})).await?;
+        return node.action(args).await;
+    }
+    Err(OFF.into())
 }
 
 impl crate::engine::Engine {

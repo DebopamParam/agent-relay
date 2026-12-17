@@ -34,7 +34,7 @@ const HELP: &str = "relay: use or share Codex, Claude Code and Antigravity throu
   relay circle start [--port P] [--new-key]         run the circle and local proxy (also relay serve)
   relay circle invite | peers                       pair one friend or compare four words
                        add --json to any circle command for machine-readable output
-  relay circle approve <id> --phrase 'four words here' [--share] [--receive]
+  relay circle approve <id> --phrase 'four words here' [--label NAME] [--share] [--receive]
                        --share lets them spend quota, --receive lets them see prompts
                        optional per-friend token caps: all of --5h N --week N --slots N
   relay circle limits --providers codex,claude,antigravity --5h N --week N --slots N
@@ -242,6 +242,9 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
             "approve" | "revoke" | "limits" => {
                 if action == "approve" {
                     a["phrase"] = json!(args.value("--phrase")?);
+                    if let Some(label) = args.value("--label")? {
+                        a["label"] = json!(label);
+                    }
                     a["may_consume"] = json!(args.flag("--share"));
                     a["may_receive_prompts"] = json!(args.flag("--receive"));
                 }
@@ -291,22 +294,46 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
     } else if let Some(code) = view["code"].as_str() {
         println!("{code}");
     } else {
+        let providers: Vec<_> = view["providers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        let agents = if providers.is_empty() {
+            "none".into()
+        } else {
+            providers.join(", ")
+        };
+        let lim = &view["limits"];
         println!(
-            "{} · {}\nShared agents {} · Limits {}",
+            "{} · {}\nShared agents: {} · Limits: {} / 5h, {} / week, {} slots",
             view["name"].as_str().unwrap_or_default(),
-            view["id"],
-            view["providers"],
-            view["limits"]
+            view["id"].as_str().unwrap_or_default(),
+            agents,
+            lim["five_hours"].as_u64().unwrap_or_default(),
+            lim["week"].as_u64().unwrap_or_default(),
+            lim["slots"].as_u64().unwrap_or_default(),
         );
         for p in view["peers"].as_array().into_iter().flatten() {
+            let id = p["id"].as_str().unwrap_or_default();
+            let short = &id[..id.len().min(12)];
+            let label = p["label"].as_str().unwrap_or_default();
+            let who = if label.is_empty() {
+                short.to_string()
+            } else {
+                format!("{label} ({short})")
+            };
+            let pl = &p["limits"];
             println!(
-                "{}  {}  {}  share={} receive={}  {}",
-                &p["id"].as_str().unwrap_or_default()[..12],
-                p["status"],
-                p["phrase"],
-                p["may_consume"],
-                p["may_receive_prompts"],
-                p["limits"]
+                "{who}  {}  \"{}\"  share={} receive={}  ({}/5h, {}/wk, {} slots)",
+                p["status"].as_str().unwrap_or_default(),
+                p["phrase"].as_str().unwrap_or_default(),
+                p["may_consume"].as_bool().unwrap_or(false),
+                p["may_receive_prompts"].as_bool().unwrap_or(false),
+                pl["five_hours"].as_u64().unwrap_or_default(),
+                pl["week"].as_u64().unwrap_or_default(),
+                pl["slots"].as_u64().unwrap_or_default(),
             );
         }
         if matches!(action.as_str(), "join" | "create") {
