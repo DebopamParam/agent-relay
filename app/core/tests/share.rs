@@ -67,7 +67,7 @@ fn shares_an_active_claude_home_when_the_default_is_signed_out() {
 
 #[cfg(unix)]
 #[test]
-fn agy_routes_through_the_relay_like_antigravity() {
+fn agy_routes_through_the_relay() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -82,15 +82,12 @@ fn agy_routes_through_the_relay_like_antigravity() {
         .env("RELAY_APP_HOME", &relay_home)
         .output()
         .unwrap();
-    let antigravity_out = Command::new(env!("CARGO_BIN_EXE_relay"))
-        .args(["antigravity", "--prompt", "hi"])
-        .env("PATH", tmp.path())
-        .env("RELAY_APP_HOME", &relay_home)
-        .output()
-        .unwrap();
 
     assert!(!agy_out.status.success());
     assert!(!String::from_utf8_lossy(&agy_out.stdout).contains("local-bypass"));
-    assert_eq!(agy_out.status.code(), antigravity_out.status.code());
-    assert_eq!(agy_out.stderr, antigravity_out.stderr);
+    assert!(
+        String::from_utf8_lossy(&agy_out.stderr).contains("relay join"),
+        "expected relay join error, got: {}",
+        String::from_utf8_lossy(&agy_out.stderr)
+    );
 }

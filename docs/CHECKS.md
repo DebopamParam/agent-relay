@@ -19,7 +19,7 @@ Read every finding yourself, verify it against the code, and fix valid misses be
 
 ## 2. Provider & CLI invariants
 
-- **Every `relay <agent>` command and alias routes through the relay pool** (`relay claude`, `relay codex`, `relay antigravity`, `relay agy`). Bare `claude`, `codex`, and `agy` stay on the user's own local account.
+- **Every `relay <agent>` command routes through the relay pool** (`relay claude`, `relay codex`, `relay agy`). Bare `claude`, `codex`, and `agy` stay on the user's own local account.
 - **Antigravity gateway tiers match `MODELS`:** every `AGY_LLM_GATEWAY_TIER_*` value in `app/core/src/antigravity.rs` must appear in `MODELS` (`crates/provider/src/antigravity.rs`), otherwise `antigravity acp` emits duplicate models and drops `thought_level` effort options in T3 Code.
 - **Probe real CLI/ACP behavior when changing provider env/model config:** test against a local throwaway mock HTTP server (never real credentials) to verify the exact `availableModels`, `configOptions`, HTTP paths, and request bodies the CLI sends.
 - **No secrets or prompt bodies** in logs, state files, error reports, or skill files.

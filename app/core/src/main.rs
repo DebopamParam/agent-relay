@@ -40,7 +40,7 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
                        keep the local proxy running for apps that start the CLI themselves
   relay codex [args]   start Codex through the relay (arguments pass through)
   relay claude [args]  start Claude Code through the relay
-  relay antigravity [args]  start Antigravity through the relay (alias: relay agy)
+  relay agy [args]     start Antigravity through the relay
   relay status [--json]
   relay pool [--json]  who shares each agent right now and what is left, if the admin shows
                        the pool in the apps
@@ -135,7 +135,7 @@ fn main() -> ExitCode {
     let _errors = relay_core::obs::init(&paths.home, "relay");
     if matches!(
         command.as_str(),
-        "share" | "serve" | "codex" | "run" | "claude" | "antigravity" | "agy" | "send-logs"
+        "share" | "serve" | "codex" | "run" | "claude" | "agy" | "send-logs"
     ) {
         // The log "Send logs" uploads: the same lines as on the terminal.
         let _ = relay_core::log_to(&paths.relay_log());
@@ -145,7 +145,7 @@ fn main() -> ExitCode {
             // Everything after the agent name goes to the agent untouched, flags included.
             "codex" | "run" => run_agent("codex", rest, &paths).await,
             "claude" => run_agent("claude", rest, &paths).await,
-            "antigravity" | "agy" => run_agent("agy", rest, &paths).await,
+            "agy" => run_agent("agy", rest, &paths).await,
             "join" => cmd_join(Args { rest }, &paths).await,
             "web" => cmd_web(Args { rest }, &paths).await,
             "share" => cmd_share(Args { rest }, &paths, true).await,
