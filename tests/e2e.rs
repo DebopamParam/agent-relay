@@ -691,6 +691,15 @@ impl E2e {
             claude_seen.iter().map(|s| path(s)).collect::<Vec<_>>(),
         );
         let all_headers = |s: &Value| s["all_headers"].as_str().unwrap_or("").to_string();
+        self.check(
+            "Codex turn state and installation metadata stay off donor requests",
+            codex_seen.iter().all(|s| {
+                !all_headers(s)
+                    .to_ascii_lowercase()
+                    .contains("x-codex-turn-")
+            }),
+            (),
+        );
         let leaked: Vec<String> = seen
             .iter()
             .map(all_headers)
@@ -881,14 +890,14 @@ impl E2e {
         );
 
         // How long a limit benches an agent: saved in the state file, not shown on /api/state.
-        let benched_for = |since: f64| {
+        let benched_for = |provider: &str, since: f64| {
             let mut left = None;
             wait_for(3.0, || {
                 let saved = read_json(tmp.join("data/state.json"));
                 let until = saved["donors"]
                     .as_array()
                     .and_then(|d| d.iter().find(|d| d["id"] == donor_id.as_str()))
-                    .and_then(|d| d["limited_until"]["claude"].as_f64());
+                    .and_then(|d| d["limited_until"][provider].as_f64());
                 left = until.map(|u| u - since);
                 left.is_some()
             });
@@ -896,7 +905,7 @@ impl E2e {
         };
         let t0 = now();
         let r = messages(key, "claude-L1", Some("limit"), none());
-        let left = benched_for(t0);
+        let left = benched_for("claude", t0);
         self.check(
             "a limit without retry-after benches the agent for a minute",
             r.status == 429
@@ -911,7 +920,7 @@ impl E2e {
         );
         let t0 = now();
         let r = messages(key, "claude-L2", Some("limit-retry"), none());
-        let left = benched_for(t0);
+        let left = benched_for("claude", t0);
         self.check(
             "a limit with retry-after benches the agent that long",
             r.status == 429
@@ -923,6 +932,54 @@ impl E2e {
             (r.status, left),
         );
         resume();
+
+        for (mode, seconds) in [("limit-retry", standin::RETRY_AFTER), ("limit-reset", 217)] {
+            let t0 = now();
+            let r = responses(key, mode, Some(mode), none());
+            let left = benched_for("codex", t0);
+            self.check(
+                &format!("Codex {mode} sets the actual bench deadline"),
+                r.status == 429 && left.is_some_and(|l| (l - seconds as f64).abs() < 5.0),
+                (r.status, left),
+            );
+            assert!(resume());
+        }
+        let r = responses(key, "overload", Some("overloaded"), none());
+        self.check(
+            "provider overload preserves account eligibility",
+            r.status == 529 && donor_state(Some("codex")) == "ok",
+            r.status,
+        );
+        for mode in ["truncated", "stream-error"] {
+            let before = self.up.count();
+            let failed = self.state(GW, &cookie)["totals"]["failed"]
+                .as_u64()
+                .unwrap_or(0);
+            let r = responses(key, mode, Some(mode), none());
+            self.check(
+                &format!("{mode} fails after output without replay"),
+                r.status == 200
+                    && r.text().contains("response.output_text.delta")
+                    && wait_for(3.0, || {
+                        self.state(GW, &cookie)["totals"]["failed"] == failed + 1
+                    })
+                    && self.up.count() == before + 1
+                    && donor_state(Some("codex")) == "ok",
+                r.status,
+            );
+        }
+        let count = json!({"model":"claude-opus-5-5","messages":[],"metadata":{"user_id":"fixture"},"max_tokens":64,"context_management":{}});
+        let r = signed(
+            key,
+            "/anthropic/v1/messages/count_tokens?beta=true",
+            Body::Json(&count),
+            &CLAUDE_CLIENT,
+        );
+        self.check(
+            "Claude counts tokens without Messages-only fields",
+            r.status == 200 && r.json()["input_tokens"] == 12,
+            r.status,
+        );
 
         self.slow_stream_check(key);
 
@@ -2217,7 +2274,7 @@ fn antigravity_routes_streams_and_grounded_search_with_donor_quota() {
         match req.target.as_str() {
             "/v1internal:loadCodeAssist" => out.json(200, &[], &json!({"cloudaicompanionProject":"fixture-project"})),
             "/v1internal:fetchAvailableModels" => out.json(200, &[], &json!({"models":{
-                "gemini-4-neon-low":{}, "gemini-3.5-flash-lite":{}, "claude-opus-5-5":{}
+                "gemini-4-neon-low":{}, "gemini-4-carbon-high":{}, "gemini-3.5-flash-lite":{}, "claude-opus-5-5":{}
             }})),
             "/v1internal:retrieveUserQuotaSummary" => out.json(200, &[], &json!({"groups":[
                 {"displayName":"Gemini Models","buckets":[
@@ -2230,7 +2287,7 @@ fn antigravity_routes_streams_and_grounded_search_with_donor_quota() {
             ]})),
             "/v1internal:streamGenerateContent?alt=sse" => {
                 seen.lock().unwrap().push(body.clone());
-                if body["model"] != "gemini-4-neon-low" || body["requestType"] != "agent"
+                if body["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] != "LOW" || body["model"] != "gemini-4-neon-low" || body["requestType"] != "agent"
                     || body["request"].get("model").is_some()
                 {
                     out.json(400, &[], &json!({}));
@@ -2259,6 +2316,7 @@ fn antigravity_routes_streams_and_grounded_search_with_donor_quota() {
         &env,
         &[
             ("RELAY_ADMIN_TOKEN", ADMIN.into()),
+            ("RELAY_MAX_EFFORT", "medium".into()),
             ("RELAY_PORT", gw.to_string()),
             ("RELAY_DATA", s(tmp.join("data").display())),
             ("RELAY_PUBLIC_URL", format!("http://127.0.0.1:{gw}")),
@@ -2350,7 +2408,7 @@ fn antigravity_routes_streams_and_grounded_search_with_donor_quota() {
 
     let turn = json!({
         "contents":[{"role":"user","parts":[{"text":"Read the synthetic file"}]}],
-        "generationConfig":{"thinkingConfig":{"thinkingLevel":"LOW"}},
+        "generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},
         "labels":{"root_cascade_id":"fixture-root","cascade_id":"fixture-tool"},
         "tools":[{"functionDeclarations":[{"name":"read_file"}]}]
     });
@@ -2390,6 +2448,18 @@ fn antigravity_routes_streams_and_grounded_search_with_donor_quota() {
         .status,
         404
     );
+    for body in [&turn, &json!({"contents":[]})] {
+        let r = post(
+            proxy_port,
+            "/antigravity/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse",
+            body,
+            &auth,
+        );
+        assert_eq!(
+            r.status, 404,
+            "a high-only catalog cannot serve a medium ceiling"
+        );
+    }
     assert_eq!(requests.lock().unwrap().len(), 2);
     assert!(wait_for(5.0, || state()["totals"]["output_tokens"] == 10));
 }

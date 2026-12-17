@@ -19,6 +19,7 @@ use crate::link::{self, Out};
 use crate::net::{self, Target};
 use bytes::Bytes;
 use policy::donor_side::{self, Decline};
+use policy::Headers;
 use protocol::frame::{self, BodyAssembler, MAX_CHUNK};
 use protocol::messages::Usage;
 use protocol::{Control, RequestId, WINDOW};
@@ -1355,6 +1356,28 @@ struct JobRun {
     label: String,
 }
 
+/// Reduce a bounded Codex error to a delay. Never put provider text into metadata.
+fn codex_reset_delay(raw: &[u8], now: f64) -> Option<f64> {
+    let body: Value = serde_json::from_slice(raw).ok()?;
+    let error = body.get("error")?;
+    if error.get("type")?.as_str()? != "usage_limit_reached" {
+        return None;
+    }
+    let valid =
+        |seconds: &f64| *seconds > 0.0 && *seconds <= policy::consts::MAX_RETRY_AFTER_SECONDS;
+    error
+        .get("resets_at")
+        .and_then(Value::as_f64)
+        .map(|at| at - now)
+        .filter(valid)
+        .or_else(|| {
+            error
+                .get("resets_in_seconds")
+                .and_then(Value::as_f64)
+                .filter(valid)
+        })
+}
+
 impl JobRun {
     async fn send(&self, msg: Control) -> bool {
         link::send(&self.out, &msg).await
@@ -1506,7 +1529,7 @@ impl JobRun {
                 // Same account with a rotated access token: continue serving, refresh in background.
                 d.antigravity_wake.notify_one();
             }
-            match profile.request(path, &body) {
+            match profile.request(path, &body, headers.header("x-relay-max-effort")) {
                 Ok((path, body)) => (path, login.headers.clone(), body),
                 Err(crate::antigravity::RequestError::ModelUnavailable) => {
                     let mut meta = Meta::new();
@@ -1558,7 +1581,10 @@ impl JobRun {
             provider,
             resp.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         );
-        if let Some(pct) = provider::weekly_pct(provider, &meta) {
+        if policy::routing::provider_failure(resp.status, &meta) {
+            // An outage says nothing about this login, even if it carries stale quota headers.
+            meta.insert("relay-reason".into(), "upstream_error".into());
+        } else if let Some(pct) = provider::weekly_pct(provider, &meta) {
             let reset = provider::quota_from_meta(provider, &meta)
                 .and_then(|quota| quota.secondary_reset_at)
                 .filter(|at| *at > 0.0);
@@ -1588,8 +1614,19 @@ impl JobRun {
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
-                let secrets: Vec<&str> = login.secrets.iter().map(String::as_str).collect();
-                provider::redact(&raw, &secrets)
+                if provider == Provider::Codex && resp.status == 429 {
+                    if let Some(delay) = policy::relay::retry_after_seconds(&meta)
+                        .or_else(|| codex_reset_delay(&raw, config::now()))
+                    {
+                        meta.insert("retry-after".into(), delay.to_string());
+                    } else {
+                        meta.remove("retry-after");
+                    }
+                    error_body("Codex rate limit reached", "usage_limit_reached")
+                } else {
+                    let secrets: Vec<&str> = login.secrets.iter().map(String::as_str).collect();
+                    provider::redact(&raw, &secrets)
+                }
             };
             match resp.status {
                 429 => {
@@ -1626,6 +1663,10 @@ impl JobRun {
             };
             let mut scanner = UsageScanner::new(provider);
             scanner.parse_json(&body);
+            if scanner.failed() {
+                meta.insert("relay-reason".into(), "upstream_error".into());
+                return self.answer(502, meta, &body).await;
+            }
             let (input, cached, output) = scanner.tokens();
             let usage = Usage {
                 input: input.max(0) as u64,
@@ -1653,6 +1694,7 @@ impl JobRun {
             }
             return 200;
         }
+        let streaming = provider::streams(provider, path, &meta["content-type"]);
         if !self
             .send(Control::ResHead {
                 id: self.id,
@@ -1693,6 +1735,9 @@ impl JobRun {
                             return 200;
                         }
                     }
+                    if streaming && scanner.failed() {
+                        break;
+                    }
                 }
                 Ok(Ok(None)) => {
                     if antigravity {
@@ -1726,6 +1771,19 @@ impl JobRun {
                     return 200;
                 }
             }
+        }
+        if streaming && !scanner.finished() {
+            let reason = if scanner.failed() {
+                "upstream_error"
+            } else {
+                "stream_truncated"
+            };
+            self.send(Control::ResAbort {
+                id: self.id,
+                reason: reason.into(),
+            })
+            .await;
+            return 502;
         }
         let (input, cached, output) = scanner.tokens();
         let usage = Usage {
@@ -1761,6 +1819,33 @@ pub fn error_body(message: &str, kind: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_reset_hints_are_bounded_and_structured() {
+        let delay =
+            |error: Value| codex_reset_delay(json!({"error":error}).to_string().as_bytes(), 1000.0);
+        let reset = |at: Value, seconds: Value| {
+            delay(json!({"type":"usage_limit_reached","resets_at":at,"resets_in_seconds":seconds}))
+        };
+        assert_eq!(reset(json!(1120), json!(30)), Some(120.0));
+        assert_eq!(reset(json!(990), json!(30)), Some(30.0));
+        assert_eq!(reset(json!(null), json!(0.5)), Some(0.5));
+        for bad in [
+            json!(null),
+            json!(false),
+            json!(-1),
+            json!(0),
+            json!(9999999),
+            json!("1234"),
+        ] {
+            assert_eq!(reset(bad.clone(), bad), None);
+        }
+        assert_eq!(
+            delay(json!({"type":"overloaded_error","resets_in_seconds":42})),
+            None
+        );
+        assert_eq!(codex_reset_delay(b"not json", 1000.0), None);
+    }
 
     fn logins(dir: &std::path::Path) -> Logins {
         Logins {

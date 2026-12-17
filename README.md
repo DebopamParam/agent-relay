@@ -23,6 +23,7 @@ Each computer runs the **Agent Relay** app (or its terminal twin, `relay`) and k
 
 - **Logins stay home.** The sharing app dials out to the gateway, so it works behind NAT, and its logins never leave the computer. The gateway never holds a provider credential.
 - **Sessions stick.** The gateway keeps each agent session on the same donor, so the provider's prompt cache keeps hitting. A session moves when its donor uses up that agent's share or hits the provider's limit. A provider limit benches only until the provider says to retry, or until the full window resets: a 5-hour limit does not wait for the weekly reset. A session idle for longer than the cache lasts (5 minutes by default) has nothing left to lose, so it may also move, if its donor is at least a quarter more loaded than the least loaded one.
+- **Partial answers stay partial.** If a stream ends before its final event or reports an error, the relay marks it failed and stops. It never replays output on another account. Provider outages leave the account eligible. For Codex limits, the relay also checks the provider’s retry and reset times.
 - **Load is shared fairly.** A session that needs a donor goes where the load is lowest for the share that donor still offers. Load is counted in tokens, not sessions, so one long thread weighs more than several small sub-agents, and a donor sharing 40% takes twice the work of one sharing 20%.
 - **Shares per agent.** One computer can share Codex, Claude Code or both, each with its own slice of the 5-hour and weekly limits, for example 20% and 10%. Requests still running, and use the provider has not reported yet, count against the share at a deliberately low estimate of tokens per percent point, so many requests at once cannot overshoot it. A donor that runs nothing may always take one request, so a single large one can still pass the share a little.
 - **The owner comes first.** No donor takes new work once its account's own total use, in either window, reaches 90% (`RELAY_ACCOUNT_CEILING`), whatever its share. The owner can pause an agent or adjust its shares up to the admin's caps at any time in the app. The dashboard shows that agent, and a donor kept out only by the ceiling, as **At ceiling**.
@@ -31,7 +32,7 @@ Each computer runs the **Agent Relay** app (or its terminal twin, `relay`) and k
 - **Separate profiles.** The using computer gets its own Codex and Claude Code profiles for the relay. Its personal `~/.codex` and `~/.claude` are not touched.
 - **One provider per agent.** Codex takes OpenAI models, Claude Code takes Claude models, and Antigravity takes Gemini models. The gateway and the sharing app both refuse anything else.
 - **The gateway trusts nothing the user's client sends:**
-  - It accepts only the request fields the real agents send, and caps effort and output size.
+  - It accepts only the request fields the real agents send, and caps effort and output size. Antigravity can fall back to a lower effort. If the donor only offers higher tiers, the request returns 404.
   - It refuses provider-hosted tools other than search.
   - It holds each computer to hourly, daily and parallel budgets.
   - Each computer joins once with an invite link, which then stops working, and signs in with a device key that never leaves it.

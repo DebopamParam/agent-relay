@@ -18,6 +18,7 @@ use std::{
 };
 
 const RECHECK: Duration = Duration::from_secs(180);
+const CATALOG_TTL: Duration = Duration::from_secs(3 * 60 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 const FALLBACK_CLI_VERSION: &str = "1.5.21";
 
@@ -206,6 +207,7 @@ pub(crate) enum RequestError {
 pub(crate) struct Profile {
     project: String,
     models: HashSet<String>,
+    catalog_expires: Instant,
     account: Option<String>,
     fingerprint: String,
     pub reading: AntigravityUsageReading,
@@ -219,62 +221,58 @@ impl Profile {
     /// True when `login` belongs to the same Google account (including after an hourly
     /// access-token rotation) so requests can continue without waiting for a quota poll.
     pub fn accepts(&self, login: &Login, project: Option<&str>, identity: &Identity) -> bool {
-        if self.fingerprint == crate::donor::fingerprint(&login.headers) {
-            return true;
-        }
-        let Some(expected) = self.account.as_deref() else {
+        if project.is_some_and(|p| p != self.project) || self.account != account_key(identity) {
             return false;
-        };
-        let same_email = account_key(identity).as_deref() == Some(expected);
-        let same_project = project.is_none_or(|p| p == self.project);
-        same_email && same_project
+        }
+        self.token_matches(login) || self.account.is_some()
     }
 
     pub fn token_matches(&self, login: &Login) -> bool {
         self.fingerprint == crate::donor::fingerprint(&login.headers)
     }
 
-    fn resolve_model(&self, base: &str, thinking: Option<&str>) -> Option<String> {
+    fn resolve_model(
+        &self,
+        base: &str,
+        thinking: Option<&str>,
+        ceiling: Option<&str>,
+    ) -> Option<(String, Option<&'static str>)> {
+        use policy::consts::EFFORTS;
+        let rank = |level: &str| EFFORTS.iter().position(|e| e.eq_ignore_ascii_case(level));
+        let max = match ceiling {
+            Some(level) => rank(level)?,
+            None => EFFORTS.len() - 1,
+        };
+        let variant = |&level: &&'static str| {
+            let name = format!("{base}-{level}");
+            self.models.contains(&name).then_some((name, Some(level)))
+        };
         if let Some(level) = thinking {
-            let lower = level.to_ascii_lowercase();
-            let exact = format!("{base}-{lower}");
-            if self.models.contains(&exact) {
-                return Some(exact);
-            }
-            // If this model uses effort-suffixed catalog IDs (e.g. `-low` / `-high` without
-            // `-medium`), pick the highest advertised tier at or below the requested effort,
-            // or the lowest advertised tier when all advertised tiers are above it.
-            if let Some(rank) = policy::consts::EFFORTS.iter().position(|&e| e == lower) {
-                let advertised: Vec<(usize, String)> = policy::consts::EFFORTS
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, effort)| {
-                        let name = format!("{base}-{effort}");
-                        self.models.contains(&name).then_some((i, name))
-                    })
-                    .collect();
-                if !advertised.is_empty() {
-                    return advertised
-                        .iter()
-                        .rev()
-                        .find(|(i, _)| *i <= rank)
-                        .or_else(|| advertised.first())
-                        .map(|(_, name)| name.clone());
-                }
-            }
-            return self.models.contains(base).then(|| base.to_owned());
+            let requested = rank(level)?.min(max);
+            // Prefer the nearest lower tier. A bare model takes the capped level directly.
+            EFFORTS[..=requested]
+                .iter()
+                .rev()
+                .find_map(variant)
+                .or_else(|| {
+                    self.models
+                        .contains(base)
+                        .then(|| (base.to_owned(), Some(EFFORTS[requested])))
+                })
+        } else if self.models.contains(base) {
+            // Under a cap, don't leave a bare model's default effort up to the provider.
+            Some((base.to_owned(), ceiling.map(|_| EFFORTS[max])))
+        } else {
+            EFFORTS[..=max].iter().find_map(variant)
         }
-        if self.models.contains(base) {
-            return Some(base.to_owned());
-        }
-        // If no level was sent, choose the lowest advertised effort variant.
-        ["low", "medium", "high", "xhigh", "minimal", "max"]
-            .into_iter()
-            .map(|level| format!("{base}-{level}"))
-            .find(|model| self.models.contains(model))
     }
 
-    pub fn request(&self, path: &str, body: &[u8]) -> Result<(&'static str, Bytes), RequestError> {
+    pub fn request(
+        &self,
+        path: &str,
+        body: &[u8],
+        ceiling: Option<&str>,
+    ) -> Result<(&'static str, Bytes), RequestError> {
         let (path, query) = split_query(path);
         let (base, streaming) = antigravity_route(path, query).ok_or(RequestError::Invalid)?;
         let mut inner: Value = serde_json::from_slice(body).map_err(|_| RequestError::Invalid)?;
@@ -282,13 +280,29 @@ impl Profile {
         if request.remove("model").as_ref().and_then(Value::as_str) != Some(base) {
             return Err(RequestError::Invalid);
         }
-        let thinking = inner
-            .pointer("/generationConfig/thinkingConfig/thinkingLevel")
-            .and_then(Value::as_str);
+        let thinking = match inner.pointer("/generationConfig/thinkingConfig/thinkingLevel") {
+            Some(Value::String(level)) => Some(level.as_str()),
+            Some(_) => return Err(RequestError::Invalid),
+            None => None,
+        };
         // Gateway-mode agy sends a bare model path and puts the effort in thinkingLevel.
-        let model = self
-            .resolve_model(base, thinking)
+        let (model, level) = self
+            .resolve_model(base, thinking, ceiling)
             .ok_or(RequestError::ModelUnavailable)?;
+        if let Some(level) = level {
+            let mut config = &mut inner;
+            for key in ["generationConfig", "thinkingConfig"] {
+                config = config
+                    .as_object_mut()
+                    .ok_or(RequestError::Invalid)?
+                    .entry(key)
+                    .or_insert_with(|| json!({}));
+            }
+            config
+                .as_object_mut()
+                .ok_or(RequestError::Invalid)?
+                .insert("thinkingLevel".into(), json!(level.to_ascii_uppercase()));
+        }
         let search = inner["tools"]
             .as_array()
             .is_some_and(|tools| tools.iter().any(|t| t.get("googleSearch").is_some()));
@@ -329,26 +343,14 @@ async fn json_call(target: &net::Target, login: &Login, path: &str, body: Value)
     serde_json::from_slice(&raw).ok()
 }
 
-async fn refresh(
-    donor: &Donor,
-    login: Login,
-    project: Option<String>,
-    identity: Identity,
-) -> Option<Profile> {
-    let target = donor.antigravity_target();
-    let project = match project {
-        Some(project) => project,
-        None => json_call(target, &login, "/v1internal:loadCodeAssist", json!({
-            "metadata": {"ideType": "ANTIGRAVITY", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"}
-        }))
-        .await?["cloudaicompanionProject"]
-            .as_str()
-            .filter(|s| !s.is_empty())?
-            .to_owned(),
-    };
+async fn fetch_models(
+    target: &net::Target,
+    login: &Login,
+    project: &str,
+) -> Option<HashSet<String>> {
     let models = json_call(
         target,
-        &login,
+        login,
         "/v1internal:fetchAvailableModels",
         json!({"project": &project}),
     )
@@ -360,9 +362,36 @@ async fn refresh(
         })
         .cloned()
         .collect::<HashSet<_>>();
-    if models.is_empty() {
-        return None;
-    }
+    (!models.is_empty()).then_some(models)
+}
+
+async fn refresh(
+    target: &net::Target,
+    login: Login,
+    project: Option<String>,
+    identity: Identity,
+    cached: Option<Profile>,
+) -> Option<Profile> {
+    let project = match project {
+        Some(project) => project,
+        None => json_call(target, &login, "/v1internal:loadCodeAssist", json!({
+            "metadata": {"ideType": "ANTIGRAVITY", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"}
+        }))
+        .await?["cloudaicompanionProject"]
+            .as_str()
+            .filter(|s| !s.is_empty())?
+            .to_owned(),
+    };
+    // Refresh usage every poll. Reuse only an unexpired catalog for this login and project.
+    let (models, catalog_expires) = match cached.filter(|p| {
+        p.accepts(&login, Some(&project), &identity) && Instant::now() < p.catalog_expires
+    }) {
+        Some(p) => (p.models, p.catalog_expires),
+        None => (
+            fetch_models(target, &login, &project).await?,
+            Instant::now() + CATALOG_TTL,
+        ),
+    };
     // Consumer Google logins reject X-Goog-User-Project. The project only goes in the body.
     let data = json_call(
         target,
@@ -396,6 +425,7 @@ async fn refresh(
     Some(Profile {
         project,
         models,
+        catalog_expires,
         account: account_key(&identity),
         fingerprint: crate::donor::fingerprint(&login.headers),
         reading: AntigravityUsageReading {
@@ -438,9 +468,11 @@ pub(crate) async fn watch(donor: Arc<Donor>) {
             let poll = polls.entry(folder.clone()).or_default();
             poll.schedule_check(&current_fp, now)
         };
-        if let Some(profile) = cached {
-            if donor.antigravity_usage().is_none() {
-                donor.set_antigravity(profile);
+        if let Some(profile) = &cached {
+            if profile.accepts(&login, project.as_deref(), &identity)
+                && donor.antigravity_usage().is_none()
+            {
+                donor.set_antigravity(profile.clone());
             }
         }
         if let Some(remaining) = wait {
@@ -449,7 +481,7 @@ pub(crate) async fn watch(donor: Arc<Donor>) {
         }
         let refreshed = tokio::time::timeout(
             Duration::from_secs(20),
-            refresh(&donor, login, project, identity),
+            refresh(donor.antigravity_target(), login, project, identity, cached),
         )
         .await
         .ok()
@@ -479,6 +511,18 @@ pub(crate) async fn watch(donor: Arc<Donor>) {
 /// Extract the Gemini response, preserving tool calls, thought signatures and grounding.
 pub(crate) fn unwrap(body: &[u8]) -> io::Result<Vec<u8>> {
     let mut value: Value = serde_json::from_slice(body).map_err(io::Error::other)?;
+    // Error envelopes can include the donor's project and account. Expose only a fixed
+    // marker so the scanner can distinguish a provider error from a truncated stream.
+    if value.get("error").is_some_and(Value::is_object)
+        || value
+            .pointer("/response/error")
+            .is_some_and(Value::is_object)
+    {
+        return Ok(
+            br#"{"error":{"status":"UNAVAILABLE","message":"Antigravity provider error"}}"#
+                .to_vec(),
+        );
+    }
     let inner = value
         .as_object_mut()
         .and_then(|obj| obj.remove("response"))
@@ -565,6 +609,7 @@ mod tests {
         let identity = identity_with_email(email);
         Profile {
             project: "proj-1".into(),
+            catalog_expires: Instant::now() + CATALOG_TTL,
             models: models.iter().map(|s| (*s).to_owned()).collect(),
             account: account_key(&identity),
             fingerprint: crate::donor::fingerprint(&login.headers),
@@ -573,6 +618,39 @@ mod tests {
                 quota: AntigravityQuota::default(),
             },
         }
+    }
+
+    #[test]
+    fn high_only_catalog_refuses_medium() {
+        let p = profile(&["gemini-4-neon-high"], None, "fixture");
+        assert_eq!(p.resolve_model("gemini-4-neon", Some("MEDIUM"), None), None);
+        assert_eq!(p.resolve_model("gemini-4-neon", None, Some("medium")), None);
+        assert_eq!(
+            p.resolve_model("gemini-4-neon", Some("HIGH"), Some("medium")),
+            None
+        );
+    }
+
+    #[test]
+    fn bare_model_with_no_explicit_effort_honors_the_ceiling() {
+        let p = profile(&["gemini-3-flash"], None, "fixture");
+        let path = "/v1beta/models/gemini-3-flash:generateContent";
+        let (_, raw) = p
+            .request(path, br#"{"model":"gemini-3-flash"}"#, Some("medium"))
+            .unwrap();
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            v["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "MEDIUM"
+        );
+        assert_eq!(
+            p.request(
+                path,
+                br#"{"model":"gemini-3-flash","generationConfig":false}"#,
+                Some("medium")
+            ),
+            Err(RequestError::Invalid)
+        );
     }
 
     #[test]
@@ -594,6 +672,7 @@ mod tests {
             .request(
                 path,
                 br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"LOW"}}}"#,
+                None,
             )
             .unwrap();
         assert_eq!(ep, "/v1internal:streamGenerateContent?alt=sse");
@@ -607,6 +686,7 @@ mod tests {
             .request(
                 path,
                 br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"MEDIUM"}}}"#,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -614,30 +694,30 @@ mod tests {
             "gemini-4-neon-low"
         );
 
-        // Above highest advertised effort (XHIGH -> -high) and below lowest (MINIMAL -> -low).
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw).unwrap()["request"]["generationConfig"]
+                ["thinkingConfig"]["thinkingLevel"],
+            "LOW"
+        );
+
+        // Above highest advertised effort (XHIGH -> -high) and below lowest (MINIMAL refused).
         let (_, raw) = p
             .request(
                 path,
                 br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"XHIGH"}}}"#,
+                None,
             )
             .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&raw).unwrap()["model"],
             "gemini-4-neon-high"
         );
-        let (_, raw) = p
-            .request(
-                path,
-                br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"MINIMAL"}}}"#,
-            )
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&raw).unwrap()["model"],
-            "gemini-4-neon-low"
-        );
+        assert_eq!(p.request(path, br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"MINIMAL"}}}"#, None), Err(RequestError::ModelUnavailable));
 
         // No thinkingLevel picks lowest advertised effort variant.
-        let (_, raw) = p.request(path, br#"{"model":"gemini-4-neon"}"#).unwrap();
+        let (_, raw) = p
+            .request(path, br#"{"model":"gemini-4-neon"}"#, None)
+            .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&raw).unwrap()["model"],
             "gemini-4-neon-low"
@@ -648,6 +728,7 @@ mod tests {
             .request(
                 "/v1beta/models/gemini-3.5-flash-lite:generateContent",
                 br#"{"model":"gemini-3.5-flash-lite","tools":[{"googleSearch":{}}]}"#,
+                None,
             )
             .unwrap();
         assert_eq!(ep, "/v1internal:generateContent");
@@ -660,12 +741,13 @@ mod tests {
             p.request(
                 "/v1beta/models/gemini-99-unknown:generateContent",
                 br#"{"model":"gemini-99-unknown"}"#,
+                None,
             ),
             Err(RequestError::ModelUnavailable)
         );
         // Mismatched body model returns Invalid.
         assert_eq!(
-            p.request(path, br#"{"model":"gemini-3-flash"}"#),
+            p.request(path, br#"{"model":"gemini-3-flash"}"#, None),
             Err(RequestError::Invalid)
         );
     }
@@ -697,10 +779,72 @@ mod tests {
         let last = s.finish().unwrap().expect("final event flushed on EOF");
         assert_eq!(last.as_ref(), b"data: {\"ok\":2}\n\n");
         assert!(unwrap(br#"{"not_response":1}"#).is_err());
+        for error in [
+            r#"{"error":{"message":"private"}}"#,
+            r#"{"response":{"error":{"message":"private"}}}"#,
+        ] {
+            let events = s.feed(format!("data: {error}\n\n").as_bytes()).unwrap();
+            assert!(!String::from_utf8_lossy(&events[0]).contains("private"));
+            let mut scanner = provider::UsageScanner::new(provider::Provider::Antigravity);
+            scanner.feed(&events[0]);
+            assert!(scanner.failed());
+        }
 
         let mut big = Stream::default();
         let huge = vec![b'x'; provider::UsageScanner::LIMIT + 1];
         assert!(big.feed(&huge).is_err());
+    }
+
+    #[tokio::test]
+    async fn quota_poll_reuses_only_an_unexpired_catalog_for_the_same_project() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target =
+            net::Target::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            for catalog in [true, false, false, true, false, true, false] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let (method, body) = if catalog {
+                    (
+                        "fetchAvailableModels",
+                        r#"{"models":{"gemini-4-neon-low":{}}}"#,
+                    )
+                } else {
+                    (
+                        "retrieveUserQuotaSummary",
+                        r#"{"buckets":[{"bucketId":"gemini-5h","displayName":"5h","remainingFraction":0.5},{"bucketId":"gemini-weekly","displayName":"week","remainingFraction":0.8}]}"#,
+                    )
+                };
+                assert_eq!(line, format!("POST /v1internal:{method} HTTP/1.1\r\n"));
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let poll = |project: &str, cached| {
+            refresh(
+                &target,
+                Login {
+                    headers: vec![("Authorization".into(), "Bearer fixture".into())],
+                    secrets: vec![],
+                    expires: None,
+                },
+                Some(project.to_owned()),
+                Identity::default(),
+                cached,
+            )
+        };
+        let first = poll("a", None).await.unwrap();
+        let mut second = poll("a", Some(first)).await.unwrap();
+        second.catalog_expires = Instant::now();
+        let third = poll("a", Some(second)).await.unwrap();
+        assert_eq!(poll("b", Some(third)).await.unwrap().project, "b");
+        server.await.unwrap();
     }
 
     #[test]

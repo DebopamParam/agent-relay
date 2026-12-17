@@ -131,10 +131,23 @@ pub fn meta_from_json(value: &serde_json::Value) -> Option<Meta> {
     Some(meta)
 }
 
+/// Codex always streams. Claude also has unary Messages and count_tokens responses.
+/// Gemini uses distinct streaming paths on the two sides of the donor adapter.
+pub fn streams(provider: Provider, path: &str, content_type: &str) -> bool {
+    match provider {
+        Provider::Codex => true,
+        Provider::Antigravity => path.contains(":streamGenerateContent"),
+        Provider::Claude => content_type
+            .split(';')
+            .next()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream")),
+    }
+}
+
 /// Response header prefixes the donor passes back (`META_PREFIX` in donor.py).
 pub fn meta_prefixes(provider: Provider) -> &'static [&'static str] {
     match provider {
-        Provider::Codex => &["x-codex-"],
+        Provider::Codex => &["x-codex-", "retry-after"],
         Provider::Claude => &["anthropic-ratelimit-unified-", "retry-after"],
         Provider::Antigravity => &["retry-after"],
     }
@@ -151,7 +164,17 @@ where
     let mut have_content_type = false;
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
-        if meta_prefixes(provider).iter().any(|p| lower.starts_with(p)) {
+        // Only a trailing hyphen denotes a prefix. Opaque turn data is account-bound.
+        if meta_prefixes(provider).iter().any(|p| {
+            if p.ends_with('-') {
+                lower.starts_with(p)
+            } else {
+                lower == *p
+            }
+        }) && !matches!(
+            lower.as_str(),
+            "x-codex-turn-state" | "x-codex-turn-metadata"
+        ) {
             meta.insert(lower.clone(), value.to_string());
         }
         if lower == "content-type" && !have_content_type {
@@ -455,6 +478,21 @@ mod tests {
         let s = Secret::new("dnr_supersecretvalue");
         assert_eq!(format!("{s:?} {s}"), "[redacted] [redacted]");
         assert_eq!(s.expose(), "dnr_supersecretvalue");
+    }
+
+    #[test]
+    fn codex_retry_after_is_an_exact_header() {
+        let meta = meta_from_headers(
+            Provider::Codex,
+            [
+                ("ReTrY-AfTeR", "95"),
+                ("retry-after-private", "secret"),
+                ("x-codex-turn-state", "opaque"),
+            ],
+        );
+        assert_eq!(meta.get("retry-after").map(String::as_str), Some("95"));
+        assert!(!meta.contains_key("retry-after-private"));
+        assert!(!meta.contains_key("x-codex-turn-state"));
     }
 
     #[test]

@@ -22,6 +22,8 @@ pub enum Piece {
     End,
     /// The provider stream broke (server.py puts `False`).
     Abort,
+    /// Clean upstream EOF without the final SSE event.
+    Truncated,
     /// The donor's socket closed mid-answer.
     Lost,
 }

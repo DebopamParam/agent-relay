@@ -7,8 +7,11 @@
 //!
 //! | Codex `client_metadata.relay_test` | Claude `metadata.user_id` | Answer |
 //! | --- | --- | --- |
+//! | `limit-reset` | | Codex 429 with a structured relative reset |
+//! | `overloaded` | | provider 529 |
+//! | `truncated` / `stream-error` | | EOF or an error after deltas |
 //! | `limit` | `relay_test:limit` | 429 usage limit, no `retry-after` |
-//! | | `relay_test:limit-retry` | 429 with `retry-after: 120` |
+//! | `limit-retry` | `relay_test:limit-retry` | 429 with `retry-after: 120` |
 //! | `slow` | | the usual answer after 21 s |
 //! | `slow-stream` | | the answer in five pieces 1.5 s apart |
 //!
@@ -173,7 +176,20 @@ impl Upstream {
                     .count()
             } else {
                 seen.iter()
-                    .filter(|s| s["authorization"].as_str().unwrap_or("") == auth)
+                    // Failed fixture calls spend no tokens and must not advance the meter.
+                    .filter(|s| {
+                        s["authorization"].as_str().unwrap_or("") == auth
+                            && !matches!(
+                                s["body"]["client_metadata"]["relay_test"].as_str(),
+                                Some(
+                                    "limit-retry"
+                                        | "limit-reset"
+                                        | "overloaded"
+                                        | "truncated"
+                                        | "stream-error"
+                                )
+                            )
+                    })
                     .count()
             }
         };
@@ -186,7 +202,16 @@ impl Upstream {
         if test == "slow" {
             std::thread::sleep(Duration::from_secs(SLOW_SECONDS));
         }
-        if req.target.starts_with("/v1/messages") {
+        if req.path() == "/v1/messages/count_tokens" {
+            if ["max_tokens", "metadata", "context_management"]
+                .iter()
+                .any(|k| data.get(k).is_some())
+            {
+                out.json(400, &[], &json!({"error":{"type":"invalid_request_error"}}));
+            } else {
+                out.json(200, &[], &json!({"input_tokens":12}));
+            }
+        } else if req.target.starts_with("/v1/messages") {
             messages(&data, n, out);
         } else {
             responses(&data, n, test, out);
@@ -196,7 +221,7 @@ impl Upstream {
 
 fn responses(data: &Value, n: usize, test: &str, out: &mut Responder) {
     let t = now();
-    let limits = pairs(&[
+    let mut limits = pairs(&[
         (
             "x-codex-primary-used-percent",
             format!("{:.1}", 14.0 + n as f64 - 1.0),
@@ -205,8 +230,21 @@ fn responses(data: &Value, n: usize, test: &str, out: &mut Responder) {
         ("x-codex-primary-reset-at", (t + 3600).to_string()),
         ("x-codex-secondary-reset-at", (t + 86400).to_string()),
     ]);
-    if test == "limit" {
-        let body = json!({"error": {"type": "usage_limit_reached", "message": "limit"}});
+    if test == "overloaded" {
+        out.json(
+            529,
+            &[("x-codex-secondary-used-percent", "100")],
+            &json!({"error":{"type":"overloaded_error"}}),
+        );
+        return;
+    }
+    if matches!(test, "limit" | "limit-retry" | "limit-reset") {
+        let mut body = json!({"error": {"type": "usage_limit_reached", "message": "limit"}});
+        if test == "limit-retry" {
+            limits.push(("retry-after".into(), RETRY_AFTER.to_string()));
+        } else if test == "limit-reset" {
+            body["error"]["resets_in_seconds"] = json!(217);
+        }
         reply_json(out, 429, &limits, &body);
         return;
     }
@@ -242,6 +280,16 @@ fn responses(data: &Value, n: usize, test: &str, out: &mut Responder) {
             "response.output_text.delta",
             json!({"output_index": 0, "content_index": 0, "item_id": item_id, "delta": piece}),
         );
+    }
+    if test == "truncated" {
+        return;
+    }
+    if test == "stream-error" {
+        s.event(
+            "response.failed",
+            json!({"response":{"error":{"code":"server_error"}}}),
+        );
+        return;
     }
     s.event(
         "response.output_text.done",

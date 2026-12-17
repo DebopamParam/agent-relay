@@ -316,7 +316,9 @@ pub fn apply_policy(
                 }
             }
             if path.starts_with("/v1/messages/count_tokens") {
-                body.remove("max_tokens");
+                for key in ["max_tokens", "metadata", "context_management"] {
+                    body.remove(key);
+                }
             } else {
                 let max = body.get("max_tokens").and_then(Json::py_int);
                 match max {
@@ -692,6 +694,11 @@ pub fn vet_request(
     let mut forward = clean_headers(provider, headers)
         .ok_or_else(|| Refused::new(400, "Malformed header", "header"))?;
     let anomalies = anomalies(provider, path, headers, &parsed);
+    // A missing thinkingLevel must still constrain the donor's catalog fallback. This
+    // internal job header is never accepted from clients or sent to Google.
+    if provider == Provider::Antigravity && effort_rank(&cfg.max_effort).is_some() {
+        forward.push(("x-relay-max-effort".into(), cfg.max_effort.clone()));
+    }
     if provider == Provider::Codex && !forward.iter().any(|(k, _)| k == "accept") {
         forward.push(("accept".into(), "text/event-stream".into()));
     }
@@ -719,9 +726,43 @@ mod tests {
     }
 
     #[test]
+    fn count_tokens_drops_messages_only_fields() {
+        let raw = br#"{"model":"claude-sonnet-4","messages":[],"max_tokens":64,"metadata":{"user_id":"fixture"},"context_management":{"edits":[]}}"#;
+        let (mut body, _) = canonical_body(raw).unwrap();
+        let messages = body.clone();
+        apply_policy(
+            &cfg("", 0),
+            Provider::Claude,
+            "/v1/messages/count_tokens",
+            &mut body,
+        )
+        .unwrap();
+        for field in ["max_tokens", "metadata", "context_management"] {
+            assert!(!body.contains_key(field), "{field}");
+        }
+        let mut normal = messages.clone();
+        apply_policy(&cfg("", 0), Provider::Claude, "/v1/messages", &mut normal).unwrap();
+        assert_eq!(normal, messages);
+    }
+
+    #[test]
     fn antigravity_tools_thinking_caps_and_sessions() {
         let headers = [("user-agent", "antigravity/cli/1.5.21")];
         let path = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse";
+
+        let forged = [headers[0], ("x-relay-max-effort", "max")];
+        let capped = vet_request(
+            &cfg("medium", 0),
+            Provider::Antigravity,
+            path,
+            &forged,
+            b"{}",
+        )
+        .unwrap();
+        assert_eq!(capped.headers.header("x-relay-max-effort"), Some("medium"));
+        let uncapped =
+            vet_request(&cfg("", 0), Provider::Antigravity, path, &forged, b"{}").unwrap();
+        assert_eq!(uncapped.headers.header("x-relay-max-effort"), None);
 
         // Valid tools, thinkingLevel capping, thinkingBudget stripping, maxOutputTokens capping, session IDs.
         let body = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":999999,"thinkingConfig":{"thinkingLevel":"HIGH","thinkingBudget":8192}},"labels":{"root_cascade_id":"root-1","cascade_id":"sub-2"},"tools":[{"functionDeclarations":[{"name":"read_file"}]},{"googleSearch":{}}]}"#;

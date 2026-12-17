@@ -128,7 +128,8 @@ pub fn provider_headers(
     };
     let pass = spec(provider).headers;
     for (k, v) in job_headers {
-        if pass.contains(&k.to_ascii_lowercase().as_str()) {
+        let name = k.to_ascii_lowercase();
+        if pass.contains(&name.as_str()) && crate::spec::safe_exclusions(&name, v) {
             set(&mut out, k, v);
         }
     }
@@ -159,6 +160,36 @@ pub fn provider_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_passes_only_known_exclusions_and_no_turn_identity_or_state() {
+        let observed = [
+            ("x-codex-exclude", "tools,usage.attribution"),
+            (
+                "x-codex-exclude-stream-fields",
+                "delta.sequence_number,reasoning.added.encrypted_content",
+            ),
+        ];
+        let cleaned = crate::spec::clean_headers(Provider::Codex, &observed).unwrap();
+        let upstream = provider_headers(Provider::Codex, &cleaned, &[]);
+        for (name, value) in observed {
+            assert_eq!(upstream.header(name), Some(value));
+        }
+        let untrusted = [
+            ("X-Codex-Turn-State", "opaque"),
+            ("X-Codex-Turn-Metadata", "identity"),
+            ("X-Codex-Exclude", "tools,usage"),
+            ("X-Codex-Exclude-Stream-Fields", "response.completed"),
+        ];
+        assert!(crate::spec::clean_headers(Provider::Codex, &untrusted)
+            .unwrap()
+            .is_empty());
+        let job = untrusted.map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let upstream = provider_headers(Provider::Codex, &job, &[]);
+        for (name, _) in untrusted {
+            assert_eq!(upstream.header(name), None);
+        }
+    }
 
     #[test]
     fn checks_run_in_donor_order() {

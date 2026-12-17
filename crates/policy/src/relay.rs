@@ -648,6 +648,13 @@ impl Pool {
     }
 }
 
+/// Accept only positive, finite delays no longer than a week, including from older donors.
+pub fn retry_after_seconds(meta: &Meta) -> Option<f64> {
+    meta.get("retry-after")
+        .and_then(|r| provider::py_float(r))
+        .filter(|&r| r > 0.0 && r <= MAX_RETRY_AFTER_SECONDS)
+}
+
 /// `Relay.bench` on one donor. See [`Pool::bench`].
 pub fn bench(donor: &mut Donor, provider: Provider, meta: &Meta, t: f64) -> f64 {
     let quota = quota_from_meta(provider, meta).unwrap_or_default();
@@ -666,12 +673,7 @@ pub fn bench(donor: &mut Donor, provider: Provider, meta: &Meta, t: f64) -> f64 
     }
     let mut until = resets.into_iter().filter(|r| *r > t).fold(0.0, f64::max);
     if until == 0.0 {
-        // float("") and other junk is 0; retry-after over a week is ignored.
-        let retry = meta
-            .get("retry-after")
-            .and_then(|r| provider::py_float(r))
-            .unwrap_or(0.0);
-        if retry > 0.0 && retry <= MAX_RETRY_AFTER_SECONDS {
+        if let Some(retry) = retry_after_seconds(meta) {
             until = t + retry;
         }
     }

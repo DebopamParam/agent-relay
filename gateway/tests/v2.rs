@@ -426,6 +426,8 @@ fn codex_body(instructions: &str) -> Vec<u8> {
         .into_bytes()
 }
 
+const COMPLETED: &[u8] = b"data: {\"type\":\"response.completed\"}\n\n";
+
 fn sse_meta() -> Meta {
     let mut meta = Meta::new();
     meta.insert("content-type".into(), "text/event-stream".into());
@@ -937,11 +939,19 @@ async fn a_donor_drop_before_the_first_byte_moves_the_request_and_the_donor_reco
     let mut db = sharing(&gw, &b, 2).await;
     da.close().await; // before any byte of the answer
     let (wid, _) = db.job(15 * SECOND).await;
-    db.answer(wid, b"data: from-b\n\n").await;
+    db.answer(
+        wid,
+        b"data: {\"type\":\"response.completed\",\"id\":\"from-b\"}\n\n",
+    )
+    .await;
     let (status, body, end) = cc.response(id, 10 * SECOND).await;
     assert_eq!(
         (status, body.as_slice(), end),
-        (200, &b"data: from-b\n\n"[..], End::Done)
+        (
+            200,
+            &b"data: {\"type\":\"response.completed\",\"id\":\"from-b\"}\n\n"[..],
+            End::Done
+        )
     );
 
     // A reconnects; B stops offering Codex, so the next request can only go to A.
@@ -953,11 +963,19 @@ async fn a_donor_drop_before_the_first_byte_moves_the_request_and_the_donor_reco
     .await;
     let id = cc.req(&codex_body("two")).await;
     let (wid, _) = da.job(15 * SECOND).await;
-    da.answer(wid, b"data: from-a\n\n").await;
+    da.answer(
+        wid,
+        b"data: {\"type\":\"response.completed\",\"id\":\"from-a\"}\n\n",
+    )
+    .await;
     let (status, body, end) = cc.response(id, 10 * SECOND).await;
     assert_eq!(
         (status, body.as_slice(), end),
-        (200, &b"data: from-a\n\n"[..], End::Done)
+        (
+            200,
+            &b"data: {\"type\":\"response.completed\",\"id\":\"from-a\"}\n\n"[..],
+            End::Done
+        )
     );
     let state = gw.state();
     assert_eq!(state["totals"]["failed"], 0, "{}", state["totals"]);
@@ -1068,7 +1086,7 @@ async fn cancel_and_a_consumer_drop_reach_the_donor() {
     let mut cc = connect(&gw, &c).await;
     let id = cc.req(&codex_body("four")).await;
     let (wid, _) = da.job(10 * SECOND).await;
-    da.answer(wid, b"data: ok\n\n").await;
+    da.answer(wid, COMPLETED).await;
     let (status, _, end) = cc.response(id, 10 * SECOND).await;
     assert_eq!((status, end), (200, End::Done));
 }
@@ -1093,6 +1111,37 @@ fn ended_event(gw: &Gateway, rid: &str) -> Value {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn premature_eof_and_provider_errors_abort_without_replay() {
+    let gw = Gateway::start("truncated", &[]);
+    let donor = gw.donor("A");
+    let mut da = sharing(&gw, &donor, 4).await;
+    let mut cc = connect(&gw, &gw.consumer("Ann")).await;
+    let delta = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"once\"}\n\n";
+    for (tail, reason) in [
+        ("", "Stream truncated"),
+        ("data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"private-provider-detail\"}}}\n\n", "Provider stream error"),
+    ] {
+        let rid = protocol::new_request_id();
+        let id = cc.req_with(&codex_body("stream"), rid.clone()).await;
+        let (wid, _) = da.job(5 * SECOND).await;
+        let data = [delta.as_slice(), tail.as_bytes()].concat();
+        da.answer(wid, &data).await;
+        let (status, body, end) = cc.response(id, 5 * SECOND).await;
+        assert_eq!((status, body), (200, data));
+        assert!(matches!(end, End::Abort(_)), "{end:?}");
+        let e = ended_event(&gw, &rid);
+        assert_eq!(e["phase"], "failed");
+        assert_eq!(e["reason"], reason);
+        assert!(!e.to_string().contains("private-provider-detail"));
+    }
+    assert_eq!(gw.state()["totals"]["failed"], 2);
+    assert_eq!(
+        gw.donor_state(&donor.donor_id())["providers"]["codex"]["state"],
+        "ok"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1195,6 +1244,27 @@ async fn the_request_event_says_which_side_ended_a_stream() {
         "{e}"
     );
 
+    // A newer donor that saw the provider's stream end without its terminal event.
+    let rid = protocol::new_request_id();
+    let (id, wid) = begin(&mut cc, &mut da, &rid, b"data: {\"type\":\"x\"}\n\n").await;
+    da.send(&Control::ResAbort {
+        id: wid,
+        reason: "stream_truncated".into(),
+    })
+    .await;
+    let (_, _, end) = cc.response(id, 10 * SECOND).await;
+    assert!(matches!(end, End::Abort(_)), "{end:?}");
+    let e = ended_event(&gw, &rid);
+    assert_eq!(
+        (&e["phase"], &e["ended"], &e["reason"]),
+        (
+            &json!("failed"),
+            &json!("donor"),
+            &json!("Stream truncated")
+        ),
+        "{e}"
+    );
+
     // An end after the last event from the donor's side is still the donor's failure.
     let rid = protocol::new_request_id();
     let (id, wid) = begin(&mut cc, &mut da, &rid, completed).await;
@@ -1228,7 +1298,7 @@ async fn the_request_event_says_which_side_ended_a_stream() {
     let totals = gw.state()["totals"].clone();
     assert_eq!(
         (&totals["requests"], &totals["failed"]),
-        (&json!(1), &json!(3)),
+        (&json!(1), &json!(4)),
         "{totals}"
     );
 }
@@ -1261,6 +1331,9 @@ async fn backpressure_donor(mut da: Ws) -> DonorReport {
         .await;
     }
     let piece = vec![b'x'; PIECE];
+    let mut last = piece.clone();
+    let tail = [b"\n\n".as_slice(), COMPLETED].concat();
+    last[PIECE - tail.len()..].copy_from_slice(&tail);
     let cost = frame::cost(PIECE);
     let (mut credit, mut sent) = (WINDOW, 0usize);
     while credit >= cost {
@@ -1268,9 +1341,10 @@ async fn backpressure_donor(mut da: Ws) -> DonorReport {
         credit -= cost;
         sent += PIECE;
     }
-    for _ in 0..4 {
+    for _ in 0..3 {
         da.send_data(fast, &piece).await;
     }
+    da.send_data(fast, &last).await;
     da.send(&Control::ResEnd {
         id: fast,
         usage: Usage::default(),
@@ -1285,7 +1359,15 @@ async fn backpressure_donor(mut da: Ws) -> DonorReport {
     while sent < SLOW_TOTAL {
         assert!(Instant::now() < until, "the slow answer never finished");
         while credit >= cost && sent < SLOW_TOTAL {
-            da.send_data(slow, &piece).await;
+            da.send_data(
+                slow,
+                if sent + PIECE == SLOW_TOTAL {
+                    &last
+                } else {
+                    &piece
+                },
+            )
+            .await;
             credit -= cost;
             sent += PIECE;
             quiet_since = Instant::now();
@@ -1936,7 +2018,7 @@ async fn request_ids_errors_and_logs_reach_the_trackers() {
     assert_eq!(job_rid.as_deref(), Some(rid.as_str()));
     // The body frames, then the answer.
     let _ = da.next(SECOND).await;
-    da.answer(wid, b"data: ok\n\n").await;
+    da.answer(wid, COMPLETED).await;
     let (status, _, end) = cc.response(id, 10 * SECOND).await;
     assert_eq!((status, end), (200, End::Done));
     let rid_field = format!("\"rid\":\"{rid}\"");
@@ -3085,7 +3167,7 @@ async fn the_pool_shows_in_apps_only_when_the_admin_turns_it_on() {
     // A request, so the board has a session and a recent event.
     let id = b.req(&codex_body("hello")).await;
     let (job, _) = a.job(10 * SECOND).await;
-    a.answer(job, b"data: {}\n\n").await;
+    a.answer(job, COMPLETED).await;
     assert_eq!(b.response(id, 10 * SECOND).await.0, 200);
     let (text, view) = loop {
         let (text, view) = next_pool(&mut b).await;
@@ -3541,7 +3623,7 @@ async fn withdrawing_an_extra_login_makes_room_for_its_replacement() {
             |m| matches!(m, Msg::Bin(wire, _) if *wire == id),
         )
         .await;
-        ws.answer(id, b"done").await;
+        ws.answer(id, COMPLETED).await;
         assert_eq!(user.response(request, 5 * SECOND).await.0, 200);
     }
     let retired = format!("{}~codex~{MAX_ACCOUNTS:032x}", desk.donor_id());
@@ -3651,7 +3733,7 @@ async fn duplicate_account_keeps_earliest_donor_and_hands_over() {
         |m| matches!(m, Msg::Bin(w, _) if *w == j1),
     )
     .await;
-    ws1.answer(j1, b"from-first").await;
+    ws1.answer(j1, COMPLETED).await;
     assert_eq!(user.response(req1, 5 * SECOND).await.0, 200);
 
     // When the earliest donor pauses, the later donor automatically takes over and gets a view push.
@@ -3681,7 +3763,7 @@ async fn duplicate_account_keeps_earliest_donor_and_hands_over() {
         |m| matches!(m, Msg::Bin(w, _) if *w == j2),
     )
     .await;
-    ws2.answer(j2, b"from-second").await;
+    ws2.answer(j2, COMPLETED).await;
     assert_eq!(user.response(req2, 5 * SECOND).await.0, 200);
 
     // If First resumes while Second is already donating, First started later so First is duplicate.
@@ -4054,9 +4136,9 @@ async fn relay_pause_stops_new_requests_persists_and_resumes() {
     let body = codex_body("hi");
     let r1 = cws.req(&body).await;
     let (j1, _) = dws.job(5 * SECOND).await;
-    dws.answer(j1, b"hello").await;
+    dws.answer(j1, COMPLETED).await;
     let (s1, d1, _) = cws.response(r1, 5 * SECOND).await;
-    assert_eq!((s1, d1.as_slice()), (200, b"hello".as_slice()));
+    assert_eq!((s1, d1.as_slice()), (200, COMPLETED));
 
     // Bad payload rejected.
     let (status, _) = gw.json("POST", "/api/relay/pause", json!({"paused": "yes"}));
@@ -4090,9 +4172,9 @@ async fn relay_pause_stops_new_requests_persists_and_resumes() {
     assert_eq!(got["paused"], false);
     let r3 = cws.req(&body).await;
     let (j3, _) = dws.job(5 * SECOND).await;
-    dws.answer(j3, b"back").await;
+    dws.answer(j3, COMPLETED).await;
     let (s3, d3, _) = cws.response(r3, 5 * SECOND).await;
-    assert_eq!((s3, d3.as_slice()), (200, b"back".as_slice()));
+    assert_eq!((s3, d3.as_slice()), (200, COMPLETED));
 
     cws.close().await;
     dws.close().await;

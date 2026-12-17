@@ -56,6 +56,8 @@ Where server.py raises an unexpected exception, the port refuses the input or tr
 
 ### Other differences
 
+- **Claude token counting.** After validation, `apply_policy` removes `metadata` and `context_management` from `/v1/messages/count_tokens` along with `max_tokens`. The golden replay removes only those two additional fields from the recorded count response before comparing bytes.
+
 - **`parse_owner` with `NaN` or `1e400`** returns `None` for the whole header, so the previous settings stay. Python parses both values and then drops them in the 0..100 check, which leaves empty settings. Golden cases: `owner_nan`, `owner_1e400`.
 - **`session_ids` returns `None` for an empty or falsy id.** Python returns the value itself, such as `""` or `0`. Python's only callers read either one as "no id" (`raw or "default"`, `sub == raw`), so the session keys are identical. The recorder writes a falsy id as `null`.
 - **The usage scanner normalises `\r\n` only in the new bytes and the byte before them.** Python re-normalises the whole buffer on every feed. The two differ only when `\r\r\n` is split across feeds.

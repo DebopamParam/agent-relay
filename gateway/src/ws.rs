@@ -744,7 +744,7 @@ impl Session {
                     self.pending_bytes -= p.len;
                 } else {
                     // A donor gave up on a job: as res_abort.
-                    self.donor_end(id, false);
+                    self.donor_end(id, Piece::Abort);
                 }
                 Ok(())
             }
@@ -753,11 +753,18 @@ impl Session {
                 Ok(())
             }
             Control::ResEnd { id, .. } => {
-                self.donor_end(id, true);
+                self.donor_end(id, Piece::End);
                 Ok(())
             }
-            Control::ResAbort { id, .. } => {
-                self.donor_end(id, false);
+            Control::ResAbort { id, reason } => {
+                self.donor_end(
+                    id,
+                    if reason == "stream_truncated" {
+                        Piece::Truncated
+                    } else {
+                        Piece::Abort
+                    },
+                );
                 Ok(())
             }
             _ => Err("unexpected message"),
@@ -1071,7 +1078,7 @@ impl Session {
         }
     }
 
-    fn donor_end(&mut self, id: RequestId, complete: bool) {
+    fn donor_end(&mut self, id: RequestId, end: Piece) {
         let mut inner = self.relay.lock();
         let inner = &mut *inner;
         if inner.wire.get(&id).is_none_or(|w| w.conn != self.conn) {
@@ -1086,9 +1093,7 @@ impl Session {
             inner.pool.seen(&w.donor_id, crate::now());
         }
         if w.started {
-            let _ = w
-                .data
-                .send(if complete { Piece::End } else { Piece::Abort });
+            let _ = w.data.send(end);
         } else if let Some(live) = inner.live.get_mut(&w.job_id) {
             // Ended before a head: as a donor that went away.
             live.lost = true;
