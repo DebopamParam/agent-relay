@@ -106,6 +106,26 @@ pub fn reconcile_duplicates(inner: &mut crate::relay::Inner, now: f64) -> Vec<St
         }
     }
 
+    for dev in &inner.v2.devices {
+        let Some(base) = dev.donor_id.as_deref() else {
+            continue;
+        };
+        for a in &dev.accounts {
+            let id = a.donor_id(base);
+            if inner
+                .pool
+                .donor(&id)
+                .is_some_and(|d| d.hosted.contains_key(&a.provider))
+            {
+                let entry = dispatched
+                    .entry(id)
+                    .or_insert_with(|| (dev.id.clone(), BTreeMap::new()));
+                if let Some(email) = &a.email {
+                    entry.1.insert(a.provider, email.to_ascii_lowercase());
+                }
+            }
+        }
+    }
     // Update `sharing_since` on every donor and gather active (provider, email) contenders.
     struct Contender {
         healthy: bool,
@@ -117,12 +137,14 @@ pub fn reconcile_duplicates(inner: &mut crate::relay::Inner, now: f64) -> Vec<St
         let entry = dispatched.get(&donor.id);
         let online = entry.is_some() && donor.alive(now);
         for p in Provider::ALL {
-            let actively_donating = online
+            let hosted = donor.hosted.contains_key(&p);
+            let actively_donating = (online || hosted)
+                && donor.available(p, now)
                 && !donor.paused
                 && !donor.owner_paused(p)
                 && donor.shares.contains_key(&p)
                 && Window::ALL.iter().all(|w| donor.share(p, *w) > 0.0)
-                && donor.logins.as_ref().is_some_and(|l| l.contains(&p));
+                && (hosted || donor.logins.as_ref().is_some_and(|l| l.contains(&p)));
             if actively_donating {
                 let since = *donor.sharing_since.entry(p).or_insert(now);
                 let healthy = donor.duplicate_healthy(p, now);

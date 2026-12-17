@@ -336,6 +336,9 @@ async fn get(relay: Arc<Relay>, req: Req) -> Response {
     if retired(path) {
         return gone();
     }
+    if path == "/owner" {
+        return send_file(&relay.web.join("owner.html"));
+    }
     if path == "/login" {
         return send_file(&relay.web.join("login.html"));
     }
@@ -410,6 +413,9 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     let path = req.path.clone();
     if retired(&path) {
         return gone();
+    }
+    if path == "/v2/hosted/owner" {
+        return crate::hosted::owner(relay, req).await;
     }
     if path == "/v2/join" {
         return crate::devices::join(relay, req).await;

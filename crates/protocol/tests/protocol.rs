@@ -289,6 +289,7 @@ fn every_message_round_trips() {
             signature: "c2ln".into(),
         },
         Control::Welcome {
+            hosted_access: None,
             person: "Ada".into(),
             roles: vec![Role::Shares, Role::Uses],
             shares: serde_json::json!({"codex": {"5h": 20}}),

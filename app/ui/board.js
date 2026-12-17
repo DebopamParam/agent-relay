@@ -82,6 +82,11 @@ export const donorDevice = (donors, id) => {
   return donors.has(base) ? base : id;
 };
 
+function modeLabel(device) {
+  const modes = new Set((device.logins || [device]).flatMap(d => Object.values(d.providers || {}).map(a => !!a.hosted)));
+  return modes.size > 1 ? 'Mixed' : modes.has(true) ? 'Gateway-direct (verified upstream)' : 'Local machine';
+}
+
 export function derive(snap, inflight, recent, pf) {
   const want = (p) => !pf || p === pf;
   const cLive = new Map(), dLive = new Map(), deviceLive = new Map(), pairs = new Map();
@@ -317,14 +322,14 @@ export function MapView({ snap, view, sel, related, relFilter, pf, onSelect, onL
           const dim = !lk.on || (!isC && !offers(x));
           const st = isC ? (x.device ? (n ? 'live' : 'ok') : 'off') : (n && tone(x.state) === 'ok' ? 'live' : tone(x.state));
           const sub = isC ? (x.device ? (x.recent_flags ? flagsText(x.recent_flags) : `${Fmt.compact(x.requests)} requests`) : 'No device')
-            : (STATE_TEXT[x.state] || x.state);
+            : (STATE_TEXT[x.state] || x.state) + ' · ' + modeLabel(x);
           return html`<button key=${x.id} type="button" class="node t-${st} ${dim ? 'dim' : ''} ${lk.picked ? 'picked' : ''}" data-anchor=${prefix + x.id}
             aria-pressed=${String(!!lk.picked)} onClick=${() => onSelect(kind, x.id)}>
             <i class="dot"></i>
             <span class="who"><b>${x.name}</b><em class=${isC && x.recent_flags ? 'flagged' : ''}>${sub}</em></span>
             ${n ? html`<span class="count num" key="n">${n}</span>` : null}
             ${isC ? html`<${Ring} v=${x.budget && x.budget.hour ? (x.used && x.used.hour || 0) / x.budget.hour : 0} />`
-              : html`<span class="agents">${Object.keys(x.providers || {}).map((p) => html`<i class="a ${p}" title=${AGENTS[p] || p}></i>`)}</span><${Ring} v=${donorShare(x)} />`}
+              : html`<span class="agents">${Object.keys(x.providers || {}).map((p) => html`<i class="a ${p}" title=${(AGENTS[p] || p) + ' · ' + (x.providers[p].hosted ? 'Gateway-direct (verified upstream)' : 'Local machine')}></i>`)}</span><${Ring} v=${donorShare(x)} />`}
           </button>`;
         })}
       </div>

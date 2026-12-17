@@ -716,18 +716,19 @@ fn sharing_now(inner: &Inner, device: &crate::devices::AppDevice, p: Provider, t
     let Some(base) = device.donor_id.as_deref() else {
         return false;
     };
-    inner
+    let online = inner
         .conns
         .values()
-        .any(|c| c.device_id == device.id && c.share)
-        && inner.pool.donors.iter().any(|d| {
-            (d.id == base || d.account_of.as_deref() == Some(base))
-                && d.shares.contains_key(&p)
-                && !d.paused
-                && !d.owner_paused(p)
-                && d.alive(t)
-                && d.logins.as_ref().is_some_and(|l| l.contains(&p))
-        })
+        .any(|c| c.device_id == device.id && c.share);
+    inner.pool.donors.iter().any(|d| {
+        (d.id == base || d.account_of.as_deref() == Some(base))
+            && d.shares.contains_key(&p)
+            && !d.paused
+            && !d.owner_paused(p)
+            && d.available(p, t)
+            && (d.hosted.contains_key(&p)
+                || (online && d.logins.as_ref().is_some_and(|l| l.contains(&p))))
+    })
 }
 
 /// The Slack ids to mention: people (not the asker) with a computer that may share one of

@@ -15,6 +15,7 @@ name = "relay"
 path = "src/main.rs"
 
 [dependencies]
+upstream = { path = "../../crates/upstream" }
 policy = { path = "../../crates/policy" }
 protocol = { path = "../../crates/protocol" }
 provider = { path = "../../crates/provider" }
@@ -26,12 +27,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "fs", "io-util"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 bytes = "1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http-body-util = "0.1"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-rustls-native-certs = "0.8"
 # Error reports (M6): no transport of its own; events are scrubbed and queued, and go to the
 # gateway over the app's socket.
 sentry = { version = "=0.42.0", default-features = false, features = ["backtrace", "contexts", "panic"] }

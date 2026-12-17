@@ -10,6 +10,7 @@ pub mod consumer;
 pub mod devices;
 pub mod donor;
 pub mod events;
+pub mod hosted;
 pub mod http;
 pub mod logging;
 pub mod logs;
@@ -101,14 +102,16 @@ pub fn open(settings: &Settings, cfg: policy::Config) -> Result<Arc<Relay>, Stri
         .map_err(|e| format!("Cannot create {}: {e}", settings.data_dir.display()))?;
     let state_path = settings.data_dir.join("state.json");
     let saved = store::load(&state_path)?;
-    Ok(Arc::new(Relay::new(
+    let relay = Arc::new(Relay::new(
         cfg,
         saved,
         state_path,
         settings.public_url.clone(),
         settings.admin_token.clone(),
         settings.web.clone(),
-    )))
+    ));
+    relay.lock().hosted.configure(&settings.public_url)?;
+    Ok(relay)
 }
 
 /// The HTTP application: one handler that routes as server.py's `Handler` does.
@@ -124,6 +127,9 @@ pub async fn serve(settings: Settings, relay: Arc<Relay>) -> Result<(), String> 
     let listener = tokio::net::TcpListener::bind((settings.bind.as_str(), settings.port))
         .await
         .map_err(|e| format!("Cannot listen on {}:{}: {e}", settings.bind, settings.port))?;
+    if relay.lock().hosted.access.is_some() {
+        tokio::spawn(hosted::run(relay.clone()));
+    }
     tokio::spawn(events::state_pusher(relay.clone()));
     tokio::spawn(usage::saver(relay.clone()));
     tokio::spawn(logs::sweeper(relay.clone()));

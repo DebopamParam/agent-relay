@@ -269,6 +269,71 @@ export function QuotaSummary({ quota, nowSec }) {
     </div>`)}</div>`;
 }
 
+// The two ways a shared login can serve the pool, with what each trusts and gives up. Shown
+// to the donor before choosing, and to people using the pool, in the same words.
+export const MODES = [
+  { name: 'Local machine', tag: 'Default',
+    pros: ['The login, its access token and its refresh token never leave the donor’s computer.',
+      'The provider sees the donor’s own network address, as in normal use.'],
+    cons: ['Sharing stops when that computer sleeps, quits or goes offline.',
+      'The donor’s computer receives the prompts it serves and could change the answers. People using the pool trust the donor’s app.'] },
+  { name: 'Gateway-direct (verified upstream)', tag: 'Opt-in per login',
+    pros: ['Keeps serving while the donor’s computer sleeps, until the access token or the offline window ends.',
+      'The gateway calls the provider itself over verified HTTPS, so a donor cannot fake answers, and prompts never reach the donor’s computer.',
+      'Only the short-lived access token is shared. The refresh token stays on the donor’s computer, which renews the token while online.'],
+    cons: ['The gateway holds the access token in memory. A compromised gateway or operator could use it outside the owner’s limits until it expires.',
+      'Requests come from the gateway’s shared address. Providers may notice many accounts from one server.',
+      'If the computer stays offline past the token’s expiry, sharing stops until it reconnects and renews.'] },
+];
+
+export function ModeNote() {
+  return html`<div class="modes">${MODES.map((m) => html`<div class="mode" key=${m.name}>
+      <p><b>${m.name}</b> <span class="sub">${m.tag}</span></p>
+      <ul class="pros">${m.pros.map((t) => html`<li key=${t}>${t}</li>`)}</ul>
+      <ul class="cons">${m.cons.map((t) => html`<li key=${t}>${t}</li>`)}</ul></div>`)}
+    <p class="note">In both modes the gateway sees prompts and answers and could change them. Keep your agent’s sandbox and approvals on.</p></div>`;
+}
+
+function LoginMode({ v, l, act }) {
+  const [choosing, choose] = useState(false);
+  const [consent, agree] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const enabled = v.hosted_access?.version === 1 && v.hosted_access.providers.includes(l.provider) && v.device?.gateway.startsWith('https://');
+  const h = l.hosted;
+  const minutes = Math.max(0, Math.floor(((h?.until || l.expires - 60) - Date.now() / 1000) / 60));
+  const duration = (m) => m < 1 ? 'less than a minute' : (m >= 60 ? Math.floor(m / 60) + ' h ' : '') + m % 60 + ' min';
+  if (l.direct) {
+    const labels = { active: 'Verified upstream', active_offline: 'Gateway still sharing', paused: 'Paused by owner',
+      token_expired: 'Waiting for renewal', login_rejected: 'Sign in again', quota_unavailable: 'Waiting for current usage',
+      revoked: 'Gateway confirmed removal', awaiting_upload: 'Waiting for the access token' };
+    const state = h?.state === 'revoked' ? labels.revoked : l.wipe_pending ? 'Removal pending · use remote controls if offline'
+      : !v.connected ? 'Gateway unreachable · last known status' : labels[h?.state] || 'Waiting for confirmation';
+    return html`<div class="login-options"><b>Gateway-direct</b> · ${state}
+      ${h?.until && html`<p class="note">Offline window left · ${duration(minutes)}. Keep this computer online for renewal. Sleep and Quit leave hosting active until the window ends.</p>`}
+      <div class="row"><button type="button" onClick=${() => act('set_hosted', {id:l.id,enabled:false})}>${h?.state === 'revoked' ? 'Finish turning sharing off' : 'Stop & wipe token'}</button>
+      ${h?.state !== 'revoked' && html`<button type="button" class="small" onClick=${async () => {
+        const url = await act('owner_link', {id:l.id});
+        if (url) setCopied(await copy(url));
+      }}>${copied ? 'Copied · keep this link private' : 'Copy remote owner link'}</button>`}</div>
+      <p class="note">Anyone with this private link can change limits, pause or wipe this login. Save it on a trusted device. To switch back to local, stop and wipe first, then turn Share on again.</p>
+      <details><summary>Compare the two modes</summary><${ModeNote} /></details></div>`;
+  }
+  if (!enabled || !l.enabled) return html`<span class="sub">Local machine</span>`;
+  return html`<div class="login-options">
+    <label>Serve requests from <select aria-label=${'Sharing mode for ' + l.name} value=${choosing ? 'hosted' : 'local'}
+      onChange=${e => {choose(e.target.value === 'hosted'); agree(false);}}>
+      <option value="local">Local machine</option><option value="hosted">Gateway-direct (access token only)</option>
+    </select></label>
+    ${!choosing && html`<details><summary>Compare Local machine and Gateway-direct</summary><${ModeNote} /></details>`}
+    ${choosing && html`<div><${ModeNote} />
+      <p class="note">Share this login through <b>${v.device.gateway_host}</b> for up to ${duration(Math.min(minutes, Math.floor(v.hosted_access.max_offline_seconds / 60)))} offline? Your refresh token stays here. A compromised gateway could copy your access token and use it outside your limits until the provider invalidates it.</p>
+      <label class="check"><span>I trust this gateway with this login’s short-lived access token.</span>
+        <input type="checkbox" checked=${consent} onChange=${e => agree(e.target.checked)} /></label>
+      <button type="button" disabled=${!consent || !(l.expires > Date.now()/1000+60)} onClick=${() => act('set_hosted',{id:l.id,enabled:true})}>Enable Gateway-direct</button>
+    </div>`}
+  </div>`;
+}
+
 export function Logins({ v, act, preview }) {
   const [adding, setAdding] = useState(false);
   const addable = Object.keys(v.admin || {}).length ? Object.keys(v.admin) : ['claude', 'codex'];
@@ -291,7 +356,7 @@ export function Logins({ v, act, preview }) {
       : 'not signed in';
     const state = l.view && DONOR_STATES[l.view.state];
     const quota = l.quota ?? l.view?.quota;
-    const usesNativeQuota = l.provider === 'antigravity';
+    const usesNativeQuota = l.provider === 'antigravity' && !l.direct;
     return html`<li key=${l.id}><div class="what">
       <div class="row"><span class="grow"><${Agent} p=${l.provider} /></span>
         ${!preview && state && html`<${Pill} tone=${state[0]}>${state[1]}<//>`}
@@ -310,6 +375,7 @@ export function Logins({ v, act, preview }) {
       ${(!l.found || l.renew_failed) && html`<p class=${`t-${tone}`}>${text}</p>`}
       ${!preview && l.view?.state === 'duplicate' && html`<p class="note">Paused here because another device started sharing this account earlier. It takes over automatically if that device stops.</p>`}
       ${!preview && usesNativeQuota && (l.found || quota) && l.view?.state !== 'duplicate' && html`<${QuotaSummary} quota=${quota || {}} />`}
+      ${!preview && (l.shared || l.direct) && html`<${LoginMode} v=${v} l=${l} act=${act} />`}
       ${l.shared && html`<${LoginShares} login=${l} admin=${v.admin[l.provider]} act=${act} preview=${preview} hideWindows=${usesNativeQuota} />`}
       <details class="login-options"><summary>Login details</summary>
       ${l.found && !l.renew_failed && html`<p class="note">${text}</p>`}
@@ -318,7 +384,7 @@ export function Logins({ v, act, preview }) {
     </div></li>`;
   };
   // Logins that are signed in and shared, or need a new sign-in, stay in view; the rest fold away.
-  const running = (l) => l.renew_failed || (l.found && l.shared && l.enabled);
+  const running = (l) => l.direct || l.renew_failed || (l.found && l.shared && l.enabled);
   const shown = v.logins.filter(running);
   const folded = v.logins.filter((l) => !running(l));
   return html`${shown.length ? html`<ul class="list login-list">${shown.map(row)}</ul>` : null}
@@ -446,7 +512,7 @@ function ThisComputer({ v, act }) {
     <section class="card accounts"><header><h2>Logins</h2></header><${Logins} v=${v} act=${act} />
       <label class="check ruled"><span><b>Keep logins fresh</b><span class="sub">renews a login shortly before it runs out, with the agent's own CLI</span></span>
         <input type="checkbox" checked=${v.settings.keep_fresh} onChange=${(e) => act('set_keep_fresh', { on: e.target.checked })} /></label></section>
-    <section class="card activity"><header class="card-head"><h2>Served for the pool today</h2>
+    <section class="card activity"><header class="card-head"><h2>Served locally for the pool today</h2>
       ${v.last_served && html`<span class="sub">last ${ago(v.last_served)}</span>`}</header>
       <div class="figures" id="served"><div><span>Requests</span><b class="num">${served.requests}</b></div>
         <div><span>Tokens</span><b class="num">${tokens(served.input + served.output)}</b></div></div></section>`;
@@ -463,6 +529,7 @@ function RelayAccount({ v, act, setTab }) {
   return html`
     <section class="card"><header class="card-head"><h2>Relay account</h2><span class="grow"></span>
       <${Pill} tone=${v.fatal ? 'bad' : v.connected ? 'ok' : 'live'} id="account-state">${v.fatal ? 'Stopped' : v.connected ? 'Ready' : 'Connecting'}<//></header>
+      <details><summary>Who handles your requests?</summary><${ModeNote} /></details>
       <p class="note">A second account from the pool, for when your own limit runs out.</p></section>
     <${AskDonors} v=${v} />
     <section class="card"><header><h2>Use it in a terminal</h2></header>
@@ -698,6 +765,7 @@ function PoolAgent({ a }) {
       <ul class="list">${others.map((d) => {
         const [tone, said] = POOL_STATES[d.state] || ['mute', d.state];
         return html`<li><span class=${`dot ${tone}`}></span><span class="what"><span><b>${d.name}</b>${`${d.device ? ` · ${d.device}` : ''} · `}<span class=${`t-${tone}`}>${said}${d.state === 'limited' && d.until ? ` until ${when(d.until)}` : ''}</span></span>
+          <span class="acct">${d.hosted ? 'Gateway-direct (verified upstream)' : 'Local machine'}</span>
           ${WINDOWS.map(([w, label]) => html`<span class="acct">${label}: ${left(d.windows[w])}</span>`)}</span></li>`;
       })}</ul>`}
   </section>`;
@@ -777,6 +845,7 @@ function PoolModels({ models }) {
 function Pool({ v }) {
   const pool = v.pool;
   return html`
+    <section class="card"><h2>Who handles your requests?</h2><${ModeNote} /></section>
     ${pool.budget && html`<${PoolBudget} b=${pool.budget} />`}
     ${pool.agents.map((a) => html`<${PoolAgent} a=${a} />`)}
     ${pool.board && html`<${PoolBoard} board=${pool.board} gateway=${v.device.gateway} />`}`;

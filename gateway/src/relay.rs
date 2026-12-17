@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 #[derive(Debug)]
 pub enum Piece {
     Data(Bytes),
+    Direct(Bytes, tokio::sync::OwnedSemaphorePermit),
     /// The donor's last part arrived (server.py puts `None`).
     End,
     /// The provider stream broke (server.py puts `False`).
@@ -31,6 +32,7 @@ pub enum Piece {
 /// What the gateway keeps for a request beside the pool's `Job`: the checked headers and body
 /// the donor receives, and where the donor's result parts go.
 pub struct Live {
+    pub direct: Option<crate::hosted::Attempt>,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
     /// Woken when the donor's first result part arrives (or a v2 donor's socket drops).
@@ -53,6 +55,7 @@ impl Live {
     pub fn new(headers: Vec<(String, String)>, body: Bytes) -> (Live, Queues) {
         let (wtx, wrx) = mpsc::unbounded_channel();
         let live = Live {
+            direct: None,
             headers,
             body,
             started: Arc::new(Notify::new()),
@@ -74,6 +77,7 @@ impl Live {
 
 /// Everything behind the lock.
 pub struct Inner {
+    pub hosted: crate::hosted::Vault,
     pub pool: Pool,
     pub live: HashMap<String, Live>,
     /// Request events that ended (done or failed), newest first, at most 30.
@@ -155,6 +159,7 @@ impl Relay {
         let (bus, _) = broadcast::channel(BUS_DEPTH);
         Relay {
             inner: Mutex::new(Inner {
+                hosted: Default::default(),
                 pool,
                 live: HashMap::new(),
                 recent: VecDeque::new(),
@@ -242,7 +247,7 @@ impl Relay {
             .map(|p| (p.as_str().into(), json!(p.name())))
             .collect();
         json!({
-            "gateway": {"name": "Agent Relay", "started_at": self.started_at,
+            "gateway": {"name": "Agent Relay", "hosted_access": inner.hosted.access, "started_at": self.started_at,
                         "max_donors": pool.cfg.max_donors, "public_url": self.public_url,
                         "providers": providers, "policy": pool.cfg.policy_view(),
                         "queued": pool.waiting.len()},

@@ -299,6 +299,13 @@ async fn dispatch(engine: &Arc<Engine>, cmd: &str, args: &Value) -> Result<Value
             )?;
             Ok(Value::Null)
         }
+        "owner_link" => engine.owner_link(&str_arg(args, "id")?).map(Value::String),
+        "set_hosted" => {
+            engine
+                .set_hosted(&str_arg(args, "id")?, bool_arg(args, "enabled")?)
+                .await?;
+            Ok(Value::Null)
+        }
         "set_login" => {
             engine
                 .set_login(&str_arg(args, "id")?, bool_arg(args, "enabled")?)

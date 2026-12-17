@@ -355,6 +355,59 @@ impl Logins {
         ))
     }
 
+    /// Project exactly one access token from a single credential read. In
+    /// particular, never serialize Login, its redaction list or the OAuth object.
+    pub(crate) fn hosted_token(
+        &self,
+        p: Provider,
+        gateway: &str,
+    ) -> Option<(protocol::messages::HostedToken, String)> {
+        let data = self.json(p).ok()?;
+        let (access, expires, id) = match p {
+            Provider::Codex => {
+                let a = data["tokens"]["access_token"].as_str()?;
+                (a, jwt_exp(a)?, codex_identity(&data))
+            }
+            Provider::Claude => {
+                let oauth = &data["claudeAiOauth"];
+                (
+                    oauth["accessToken"].as_str()?,
+                    oauth["expiresAt"].as_f64()? / 1000.,
+                    claude_config_identity(&self.claude_identity_path()),
+                )
+            }
+            Provider::Antigravity => {
+                if data["auth_method"] != "consumer" {
+                    return None;
+                }
+                (
+                    data["token"]["access_token"].as_str()?,
+                    provider::antigravity::timestamp(data["token"]["expiry"].as_str()?)?,
+                    antigravity_identity(&data),
+                )
+            }
+        };
+        let email = id.email.as_deref().map(str::to_ascii_lowercase);
+        let who = id.user_id.as_ref().or(email.as_ref()).or_else(|| {
+            (p == Provider::Claude)
+                .then_some(id.account_id.as_ref())
+                .flatten()
+        })?;
+        let identity =
+            policy::request::digest(&json!([gateway, p, who, id.account_id]).to_string());
+        let upload = protocol::messages::HostedToken {
+            challenge: String::new(),
+            access_token: access.to_owned(),
+            expires_at: expires as i64,
+            chatgpt_account_id: if p == Provider::Codex {
+                id.account_id
+            } else {
+                None
+            },
+        };
+        Some((upload, identity))
+    }
+
     fn codex(&self) -> Result<Login, String> {
         let data = self.json(Provider::Codex)?;
         let tokens = data.get("tokens").cloned().unwrap_or(Value::Null);
@@ -715,6 +768,7 @@ struct State {
     antigravity: Option<crate::antigravity::Profile>,
     logins: (Option<Instant>, HashMap<Provider, String>),
     rejected: HashMap<Provider, String>,
+    force_refresh: Vec<Provider>,
     view: Value,
     view_at: f64,
     history: VecDeque<Value>,
@@ -820,6 +874,7 @@ impl Donor {
                 antigravity: None,
                 logins: (None, HashMap::new()),
                 rejected: HashMap::new(),
+                force_refresh: Vec::new(),
                 view: Value::Null,
                 view_at: 0.0,
                 history: VecDeque::new(),
@@ -952,11 +1007,28 @@ impl Donor {
         let (login, project, identity) = self.logins.antigravity().ok()?;
         profile
             .accepts(&login, project.as_deref(), &identity)
-            .then_some(profile.reading)
+            .then_some(profile.reading.clone())
     }
 
     /// Clears the cached login scan after in-place renewal so the renewed token is picked up
     /// immediately (and wakes the Antigravity poller without waiting for its 3-minute timer).
+    pub(crate) fn request_refresh(&self, p: Provider, rejected: bool) {
+        if rejected {
+            let mut st = self.lock();
+            if !st.force_refresh.contains(&p) {
+                st.force_refresh.push(p);
+            }
+        }
+        self.refresh_wake.notify_one();
+    }
+
+    pub(crate) fn take_rejection(&self, p: Provider) -> bool {
+        let mut st = self.lock();
+        let rejected = st.force_refresh.contains(&p);
+        st.force_refresh.retain(|x| *x != p);
+        rejected
+    }
+
     pub(crate) fn login_renewed(&self, provider: Provider) {
         {
             let mut st = self.lock();
@@ -1356,33 +1428,11 @@ struct JobRun {
     label: String,
 }
 
-/// Reduce a bounded Codex error to a delay. Never put provider text into metadata.
-fn codex_reset_delay(raw: &[u8], now: f64) -> Option<f64> {
-    let body: Value = serde_json::from_slice(raw).ok()?;
-    let error = body.get("error")?;
-    if error.get("type")?.as_str()? != "usage_limit_reached" {
-        return None;
-    }
-    let valid =
-        |seconds: &f64| *seconds > 0.0 && *seconds <= policy::consts::MAX_RETRY_AFTER_SECONDS;
-    error
-        .get("resets_at")
-        .and_then(Value::as_f64)
-        .map(|at| at - now)
-        .filter(valid)
-        .or_else(|| {
-            error
-                .get("resets_in_seconds")
-                .and_then(Value::as_f64)
-                .filter(valid)
-        })
-}
-
 /// Normalize a Codex 429 response: keep a valid `retry-after` header over body reset hints,
 /// drop invalid `retry-after` values, and replace raw upstream error text with a generic body.
 fn normalize_codex_429(meta: &mut Meta, raw: &[u8], now: f64) -> Vec<u8> {
     if let Some(delay) =
-        policy::relay::retry_after_seconds(meta).or_else(|| codex_reset_delay(raw, now))
+        policy::relay::retry_after_seconds(meta).or_else(|| upstream::codex_reset_delay(raw, now))
     {
         meta.insert("retry-after".into(), delay.to_string());
     } else {
@@ -1826,33 +1876,6 @@ pub fn error_body(message: &str, kind: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn codex_reset_hints_are_bounded_and_structured() {
-        let delay =
-            |error: Value| codex_reset_delay(json!({"error":error}).to_string().as_bytes(), 1000.0);
-        let reset = |at: Value, seconds: Value| {
-            delay(json!({"type":"usage_limit_reached","resets_at":at,"resets_in_seconds":seconds}))
-        };
-        assert_eq!(reset(json!(1120), json!(30)), Some(120.0));
-        assert_eq!(reset(json!(990), json!(30)), Some(30.0));
-        assert_eq!(reset(json!(null), json!(0.5)), Some(0.5));
-        for bad in [
-            json!(null),
-            json!(false),
-            json!(-1),
-            json!(0),
-            json!(9999999),
-            json!("1234"),
-        ] {
-            assert_eq!(reset(bad.clone(), bad), None);
-        }
-        assert_eq!(
-            delay(json!({"type":"overloaded_error","resets_in_seconds":42})),
-            None
-        );
-        assert_eq!(codex_reset_delay(b"not json", 1000.0), None);
-    }
-
     fn logins(dir: &std::path::Path) -> Logins {
         Logins {
             codex_home: dir.join("codex"),
@@ -2287,5 +2310,99 @@ mod tests {
         let mut no_delay = Meta::from([("retry-after".into(), "-5".into())]);
         let _ = normalize_codex_429(&mut no_delay, br#"{"error":{"type":"other"}}"#, 1_000.0);
         assert!(!no_delay.contains_key("retry-after"));
+    }
+
+    /// Gateway-direct exports exactly one access token. Refresh tokens, ID tokens, API keys
+    /// and the OAuth objects never reach the wire, whatever else the login file holds.
+    #[test]
+    fn hosted_token_exports_only_the_access_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = logins(dir.path());
+        let exp = config::now() as i64 + 3600;
+        let id_token = jwt(json!({
+            "email": "ada@example.invalid",
+            "https://api.openai.com/auth": {"chatgpt_user_id": "user-canary", "chatgpt_plan_type": "plus"},
+            "canary": "ID-TOKEN-CANARY"
+        }));
+        let access = jwt(json!({"exp": exp, "scope": "codex"}));
+        std::fs::create_dir_all(dir.path().join("codex")).unwrap();
+        std::fs::write(
+            l.file(Provider::Codex),
+            json!({"OPENAI_API_KEY": "sk-API-KEY-CANARY-0123456789",
+                   "tokens": {"access_token": access, "id_token": id_token,
+                              "refresh_token": "REFRESH-TOKEN-CANARY-codex", "account_id": "acct-1"}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("claude")).unwrap();
+        std::fs::write(
+            l.file(Provider::Claude),
+            json!({"claudeAiOauth": {"accessToken": "sk-ant-oat01-access-claude",
+                   "refreshToken": "REFRESH-TOKEN-CANARY-claude", "expiresAt": exp * 1000,
+                   "scopes": ["user:inference"], "subscriptionType": "max"}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &l.claude_json,
+            json!({"oauthAccount": {"emailAddress": "ada@example.invalid", "accountUuid": "uuid-1"}})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("antigravity")).unwrap();
+        std::fs::write(
+            l.file(Provider::Antigravity),
+            json!({"auth_method": "consumer", "id_token_email": "ada@example.invalid",
+                   "id_token": "ID-TOKEN-CANARY-google",
+                   "token": {"access_token": "ya29.access-antigravity",
+                             "refresh_token": "REFRESH-TOKEN-CANARY-google",
+                             "expiry": "2099-01-01T00:00:00Z"}})
+            .to_string(),
+        )
+        .unwrap();
+        for (p, want) in [
+            (Provider::Codex, access.as_str()),
+            (Provider::Claude, "sk-ant-oat01-access-claude"),
+            (Provider::Antigravity, "ya29.access-antigravity"),
+        ] {
+            let (mut token, identity) = l.hosted_token(p, "https://relay.example").unwrap();
+            assert_eq!(token.access_token, want, "{p:?}");
+            assert!(token.expires_at > config::now() as i64, "{p:?}");
+            assert_eq!(
+                token.chatgpt_account_id.as_deref(),
+                (p == Provider::Codex).then_some("acct-1")
+            );
+            // The identity binding is a digest, scoped to the gateway.
+            assert_eq!(identity.len(), 64);
+            assert_ne!(
+                identity,
+                l.hosted_token(p, "https://other.example").unwrap().1
+            );
+            token.challenge = "c".repeat(64);
+            let msg = protocol::Control::HostedToken(token);
+            msg.validate().unwrap();
+            let wire = msg.encode();
+            for canary in [
+                "REFRESH-TOKEN-CANARY",
+                "ID-TOKEN-CANARY",
+                "API-KEY-CANARY",
+                "refresh",
+                "id_token",
+                "ada@example.invalid",
+                "user-canary",
+                "subscriptionType",
+            ] {
+                assert!(!wire.contains(canary), "{canary} in {p:?} upload");
+            }
+        }
+        // No identity or no expiry: no export at all.
+        std::fs::write(
+            l.file(Provider::Claude),
+            json!({"claudeAiOauth": {"accessToken": "sk-ant-oat01-access-claude"}}).to_string(),
+        )
+        .unwrap();
+        assert!(l
+            .hosted_token(Provider::Claude, "https://relay.example")
+            .is_none());
     }
 }

@@ -62,6 +62,14 @@ impl DeviceKey {
         self.0.to_bytes()
     }
 
+    /// Domain-separated deterministic capability. Only its digest goes on the socket.
+    pub fn hosted_owner_key(&self, nonce: &str) -> String {
+        let signature = self
+            .0
+            .sign(format!("relay-v2-hosted-owner/{nonce}").as_bytes());
+        format!("hown_{:x}", Sha256::digest(signature.to_bytes()))
+    }
+
     pub fn public(&self) -> VerifyingKey {
         self.0.verifying_key()
     }

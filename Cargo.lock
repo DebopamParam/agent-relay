@@ -3682,21 +3682,17 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
- "http-body-util",
- "hyper",
- "hyper-util",
  "policy",
  "protocol",
  "provider",
- "rustls-native-certs",
  "sentry",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tokio-tungstenite",
+ "upstream",
 ]
 
 [[package]]
@@ -3718,7 +3714,9 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "upstream",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]
@@ -5587,6 +5585,24 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "upstream"
+version = "0.1.10"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "policy",
+ "protocol",
+ "provider",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
 
 [[package]]
 name = "ureq"

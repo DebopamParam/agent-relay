@@ -21,7 +21,7 @@ Use Codex, Claude Code, or Antigravity on one computer with the login of another
 
 Each computer runs the **Agent Relay** app (or its terminal twin, `relay`) and keeps one WebSocket open to the gateway, signed in with a device key made when it joined.
 
-- **Logins stay home.** The sharing app dials out to the gateway, so it works behind NAT, and its logins never leave the computer. The gateway never holds a provider credential.
+- **Logins stay home.** The sharing app dials out to the gateway, so it works behind NAT, and its logins never leave the computer. The gateway never holds a provider credential, unless a donor opts a login into Gateway-direct (below): then it holds that login's short-lived access token in memory, never the refresh token.
 - **Sessions stick.** The gateway keeps each agent session on the same donor, so the provider's prompt cache keeps hitting. A session moves when its donor uses up that agent's share or hits the provider's limit. A provider limit benches only until the provider says to retry, or until the full window resets: a 5-hour limit does not wait for the weekly reset. A session idle for longer than the cache lasts (5 minutes by default) has nothing left to lose, so it may also move, if its donor is at least a quarter more loaded than the least loaded one.
 - **Partial answers stay partial.** If a stream ends before its final event or reports an error, the relay marks it failed and stops. It never replays output on another account. Provider outages leave the account eligible. For Codex limits, the relay also checks the provider’s retry and reset times.
 - **Load is shared fairly.** A session that needs a donor goes where the load is lowest for the share that donor still offers. Load is counted in tokens, not sessions, so one long thread weighs more than several small sub-agents, and a donor sharing 40% takes twice the work of one sharing 20%.
@@ -129,6 +129,30 @@ In a terminal, use `relay share --codex-home ~/.codex-work --claude-home ~/.clau
 Repeat either flag for more folders. The flags add to the logins the command normally
 shares. Each login is renewed in its own folder. Select an email in the app or the admin
 dashboard to reveal it, and select it again to hide it.
+
+### Gateway-direct sharing (optional)
+
+By default a shared login serves from your own computer (**Local machine**), which must stay
+online. If the gateway's operator turned on Gateway-direct for that agent, the login's row in
+**Logins** offers **Serve requests from → Gateway-direct (access token only)** with both
+modes' pros and cons. Choosing it sends only the login's short-lived access token to the
+gateway, which keeps it in memory and calls the provider itself, so sharing continues while
+your computer sleeps, until the token or the offline window runs out. Your refresh token
+stays on your computer, which renews the token while it is online. The trade-off: a
+compromised gateway could use that access token outside your limits until it expires, and
+requests leave from the gateway's address. **Stop & wipe token** removes it at once; **Copy
+remote owner link** gives a private page to pause, change shares or wipe from your phone.
+The dashboard, the app's Pool tab and the board label each login `Gateway-direct (verified
+upstream)` or `Local machine`.
+
+Operators enable it per provider in `deploy/.env` (off by default; needs an `https://`
+`RELAY_PUBLIC_URL`, and the provider's terms must allow this use):
+
+```bash
+RELAY_HOSTED_ACCESS_TOKENS=1
+RELAY_HOSTED_PROVIDERS=codex            # comma-separated: codex, claude, antigravity
+RELAY_HOSTED_MAX_OFFLINE_SECONDS=43200  # how long a login serves after its app went away
+```
 
 ### In a terminal (or on a headless Linux VPS over SSH)
 

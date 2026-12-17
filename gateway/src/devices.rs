@@ -147,6 +147,7 @@ impl PendingInvite {
 /// Everything v2 keeps in the state file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct V2 {
+    pub hosted: BTreeMap<String, crate::hosted::Grant>,
     pub devices: Vec<AppDevice>,
     pub invites: Vec<PendingInvite>,
     pub min_version: Option<MinVersion>,
@@ -265,6 +266,7 @@ pub fn load(data: &Value) -> V2 {
         .get("pool_view")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    v2.hosted = serde_json::from_value(data["hosted_grants"].clone()).unwrap_or_default();
     v2.paused = data
         .get("relay_paused")
         .and_then(Value::as_bool)
@@ -356,6 +358,9 @@ pub fn saved(v2: &V2) -> Map<String, Value> {
     }
     if v2.pool_view {
         out.insert("pool_view".into(), json!(true));
+    }
+    if !v2.hosted.is_empty() {
+        out.insert("hosted_grants".into(), json!(v2.hosted));
     }
     if v2.paused {
         out.insert("relay_paused".into(), json!(true));
@@ -613,7 +618,7 @@ pub fn pool_donors(inner: &Inner, t: f64) -> Vec<(Provider, Vec<PoolEntry>)> {
         .map(|p| {
             let mut list: Vec<PoolEntry> = Vec::new();
             for d in &pool.donors {
-                if !d.shares.contains_key(p) || !d.alive(t) {
+                if !d.shares.contains_key(p) || !d.available(*p, t) {
                     continue;
                 }
                 // Only app devices' donors, under the names the dashboard shows.
@@ -669,6 +674,7 @@ pub fn pool_donors(inner: &Inner, t: f64) -> Vec<(Provider, Vec<PoolEntry>)> {
                 list.push(PoolEntry {
                     base_donor_id: base.to_owned(),
                     donor: PoolDonor {
+                        hosted: d.hosted.contains_key(p),
                         name: name(&dev.person),
                         device: name(&dev.name),
                         state: state.into(),
@@ -815,7 +821,7 @@ pub fn pool_board(inner: &Inner, t: f64) -> Value {
                             (
                                 p.clone(),
                                 json!({
-                                    "state": a["state"], "used_tokens": a["used_tokens"],
+                                    "state": a["state"], "hosted": a["hosted"], "used_tokens": a["used_tokens"],
                                     "donation": {"5h": window(&a["donation"]["5h"]),
                                                  "week": window(&a["donation"]["week"])},
                                     "quota": if q.is_null() { Value::Null } else {
@@ -988,6 +994,7 @@ pub fn remove_device(relay: &Relay, inner: &mut Inner, device_id: &str) -> bool 
     let Some(i) = inner.v2.devices.iter().position(|d| d.id == device_id) else {
         return false;
     };
+    crate::hosted::remove_device(inner, device_id);
     let device = inner.v2.devices.remove(i);
     let pool = &mut inner.pool;
     let extras: Vec<String> = pool
@@ -1019,6 +1026,15 @@ pub fn remove_device(relay: &Relay, inner: &mut Inner, device_id: &str) -> bool 
 /// A donor or consumer was removed or reset by the admin: the device loses that role, and
 /// goes when it has none left. With the lock held.
 pub fn unlink(inner: &mut Inner, item: &str) {
+    if let Some(id) = inner
+        .v2
+        .devices
+        .iter()
+        .find(|d| d.donor_id.as_deref() == Some(item))
+        .map(|d| d.id.clone())
+    {
+        crate::hosted::remove_device(inner, &id);
+    }
     let extras: Vec<String> = inner
         .pool
         .donors

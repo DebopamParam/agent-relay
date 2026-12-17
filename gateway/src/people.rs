@@ -100,6 +100,7 @@ pub async fn set_shares(relay: Arc<Relay>, mut req: Req, device_id: &str) -> Res
                                 .into_iter()
                                 .collect();
                         }
+                        crate::hosted::reconcile(inner, device_id);
                         let now = crate::now();
                         let dup_changed = crate::donor::reconcile_duplicates(inner, now);
                         if !dup_changed.is_empty() {

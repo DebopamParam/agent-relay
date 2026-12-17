@@ -225,6 +225,20 @@ async fn set_share(
 }
 
 #[tauri::command]
+async fn set_hosted(
+    engine: State<'_, Arc<Engine>>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    engine.inner().clone().set_hosted(&id, enabled).await
+}
+
+#[tauri::command]
+async fn owner_link(engine: State<'_, Arc<Engine>>, id: String) -> Result<String, String> {
+    engine.owner_link(&id)
+}
+
+#[tauri::command]
 async fn set_login(
     engine: State<'_, Arc<Engine>>,
     id: String,
@@ -368,6 +382,8 @@ pub fn run() {
             set_paused,
             set_share,
             set_login,
+            set_hosted,
+            owner_link,
             add_login,
             set_login_share,
             set_keep_fresh,

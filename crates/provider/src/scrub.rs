@@ -19,6 +19,7 @@ pub const SECRET_PREFIXES: &[&str] = &[
     "lgt_",
     "csm_",
     "dnr_",
+    "hown_",
     "relay-local-",
     "ghp_",
     "gho_",
@@ -54,6 +55,8 @@ pub const SECRET_KEYS: &[&str] = &[
     "private",
     "credential",
     "dsn",
+    "challenge",
+    "account_id",
 ];
 
 /// Words that announce a credential in the next word: `Bearer abc…`.
@@ -569,6 +572,26 @@ mod tests {
             &["plain-words-here"],
         );
         assert_eq!(t, "the admin token is [redacted] ok");
+    }
+
+    #[test]
+    fn hosted_access_material_is_removed() {
+        // Gateway-direct: the owner capability (in a link fragment or a header), an uploaded
+        // `hosted_token` frame, and a provider error echoing the bearer or an account id.
+        let owner = "hown_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let t = clean(&format!(
+            "open https://relay.example/owner#{owner} then Authorization: Bearer {owner}"
+        ));
+        assert!(!t.contains("hown_0123") && !t.contains("89abcdef"), "{t}");
+        let frame = r#"{"type":"hosted_token","challenge":"c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00","access_token":"opaque.access-canary","expires_at":1800000000,"chatgpt_account_id":"acct-canary"}"#;
+        let t = clean(frame);
+        for gone in ["c0ffee00", "opaque.access-canary", "acct-canary"] {
+            assert!(!t.contains(gone), "{gone} in {t}");
+        }
+        assert!(t.contains("1800000000"), "{t}");
+        let t =
+            clean("upstream 401 for ya29.a0AfB_canary-google-access with account_id=acct-canary");
+        assert!(!t.contains("ya29.a0") && !t.contains("acct-canary"), "{t}");
     }
 
     #[test]
