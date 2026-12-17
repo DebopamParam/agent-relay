@@ -543,10 +543,21 @@ impl Engine {
                 .map_or(link.donor.as_ref(), |k| link.accounts.get(k))
                 .filter(|d| d.providers.contains(&p))
                 .ok_or("Enable sharing for this login first.")?;
-            let access = link
-                .welcome()
-                .filter(|w| w.shares.get(p.as_str()).is_some())
-                .and_then(|w| w.hosted_access)
+            let mut welcome = link.welcome();
+            if welcome.is_none() {
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    welcome = link.welcome();
+                    if welcome.is_some() {
+                        break;
+                    }
+                }
+            }
+            let welcome = welcome.ok_or("Reconnecting to the gateway. Try again in a moment.")?;
+            let access = welcome
+                .shares
+                .get(p.as_str())
+                .and(welcome.hosted_access)
                 .ok_or("Hosting unavailable.")?;
             f.hosted.insert(
                 id.into(),
