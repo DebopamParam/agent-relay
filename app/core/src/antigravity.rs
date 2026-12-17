@@ -63,15 +63,19 @@ fn t3_bundled_cli_in(home: &std::path::Path, platform: &str) -> Option<PathBuf> 
     path.is_file().then_some(path)
 }
 
+pub(crate) fn t3_bundled_cli() -> Option<PathBuf> {
+    t3_bundled_cli_in(&config::home_dir(), t3_platform_dir())
+}
+
 /// Resolves the Antigravity CLI binary: uses an explicit path or `agy` on PATH first, then
-/// falls back to T3 Code's bundled `antigravity-acp` binary so T3-Code-only installs can renew.
+/// falls back to T3 Code's bundled `antigravity-acp` binary so T3-Code-only installs work.
 pub(crate) fn resolve_cli(configured: &std::path::Path) -> PathBuf {
     let resolved = crate::launch::resolve(configured);
     if resolved.is_file() {
         return resolved;
     }
     if configured == std::path::Path::new("agy") {
-        if let Some(bundled) = t3_bundled_cli_in(&config::home_dir(), t3_platform_dir()) {
+        if let Some(bundled) = t3_bundled_cli() {
             return bundled;
         }
     }

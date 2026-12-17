@@ -334,7 +334,12 @@ pub fn account_json(
     let accounts: serde_json::Map<String, Value> = agents
         .iter()
         .map(|&a| {
-            let found = launch::which(a.as_str());
+            let cli = if a == Provider::Antigravity {
+                "agy"
+            } else {
+                a.as_str()
+            };
+            let found = launch::which(cli);
             (
                 a.as_str().to_string(),
                 account(paths, a, url, key).to_json(found.as_deref()),
