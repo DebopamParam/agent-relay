@@ -1378,6 +1378,19 @@ fn codex_reset_delay(raw: &[u8], now: f64) -> Option<f64> {
         })
 }
 
+/// Normalize a Codex 429 response: keep a valid `retry-after` header over body reset hints,
+/// drop invalid `retry-after` values, and replace raw upstream error text with a generic body.
+fn normalize_codex_429(meta: &mut Meta, raw: &[u8], now: f64) -> Vec<u8> {
+    if let Some(delay) =
+        policy::relay::retry_after_seconds(meta).or_else(|| codex_reset_delay(raw, now))
+    {
+        meta.insert("retry-after".into(), delay.to_string());
+    } else {
+        meta.remove("retry-after");
+    }
+    error_body("Codex rate limit reached", "usage_limit_reached")
+}
+
 impl JobRun {
     async fn send(&self, msg: Control) -> bool {
         link::send(&self.out, &msg).await
@@ -1615,14 +1628,7 @@ impl JobRun {
                 .and_then(Result::ok)
                 .unwrap_or_default();
                 if provider == Provider::Codex && resp.status == 429 {
-                    if let Some(delay) = policy::relay::retry_after_seconds(&meta)
-                        .or_else(|| codex_reset_delay(&raw, config::now()))
-                    {
-                        meta.insert("retry-after".into(), delay.to_string());
-                    } else {
-                        meta.remove("retry-after");
-                    }
-                    error_body("Codex rate limit reached", "usage_limit_reached")
+                    normalize_codex_429(&mut meta, &raw, config::now())
                 } else {
                     let secrets: Vec<&str> = login.secrets.iter().map(String::as_str).collect();
                     provider::redact(&raw, &secrets)
@@ -2260,5 +2266,26 @@ mod tests {
         .unwrap();
         d.lock().logins.0 = None;
         assert_eq!(d.current_logins(), vec![Provider::Codex]);
+    }
+
+    #[test]
+    fn codex_429_prefers_retry_after_header_and_scrubs_raw_body() {
+        let raw = br#"{"error":{"type":"usage_limit_reached","message":"org_secret_email@example.com hit limit","resets_in_seconds":300}}"#;
+        let mut meta = Meta::from([("retry-after".into(), "45".into())]);
+        let body = normalize_codex_429(&mut meta, raw, 1_000.0);
+        assert_eq!(meta.get("retry-after").map(String::as_str), Some("45"));
+        let text = String::from_utf8(body).unwrap();
+        assert!(!text.contains("org_secret_email@example.com"));
+        assert!(text.contains("usage_limit_reached"));
+
+        // Invalid header falls back to bounded resets_in_seconds from the body.
+        let mut bad_meta = Meta::from([("retry-after".into(), "not-a-number".into())]);
+        let _ = normalize_codex_429(&mut bad_meta, raw, 1_000.0);
+        assert_eq!(bad_meta.get("retry-after").map(String::as_str), Some("300"));
+
+        // Invalid header and no valid body delay clears retry-after completely.
+        let mut no_delay = Meta::from([("retry-after".into(), "-5".into())]);
+        let _ = normalize_codex_429(&mut no_delay, br#"{"error":{"type":"other"}}"#, 1_000.0);
+        assert!(!no_delay.contains_key("retry-after"));
     }
 }
