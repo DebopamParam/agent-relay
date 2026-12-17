@@ -76,16 +76,21 @@ pub(super) fn poll(relay: &Arc<Relay>, inner: &mut Inner, key: &str) {
     let relay = relay.clone();
     lease.poll = Some(
         tokio::spawn(async move {
-            let at = crate::now();
             let sample = tokio::time::timeout(Duration::from_secs(20), async {
                 if p == Provider::Codex {
-                    upstream::codex_usage(&target, &headers.0, at)
+                    upstream::codex_usage(&target, &headers.0, crate::now())
                         .await
-                        .map(Reading::Codex)
+                        .map(|mut r| {
+                            r.read_at = crate::now();
+                            Reading::Codex(r)
+                        })
                 } else {
-                    upstream::antigravity::catalog(&target, &headers.0, None, at, cached)
+                    upstream::antigravity::catalog(&target, &headers.0, None, crate::now(), cached)
                         .await
-                        .map(Reading::Google)
+                        .map(|mut c| {
+                            c.reading.read_at = crate::now();
+                            Reading::Google(c)
+                        })
                 }
             })
             .await
@@ -105,30 +110,40 @@ pub(super) fn poll(relay: &Arc<Relay>, inner: &mut Inner, key: &str) {
                 return;
             };
             match sample {
-                Ok(Reading::Codex(r)) if d.note_codex_usage(r) => {
-                    l.fresh = r.read_at + provider::CODEX_USAGE_FRESH_SECONDS;
-                    d.quota.insert(p, r.quota);
+                Ok(Reading::Codex(r)) => {
+                    // Always mark the hosted lease fresh when the gateway's own poll succeeds,
+                    // even if the donor's own clock was slightly ahead on an earlier WS report.
+                    if d.note_codex_usage(r) {
+                        d.quota.insert(p, r.quota);
+                    }
+                    let read_at = d
+                        .codex_usage
+                        .map_or(r.read_at, |existing| existing.read_at.max(r.read_at));
+                    l.fresh = read_at + provider::CODEX_USAGE_FRESH_SECONDS;
                 }
                 Ok(Reading::Google(c)) => {
                     let share = AntigravityShareReading {
                         read_at: c.reading.read_at,
                         gemini: c.reading.quota.gemini(),
                     };
-                    if d.note_antigravity_usage(&share, crate::now()) {
-                        if let Some(q) = share.gemini {
-                            l.fresh = share.read_at + provider::antigravity::FRESH_SECONDS;
-                            d.quota.insert(p, q);
-                            l.catalog = Some(Arc::new(c));
-                        } else {
-                            l.fresh = 0.;
-                        }
+                    let _ = d.note_antigravity_usage(&share, crate::now());
+                    if let Some(q) = share.gemini {
+                        l.fresh = share.read_at + provider::antigravity::FRESH_SECONDS;
+                        d.quota.insert(p, q);
+                        l.catalog = Some(Arc::new(c));
+                    } else {
+                        l.fresh = 0.;
                     }
                 }
                 Err(401) => invalidate(inner, &key, true),
                 Err(429) => {
                     inner.pool.bench(&donor, p, &Meta::new(), crate::now());
                 }
-                _ => return,
+                _ => {
+                    // Transient upstream poll failure: retry soon rather than waiting 5 minutes.
+                    l.next_poll = Instant::now() + Duration::from_secs(15);
+                    return;
+                }
             }
             apply(inner, &key);
             changed(&relay, inner, true);
