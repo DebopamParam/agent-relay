@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=1920,height=1080">
+  <title>Agent Relay · Share coding capacity</title>
+  <link rel="stylesheet" href="github-demo/shared.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="stage" data-composition-id="main" data-fps="30" data-no-timeline data-start="0" data-duration="67.31" data-width="1920" data-height="1080">
+    <section id="sharing" class="clip" data-start="0" data-duration="23.7" data-track-index="0"></section>
+    <section id="gateway" class="clip" data-start="23.7" data-duration="21" data-track-index="0"></section>
+    <section id="using" class="clip" data-start="44.7" data-duration="22.61" data-track-index="0"></section>
+    <audio id="hook-voice" src="audio/01_hook.wav" data-start="0.4" data-duration="10.063" data-track-index="1"></audio>
+    <audio id="circle-voice" src="audio/02_circles.wav" data-start="11.013" data-duration="12.362" data-track-index="1"></audio>
+    <!-- Omit the superseded database name in the original take. Keep a short breath after “gateway”. -->
+    <audio id="pool-voice" src="audio/03_gateway.wav" data-start="23.925" data-duration="4.065" data-fade-out="0.012" data-track-index="1"></audio>
+    <audio id="pool-voice-tail" src="audio/03_gateway.wav" data-start="28.075" data-media-start="4.952" data-duration="5.703" data-fade-in="0.008" data-track-index="1"></audio>
+    <audio id="direct-voice" src="audio/04_hosted.wav" data-start="35.13" data-duration="9.297" data-track-index="1"></audio>
+    <audio id="apps-voice" src="audio/05_apps_and_cta.wav" data-start="44.976" data-duration="20.784" data-track-index="1"></audio>
+  </main>
+  <script>
+    // Studio chapters. Each beat inside a chapter is animated on the same clock.
+    function chapter(id, beats) {
+      document.getElementById(id).innerHTML = beats.map(beat =>
+        '<div class="beat stack" id="' + beat + '"></div>').join('');
+    }
+    chapter('sharing', ['hook','circle']);
+    chapter('gateway', ['stack','pool','desktop','direct']);
+    chapter('using', ['apps','security','download']);
+  </script>
+  <script src="github-demo/shared.js"></script>
+  <script src="timeline.js"></script>
+</body>
+</html>

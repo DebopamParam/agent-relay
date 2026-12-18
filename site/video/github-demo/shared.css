@@ -1,0 +1,64 @@
+@font-face{font-family:Inter;src:url("assets/inter.woff2") format("woff2");font-weight:100 900}
+@font-face{font-family:"JetBrains Mono";src:url("assets/jetbrains-mono.woff2") format("woff2");font-weight:100 800}
+:root {
+  --ink:#f5f5f7; --dim:#b3b3bf; --blue:#9bb3ff; --green:#38d39f;
+  --canvas:#0b0b0c; --glass:#131316; --edge:#303036;
+  --mono:"JetBrains Mono",monospace;
+}
+* {box-sizing:border-box; margin:0}
+body {overflow:hidden; background:var(--canvas); color:var(--ink); font:500 32px/1.3 Inter,sans-serif; letter-spacing:-.025em}
+main,.stage,.clip {position:absolute; inset:0; overflow:hidden}
+.stage {width:1920px; height:1080px; background:radial-gradient(ellipse at 50% 52%, #181b285c, transparent 74%),var(--canvas)}
+.stage::before {content:""; position:absolute; inset:0; background:radial-gradient(#9bb3ff28 1px,transparent 1.5px) center/32px 32px; mask-image:radial-gradient(ellipse,black,transparent 78%)}
+.clip,.stack {display:flex; flex-direction:column; justify-content:center; align-items:center}
+.row,.brand,.badge,.peer,.option,.cell {display:flex; align-items:center; gap:18px}
+.spread {justify-content:space-between}
+.brand {font-weight:620; letter-spacing:-.045em}
+.mark {width:1.18em; height:1.18em; fill:none; stroke:var(--blue); stroke-width:2.6; stroke-linecap:round}
+.mark path:first-child {stroke:var(--ink)}
+h1,h2 {font-weight:590; line-height:1.08; letter-spacing:-.06em}
+h1 {font-size:110px}
+h2 {font-size:82px}
+em {color:var(--blue); font-style:normal}
+.kicker,.mono,code {font:500 29px/1.35 var(--mono); letter-spacing:-.02em}
+.kicker {color:var(--blue); text-transform:uppercase; letter-spacing:.1em}
+.sub {font-size:29px; color:var(--dim); letter-spacing:-.02em}
+.panel {background:linear-gradient(128deg,#1a1a20 0%,var(--glass) 53%); border:2px solid var(--edge); border-radius:32px; box-shadow:0 32px 80px #0004,inset 0 1px #ffffff08}
+.badge {background:#122921; color:var(--green); font-size:29px; border-radius:14px; padding:9px 17px; gap:12px; letter-spacing:-.015em}
+.badge::before,.dot {content:""; display:inline-block; width:12px; height:12px; background:var(--green); border-radius:50%}
+.icon {width:54px; height:54px; fill:none; stroke:var(--blue); stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round}
+.meter {height:11px; border-radius:10px; background:#2e2e36; overflow:hidden}
+.meter i {display:block; background:var(--blue); height:100%; transform-origin:left; border-radius:inherit}
+.head {width:1640px; margin-bottom:65px}
+.head h2 {margin-top:15px}
+.head .brand {font-size:37px}
+.links {fill:none; stroke:#3f4558; stroke-width:3; stroke-linecap:round}
+.flow {stroke:var(--blue); stroke-width:6; stroke-dasharray:22 178; filter:drop-shadow(0 0 8px #9bb3ff88)}
+/* Each screen shows the same phrase, with complementary permissions. */
+.pair {width:1640px; position:relative; display:flex; justify-content:space-between; align-items:center}
+.laptop {width:660px; position:relative; padding:39px 37px 46px; border:7px solid #373841; border-bottom:12px solid #32323b; border-radius:34px 34px 18px 18px; box-shadow:inset 0 0 0 6px #070709,0 30px 70px #0006; background:#101013}
+.laptop::after {position:absolute; content:""; height:19px; bottom:-25px; left:-37px; right:-37px; background:linear-gradient(#63646a,#303039); border-radius:3px 3px 25px 25px}
+.peer {justify-content:space-between; font-size:35px; font-weight:600}
+.phrase {padding:24px 0; margin:30px 0 24px; border-block:1px solid #35353b}
+.phrase code {display:block; font-size:31px; color:var(--blue); margin-top:12px}
+.option {font-size:29px; margin-top:16px}
+.box {width:30px; height:30px; border:2px solid #767681; border-radius:8px; display:grid; place-items:center}
+.tick {width:30px; height:30px; background:var(--blue); border-radius:8px; color:var(--canvas); font:700 23px/30px Inter; text-align:center; margin:-2px}
+.bridge {position:relative; gap:26px; width:320px}
+.bridge .icon {stroke:var(--green); width:64px; height:64px}
+.bridge .mono {color:var(--green)}
+.footnote {margin-top:86px; gap:40px}
+.footnote span + span {border-left:2px solid #393941; padding-left:40px}
+.board {width:1640px; padding:38px 48px; background:radial-gradient(ellipse at 50% 45%,#1e2332 0%,transparent 55%),var(--glass)}
+.board .map {height:344px; position:relative; margin:12px 0}
+.map svg.links {position:absolute; width:100%; height:100%; inset:0}
+.nodes {width:360px; display:grid; gap:22px; z-index:1}
+.cell,.hub {background:#1e1e23; border:2px solid #34343c; border-radius:20px; padding:23px 27px}
+.cell {font-size:30px; height:90px}
+.cell .sub {margin-left:auto}
+.hub {position:relative; gap:16px; width:242px; height:205px; font-size:32px; font-weight:580; box-shadow:0 16px 50px #0004}
+.matrix {width:70px; height:70px; background:radial-gradient(var(--blue) 4px, transparent 5px) 0 0/14px 14px}
+.caps {border-top:1px solid #36363e; display:grid; grid-template-columns:1fr 1fr; gap:92px; padding-top:30px}
+.cap .row {font-size:29px; margin-bottom:18px}
+.cap .mono {color:var(--blue)}
+.tick::after {content:""; display:block; width:7px; height:15px; border:solid #111319; border-width:0 3px 3px 0; transform:translate(10px,4px) rotate(42deg)}

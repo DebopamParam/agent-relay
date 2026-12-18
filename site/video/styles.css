@@ -1,0 +1,61 @@
+.beat {position:absolute; inset:38px 0}
+#hook .brand {position:absolute; top:208px; font-size:128px; gap:34px}
+#hook .mark,#download .mark {filter:drop-shadow(0 0 40px #9bb3ff4d)}
+#hook .limit {position:absolute; width:1120px; top:486px; padding:52px 58px}
+.limit .row {font-size:38px; margin-bottom:30px}
+.limit .meter {height:28px; position:relative}
+.limit .meter::after {content:""; position:absolute; inset:0; background:repeating-linear-gradient(90deg,transparent 0 22px,#131316 22px 26px)}
+.limit .meter i {background:#ff9a80}
+.limit .mono {color:#ff9a80}
+.fan {position:absolute; top:386px; width:1300px; height:490px; display:flex; align-items:center; justify-content:space-between}
+.fan .links {position:absolute; width:100%; height:100%}
+.fan .node {width:504px; gap:15px; padding:54px 0; position:relative; font-size:50px; font-weight:590}
+.providers {position:relative; display:grid; gap:24px}
+.provider {padding:27px 34px; width:448px; font-size:36px; border-radius:22px}
+.provider i {width:16px; height:16px; border-radius:5px; background:#ef9366}
+.provider:nth-child(2) i {background:#d9d9de}
+.provider:nth-child(3) i {background:#69a6ff}
+.provider b {margin-left:auto; color:var(--green); font:500 29px var(--mono)}
+#stack .deployment {gap:0; width:1640px; padding:58px; border-radius:44px; border:2px dashed #414559; background:#10111999}
+.service {width:622px; height:328px; gap:21px; font-size:48px; font-weight:580}
+.service .icon {width:82px; height:82px}
+.service .sub {font-weight:450}
+.deployment .links {width:276px}
+#desktop img {border-radius:26px; border:2px solid var(--edge); box-shadow:0 36px 85px #0009}
+#direct .head {margin-bottom:55px}
+.chain {width:1640px; gap:0}
+.chain .links {width:144px}
+.chain .panel {width:450px; height:434px; gap:22px; font-size:39px; font-weight:570}
+.chain .icon {width:85px; height:85px}
+.chain .sub {font-size:29px; font-weight:450}
+.chain .vault {border-color:#435377; background:linear-gradient(160deg,#1d253a,#131316)}
+.device {perspective:720px; height:136px; justify-content:end}
+.lid {width:200px; height:129px; border:6px solid #717580; border-radius:14px 14px 6px 6px; transform-origin:bottom; background:#1b1f2b}
+.lid .mark {font-size:69px}
+.base {height:10px; width:238px; border-radius:0 0 20px 20px; background:#a4a6af}
+.vault .icon {stroke:var(--green)}
+.wipe {font:550 29px Inter; background:#351a20; color:#ffabb1; border:2px solid #753742; border-radius:15px; padding:20px 30px}
+#direct .footnote {margin-top:62px}
+.tools {width:1640px; gap:38px}
+.terminal,.connect {padding:46px; height:456px; width:801px}
+.terminal {background:linear-gradient(130deg,#17181e,#101013)}
+.terminal .kicker,.connect .kicker {margin-bottom:37px}
+.cmd {font:500 52px/1.72 var(--mono); letter-spacing:-.04em}
+.cmd em {margin-right:32px}
+.cmd code {display:inline-block; vertical-align:middle; font:inherit; letter-spacing:inherit; white-space:nowrap}
+.chips {display:grid; grid-template-columns:1fr 1fr; gap:18px}
+.chip {background:#202025; border:1px solid #36363f; border-radius:17px; padding:19px 28px; font-size:34px}
+#apps .footnote {margin-top:56px}
+#security .rules {display:grid; grid-template-columns:1fr 1fr; gap:30px; width:1640px}
+.rule {height:182px; font-size:42px; gap:30px; padding:36px 44px; font-weight:540}
+.rule .icon {flex:none; width:65px; height:65px}
+#download {gap:50px}
+#download .brand {font-size:136px; gap:32px}
+#download .address {font:500 52px var(--mono); letter-spacing:-.04em; color:var(--blue)}
+#download .row {font-size:35px; color:var(--dim); gap:32px}
+#download .row i {width:7px; height:7px; border-radius:50%; background:#6e7486}
+#download .kicker {color:var(--green)}
+
+.device {position:relative}
+.moon {position:absolute; top:12px}
+.moon .icon {width:68px; height:68px}
