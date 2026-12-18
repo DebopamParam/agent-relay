@@ -1,7 +1,9 @@
 <!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark"><meta name="theme-color" content="#0b0b0c">
 <title>Remote sharing · Agent Relay</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Ccircle cx='12' cy='12' r='8.5' stroke='%239bb3ff' stroke-width='2.4' stroke-dasharray='38 16'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/assets/ui.css">
 <script src="/assets/owner.js" defer></script>
 </head><body data-page="login"><main class="login"><div class="login-card">
@@ -12,7 +14,7 @@
 <div class="field"><label for="week">Weekly share (%)</label><input class="input" id="week" type="number" step="any" min="0" max="90" required></div>
 <label><input id="paused" type="checkbox"> Pause new requests</label>
 <p class="hint">The admin’s caps still apply. Running answers finish when paused.</p>
-<button class="btn" type="submit">Save changes</button>
-<button class="btn" id="stop" type="button">Stop &amp; wipe token</button>
+<button class="btn btn-primary" type="submit">Save changes</button>
+<button class="btn btn-danger" id="stop" type="button">Stop &amp; wipe token</button>
 </form><p class="hint">Wiping stops running requests and disables this grant. Revoke access with the provider if you suspect a copy was made.</p>
 </div></main></body></html>

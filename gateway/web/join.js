@@ -135,7 +135,7 @@
     const mac = gui.some((d) => d.os === 'macos');
     const win = gui.some((d) => d.os === 'windows');
     const missing = [!mac && 'macOS', !win && 'Windows'].filter(Boolean);
-    $('others').textContent = missing.length ? `${missing.join(' and ')}: coming soon.` : '';
+    $('others').textContent = missing.length ? `Not uploaded to this gateway yet: ${missing.join(' and ')}.` : '';
     $('others').hidden = !missing.length;
     // The macOS app is not notarized by Apple and the Windows installer is not signed: the
     // first launch needs a step (see below).
