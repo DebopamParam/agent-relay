@@ -1,0 +1,45 @@
+Deploy Agent Relay on my VPS and leave me a short operations guide. Work on the VPS directly or use my existing SSH connection. Get my hostname and confirm the intended server and deployment directory before making changes. Preserve existing services, data, firewall access and credentials. Never put secrets, invite URLs, private owner links, or .env contents in chat, logs, commits, or shell history.
+
+1. Inspect the server and source
+
+Check Docker Engine, Docker Compose v2.24+, Git, disk space, ports 80 and 443, and DNS. Use an existing checkout or run git clone https://github.com/DebopamParam/agent-relay.git and cd agent-relay. Record the revision. Read deploy/README.md, deploy/.env.example, deploy/compose.yaml, docs/SECURITY.md, and docs/HOSTING.md if present. Inspect existing configuration before initializing. Ask before replacing a proxy, migrating data, or interrupting existing users.
+
+2. Configure the Docker Compose stack
+
+Use the repository's deploy/relay wrapper. If deploy/compose.standalone.yaml exists and the wrapper supports it, use RELAY_STACK=standalone in deploy/.env for Caddy, the Rust gateway and its database. For built-in error reports and log search, or if standalone is absent, use the full deploy/compose.yaml stack with Bugsink and VictoriaLogs. Keep an existing installation on its current stack unless I request a change.
+
+Point the hostname's DNS A/AAAA records to this VPS, using DNS-only mode for Caddy automatic HTTPS. Allow inbound TCP 80 and 443, optionally UDP 443, and keep SSH access. Only Caddy should publish ports. Do not expose the gateway, database or monitoring services directly.
+
+On a new installation, set umask 077 and run deploy/relay init >/dev/null from the repo root. It generates credentials. Keep deploy/.env and any deploy/bugsink.env mode 600. Edit deploy/.env in place without printing it. Substitute my actual DNS name in these settings.
+
+RELAY_DOMAIN=relay.example.com
+RELAY_PUBLIC_URL=https://relay.example.com
+RELAY_EDGE=auto
+RELAY_DATA_DIR=/srv/agent-relay
+
+Keep the generated strong RELAY_ADMIN_TOKEN private. Preserve it on upgrades. Tell me how to retrieve it directly on the server. Confirm the gateway mount persists across container replacement, normally /srv/agent-relay/gateway on the host at /data in the container. Check which database the checked-out Compose file uses. If it defines a PostgreSQL db service, keep it on the private Compose network with a persistent volume and no published port. Preserve the generated RELAY_DB_PASSWORD and let Compose construct RELAY_DATABASE_URL. Check that the PostgreSQL data mount persists outside the container. Verify the database health check and the gateway connection without printing the URL. On SQLite revisions verify /data/relay.db and its parent directory are writable by the gateway user. On older JSON revisions preserve state.json and usage.json and follow the repository migration guide before switching storage. Never create a blank database over existing state.
+
+Leave Gateway-direct disabled unless I approve it for specific providers and their terms permit it. For all three, the settings are
+RELAY_HOSTED_ACCESS_TOKENS=1
+RELAY_HOSTED_PROVIDERS=codex,claude,antigravity
+Restrict that list to approved providers. HTTPS and individual donor opt-in are required. The gateway holds short-lived access tokens in RAM. A compromised gateway could use them until expiry. Refresh tokens stay on the donor machine. Explain the offline limit and show donors how to use Copy remote owner link and Stop & wipe token.
+
+For Codex clients use only exact approved names in RELAY_CODEX_CLIENTS, comma-separated. For example, set RELAY_CODEX_CLIENTS=T3 Code if needed. Verify from a joined device with relay account check codex --client-name 'T3 Code'. Leave this empty for the standard CLI.
+
+Slack alerts are optional. With my approval, configure RELAY_SLACK_WEBHOOK for an incoming webhook or RELAY_SLACK_BOT_TOKEN plus RELAY_SLACK_CHANNEL for a bot invited to the channel. The bot needs chat:write and users:read for posting and name lookup. Keep credentials in the protected env file. Configure user mappings in People. Leave Slack blank otherwise.
+
+3. Start and check
+
+Set COMPOSE_FILE to deploy/compose.standalone.yaml or deploy/compose.yaml to match the selected stack. Validate quietly with docker compose --env-file deploy/.env -f "$COMPOSE_FILE" config --quiet. Run deploy/relay up, then deploy/relay status. Check curl -fsS https://MY_HOSTNAME/health with my actual hostname, valid TLS and an ok response. Verify /login and authenticated dashboard access without disclosing the admin token. Check that only intended ports are public. Report failures with redacted diagnostics. Run deploy/relay up again after env changes.
+
+4. Walk me through day-to-day use
+
+Sign in at https://MY_HOSTNAME/login with RELAY_ADMIN_TOKEN. In Add person, name the person and computer. Choose Shares, Uses, or both. Set the donor's maximum percentages for each agent's five-hour and weekly windows. Set hourly and daily token budgets and concurrent requests for consumers. Send each single-use link privately to the intended recipient. They open it in Agent Relay, verify the gateway and role, adjust their share sliders below the caps, and press Start. Use People to change limits, revoke an unused invite, or remove a device.
+
+In Settings, enable Show the pool in the apps only if members may see each other's device names, usage and availability. Verify the read-only Pool tab on a joined app. Keep the desktop app or relay serve running. Use relay claude, relay codex, or relay agy for the pool. Bare commands keep using local logins. In the dashboard use Pause relay to reject new consumer requests with 503 while retaining dashboard access, then Resume relay to restore routing. Demonstrate on a test pool or with my permission.
+
+5. Back up, recover and update
+
+Schedule a protected off-host backup with my approval. Use deploy/relay backup and check its archive contents against the storage format of the installed version. For PostgreSQL, verify the backup includes a pg_dump of the gateway database and rehearse pg_restore into an isolated database using the matching deployment guide. For SQLite, also take a consistent online snapshot of the actual host database using sqlite3 "$DB" ".backup '$SNAPSHOT'" with DB set to the persistent relay.db and SNAPSHOT a fresh absolute path in a private directory. Confirm sqlite3 "$SNAPSHOT" 'PRAGMA integrity_check;' returns ok. Never copy a live database file alone or omit pending WAL data. Protect snapshots, env files, certificates and backups as credentials, encrypt them off-host, and test restoration on an isolated machine. Use deploy/relay restore ARCHIVE only into an empty data directory, following the matching release guide. Do not overwrite production data.
+
+Before updating, record the running revision, verify a restorable backup and review release notes and migrations. In a clean checkout on the intended branch use git pull --ff-only and deploy/relay update to rebuild and restart the container stack. Recheck health, login, dashboard and a joined device. If migration or health checks fail, stop and explain recovery from the recorded revision and backup. Hand me the deployment path, version, public URL, checks performed, backup location and exact ongoing commands, with secrets omitted.

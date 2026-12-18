@@ -1,0 +1,16 @@
+{
+  "name": "agent-relay-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "wrangler types && tsc --noEmit",
+    "test": "wrangler types && tsc --noEmit false --outDir .wrangler/test --rootDir src && node --test test/*.test.js",
+    "dry-run": "wrangler deploy --dry-run"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261216.0",
+    "typescript": "7.1.2",
+    "wrangler": "4.176.0"
+  }
+}

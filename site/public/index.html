@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0b0b0c">
+  <meta name="description" content="Pool unused Claude Code, Codex, and Antigravity subscription capacity with friends or a team. Pair directly or run a gateway on your own server.">
+  <title>Agent Relay — Share your coding agent quota</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Ccircle cx='12' cy='12' r='8.5' stroke='%239bb3ff' stroke-width='2.4' stroke-dasharray='38 16'/%3E%3C/svg%3E">
+  <link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/site.css">
+  <script type="module" src="/site.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="ring" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" stroke-width="2.4" stroke-dasharray="38 16" stroke-linecap="butt"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="server" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h1m-1 11h1"/></symbol>
+    <symbol id="desktop" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+    <symbol id="peers" viewBox="0 0 24 24"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/><path d="m10.5 8-4 7m7-7 4 7M8 18h8"/></symbol>
+    <symbol id="board" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18M10 9v12"/></symbol>
+    <symbol id="phone" viewBox="0 0 24 24"><rect x="5.5" y="2" width="13" height="20" rx="2.5"/><path d="M11 18.5h2"/></symbol>
+    <symbol id="sliders" viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></symbol>
+    <symbol id="terminal" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9-1h7"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5zM8 12l3 3 5-6"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16a2 2 0 0 1-1-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 1"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M6 4 20 12 6 20z"/></symbol>
+    <symbol id="git" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 1a11.2 11.2 0 0 0-3.54 21.83c.56.1.77-.24.77-.54v-2.1c-3.13.68-3.79-1.33-3.79-1.33-.51-1.3-1.25-1.65-1.25-1.65-1.02-.7.08-.68.08-.68 1.13.08 1.73 1.16 1.73 1.16 1 1.72 2.63 1.22 3.27.93.1-.73.39-1.22.71-1.5-2.5-.28-5.12-1.24-5.12-5.55 0-1.23.44-2.23 1.16-3.02-.12-.28-.5-1.42.11-2.97 0 0 .95-.3 3.09 1.15a10.7 10.7 0 0 1 5.63 0c2.14-1.45 3.08-1.15 3.08-1.15.61 1.55.23 2.69.11 2.97a4.35 4.35 0 0 1 1.16 3.02c0 4.32-2.63 5.26-5.14 5.54.41.35.77 1.04.77 2.1v3.08c0 .3.2.65.78.54A11.2 11.2 0 0 0 12 1Z"/></symbol>
+  </svg>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="#main"><svg><use href="#ring"/></svg>Agent Relay</a>
+      <nav id="navigation" aria-label="Main">
+        <a href="#features">Features</a><a href="#compare">Circles vs Gateway</a>
+        <a href="#host-gateway">Host a Gateway</a><a href="#downloads">Downloads</a>
+        <a href="https://github.com/DebopamParam/agent-relay"><svg><use href="#git"/></svg>GitHub</a>
+      </nav>
+      <a class="button primary small" href="#downloads"><svg><use href="#down"/></svg>Download</a>
+      <button id="menu" aria-label="Toggle navigation" aria-expanded="false" aria-controls="navigation"><svg viewBox="0 0 24 24"><path d="M3 7h18M3 17h18"/></svg></button>
+    </div>
+  </header>
+  <main class="wrap" id="main">
+    <section class="hero">
+      <div class="intro">
+        <a class="badge" href="https://github.com/DebopamParam/agent-relay/blob/main/Cargo.toml"><svg><use href="#shield"/></svg>MIT Open Source <i>·</i> Rust <i>·</i> Zero Unsafe</a>
+        <h1>Share your spare<br><span>AI coding quota.</span></h1>
+        <p>Pool unused <strong>Claude Code</strong>, <strong>Codex</strong>, and <strong>Antigravity</strong> subscription capacity with your team or a private circle of up to 10 friends. Use the desktop app, your terminal, or your editor.</p>
+        <div class="actions">
+          <a class="button primary" id="download" href="#downloads"><svg><use href="#down"/></svg><span>Download Agent Relay</span></a>
+          <a class="button" href="#host-gateway"><svg><use href="#server"/></svg>Host a Gateway</a>
+        </div>
+        <a class="source" href="https://github.com/DebopamParam/agent-relay"><svg><use href="#git"/></svg>View on GitHub<svg><use href="#arrow"/></svg></a>
+      </div>
+      <div class="art" aria-hidden="true">
+        <canvas width="1200" height="1080" id="orbit"></canvas>
+        <div class="node claude"><svg viewBox="0 0 40 40"><path fill="#e58a5c" stroke="none" d="m17 2 4-.8 1 13 6-11 3 2-6 11 11-6 2 4-12 5 13 1-.5 4-13-1 11 7-3 3-10-8 5 12-4 1-4-12-1 13h-4l1-13-8 11-3-3 9-10-12 5-1-4 12-4-13-2 1-4 12 2-10-8 3-3 9 8-4-12 4-1 3 12Z"/></svg></div>
+        <div class="node codex"><svg viewBox="0 0 40 40"><path d="m19 3-12 7q-3 2-3 6v9q0 4 4 6l9 5q3 2 6 0l10-6q3-2 3-6v-9q0-4-4-6L22 3q-1.5-.8-3 0Z" stroke-width="3.2"/><path d="m12 15 6 5-6 5m10 0h6" stroke-width="3.2"/></svg></div>
+        <div class="node agy"><svg viewBox="0 0 40 40"><defs><linearGradient id="spectrum" x2="1" y2=".4"><stop stop-color="#38d39f"/><stop offset=".45" stop-color="#5ea8ff"/><stop offset=".72" stop-color="#9bb3ff"/><stop offset="1" stop-color="#f87171"/></linearGradient></defs><path d="M3 32C11 32 12 8 20 8S29 32 37 32" stroke="url(#spectrum)" stroke-width="6.5"/></svg></div>
+      </div>
+    </section>
+    <section class="showcase" aria-label="Product tour">
+      <div class="tabs" role="group" aria-label="Choose a product view">
+        <button data-view="demo" hidden><svg><use href="#play"/></svg>Demo</button>
+        <button data-view="desktop" aria-pressed="true"><svg><use href="#desktop"/></svg>Desktop App</button>
+        <button data-view="circles"><svg><use href="#peers"/></svg>Private Circles</button>
+        <button data-view="dashboard"><svg><use href="#board"/></svg>Gateway Dashboard</button>
+        <button data-view="owner"><svg><use href="#phone"/></svg>Remote Owner Control</button>
+      </div>
+      <div class="stage">
+        <video hidden controls playsinline preload="metadata" poster="/shots/dashboard.png" aria-label="Agent Relay product demo"><source src="/media/agent-relay-demo.mp4" type="video/mp4"></video>
+        <img id="shot" hidden alt="">
+        <div class="tour" aria-live="polite">
+          <div><h2>Use the pool from your terminal.</h2><p>Start Agent Relay on your desktop, then run one of these commands. Bare commands keep using your own account.</p></div>
+          <div class="examples"><code>relay claude</code><code>relay codex</code><code>relay agy</code></div>
+        </div>
+      </div>
+    </section>
+    <div class="workflow"><span>Use the relay in</span><b>T3 Code</b><b>Zed</b><b>VS Code</b><b>Cursor</b><b>Conductor</b><b>herdr</b></div>
+
+    <section id="compare" class="block">
+      <div class="label">Circles vs Gateway</div>
+      <h2>Two ways to share.</h2>
+      <div class="pair">
+        <article>
+          <svg><use href="#peers"/></svg>
+          <h3>Private Circles</h3>
+          <p>Pair with up to 10 friends. No server to run and no VPN to set up.</p>
+          <ul>
+            <li>Compare the four-word verification phrase (SAS) on a call. iroh uses end-to-end encrypted QUIC, with a relay fallback when a direct connection fails.</li>
+            <li>Choose <strong>Can use my quota</strong> and <strong>Can receive my prompts</strong> separately for each friend.</li>
+            <li>Set local rolling five-hour and weekly token caps. Revoke a friend or stop the circle at any time.</li>
+          </ul>
+          <a href="https://github.com/DebopamParam/agent-relay#private-circles">Create a circle <svg><use href="#arrow"/></svg></a>
+        </article>
+        <article>
+          <svg><use href="#server"/></svg>
+          <h3>Team Gateway</h3>
+          <p>Host one Rust gateway on your server with Docker Compose, automatic Caddy HTTPS, and persistent storage.</p>
+          <ul>
+            <li>Invite teammates, set donor percentages and consumer budgets, and watch traffic on the live board.</li>
+            <li>Opt in to <strong>Gateway-direct</strong> to share while a laptop sleeps. A short-lived access token stays in RAM until it or the offline window expires.</li>
+            <li>Use your private <code>/owner</code> link to pause sharing or select <strong>Stop &amp; wipe token</strong> remotely.</li>
+          </ul>
+          <a href="#host-gateway">Host a Gateway <svg><use href="#down"/></svg></a>
+        </article>
+      </div>
+    </section>
+    <section id="features" class="block">
+      <div class="label">Features</div>
+      <h2>How the relay works.</h2>
+      <div class="grid">
+        <article><svg><use href="#shield"/></svg><h3>Separate provider routes</h3><p>The gateway rebuilds requests from allowed fields. Both the gateway and the sharing app check that each model belongs to its provider.</p></article>
+        <article><svg><use href="#sliders"/></svg><h3>Limits you control</h3><p>Keep logins on your own machine by default. Set five-hour and weekly limits, lower your share, or pause it immediately.</p></article>
+        <article><svg><use href="#terminal"/></svg><h3>Your usual coding tools</h3><p>Use the <strong>Other apps</strong> setup prompt and bundled skill to add a separate relay account in T3 Code, Zed, VS Code, Cursor, Conductor, or herdr.</p><div class="commands"><code>relay claude</code><code>relay codex</code><code>relay agy</code></div></article>
+        <article><svg><use href="#lock"/></svg><h3>Private keys stay local</h3><p>Device keys use macOS Keychain, mode 600 files on Linux, or restricted Windows permissions. Logs omit prompts and credentials. Error reports are scrubbed.</p></article>
+        <article><svg><use href="#board"/></svg><h3>Live pool and quota bars</h3><p>See Codex and Claude rolling windows alongside Antigravity quota groups. Admins can pause new requests for the entire relay.</p></article>
+        <article><svg><use href="#desktop"/></svg><h3>Signed desktop updates</h3><p>The Tauri 2 desktop app runs on macOS, Windows, and Linux. It automatically checks for updates from your gateway and verifies their signatures before installing.</p></article>
+      </div>
+      <aside><svg><use href="#lock"/></svg><p><strong>Share only with people you trust.</strong> Your tools run locally. The selected donor, the provider, and any gateway you use can see your prompts and code. Keep approval controls on and check your provider’s terms before sharing.</p><a href="https://github.com/DebopamParam/agent-relay/blob/main/docs/SECURITY.md">Security model <svg><use href="#arrow"/></svg></a></aside>
+    </section>
+    <section id="host-gateway" class="block">
+      <div class="label">Self-hosting</div>
+      <h2>Host your own gateway.</h2>
+      <p>Give this prompt to Claude Code, Codex, Antigravity, or another coding agent on your VPS or over SSH. It covers setup, invites, limits, backups, and updates. <a href="https://github.com/DebopamParam/agent-relay/blob/main/deploy/README.md">Read the Compose guide</a>.</p>
+      <div class="prompt">
+        <button class="button primary" id="copy-prompt" disabled><svg><use href="#copy"/></svg><span aria-live="polite">Copy Agent Setup &amp; Operations Prompt</span></button>
+        <details><summary>Preview full prompt</summary><pre id="instructions"></pre></details>
+        <a id="plain" href="/setup.txt">Open plain text <svg><use href="#arrow"/></svg></a>
+      </div>
+    </section>
+    <section id="downloads" class="block">
+      <div class="label">Downloads</div>
+      <h2>Get Agent Relay.</h2>
+      <p id="version">Choose an installer or a standalone command-line tool.</p>
+      <div id="platforms" class="pair"></div>
+      <noscript>Enable JavaScript for platform downloads, or open the <a href="/downloads/manifest.json">release manifest</a>.</noscript>
+    </section>
+  </main>
+  <footer><div class="wrap">
+    <a class="brand" href="#main"><svg><use href="#ring"/></svg>Agent Relay</a>
+    <a href="https://github.com/DebopamParam/agent-relay/blob/main/LICENSE">MIT License</a>
+    <a href="https://github.com/DebopamParam/agent-relay">GitHub</a>
+    <a href="https://github.com/DebopamParam/agent-relay/blob/main/docs/SECURITY.md">Security Model</a>
+    <a href="https://github.com/DebopamParam/agent-relay/blob/main/docs/ARCHITECTURE.md">Architecture</a>
+    <a href="https://github.com/DebopamParam/agent-relay/blob/main/docs/HOSTING.md">Self-Hosting Guide</a>
+  </div></footer>
+</body>
+</html>
