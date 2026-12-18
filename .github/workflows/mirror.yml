@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   mirror:
-    if: ${{ vars.MIRROR_TARGET != '' }}
+    if: ${{ vars.ENABLE_MIRROR == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout full history
@@ -24,13 +24,31 @@ jobs:
       - name: Push main and tags to mirror
         env:
           MIRROR_DEPLOY_KEY: ${{ secrets.MIRROR_DEPLOY_KEY }}
-          MIRROR_TARGET: ${{ vars.MIRROR_TARGET }}
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+          MIRROR_TARGET: ${{ secrets.MIRROR_TARGET }}
         run: |
           set -euo pipefail
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$MIRROR_DEPLOY_KEY" > ~/.ssh/mirror_key
-          chmod 600 ~/.ssh/mirror_key
-          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
-          export GIT_SSH_COMMAND="ssh -i ~/.ssh/mirror_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git push "$MIRROR_TARGET" HEAD:refs/heads/main --force
-          git push "$MIRROR_TARGET" 'refs/tags/*:refs/tags/*' --force
+          if [ -z "$MIRROR_TARGET" ]; then
+            echo "MIRROR_TARGET secret is not configured" >&2
+            exit 1
+          fi
+          if [ -n "$MIRROR_DEPLOY_KEY" ]; then
+            install -d -m 700 ~/.ssh
+            printf '%s\n' "$MIRROR_DEPLOY_KEY" > ~/.ssh/mirror_key
+            chmod 600 ~/.ssh/mirror_key
+            ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+            export GIT_SSH_COMMAND="ssh -i ~/.ssh/mirror_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+            remote="git@github.com:${MIRROR_TARGET}.git"
+          elif [ -n "$MIRROR_TOKEN" ]; then
+            auth="$(printf 'x-access-token:%s' "$MIRROR_TOKEN" | base64 -w0)"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+              push --quiet "https://github.com/${MIRROR_TARGET}.git" HEAD:refs/heads/main --force
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+              push --quiet "https://github.com/${MIRROR_TARGET}.git" 'refs/tags/*:refs/tags/*' --force
+            exit 0
+          else
+            echo "Set either MIRROR_DEPLOY_KEY or MIRROR_TOKEN secret" >&2
+            exit 1
+          fi
+          git push --quiet "$remote" HEAD:refs/heads/main --force
+          git push --quiet "$remote" 'refs/tags/*:refs/tags/*' --force
