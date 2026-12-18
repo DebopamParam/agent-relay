@@ -922,13 +922,17 @@ async fn sockets_are_pinged_capped_and_donors_go_offline() {
     assert_eq!((status, end), (403, End::Done));
     assert!(String::from_utf8_lossy(&body).contains("does not use the pool"));
 
-    // A frame over 256 KiB closes the socket.
-    ws.sock
+    // A frame over 256 KiB closes the socket. The gateway may reset it while the frame is
+    // still being written, which is the same outcome.
+    if ws
+        .sock
         .send(Message::Binary(vec![0u8; MAX_FRAME + 1].into()))
         .await
-        .unwrap();
-    ws.expect("close", 5 * SECOND, |m| matches!(m, Msg::Closed(_)))
-        .await;
+        .is_ok()
+    {
+        ws.expect("close", 5 * SECOND, |m| matches!(m, Msg::Closed(_)))
+            .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1327,7 +1331,10 @@ const PIECE: usize = 64 * 1024;
 
 /// Answers two jobs: "slow" streams [`SLOW_TOTAL`] bytes within its window, "fast" a little
 /// and ends at once.
-async fn backpressure_donor(mut da: Ws) -> DonorReport {
+async fn backpressure_donor(
+    mut da: Ws,
+    mut done: tokio::sync::oneshot::Receiver<()>,
+) -> DonorReport {
     let mut ids: HashMap<String, RequestId> = HashMap::new();
     while ids.len() < 2 {
         let (wid, body) = da.job(10 * SECOND).await;
@@ -1404,8 +1411,19 @@ async fn backpressure_donor(mut da: Ws) -> DonorReport {
         first_byte_ms: Some(1),
     })
     .await;
-    // Keep the socket (and its status) up until the consumer is done.
-    let _ = da.next(5 * SECOND).await;
+    // Keep the socket (and its status) up until the consumer is done. Late acks may still
+    // arrive: closing on the first one could cut the answer before the gateway passes its end.
+    let until = Instant::now() + 10 * SECOND;
+    while Instant::now() < until {
+        tokio::select! {
+            _ = &mut done => break,
+            m = da.next(Duration::from_millis(200)) => {
+                if matches!(m, Some(Msg::Closed(_))) {
+                    break;
+                }
+            }
+        }
+    }
     report
 }
 
@@ -1419,7 +1437,8 @@ async fn a_slow_request_pauses_alone_while_others_on_the_socket_flow() {
 
     let slow = cc.req(&codex_body("slow")).await;
     let fast = cc.req(&codex_body("fast")).await;
-    let donor = tokio::spawn(backpressure_donor(da));
+    let (consumer_done, done) = tokio::sync::oneshot::channel();
+    let donor = tokio::spawn(backpressure_donor(da, done));
 
     // Read everything, ack only the fast request, until it ends and the slow one has been
     // quiet for a second: its window is full and it waits, the socket does not.
@@ -1467,6 +1486,7 @@ async fn a_slow_request_pauses_alone_while_others_on_the_socket_flow() {
     assert_eq!(end, End::Done);
     assert_eq!(slow_bytes + rest.len(), SLOW_TOTAL);
 
+    let _ = consumer_done.send(());
     let report = donor.await.unwrap();
     let stalled = report.sent_at_stall.expect("the donor waited for window");
     // At most the consumer's window plus the donor's own were in flight before the ack.
