@@ -1,7 +1,8 @@
 //! App devices that hold an Ed25519 key, the one-time invites that enroll them
 //! (`POST /v2/join`), the admin's minimum app version, and whether the apps show the pool.
 //! Kept in `state.json` beside the donors and consumers, under the keys `devices`, `invites`,
-//! `min_version`, `models` and `pool_view`.
+//! `min_version`, `models` and `pool_view` (or the matching tables and `relay_meta` rows when
+//! the state is in PostgreSQL, `crate::db`).
 //!
 //! A device with the `shares` role owns a pool `Donor`, and one with `uses` owns a pool
 //! `Consumer`, so every member shares one pool and one routing policy. Their key digests are

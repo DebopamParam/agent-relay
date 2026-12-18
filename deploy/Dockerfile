@@ -1,5 +1,6 @@
-# The Agent Relay gateway (relay-gateway) for deploy/compose.yaml. Built from the repository
-# root:  docker build -f deploy/Dockerfile -t agent-relay-gateway .
+# The Agent Relay gateway (relay-gateway) for deploy/compose.yaml and compose.standalone.yaml.
+# Pure Rust, including its PostgreSQL client (tokio-postgres): no C toolchain or libpq.
+# Built from the repository root:  docker build -f deploy/Dockerfile -t agent-relay-gateway .
 #
 # Stage 1 compiles the gateway with the Rust toolchain; stage 2 is a small Debian image with
 # the binary and the dashboard files, run as an unprivileged user.

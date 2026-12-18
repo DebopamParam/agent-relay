@@ -1,7 +1,7 @@
 # Agent Relay, the gateway alone: Caddy (HTTPS), the gateway and its PostgreSQL database.
 # No Bugsink or VictoriaLogs: logs stay in `docker compose logs`, and no error reports are
-# kept unless RELAY_SENTRY_DSN in deploy/.env points at a tracker of your own. About 400 MB
-# of RAM at most (limits below), for a team that just wants the gateway.
+# kept unless RELAY_SENTRY_DSN in deploy/.env points at a tracker of your own. About 100 MB
+# of RAM in use (576 MB of limits below), for a team that just wants the gateway.
 #
 # Run it with deploy/relay and RELAY_STACK=standalone in deploy/.env (docs/HOSTING.md), or by
 # hand:  docker compose -f deploy/compose.standalone.yaml --env-file deploy/.env up -d --wait
@@ -14,9 +14,9 @@
 #   caddy/data      certificates (and certs/origin.* in Cloudflare mode); caddy/config
 # Only Caddy publishes ports. The database has none: only the gateway reaches it, on the
 # private `relay` network. The Caddyfile is the full stack's; its /bugsink and /logs paths
-# answer 502 here, since those services are not part of this stack.
+# still ask for the admin login, then answer 502, since those services are not part of it.
 #
-# Memory (limits): caddy 128M, gateway 256M, db 192M; in use, about 400 MB together at most.
+# Memory (limits): caddy 128M, gateway 256M, db 192M: 576 MB in all.
 
 name: agent-relay
 

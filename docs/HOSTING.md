@@ -52,7 +52,7 @@ publish the database port, never edit files in deprecated/.
 
 My choices:
 - Domain: <relay.example.com>  (its DNS A record already points at this server)
-- Stack: <standalone | full>   (standalone = Caddy + gateway + PostgreSQL only, ~400 MB RAM;
+- Stack: <standalone | full>   (standalone = Caddy + gateway + PostgreSQL only, ~100 MB RAM in use;
                                 full adds Bugsink and VictoriaLogs)
 - Edge: <auto | cloudflare | tunnel>  (auto = Let's Encrypt via Caddy; cloudflare = Cloudflare
                                 proxy with an origin certificate; tunnel = Cloudflare Tunnel,
@@ -357,13 +357,13 @@ major version at the old `postgres/` folder.
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `deploy/relay up` stops with `run deploy/relay init, or set RELAY_DB_PASSWORD` | `deploy/.env` has no database password. Run `deploy/relay init`, which keeps existing values. |
+| `docker compose` stops with `run deploy/relay init, or set RELAY_DB_PASSWORD` | `deploy/.env` has no database password (`deploy/relay up` and `update` add one by themselves). Run `deploy/relay init`, which keeps existing values. |
 | The gateway restarts with `Cannot reach the database at postgres://relay:[redacted]@db…` | `db` is not healthy. Check `deploy/relay logs db`: the disk may be full, or `postgres/` may have the wrong owner. `deploy/relay up` sets the owner to uid 70 and mode 700 again. |
 | `The database at … refused the connection: … password authentication failed` | `RELAY_DB_PASSWORD` changed after the database was created. Put the old value back, or set the new one in the database: `docker compose -p agent-relay -f deploy/<file> exec db psql -U relay -d agent_relay -c "ALTER USER relay PASSWORD '<new>'"`, then `deploy/relay up`. |
 | Log lines say `db_save_failed` with a code | The database refused or dropped a write. The gateway keeps the newest state, retries with backoff over a new connection, and logs `db_save_recovered` when a write lands. Codes are SQLSTATE: `53100` means the disk is full, and `57P01` means the database restarted. |
 | No certificate | The DNS record must point at the VM, and port 80 must be reachable (`auto`). Check `deploy/relay logs caddy`. |
 | The dashboard shows no live updates | A proxy buffers the event stream. The dashboard falls back to polling. With Cloudflare, use `RELAY_EDGE=cloudflare`. |
-| `/bugsink/` or `/logs/` answers 502 | You are on the standalone stack, which has neither service. |
+| `/bugsink/` or `/logs/` answers 502 once signed in | You are on the standalone stack, which has neither service. |
 | The subnet is taken | Set `RELAY_SUBNET` and `RELAY_CADDY_IP` in `deploy/.env` to a free range. |
 | Memory | `deploy/relay status` reads each container's cgroup. The database uses about 30 to 40 MB at these settings. |
 

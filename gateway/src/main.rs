@@ -1,4 +1,4 @@
-//! `relay-gateway`: the Agent Relay gateway. Its environment is in deploy/README.md
+//! `relay-gateway`: the Agent Relay gateway. Its environment is in deploy/.env.example
 //! (`RELAY_ADMIN_TOKEN`, `RELAY_PORT`, `RELAY_DATA`, `RELAY_PUBLIC_URL`, `RELAY_WEB`,
 //! `RELAY_DATABASE_URL`, ...).
 

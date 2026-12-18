@@ -95,7 +95,7 @@ You need a VPS with a subdomain pointed at it, at least one computer signed in t
 
 ### 1. The gateway
 
-The gateway runs in Docker with Caddy (HTTPS), its own PostgreSQL 17 database (no published port; only the gateway reaches it), Bugsink (error reports) and VictoriaLogs (logs), all state in `/srv/agent-relay`, started and backed up by one script. For the gateway alone (Caddy, gateway and database, about 400 MB of RAM), set `RELAY_STACK=standalone` in `deploy/.env` to use `deploy/compose.standalone.yaml`.
+The gateway runs in Docker with Caddy (HTTPS), its own PostgreSQL 17 database (no published port; only the gateway reaches it), Bugsink (error reports) and VictoriaLogs (logs), all state in `/srv/agent-relay`, started and backed up by one script. For the gateway alone (Caddy, gateway and database: 576 MB of memory limits, about 100 MB in use), set `RELAY_STACK=standalone` in `deploy/.env` to use `deploy/compose.standalone.yaml`.
 
 ```bash
 git clone https://github.com/DebopamParam/agent-relay.git && cd agent-relay

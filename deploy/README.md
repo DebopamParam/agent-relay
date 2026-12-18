@@ -10,7 +10,7 @@ Five containers from [compose.yaml](compose.yaml), looked after by one script, [
 | `bugsink` | Error reports from the gateway and the apps, at `/bugsink/`. Admin only. | 512 MB |
 | `victorialogs` | Every gateway log line, searchable by request id, at `/logs/`. Admin only. | 384 MB |
 
-**Just the gateway?** [compose.standalone.yaml](compose.standalone.yaml) runs `caddy`, `gateway` and `db` only, about 400 MB of RAM, with logs in `deploy/relay logs` and no error tracker. Set `RELAY_STACK=standalone` in `deploy/.env` and every `deploy/relay` command below uses it; the Bugsink and VictoriaLogs parts are skipped. [docs/HOSTING.md](../docs/HOSTING.md) is the step-by-step guide for either stack, with a prompt to hand to a coding agent.
+**Just the gateway?** [compose.standalone.yaml](compose.standalone.yaml) runs `caddy`, `gateway` and `db` only (576 MB of memory limits, about 100 MB in use), with logs in `deploy/relay logs` and no error tracker. Set `RELAY_STACK=standalone` in `deploy/.env` and every `deploy/relay` command below uses it; the Bugsink and VictoriaLogs parts are skipped. [docs/HOSTING.md](../docs/HOSTING.md) is the step-by-step guide for either stack, with a prompt to hand to a coding agent.
 
 All state lives in one folder, `/srv/agent-relay` by default, one subfolder per service. The gateway's own state (people, devices, invites, shares, budgets, usage) is in PostgreSQL (`postgres/`); the gateway's folder keeps app releases and log uploads. A gateway that kept `state.json` before moves it into the empty database on its first start, in one transaction, and renames the file to `state.json.migrated`. The v1 gateway's files (systemd units, installer, tunnel) are in `deprecated/deploy/` for reference; v1 donor and consumer scripts get `410 Gone` from this gateway, and their users join again with an invite.
 
@@ -36,7 +36,7 @@ Add an `A` record (and `AAAA` for IPv6) for your subdomain, for example `relay.e
 deploy/relay init
 ```
 
-This writes `deploy/.env` (mode 600) from [.env.example](.env.example) with a new dashboard admin token and database password (`RELAY_DB_PASSWORD`), writes `deploy/bugsink.env` (mode 600) with Bugsink's secret key and its admin password, and makes the data folders. It prints the admin token and the Bugsink login; both stay in those files. Then edit `deploy/.env`:
+This writes `deploy/.env` (mode 600) from [.env.example](.env.example) with a new dashboard admin token and database password (`RELAY_DB_PASSWORD`), writes `deploy/bugsink.env` (mode 600, full stack only) with Bugsink's secret key and its admin password, and makes the data folders. It prints the admin token and the Bugsink login; both stay in those files. Then edit `deploy/.env`:
 
 ```bash
 RELAY_DOMAIN=relay.example.com

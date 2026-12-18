@@ -1,7 +1,8 @@
 //! Agent Relay gateway: invites and app devices (`POST /v2/join`), the app socket
 //! (`/v2/ws`), routing, budgets, the dashboard and its API (docs/API.md). It began as a
 //! drop-in port of the v1 `gateway/server.py` (now in `deprecated/`), reads the same
-//! environment and writes the same `state.json`, less the retired v1 protocol. The rules come
+//! environment and writes the same `state.json`, less the retired v1 protocol, or the same
+//! document into PostgreSQL when `RELAY_DATABASE_URL` is set (`db`). The rules come
 //! from the `policy`, `protocol` and `provider` crates; this crate adds the I/O: sockets,
 //! waiting, streams, the state file and the log.
 
