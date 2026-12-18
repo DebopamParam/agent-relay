@@ -33,6 +33,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 # ureq with rustls sends the envelopes and the log batches.
 sentry = { version = "=0.42.0", default-features = false, features = ["backtrace", "contexts", "panic", "ureq", "rustls"] }
 ureq = { version = "3", default-features = false }
+# State in PostgreSQL when RELAY_DATABASE_URL is set (S4 in docs/SECURITY.md): pure Rust, no
+# TLS (the database is reached on the private compose network only), no C toolchain.
+tokio-postgres = { version = "=0.7.19", default-features = false, features = ["runtime"] }
 
 [dev-dependencies]
 tempfile = "3"

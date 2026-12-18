@@ -463,7 +463,7 @@ fault); a 429 keeps only a bounded `retry-after` (a valid header first, then Cod
 
 The snapshot's `gateway.hosted_access` mirrors the welcome field, and each donor's
 `providers.<agent>.hosted` is true for a Gateway-direct login. Grants (owner settings,
-revision, revoked flag) persist in `state.json` as `hosted_grants`; tokens never do.
+revision, revoked flag) persist in `state.json` as `hosted_grants` (or, with `RELAY_DATABASE_URL`, as rows of `relay_hosted_grants`); tokens never do.
 
 **Remote owner page.** `GET /owner` serves a page that reads the owner key from the URL
 fragment (`/owner#hown_…`, never sent to the server in the URL) and calls

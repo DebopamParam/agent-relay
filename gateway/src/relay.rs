@@ -1,6 +1,6 @@
 //! The gateway's shared state: `Relay` in server.py. One `policy::Pool` behind one lock, plus
 //! what the pool leaves to the gateway: request bodies and result streams, recent events,
-//! totals, admin logins, failed attempts, the state file and the event bus.
+//! totals, admin logins, failed attempts, the state file (or database) and the event bus.
 //!
 //! The lock is a plain mutex and is never held across an `.await`. `changed` plays the part of
 //! server.py's `Condition.notify_all()` (long polls wait on it), and `dirty` of `state_dirty`.
@@ -120,6 +120,8 @@ pub struct Relay {
     pub admin_token: String,
     /// `gateway/web`.
     pub web: PathBuf,
+    /// The PostgreSQL writer when `RELAY_DATABASE_URL` is set; `None` keeps `state.json`.
+    pub db: Option<crate::db::Handle>,
 }
 
 /// Subscribers' queue depth, as server.py's `Queue(maxsize=500)`.
@@ -188,6 +190,7 @@ impl Relay {
             started_at: crate::now(),
             admin_token,
             web,
+            db: None,
         }
     }
 
@@ -203,8 +206,18 @@ impl Relay {
         self.dirty.notify_one();
     }
 
-    /// `Relay.save()`, called with the lock held so writes land in order.
+    /// `Relay.save()`, called with the lock held so writes land in order. With a database,
+    /// the document goes to its writer, which commits the newest one in one transaction.
     pub fn save(&self, inner: &Inner) {
+        if let Some(db) = &self.db {
+            db.save_state(store::document(
+                &inner.pool.donors,
+                &inner.pool.consumers,
+                &inner.totals,
+                &inner.v2,
+            ));
+            return;
+        }
         let bytes = store::encode(
             &inner.pool.donors,
             &inner.pool.consumers,

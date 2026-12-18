@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 # Agent Relay v2 on one VM: set up, start, stop, back up, restore and update the services in
-# deploy/compose.yaml. See deploy/README.md.
+# deploy/compose.yaml (or compose.standalone.yaml with RELAY_STACK=standalone in deploy/.env).
+# See deploy/README.md and docs/HOSTING.md.
 #
-#   deploy/relay init               write deploy/.env and deploy/bugsink.env, make the data folders
+#   deploy/relay init               write deploy/.env (and bugsink.env), generate secrets, make the data folders
 #   deploy/relay up                 build and start everything; create Bugsink's project on first start
 #   deploy/relay down               stop everything (state stays in the data folder)
-#   deploy/relay status             containers, health, memory
+#   deploy/relay status             containers, health, database, memory
 #   deploy/relay logs [service]     follow the logs (all services, or one)
 #   deploy/relay update             back up, rebuild the gateway, pull the other images, restart
 #   deploy/relay backup [dir]       one consistent .tar.gz of all state (default <data>/backups)
 #   deploy/relay restore <tar.gz>   into an empty data folder (a fresh VM), then `up`
 #
-# Files in the data folder belong to the services' users (gateway 10001, Bugsink 14237), so
-# copies run in a short-lived helper container: the user running this needs Docker only.
+# Files in the data folder belong to the services' users (gateway 10001, PostgreSQL 70,
+# Bugsink 14237), so copies run in a short-lived helper container: the user running this
+# needs Docker only.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,13 +25,14 @@ PROJECT="${RELAY_PROJECT:-agent-relay}"
 export RELAY_ENV_FILE="$ENV_FILE" RELAY_BUGSINK_ENV="$BUGSINK_ENV"
 TOOLBOX="caddy:2.11.9" # an image the stack pulls anyway, with a shell, tar and chown
 GATEWAY_UID=10001
+POSTGRES_UID=70 # the postgres user in postgres:17-alpine
 BUGSINK_UID=14237
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'relay: %s\n' "$*" >&2; exit 1; }
 
 compose() {
-	docker compose --project-directory "$DIR" -f "$DIR/compose.yaml" --env-file "$ENV_FILE" -p "$PROJECT" "$@"
+	docker compose --project-directory "$DIR" -f "$(compose_file)" --env-file "$ENV_FILE" -p "$PROJECT" "$@"
 }
 
 # A value from deploy/.env (the last assignment wins), or the default.
@@ -56,6 +59,16 @@ envset() {
 
 data_dir() { envget RELAY_DATA_DIR /srv/agent-relay; }
 
+# RELAY_STACK=standalone: Caddy, the gateway and its database only (compose.standalone.yaml).
+standalone() { [[ "$(envget RELAY_STACK full)" == "standalone" ]]; }
+
+compose_file() {
+	if standalone; then printf '%s' "$DIR/compose.standalone.yaml"; else printf '%s' "$DIR/compose.yaml"; fi
+}
+
+db_user() { envget RELAY_DB_USER relay; }
+db_name() { envget RELAY_DB_NAME agent_relay; }
+
 secret() { head -c 96 /dev/urandom | base64 | tr -d '/+=\n' | head -c "${1:-32}"; }
 
 # Runs a shell command in the helper container with the data folder at /d.
@@ -70,10 +83,22 @@ make_dirs() {
 	data="$(data_dir)"
 	mkdir -p "$data" 2>/dev/null || sudo mkdir -p "$data"
 	toolbox "set -e
-		mkdir -p /d/gateway /d/bugsink /d/victorialogs /d/caddy/data /d/caddy/config /d/backups
+		mkdir -p /d/gateway /d/postgres /d/bugsink /d/victorialogs /d/caddy/data /d/caddy/config /d/backups
 		chown -R $GATEWAY_UID:$GATEWAY_UID /d/gateway
+		chown -R $POSTGRES_UID:$POSTGRES_UID /d/postgres
 		chown -R $BUGSINK_UID:$BUGSINK_UID /d/bugsink
-		chmod 700 /d/gateway /d/bugsink /d/victorialogs /d/caddy /d/backups"
+		chmod 700 /d/gateway /d/postgres /d/bugsink /d/victorialogs /d/caddy /d/backups"
+}
+
+# The database password: generated once (letters and digits, safe in RELAY_DATABASE_URL).
+# PostgreSQL takes it when its data folder is first made; changing it later needs ALTER USER.
+ensure_db_password() {
+	local pw
+	pw="$(envget RELAY_DB_PASSWORD)"
+	if [[ -z "$pw" || "$pw" == "replace-me" ]]; then
+		envset RELAY_DB_PASSWORD "$(secret 32)"
+		say "Generated RELAY_DB_PASSWORD in $ENV_FILE."
+	fi
 }
 
 cmd_init() {
@@ -85,7 +110,8 @@ cmd_init() {
 	if [[ "$(envget RELAY_ADMIN_TOKEN)" == "replace-me" ]]; then
 		envset RELAY_ADMIN_TOKEN "$(secret 32)"
 	fi
-	if [[ ! -f "$BUGSINK_ENV" ]]; then
+	ensure_db_password
+	if ! standalone && [[ ! -f "$BUGSINK_ENV" ]]; then
 		local pw
 		pw="$(secret 24)"
 		umask 077
@@ -129,9 +155,11 @@ print('PROJECT', p.id, p.sentry_key.hex)
 }
 
 cmd_up() {
-	[[ -f "$ENV_FILE" && -f "$BUGSINK_ENV" ]] || cmd_init
+	if [[ ! -f "$ENV_FILE" ]] || { ! standalone && [[ ! -f "$BUGSINK_ENV" ]]; }; then cmd_init; fi
 	[[ "$(envget RELAY_DOMAIN)" != "relay.example.com" || "$(envget RELAY_EDGE)" == "local" ]] ||
 		die "Set RELAY_DOMAIN and RELAY_PUBLIC_URL in $ENV_FILE first."
+	# A settings file from before the database: give it a password once.
+	ensure_db_password
 	make_dirs
 	if [[ "$(envget RELAY_EDGE)" == "cloudflare" ]]; then
 		toolbox 'test -s /d/caddy/data/certs/origin.pem && test -s /d/caddy/data/certs/origin.key' ||
@@ -140,8 +168,10 @@ cmd_up() {
 	# Builds the gateway image only when it is missing; `update` rebuilds it.
 	docker image inspect "$(compose config --images gateway | head -1)" >/dev/null 2>&1 || build_gateway
 	compose up -d --wait --wait-timeout 300
-	ensure_dsn
-	compose up -d --wait --wait-timeout 120
+	if ! standalone; then
+		ensure_dsn
+		compose up -d --wait --wait-timeout 120
+	fi
 	say "Up: $(envget RELAY_PUBLIC_URL)"
 }
 
@@ -151,31 +181,39 @@ cmd_logs() { compose logs -f --tail 200 "$@"; }
 
 cmd_status() {
 	compose ps
-	local vl bs
-	vl="$(compose exec -T caddy wget -q -O - http://victorialogs:9428/logs/health 2>/dev/null || echo down)"
-	bs="$(compose exec -T caddy wget -q -O - http://bugsink:8000/health/ready 2>/dev/null >/dev/null && echo OK || echo down)"
-	say "victorialogs: $vl   bugsink: $bs"
+	local db
+	db="$(compose exec -T db pg_isready -q -U "$(db_user)" -d "$(db_name)" 2>/dev/null && echo OK || echo down)"
+	say "database: $db"
+	local services=(caddy gateway db)
+	if ! standalone; then
+		local vl bs
+		vl="$(compose exec -T caddy wget -q -O - http://victorialogs:9428/logs/health 2>/dev/null || echo down)"
+		bs="$(compose exec -T caddy wget -q -O - http://bugsink:8000/health/ready 2>/dev/null >/dev/null && echo OK || echo down)"
+		say "victorialogs: $vl   bugsink: $bs"
+		services+=(bugsink)
+	fi
 	# Memory from each container's cgroup (docker stats shows 0B under some runtimes, such as gVisor).
 	local svc bytes
-	for svc in caddy gateway bugsink; do
+	for svc in "${services[@]}"; do
 		bytes="$(compose exec -T "$svc" sh -c 'cd /sys/fs/cgroup; [ -f memory.current ] || cd memory
 			u=$(cat memory.current 2>/dev/null || cat memory.usage_in_bytes)
 			i=$(awk "\$1 == \"total_inactive_file\" || \$1 == \"inactive_file\" {print \$2; exit}" memory.stat)
 			echo $((u - ${i:-0}))' 2>/dev/null || echo 0)"
 		say "$(printf '%-13s %4d MiB' "$svc" $((${bytes:-0} / 1048576)))"
 	done
-	bytes="$(compose exec -T caddy wget -q -O - http://victorialogs:9428/logs/metrics 2>/dev/null |
-		awk '/^process_resident_memory_bytes/ {print int($2)}')"
-	say "$(printf '%-13s %4d MiB' victorialogs $((${bytes:-0} / 1048576)))"
-	local data
-	data="$(data_dir)"
-	toolbox "du -sh /d/gateway /d/bugsink /d/victorialogs /d/caddy 2>/dev/null" || true
+	if ! standalone; then
+		bytes="$(compose exec -T caddy wget -q -O - http://victorialogs:9428/logs/metrics 2>/dev/null |
+			awk '/^process_resident_memory_bytes/ {print int($2)}')"
+		say "$(printf '%-13s %4d MiB' victorialogs $((${bytes:-0} / 1048576)))"
+	fi
+	toolbox "du -sh /d/postgres /d/gateway /d/bugsink /d/victorialogs /d/caddy 2>/dev/null" || true
 }
 
-# One consistent .tar.gz: the gateway's files (each written by an atomic rename, partial log
-# uploads left out), Bugsink's database through SQLite's online backup, VictoriaLogs' files
-# while it is stopped for a moment (the gateway keeps its log lines in memory meanwhile),
-# Caddy's certificates, and deploy/.env and bugsink.env.
+# One consistent .tar.gz: the gateway's database as a pg_dump (one snapshot, taken while it
+# runs; the raw database files are left out), the gateway's files (each written by an atomic
+# rename, partial log uploads left out), Bugsink's database through SQLite's online backup,
+# VictoriaLogs' files while it is stopped for a moment (the gateway keeps its log lines in
+# memory meanwhile), Caddy's certificates, and deploy/.env and bugsink.env.
 cmd_backup() {
 	local data out stamp name
 	data="$(data_dir)"
@@ -186,7 +224,23 @@ cmd_backup() {
 	out="$(cd "$out" && pwd)"
 	local running=""
 	running="$(compose ps -q --status running 2>/dev/null || true)"
-	if [[ -n "$running" ]]; then
+	# The database must run for pg_dump; start it alone if the stack is down.
+	local db_was_up=""
+	db_was_up="$(compose ps -q --status running db 2>/dev/null || true)"
+	[[ -n "$db_was_up" ]] || compose up -d --wait --wait-timeout 120 db >/dev/null
+	local tmp
+	tmp="$(mktemp -d)"
+	chmod 700 "$tmp"
+	if ! compose exec -T db pg_dump -U "$(db_user)" -d "$(db_name)" --clean --if-exists --no-owner \
+		>"$tmp/agent_relay.sql"; then
+		rm -rf "$tmp"
+		die "pg_dump failed"
+	fi
+	chmod 644 "$tmp/agent_relay.sql" # read by the helper container's root only, inside a mode 700 folder
+	[[ -n "$db_was_up" ]] || compose stop db >/dev/null
+	local bugsink_cfg=()
+	[[ ! -f "$BUGSINK_ENV" ]] || bugsink_cfg=(-v "$BUGSINK_ENV:/cfg/bugsink.env:ro")
+	if [[ -n "$running" ]] && ! standalone; then
 		compose exec -T bugsink python -c "
 import sqlite3
 src = sqlite3.connect('/data/db.sqlite3')
@@ -198,19 +252,22 @@ src.close()
 		compose stop victorialogs >/dev/null
 	fi
 	local rc=0
-	docker run --rm --network none -v "$data:/d" -v "$out:/out" \
-		-v "$ENV_FILE:/cfg/.env:ro" -v "$BUGSINK_ENV:/cfg/bugsink.env:ro" "$TOOLBOX" sh -c "set -e
-		s=/tmp/snap; mkdir -p \$s/gateway \$s/bugsink \$s/config
+	docker run --rm --network none -v "$data:/d" -v "$out:/out" -v "$tmp:/dump:ro" \
+		-v "$ENV_FILE:/cfg/.env:ro" ${bugsink_cfg[@]+"${bugsink_cfg[@]}"} "$TOOLBOX" sh -c "set -e
+		s=/tmp/snap; mkdir -p \$s/gateway \$s/postgres \$s/bugsink \$s/config
+		cp /dump/agent_relay.sql \$s/postgres/agent_relay.sql && chmod 600 \$s/postgres/agent_relay.sql
 		tar -C /d/gateway --exclude='logs/*.part' -cf - . | tar -C \$s/gateway -xf -
 		if [ -f /d/bugsink/.backup.sqlite3 ]; then cp /d/bugsink/.backup.sqlite3 \$s/bugsink/db.sqlite3; rm -f /d/bugsink/.backup.sqlite3;
 		elif [ -f /d/bugsink/db.sqlite3 ]; then cp /d/bugsink/db.sqlite3 \$s/bugsink/db.sqlite3; fi
-		cp -a /d/victorialogs \$s/victorialogs
+		if [ -d /d/victorialogs ]; then cp -a /d/victorialogs \$s/victorialogs; fi
 		cp -a /d/caddy \$s/caddy
-		cp /cfg/.env /cfg/bugsink.env \$s/config/
+		cp /cfg/.env \$s/config/
+		[ ! -f /cfg/bugsink.env ] || cp /cfg/bugsink.env \$s/config/
 		echo 'Agent Relay backup $stamp' > \$s/BACKUP
 		tar -C \$s -czf /out/$name .
 		chmod 600 /out/$name" || rc=$?
-	if [[ -n "$running" ]]; then
+	rm -rf "$tmp"
+	if [[ -n "$running" ]] && ! standalone; then
 		compose start victorialogs >/dev/null
 	fi
 	[[ $rc -eq 0 ]] || die "backup failed"
@@ -228,7 +285,7 @@ cmd_restore() {
 		tar -xzf "$tarball" -O ./config/.env >"$ENV_FILE.tmp" && chmod 600 "$ENV_FILE.tmp" && mv "$ENV_FILE.tmp" "$ENV_FILE"
 		say "Restored $ENV_FILE from the backup."
 	fi
-	if [[ ! -f "$BUGSINK_ENV" ]]; then
+	if ! standalone && [[ ! -f "$BUGSINK_ENV" ]] && tar -tzf "$tarball" ./config/bugsink.env >/dev/null 2>&1; then
 		(umask 077 && tar -xzf "$tarball" -O ./config/bugsink.env >"$BUGSINK_ENV")
 	fi
 	data="$(data_dir)"
@@ -243,9 +300,19 @@ cmd_restore() {
 		mkdir -p /d/gateway /d/bugsink /d/victorialogs /d/caddy /d/backups
 		cp -a \$s/gateway/. /d/gateway/
 		[ ! -f \$s/bugsink/db.sqlite3 ] || cp \$s/bugsink/db.sqlite3 /d/bugsink/db.sqlite3
-		cp -a \$s/victorialogs/. /d/victorialogs/
+		[ ! -d \$s/victorialogs ] || cp -a \$s/victorialogs/. /d/victorialogs/
 		cp -a \$s/caddy/. /d/caddy/"
 	make_dirs
+	ensure_db_password
+	# The database first, from its dump, before the gateway starts (a backup from before the
+	# database has gateway/state.json instead, which the gateway moves in on its first start).
+	if tar -tzf "$tarball" ./postgres/agent_relay.sql >/dev/null 2>&1; then
+		compose up -d --wait --wait-timeout 120 db >/dev/null
+		tar -xzf "$tarball" -O ./postgres/agent_relay.sql |
+			compose exec -T db psql -q -v ON_ERROR_STOP=1 -U "$(db_user)" -d "$(db_name)" >/dev/null ||
+			die "psql could not restore the database dump"
+		say "Restored the database."
+	fi
 	say "Restored into $data."
 	cmd_up
 }
@@ -256,8 +323,10 @@ build_gateway() {
 }
 
 cmd_update() {
+	ensure_db_password
+	make_dirs
 	cmd_backup >/dev/null && say "Backed up first."
-	compose pull caddy bugsink victorialogs
+	if standalone; then compose pull caddy db; else compose pull caddy db bugsink victorialogs; fi
 	build_gateway --pull
 	compose up -d --wait --wait-timeout 300
 	say "Updated."
@@ -272,5 +341,5 @@ logs) shift; cmd_logs "$@" ;;
 update) cmd_update ;;
 backup) shift; cmd_backup "$@" ;;
 restore) shift; cmd_restore "$@" ;;
-*) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+*) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

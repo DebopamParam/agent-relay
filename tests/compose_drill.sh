@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # The deploy/compose.yaml stack on this machine, end to end, the way deploy/README.md runs it:
 #
-#   deploy/relay init + up (Caddy's own CA, high ports, a throwaway data folder)
+#   deploy/relay init + up (Caddy's own CA, high ports, a throwaway data folder); the gateway's
+#      state in the PostgreSQL container, which publishes no port
 #   -> two devices join with `relay join` (a donor sharing the stand-in Codex provider and a
 #      consumer), and a request goes through Caddy, the gateway and the donor
 #   -> the dashboard loads; Bugsink and VictoriaLogs answer the admin only
 #   -> the dashboard's event stream stays open for over 2 minutes with pings
 #   -> a forced error reaches Bugsink with its request id and no secrets
 #   -> the request's log lines are found in VictoriaLogs by request id
-#   -> deploy/relay backup -> down -> wipe -> restore -> up: the same people and devices, and
+#   -> deploy/relay backup (with a pg_dump) -> down -> wipe -> restore (psql) -> up: the same
+#      people and devices, and
 #      the devices work again
 #   -> docker stats memory per service
 #
@@ -87,6 +89,11 @@ ADMIN="$(grep '^RELAY_ADMIN_TOKEN=' "$RELAY_ENV_FILE" | cut -d= -f2-)"
 DSN="$(grep '^RELAY_SENTRY_DSN=' "$RELAY_ENV_FILE" | cut -d= -f2-)"
 check "init made an admin token and up filled in the Bugsink DSN" \
 	"$([[ ${#ADMIN} -ge 24 && "$DSN" == http://*@bugsink:8000/* ]]; echo $?)" "$DSN"
+DBPW="$(grep '^RELAY_DB_PASSWORD=' "$RELAY_ENV_FILE" | cut -d= -f2-)"
+check "init made a database password, and the database publishes no port" \
+	"$([[ ${#DBPW} -ge 24 && -z "$(docker port "$(dc ps -q db)")" ]]; echo $?)"
+check "the gateway keeps its state in the database" \
+	"$(dc exec -T db psql -tA -U relay -d agent_relay -c "SELECT count(*) FROM relay_meta WHERE key = 'initialized'" 2>/dev/null | grep -qx 1; echo $?)"
 
 CA="$DATA/caddy/data/caddy/pki/authorities/local/root.crt"
 wait_for 30 test -s "$CA"
@@ -216,8 +223,8 @@ BEFORE="$(people)"
 check "deploy/relay backup" $? "$(tail -3 "$WORK/backup.log")"
 TAR="$(tail -1 "$WORK/backup.log")"
 listing="$(tar -tzf "$TAR" 2>&1)"
-check "the backup holds gateway state, Bugsink's database, the log store and the settings" \
-	"$(for f in gateway/state.json bugsink/db.sqlite3 victorialogs/ config/.env; do grep -qx "\./$f" <<<"$listing" || exit 1; done; echo 0)" "$listing"
+check "the backup holds the gateway database dump, Bugsink's database, the log store and the settings" \
+	"$(for f in postgres/agent_relay.sql bugsink/db.sqlite3 victorialogs/ config/.env; do grep -qx "\./$f" <<<"$listing" || exit 1; done; echo 0)" "$listing"
 dc down >/dev/null 2>&1
 docker run --rm -v "$WORK:/w" caddy:2.11.9 rm -rf /w/data
 check "the data folder is gone" "$([[ ! -e "$DATA" ]]; echo $?)"
@@ -240,7 +247,7 @@ echo "== memory"
 docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}' $(dc ps -q)
 # Some runtimes (gVisor) report 0B above: read each container's memory cgroup instead (as
 # docker stats does, without the inactive file cache).
-for svc in caddy gateway bugsink; do
+for svc in caddy gateway db bugsink; do
 	bytes="$(dc exec -T "$svc" sh -c 'cd /sys/fs/cgroup; [ -f memory.current ] || cd memory
 		u=$(cat memory.current 2>/dev/null || cat memory.usage_in_bytes)
 		i=$(awk "\$1 == \"total_inactive_file\" || \$1 == \"inactive_file\" {print \$2; exit}" memory.stat)

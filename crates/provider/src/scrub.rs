@@ -87,7 +87,8 @@ pub fn scrub_text_with(text: &str, known: &[&str]) -> String {
 /// Replaces token-like words, `key=value` secrets, emails, IPv4 addresses and the user name
 /// in home folders.
 pub fn scrub_text(text: &str) -> String {
-    let text = home_folders(text);
+    let text = url_credentials(text);
+    let text = home_folders(&text);
     let text = key_values(&text);
     let mut out = String::with_capacity(text.len());
     let mut word = String::new();
@@ -185,6 +186,44 @@ fn is_ipv4(s: &str) -> bool {
         && parts
             .iter()
             .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok())
+}
+
+/// The password in every `scheme://user:password@host` URL in `text` becomes `[redacted]`:
+/// a database URL such as `RELAY_DATABASE_URL`
+/// (`postgres://relay:<password>@db:5432/agent_relay`), wherever it appears. The user name,
+/// host, port and path stay, so a report still says which server was meant.
+pub fn url_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let start = i + 3;
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        // The authority ends at the path, query, fragment, or anything a URL cannot hold.
+        let end = rest
+            .find(|c: char| {
+                matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '`') || c.is_whitespace()
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..end];
+        match authority.rfind('@') {
+            Some(at) => {
+                let userinfo = &authority[..at];
+                match userinfo.find(':') {
+                    Some(colon) if colon + 1 < userinfo.len() => {
+                        out.push_str(&userinfo[..=colon]);
+                        out.push_str(REDACTED);
+                    }
+                    _ => out.push_str(userinfo),
+                }
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `/home/<name>/`, `/Users/<name>/` and `C:\Users\<name>\` lose the name.
@@ -408,6 +447,43 @@ fn scrub_value(v: &mut serde_json::Value, known: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_url_passwords_never_pass() {
+        let url = "postgres://relay:Zq7hunter2pass@db:5432/agent_relay";
+        assert_eq!(
+            url_credentials(url),
+            "postgres://relay:[redacted]@db:5432/agent_relay"
+        );
+        // In an error line, in a key=value pair, quoted, with an encoded '@' and twice.
+        for text in [
+            format!("Cannot reach the database at {url}: connection refused"),
+            format!("RELAY_DATABASE_URL={url}"),
+            format!("{{\"url\": \"{url}\"}}"),
+            "postgresql://u:p%40ss%3Aw0rd@db.internal/x?sslmode=disable".into(),
+            format!("{url} and postgres://admin:Zq7other99@10.0.0.5:5432/x"),
+            "host=db user=relay password=Zq7hunter2pass dbname=agent_relay".into(),
+        ] {
+            let out = scrub_text(&text);
+            for secret in ["Zq7hunter2pass", "p%40ss", "w0rd", "Zq7other99"] {
+                assert!(!out.contains(secret), "{secret} passed in {out}");
+            }
+        }
+        // Who and where stay, so the report still names the server.
+        let out = scrub_text(&format!("Cannot reach the database at {url}"));
+        assert!(
+            out.contains("postgres://relay:[redacted]@db:5432/agent_relay"),
+            "{out}"
+        );
+        // URLs without a password are left as they are.
+        for plain in [
+            "https://relay.example.com/api/state",
+            "postgres://relay@db/agent_relay",
+            "http://key@bugsink:8000/1",
+        ] {
+            assert_eq!(url_credentials(plain), plain);
+        }
+    }
 
     #[test]
     fn multibyte_text_does_not_panic() {

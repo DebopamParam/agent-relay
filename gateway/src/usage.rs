@@ -2,7 +2,8 @@
 //! donor, by minute for a day and by day for 30 days, and the models seen on each route.
 //!
 //! Counts only: ids, numbers and model names, never a prompt. Kept in `usage.json` beside
-//! `state.json` (mode 600), so `state.json` stays as server.py writes it. Written by
+//! `state.json` (mode 600), so `state.json` stays as server.py writes it, or in the
+//! `usage` row of `relay_meta` when the gateway keeps its state in PostgreSQL. Written by
 //! [`saver`] at most every few seconds, so a crash loses at most that much.
 
 use provider::Provider;
@@ -318,13 +319,18 @@ impl Book {
     /// Reads `usage.json`; a missing or unreadable file is an empty book (the counts are
     /// for display only).
     pub fn load(path: &Path, t: f64) -> Book {
-        let mut book = Book::default();
         let Ok(text) = std::fs::read(path) else {
-            return book;
+            return Book::default();
         };
         let Ok(data) = serde_json::from_slice::<Value>(&text) else {
-            return book;
+            return Book::default();
         };
+        Book::decode(&data, t)
+    }
+
+    /// The book from its JSON document (`usage.json`'s content, or its row in the database).
+    pub fn decode(data: &Value, t: f64) -> Book {
+        let mut book = Book::default();
         let rows = |v: Option<&Value>| -> VecDeque<(i64, Counts)> {
             v.and_then(Value::as_array)
                 .map(|a| {
@@ -394,6 +400,10 @@ pub async fn saver(relay: Arc<crate::relay::Relay>) {
             inner.usage.dirty = false;
             inner.usage.encode()
         };
+        if let Some(db) = &relay.db {
+            db.save_usage(bytes);
+            continue;
+        }
         if let Err(e) = crate::store::write(&path, &bytes) {
             tracing::info!(event = "usage_save_failed", error = %e.kind());
         }

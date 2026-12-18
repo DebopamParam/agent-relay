@@ -1,5 +1,6 @@
-//! `relay-gateway`: the Agent Relay gateway. Its environment is in deploy/README.md
-//! (`RELAY_ADMIN_TOKEN`, `RELAY_PORT`, `RELAY_DATA`, `RELAY_PUBLIC_URL`, `RELAY_WEB`, ...).
+//! `relay-gateway`: the Agent Relay gateway. Its environment is in deploy/.env.example
+//! (`RELAY_ADMIN_TOKEN`, `RELAY_PORT`, `RELAY_DATA`, `RELAY_PUBLIC_URL`, `RELAY_WEB`,
+//! `RELAY_DATABASE_URL`, ...).
 
 fn main() {
     // `relay-gateway health`: the container's healthcheck, with no HTTP client in the image.
@@ -21,10 +22,6 @@ fn main() {
     // Error reports go to Bugsink (or any Sentry-protocol tracker) when RELAY_SENTRY_DSN is
     // set; the guard flushes them when the process ends.
     let _errors = relay_gateway::obs::init(&settings.admin_token);
-    let relay = match relay_gateway::open(&settings, cfg) {
-        Ok(r) => r,
-        Err(e) => exit(&e),
-    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -32,7 +29,13 @@ fn main() {
         Ok(r) => r,
         Err(e) => exit(&format!("Cannot start: {e}")),
     };
-    if let Err(e) = runtime.block_on(relay_gateway::serve(settings, relay)) {
+    // The state from state.json, or from PostgreSQL when RELAY_DATABASE_URL is set (inside
+    // the runtime, which keeps the database connection).
+    let run = async move {
+        let relay = relay_gateway::open_from_env(&settings, cfg).await?;
+        relay_gateway::serve(settings, relay).await
+    };
+    if let Err(e) = runtime.block_on(run) {
         exit(&e);
     }
 }
