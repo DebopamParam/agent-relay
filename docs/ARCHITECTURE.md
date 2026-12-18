@@ -40,6 +40,8 @@ flowchart LR
     DASH["dashboard<br/>/api/state, /api/events"]
     WS --> POL --> R --> Q
   end
+  DB[("PostgreSQL 17 · db container<br/>state (compose network only)")]
+  G -. "one transaction per save" .-> DB
   subgraph D["Sharing computer · Agent Relay app"]
     W["N slots<br/>(--slots)"]
     L[("~/.codex/auth.json<br/>~/.claude/.credentials.json")]
@@ -56,7 +58,7 @@ flowchart LR
 | Part | Holds | Never holds |
 | --- | --- | --- |
 | Using computer | its device key (`device.key`, mode 600), the local proxy key (`local.json`), its relay CLI profiles | any provider login of the pool |
-| Gateway | device public keys, invite hashes, budgets, routing state; in memory only, the access tokens of Gateway-direct logins | any provider login file or refresh token, any private key, prompt bodies on disk, any access token on disk |
+| Gateway | device public keys, invite hashes, budgets, routing state (in `state.json`, or in its PostgreSQL `db` container in the compose stacks); in memory only, the access tokens of Gateway-direct logins | any provider login file or refresh token, any private key, prompt bodies on disk, any access token on disk |
 | Sharing computer | its provider logins (read in place), its device key | anything about the consumer except the request itself |
 
 Every computer only makes **outbound** connections. The sharing app holds a socket open to the gateway, so it works behind NAT with no open port. One app process can share and use over the same socket.

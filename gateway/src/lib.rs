@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod consumer;
+pub mod db;
 pub mod devices;
 pub mod donor;
 pub mod events;
@@ -94,23 +95,51 @@ impl Settings {
 /// Linux servers; elsewhere (the app's tests on macOS and Windows) the folder has the
 /// system's default access.
 pub fn open(settings: &Settings, cfg: policy::Config) -> Result<Arc<Relay>, String> {
+    let state_path = state_path(settings)?;
+    let saved = store::load(&state_path)?;
+    finish(build(settings, cfg, saved, state_path))
+}
+
+/// [`open`], or with `RELAY_DATABASE_URL` set, [`db::open`]: the state in PostgreSQL. Runs
+/// inside the runtime, which keeps the database connection.
+pub async fn open_from_env(settings: &Settings, cfg: policy::Config) -> Result<Arc<Relay>, String> {
+    match db::url_from_env() {
+        Some(url) => db::open(settings, cfg, &url).await,
+        None => open(settings, cfg),
+    }
+}
+
+/// Creates the data directory (mode 700) and names `state.json` in it.
+pub(crate) fn state_path(settings: &Settings) -> Result<PathBuf, String> {
     let mut dir = std::fs::DirBuilder::new();
     dir.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
     dir.create(&settings.data_dir)
         .map_err(|e| format!("Cannot create {}: {e}", settings.data_dir.display()))?;
-    let state_path = settings.data_dir.join("state.json");
-    let saved = store::load(&state_path)?;
-    let relay = Arc::new(Relay::new(
+    Ok(settings.data_dir.join("state.json"))
+}
+
+pub(crate) fn build(
+    settings: &Settings,
+    cfg: policy::Config,
+    saved: store::Saved,
+    state_path: PathBuf,
+) -> Relay {
+    Relay::new(
         cfg,
         saved,
         state_path,
         settings.public_url.clone(),
         settings.admin_token.clone(),
         settings.web.clone(),
-    ));
-    relay.lock().hosted.configure(&settings.public_url)?;
+    )
+}
+
+pub(crate) fn finish(relay: Relay) -> Result<Arc<Relay>, String> {
+    let public_url = relay.public_url.clone();
+    let relay = Arc::new(relay);
+    relay.lock().hosted.configure(&public_url)?;
     Ok(relay)
 }
 

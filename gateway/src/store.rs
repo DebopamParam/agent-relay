@@ -291,6 +291,12 @@ pub fn load(path: &Path) -> Result<Saved, String> {
     };
     let data: Value = serde_json::from_slice(&text)
         .map_err(|e| format!("{} is not JSON: {e}", path.display()))?;
+    decode(&data)
+}
+
+/// The state from its JSON document: `state.json`'s content, or the document `crate::db`
+/// puts back together from its tables.
+pub fn decode(data: &Value) -> Result<Saved, String> {
     let list = |key: &str| {
         data.get(key)
             .and_then(Value::as_array)
@@ -318,7 +324,7 @@ pub fn load(path: &Path) -> Result<Saved, String> {
     if let Some(t) = data.get("totals").and_then(Value::as_object) {
         saved.totals = t.clone();
     }
-    saved.v2 = crate::devices::load(&data);
+    saved.v2 = crate::devices::load(data);
     // Older state files allowed admin caps up to 100%.
     for shares in saved
         .donors
@@ -382,6 +388,25 @@ pub fn encode(
     totals: &Map<String, Value>,
     v2: &crate::devices::V2,
 ) -> Vec<u8> {
+    let data = document(donors, consumers, totals, v2);
+    let mut out = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(
+        &mut out,
+        serde_json::ser::PrettyFormatter::with_indent(b" "),
+    );
+    serde::Serialize::serialize(&data, &mut ser).expect("JSON values always serialize");
+    out
+}
+
+/// The state as one JSON document, `state.json`'s content. Hosted access tokens are never
+/// part of it: they live in the RAM-only vault (`crate::hosted`), and only grant metadata is
+/// saved.
+pub fn document(
+    donors: &[Donor],
+    consumers: &[Consumer],
+    totals: &Map<String, Value>,
+    v2: &crate::devices::V2,
+) -> Value {
     let mut data = json!({
         "donors": donors.iter().map(donor_json).collect::<Vec<_>>(),
         "consumers": consumers.iter().map(consumer_json).collect::<Vec<_>>(),
@@ -392,13 +417,7 @@ pub fn encode(
             m.extend(crate::devices::saved(v2));
         }
     }
-    let mut out = Vec::new();
-    let mut ser = serde_json::Serializer::with_formatter(
-        &mut out,
-        serde_json::ser::PrettyFormatter::with_indent(b" "),
-    );
-    serde::Serialize::serialize(&data, &mut ser).expect("JSON values always serialize");
-    out
+    data
 }
 
 /// Writes atomically: `state.tmp` with mode 600, then renamed over `state.json`.
@@ -420,7 +439,7 @@ pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A scratch directory, removed when dropped.
@@ -441,7 +460,7 @@ mod tests {
         }
     }
 
-    const V2_STATE: &str = r#"{
+    pub(crate) const V2_STATE: &str = r#"{
  "donors": [{"id": "dnr_a1b2c3", "name": "Mac", "token_sha": "v2:app_0a0b0c", "created_at": 1763800000.5,
    "shares": {"codex": {"5h": 20.0, "week": 10.0}}, "used_tokens": 1200, "requests": 3, "paused": false,
    "limited_until": {"codex": 1763803600.0},

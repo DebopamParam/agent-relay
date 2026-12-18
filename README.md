@@ -95,16 +95,16 @@ You need a VPS with a subdomain pointed at it, at least one computer signed in t
 
 ### 1. The gateway
 
-The gateway runs in Docker with Caddy (HTTPS), Bugsink (error reports) and VictoriaLogs (logs), all state in `/srv/agent-relay`, started and backed up by one script:
+The gateway runs in Docker with Caddy (HTTPS), its own PostgreSQL 17 database (no published port; only the gateway reaches it), Bugsink (error reports) and VictoriaLogs (logs), all state in `/srv/agent-relay`, started and backed up by one script. For the gateway alone (Caddy, gateway and database, about 400 MB of RAM), set `RELAY_STACK=standalone` in `deploy/.env` to use `deploy/compose.standalone.yaml`.
 
 ```bash
 git clone https://github.com/DebopamParam/agent-relay.git && cd agent-relay
-deploy/relay init      # writes deploy/.env and deploy/bugsink.env, prints the admin token
+deploy/relay init      # writes deploy/.env (admin token, database password) and deploy/bugsink.env, prints the admin token
 # set RELAY_DOMAIN and RELAY_PUBLIC_URL in deploy/.env
 deploy/relay up
 ```
 
-[deploy/README.md](deploy/README.md) covers a fresh Ubuntu VM, DNS, the firewall, Cloudflare's proxy, backup, restore, moving servers, updates and the memory budget. Check with `curl https://relay.example.com/health`, then log in at `https://relay.example.com/login` with the admin token.
+[docs/HOSTING.md](docs/HOSTING.md) walks through hosting and running a gateway from start to day-2 operations, with a ready-to-copy prompt for a coding agent. [deploy/README.md](deploy/README.md) covers a fresh Ubuntu VM, DNS, the firewall, Cloudflare's proxy, backup, restore, moving servers, updates and the memory budget. Check with `curl https://relay.example.com/health`, then log in at `https://relay.example.com/login` with the admin token.
 
 The dashboard and its API need an admin login. It lasts 12 hours, and logging out ends it. Ten wrong admin tokens or invites from one address block that address for 15 minutes.
 
@@ -288,7 +288,7 @@ The end-to-end test (`tests/e2e.rs`) runs the release `relay-gateway`, `relay` a
 
 The fan-out test (`tests/fanout.rs`) runs two using computers, each with one Codex and one Claude Code thread that spawns six sub-agents, against four sharing computers: one sharing only Codex, one only Claude Code, two sharing both. It checks that sub-agents spread over every donor, that each stays on one donor, that a sub-agent can use another model of its own provider, and that no request reaches the other provider or a donor that does not share its agent. Both were last run with Codex 0.170.0 and Claude Code 2.1.327.
 
-`relay-gateway` reads its settings from the environment (`deploy/.env.example` explains each one). A few matter for development: `RELAY_WEB`, the dashboard directory, which defaults to `gateway/web` of the checkout it was built from; `RELAY_RELEASES`, the folder of app releases it serves at `/get/app` (default `releases` in `RELAY_DATA`); `RELAY_SENTRY_DSN` (and `RELAY_SENTRY_ENVIRONMENT`), where scrubbed error reports go, Bugsink or Sentry; `RELAY_LOG_URL`, a VictoriaLogs JSON-lines address that gets every log line too; `RELAY_TRUSTED_PROXIES`, reverse proxies whose `X-Real-IP` it believes; and `RELAY_SLACK_WEBHOOK` or `RELAY_SLACK_BOT_TOKEN` with `RELAY_SLACK_CHANNEL` for Slack alerts (`RELAY_SLACK_API` points them at a stand-in Slack API in tests, `http://127.0.0.1:…` only).
+`relay-gateway` reads its settings from the environment (`deploy/.env.example` explains each one). A few matter for development: `RELAY_WEB`, the dashboard directory, which defaults to `gateway/web` of the checkout it was built from; `RELAY_RELEASES`, the folder of app releases it serves at `/get/app` (default `releases` in `RELAY_DATA`); `RELAY_SENTRY_DSN` (and `RELAY_SENTRY_ENVIRONMENT`), where scrubbed error reports go, Bugsink or Sentry; `RELAY_LOG_URL`, a VictoriaLogs JSON-lines address that gets every log line too; `RELAY_TRUSTED_PROXIES`, reverse proxies whose `X-Real-IP` it believes; `RELAY_DATABASE_URL` (`postgres://user:password@host:5432/name`), which keeps the state in PostgreSQL instead of `state.json` in `RELAY_DATA` (the compose stacks set it; unset, as in every test and local run, nothing needs a database; `RELAY_TEST_DATABASE_URL` runs `gateway/tests/db.rs` against a throwaway database); and `RELAY_SLACK_WEBHOOK` or `RELAY_SLACK_BOT_TOKEN` with `RELAY_SLACK_CHANNEL` for Slack alerts (`RELAY_SLACK_API` points them at a stand-in Slack API in tests, `http://127.0.0.1:…` only).
 
 Every relay request has an id, `req_…`, made by the app's proxy, returned as `X-Relay-Request-Id`, and logged as `rid` by the app and the gateway, so one search finds a request everywhere.
 

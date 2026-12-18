@@ -1,17 +1,22 @@
-# Agent Relay v2 on one small VM: Caddy, the gateway, Bugsink (error reports) and VictoriaLogs
-# (logs). Start and look after it with deploy/relay (see deploy/README.md); the settings
-# are in deploy/.env (from .env.example) and, for Bugsink, deploy/bugsink.env, which
-# `deploy/relay init` writes.
+# Agent Relay v2 on one small VM: Caddy, the gateway, its PostgreSQL database, Bugsink (error
+# reports) and VictoriaLogs (logs). Start and look after it with deploy/relay (see
+# deploy/README.md and docs/HOSTING.md); the settings are in deploy/.env (from .env.example)
+# and, for Bugsink, deploy/bugsink.env, which `deploy/relay init` writes. For the gateway
+# alone (Caddy, gateway, database), use compose.standalone.yaml (RELAY_STACK=standalone).
 #
 # All state lives under RELAY_DATA_DIR (default /srv/agent-relay), one folder per service:
-#   gateway/        state.json, usage.json, releases/ (app updates), logs/ (log uploads)
+#   postgres/       the gateway's state: people, devices, invites, shares, budgets, usage
+#   gateway/        releases/ (app updates), logs/ (log uploads); state.json.migrated after
+#                   the first start moved an older state.json into the database
 #   bugsink/        db.sqlite3
 #   victorialogs/   the log store
 #   caddy/data      certificates (and certs/origin.* in Cloudflare mode); caddy/config
-# Only Caddy publishes ports. Bugsink and VictoriaLogs are reached through Caddy, by the
-# admin only (deploy/Caddyfile).
+# Only Caddy publishes ports. The database has none: only the gateway reaches it, on the
+# private `relay` network. Bugsink and VictoriaLogs are reached through Caddy, by the admin
+# only (deploy/Caddyfile).
 #
-# Memory (limits): caddy 128M, gateway 256M, bugsink 512M, victorialogs 384M: 1.25 GiB in all.
+# Memory (limits): caddy 128M, gateway 256M, db 192M, bugsink 512M, victorialogs 384M:
+# about 1.45 GiB in all.
 
 name: agent-relay
 
@@ -75,10 +80,15 @@ services:
       RELAY_TRUSTED_PROXIES: ${RELAY_CADDY_IP:-172.30.53.10}
       # Every log line also goes to VictoriaLogs, with the request id as `rid`.
       RELAY_LOG_URL: ${RELAY_LOG_URL:-http://victorialogs:9428/logs/insert/jsonline?_stream_fields=service&_time_field=time&_msg_field=event}
+      # The gateway's state in the `db` service below, on the private network only.
+      RELAY_DATABASE_URL: postgres://${RELAY_DB_USER:-relay}:${RELAY_DB_PASSWORD:?run deploy/relay init, or set RELAY_DB_PASSWORD in deploy/.env}@db:5432/${RELAY_DB_NAME:-agent_relay}
     volumes:
       - ${RELAY_DATA_DIR:-/srv/agent-relay}/gateway:/data
     networks:
       - relay
+    depends_on:
+      db:
+        condition: service_healthy
     mem_limit: 256m
     healthcheck:
       test: ["CMD", "/usr/local/bin/relay-gateway", "health"]
@@ -86,6 +96,30 @@ services:
       timeout: 5s
       start_period: 10s
       retries: 3
+    logging: *logging
+
+  # The gateway's state. No published port: reachable only by the gateway, on `relay`.
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    # Small on purpose: a handful of tables with tens to hundreds of rows.
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=30", "-c", "work_mem=2MB"]
+    environment:
+      POSTGRES_USER: ${RELAY_DB_USER:-relay}
+      POSTGRES_PASSWORD: ${RELAY_DB_PASSWORD:?run deploy/relay init, or set RELAY_DB_PASSWORD in deploy/.env}
+      POSTGRES_DB: ${RELAY_DB_NAME:-agent_relay}
+    volumes:
+      - ${RELAY_DATA_DIR:-/srv/agent-relay}/postgres:/var/lib/postgresql/data
+    networks:
+      - relay
+    mem_limit: 192m
+    shm_size: 64m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${RELAY_DB_USER:-relay} -d ${RELAY_DB_NAME:-agent_relay}"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
     logging: *logging
 
   bugsink:

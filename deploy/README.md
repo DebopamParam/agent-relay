@@ -1,15 +1,18 @@
 # Agent Relay on one VM
 
-Four containers from [compose.yaml](compose.yaml), looked after by one script, [relay](relay):
+Five containers from [compose.yaml](compose.yaml), looked after by one script, [relay](relay):
 
 | Service | What it does | Memory limit |
 | --- | --- | --- |
 | `caddy` | HTTPS on ports 80 and 443, the only published ports. Passes WebSocket and event streams unbuffered. | 128 MB |
 | `gateway` | `relay-gateway`: dashboard, invites, the app socket, routing. Built from this checkout ([Dockerfile](Dockerfile)), runs as uid 10001. | 256 MB |
+| `db` | PostgreSQL 17 (`postgres:17-alpine`), the gateway's state. No published port: only the gateway reaches it, on the private compose network. | 192 MB |
 | `bugsink` | Error reports from the gateway and the apps, at `/bugsink/`. Admin only. | 512 MB |
 | `victorialogs` | Every gateway log line, searchable by request id, at `/logs/`. Admin only. | 384 MB |
 
-All state lives in one folder, `/srv/agent-relay` by default, one subfolder per service. The v1 gateway's files (systemd units, installer, tunnel) are in `deprecated/deploy/` for reference; v1 donor and consumer scripts get `410 Gone` from this gateway, and their users join again with an invite.
+**Just the gateway?** [compose.standalone.yaml](compose.standalone.yaml) runs `caddy`, `gateway` and `db` only, about 400 MB of RAM, with logs in `deploy/relay logs` and no error tracker. Set `RELAY_STACK=standalone` in `deploy/.env` and every `deploy/relay` command below uses it; the Bugsink and VictoriaLogs parts are skipped. [docs/HOSTING.md](../docs/HOSTING.md) is the step-by-step guide for either stack, with a prompt to hand to a coding agent.
+
+All state lives in one folder, `/srv/agent-relay` by default, one subfolder per service. The gateway's own state (people, devices, invites, shares, budgets, usage) is in PostgreSQL (`postgres/`); the gateway's folder keeps app releases and log uploads. A gateway that kept `state.json` before moves it into the empty database on its first start, in one transaction, and renames the file to `state.json.migrated`. The v1 gateway's files (systemd units, installer, tunnel) are in `deprecated/deploy/` for reference; v1 donor and consumer scripts get `410 Gone` from this gateway, and their users join again with an invite.
 
 ## 1. The VM
 
@@ -33,7 +36,7 @@ Add an `A` record (and `AAAA` for IPv6) for your subdomain, for example `relay.e
 deploy/relay init
 ```
 
-This writes `deploy/.env` (mode 600) from [.env.example](.env.example) with a new dashboard admin token, writes `deploy/bugsink.env` (mode 600) with Bugsink's secret key and its admin password, and makes the data folders. It prints the admin token and the Bugsink login; both stay in those files. Then edit `deploy/.env`:
+This writes `deploy/.env` (mode 600) from [.env.example](.env.example) with a new dashboard admin token and database password (`RELAY_DB_PASSWORD`), writes `deploy/bugsink.env` (mode 600) with Bugsink's secret key and its admin password, and makes the data folders. It prints the admin token and the Bugsink login; both stay in those files. Then edit `deploy/.env`:
 
 ```bash
 RELAY_DOMAIN=relay.example.com
@@ -46,7 +49,7 @@ The other settings are explained in the file; the defaults suit most teams. Star
 deploy/relay up
 ```
 
-The first start builds the gateway image (a few minutes), starts the four services, waits until they are healthy, creates the gateway's project in Bugsink and points the gateway's error reports at it (`RELAY_SENTRY_DSN` in `deploy/.env`). Caddy gets a Let's Encrypt certificate as it starts.
+The first start builds the gateway image (a few minutes), starts the services (the database first; the gateway waits until it is healthy and creates its tables), waits until they are healthy, creates the gateway's project in Bugsink and points the gateway's error reports at it (`RELAY_SENTRY_DSN` in `deploy/.env`). Caddy gets a Let's Encrypt certificate as it starts.
 
 **Check.** `curl https://relay.example.com/health` answers `{"ok": true}`. Log in at `https://relay.example.com/login` with the admin token. **Settings → Observability → Send a test error** should show up in Bugsink within a few seconds. `deploy/relay status` shows the containers, their health, memory and disk.
 
@@ -95,7 +98,7 @@ deploy/relay backup                    # writes /srv/agent-relay/backups/agent-r
 deploy/relay backup /some/other/dir
 ```
 
-One consistent `.tar.gz` (mode 600) of everything: the gateway's state, usage, releases and log uploads (each written by an atomic rename, so the copy is consistent); Bugsink's database through SQLite's online backup; VictoriaLogs' files, taken while it is stopped for a moment (the gateway keeps its log lines in memory meanwhile and sends them after); Caddy's certificates; and `deploy/.env` and `deploy/bugsink.env`. It holds the admin token and every device's key, so keep it like a password. A nightly copy off the VM is a good habit:
+One consistent `.tar.gz` (mode 600) of everything: the gateway's database as a `pg_dump` (`postgres/agent_relay.sql`, one snapshot taken while it runs; it starts the database alone for the dump if the stack is down); the gateway's releases and log uploads (each written by an atomic rename, so the copy is consistent); Bugsink's database through SQLite's online backup; VictoriaLogs' files, taken while it is stopped for a moment (the gateway keeps its log lines in memory meanwhile and sends them after); Caddy's certificates; and `deploy/.env` and `deploy/bugsink.env`. It holds the admin token and every device's key, so keep it like a password. A nightly copy off the VM is a good habit:
 
 ```bash
 ( crontab -l 2>/dev/null; echo '17 3 * * * cd ~/agent-relay && deploy/relay backup >/dev/null && find /srv/agent-relay/backups -name "*.tar.gz" -mtime +14 -delete' ) | crontab -
@@ -107,7 +110,7 @@ One consistent `.tar.gz` (mode 600) of everything: the gateway's state, usage, r
 deploy/relay restore agent-relay-<time>.tar.gz
 ```
 
-It restores `deploy/.env` and `deploy/bugsink.env` from the backup unless they exist, puts the data in place with the right owners, and starts the stack. It refuses a data folder that already holds data: stop the stack and move the old folder away first.
+It restores `deploy/.env` and `deploy/bugsink.env` from the backup unless they exist, puts the data in place with the right owners, starts the database alone and loads the dump into it with `psql`, then starts the stack. A backup from before the database holds `gateway/state.json` instead, which the gateway moves into the new database on its first start. It refuses a data folder that already holds data: stop the stack and move the old folder away first.
 
 **Moving to another VM:** set it up as in sections 1 and 4, copy the backup over, `deploy/relay restore`, then point DNS at the new VM. Devices reconnect by themselves; nobody joins again. `tests/compose_drill.sh` runs this drill end to end on one machine.
 
@@ -118,9 +121,11 @@ git pull
 deploy/relay update     # backs up first, then pulls the pinned images, rebuilds the gateway and restarts
 ```
 
+An older deployment (state in `state.json`) gets a `RELAY_DB_PASSWORD` in `deploy/.env` and a `postgres/` folder on its first `update` or `up`; the gateway then moves `state.json` into the new database and keeps the file as `state.json.migrated`.
+
 The gateway image is built on the server with one compile job at the lowest priority, so a shared server's other services keep their CPU; it takes a few minutes. `up` builds it only when it is missing. On a dedicated machine, `RELAY_BUILD_JOBS=4 deploy/relay update` builds faster.
 
-Image versions are pinned in `compose.yaml`; a newer Caddy, Bugsink or VictoriaLogs arrives with a change to that file. App releases go into `/srv/agent-relay/gateway/releases/` (see `app/README.md`).
+Image versions are pinned in `compose.yaml`; a newer Caddy, Bugsink or VictoriaLogs arrives with a change to that file. The database follows `postgres:17-alpine`, so `update` brings PostgreSQL 17's minor releases; a new major version is a dump and restore, never an in-place image change. App releases go into `/srv/agent-relay/gateway/releases/` (see `app/README.md`).
 
 Other commands: `deploy/relay down` stops everything (the data stays), `deploy/relay logs [service]` follows logs, `deploy/relay status` shows health, memory and disk.
 
@@ -130,9 +135,12 @@ Other commands: `deploy/relay down` stops everything (the data stays), `deploy/r
 | --- | --- | --- |
 | caddy | 128 MB | about 60 MB |
 | gateway | 256 MB | about 10 MB |
+| db | 192 MB | about 30 to 40 MB (`shared_buffers=32MB`, at most 30 connections) |
 | bugsink | 512 MB | about 340 MB |
 | victorialogs | 384 MB | about 65 MB |
-| **All** | **1.25 GB** | about 480 MB |
+| **All** | **1.45 GB** | about 520 MB |
+
+The standalone stack is `caddy`, `gateway` and `db`: 576 MB of limits, about 100 MB in use.
 
 Bugsink is the largest; it runs one background worker (`SNAPPEA_NUM_WORKERS=1`) to stay within its limit. These are readings after a short drill, not after a day of real traffic: read them again on the VM with `deploy/relay status`.
 
@@ -143,4 +151,5 @@ Disk: VictoriaLogs stops at 3 GiB and drops days past 30; Bugsink keeps at most 
 - **`deploy/relay up` waits on Bugsink.** Its first start migrates its database, up to a minute. `deploy/relay logs bugsink` shows why it stops.
 - **No certificate.** The DNS record must point at the VM, and port 80 must be reachable, for Let's Encrypt. `deploy/relay logs caddy`.
 - **The dashboard shows no live updates through a proxy.** It falls back to polling `/api/state`; behind Cloudflare, check that the record is proxied and `RELAY_EDGE=cloudflare`.
+- **The gateway restarts with "Cannot reach the database" or "refused the connection".** `deploy/relay logs db`. The password PostgreSQL holds is the one `RELAY_DB_PASSWORD` had when `postgres/` was first made; if `deploy/.env` changed since, set it back, or run `docker compose -f deploy/compose.yaml exec db psql -U relay -d agent_relay -c "ALTER USER relay PASSWORD '<new>'"`.
 - **The subnet is taken.** Set `RELAY_SUBNET` and `RELAY_CADDY_IP` in `deploy/.env` to a free range.
