@@ -187,14 +187,14 @@ function Circles({ configured }) {
       <p class="note">Pair separately with each friend. Keep this app running while they join.</p>
       <button class="main" disabled=${busy || view.peers.length >= 10} onClick=${() => run({ op: 'invite' })}>Copy a new invite</button>
       ${invite && html`<${Cmd} text=${invite} shown="Single use · expires in 10 minutes" />`}
-    </section>` : html`<section class="card">
+    </section>` : html`<form class="card" onSubmit=${e => { e.preventDefault(); if (!busy && name.trim()) run({ op: 'create', name: name.trim() }); }}>
       <label class="field">Circle name<input type="text" maxlength="64" placeholder="Friday Club" value=${name} onInput=${e => setName(e.target.value)} /></label>
-      <button id="circle-create" class="main" disabled=${busy || !name.trim()} onClick=${() => run({ op: 'create', name: name.trim() })}>Create circle</button>
-    </section>`}
-    <section class="card">
+      <button id="circle-create" type="submit" class="main" disabled=${busy || !name.trim()}>Create circle</button>
+    </form>`}
+    <form class="card" onSubmit=${e => { e.preventDefault(); if (!busy && code.trim()) run({ op: 'join', code: code.trim() }); }}>
       <label class="field">Have an invite?<input type="text" autocomplete="off" spellcheck="false" placeholder="Paste a circle code" value=${code} onInput=${e => setCode(e.target.value)} /></label>
-      <button disabled=${busy || !code.trim()} onClick=${() => run({ op: 'join', code: code.trim() })}>Pair with a friend</button>
-    </section>
+      <button type="submit" disabled=${busy || !code.trim()}>Pair with a friend</button>
+    </form>
     ${running && html`${view.peers.map(peer => html`<${CircleFriend} key=${peer.id + peer.phrase} peer=${peer} run=${run} busy=${busy} />`)}
       <${CircleSharing} view=${view} run=${run} busy=${busy} />
       <p class="note">Use <code>relay codex</code>, <code>relay claude</code> or <code>relay agy</code> from a terminal on this computer.</p>`}`}
@@ -490,8 +490,8 @@ export function Logins({ v, act, preview }) {
       ${l.found && !l.email && !l.plan && html`<span class="acct">${l.folder.includes('@') ? html`<${Email} text=${l.folder} />` : l.folder}</span>`}
       ${(!l.found || l.renew_failed) && html`<p class=${`t-${tone}`}>${text}</p>`}
       ${!preview && l.view?.state === 'duplicate' && html`<p class="note">Paused here because another device started sharing this account earlier. It takes over automatically if that device stops.</p>`}
-      ${!preview && usesNativeQuota && (l.found || quota) && l.view?.state !== 'duplicate' && html`<${QuotaSummary} quota=${quota || {}} />`}
       ${!preview && (l.shared || l.direct) && html`<${LoginMode} v=${v} l=${l} act=${act} />`}
+      ${!preview && usesNativeQuota && (l.found || quota) && l.view?.state !== 'duplicate' && html`<${QuotaSummary} quota=${quota || {}} />`}
       ${l.shared && html`<${LoginShares} login=${l} admin=${v.admin[l.provider]} act=${act} preview=${preview} hideWindows=${usesNativeQuota} />`}
       <details class="login-options"><summary>Login details</summary>
       ${l.found && !l.renew_failed && html`<p class="note">${text}</p>`}
@@ -961,8 +961,8 @@ function PoolModels({ models }) {
 function Pool({ v }) {
   const pool = v.pool;
   return html`
-    <section class="card"><h2>Who handles your requests?</h2><${ModeNote} /></section>
     ${pool.budget && html`<${PoolBudget} b=${pool.budget} />`}
+    <section class="card"><details><summary>Who handles your requests?</summary><${ModeNote} /></details></section>
     ${pool.agents.map((a) => html`<${PoolAgent} a=${a} />`)}
     ${pool.board && html`<${PoolBoard} board=${pool.board} gateway=${v.device.gateway} />`}`;
 }

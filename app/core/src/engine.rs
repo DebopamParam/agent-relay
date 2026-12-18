@@ -737,7 +737,19 @@ impl Engine {
             .joined()
             .map(|(d, _)| host_of(&d.gateway))
             .unwrap_or_default();
-        let name = self.app_file().name;
+        let name = {
+            let saved = self.app_file().name;
+            if !saved.is_empty() {
+                saved
+            } else {
+                self.joined().map(|(d, _)| d.person).unwrap_or_default()
+            }
+        };
+        let suffix = if name.is_empty() {
+            String::new()
+        } else {
+            format!(" · {name}")
+        };
         match logic::tray_state(&status) {
             logic::Tray::Offline => format!("Can't reach {gateway} · retrying"),
             logic::Tray::Paused if status.paused_by_admin => "Paused by the admin".into(),
@@ -751,8 +763,8 @@ impl Engine {
             }
             logic::Tray::Attention if status.fatal => self.fatal_message(),
             logic::Tray::Attention => "A login could not be renewed · sign in again".into(),
-            logic::Tray::Sharing if status.shares => format!("Sharing · {name}"),
-            logic::Tray::Sharing => format!("Ready · {name}"),
+            logic::Tray::Sharing if status.shares => format!("Sharing{suffix}"),
+            logic::Tray::Sharing => format!("Ready{suffix}"),
         }
     }
 
