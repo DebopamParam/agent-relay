@@ -89,6 +89,7 @@ async fn upstream(state: Arc<ProviderState>, req: Request) -> Response {
     state.active.fetch_add(1, SeqCst);
     let guard = Call(state);
     // No tail until the test has observed the concurrent first chunks.
+    let hold_eof = tag.as_str() == Some("hold-eof");
     let gated = tag
         .as_str()
         .is_some_and(|t| t.starts_with("private-") || t.starts_with("race-") || t == "hold");
@@ -96,6 +97,9 @@ async fn upstream(state: Arc<ProviderState>, req: Request) -> Response {
         (0, guard, first, end),
         move |(i, guard, first, end)| async move {
             if i == 2 {
+                if hold_eof {
+                    guard.0.release.notified().await;
+                }
                 return None;
             }
             if i == 1 && gated {
@@ -109,10 +113,11 @@ async fn upstream(state: Arc<ProviderState>, req: Request) -> Response {
             Some((Ok::<_, std::io::Error>(msg), (i + 1, guard, first, end)))
         },
     );
-    Response::builder()
-        .header("content-type", "text/event-stream")
-        .body(Body::from_stream(data))
-        .unwrap()
+    let mut res = Response::builder();
+    if !hold_eof {
+        res = res.header("content-type", "text/event-stream");
+    }
+    res.body(Body::from_stream(data)).unwrap()
 }
 
 async fn node(
@@ -444,4 +449,67 @@ async fn ten_peers() {
     let restarted = Node::open(&paths, None, logins, true).await.unwrap();
     assert!(!restarted.lock().record.peers.contains_key(&revoked));
     assert!(restarted.lock().record.ledger.served(revoked) > 128000);
+}
+
+#[tokio::test]
+async fn codex_early_close_after_completed_settles_exact_usage() {
+    let mut tasks = JoinSet::new();
+    let donor_dir = tempfile::tempdir().unwrap();
+    let consumer_dir = tempfile::tempdir().unwrap();
+    let donor_state = Arc::new(ProviderState::default());
+    let consumer_state = Arc::new(ProviderState::default());
+    let donor = node(
+        Paths {
+            home: donor_dir.path().into(),
+        },
+        0,
+        &mut tasks,
+        donor_state.clone(),
+    )
+    .await;
+    let consumer = node(
+        Paths {
+            home: consumer_dir.path().into(),
+        },
+        1,
+        &mut tasks,
+        consumer_state,
+    )
+    .await;
+    pair(&consumer, &donor).await;
+    donor
+        .action(&json!({"op":"limits","providers":[Provider::Codex],"limits":{"slots":2,"five_hours":500_000,"week":2_000_000}}))
+        .await
+        .unwrap();
+    wait(|| {
+        consumer
+            .lock()
+            .runtime
+            .live
+            .get(&donor.endpoint.id())
+            .is_some_and(|l| l.offers.contains(&Provider::Codex))
+    })
+    .await;
+
+    let res = proxy::circle("local", &consumer, request(Provider::Codex, "hold-eof")).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "text/event-stream");
+    let mut stream = res.into_body();
+    let mut seen = String::new();
+    while !seen.contains("response.completed") {
+        let frame = timeout(Duration::from_secs(5), stream.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        seen.push_str(&String::from_utf8_lossy(frame.data_ref().unwrap()));
+    }
+    // Consumer closes immediately after response.completed, before upstream sends EOF.
+    drop(stream);
+
+    let consumer_id = consumer.endpoint.id();
+    wait(|| donor.lock().record.ledger.served(consumer_id) == 17).await;
+    assert_eq!(donor.lock().record.ledger.served(consumer_id), 17);
+    donor_state.release.notify_one();
+    tasks.shutdown().await;
 }

@@ -89,9 +89,38 @@ impl Node {
         let (out, mut events) = tokio::sync::mpsc::channel(4);
         let job = self.donor.serve_circle(p, &head.path, vetted, out);
         tokio::pin!(job);
+        let stopped = tx.stopped();
+        tokio::pin!(stopped);
+        let drain = tokio::time::sleep(Duration::from_secs(2));
+        tokio::pin!(drain);
+        let mut scanner = provider::UsageScanner::new(p);
+        let mut sse = false;
+        let mut peer_stopped = false;
         let mut ended = false;
+        let settle_from_scanner = |scanner: &provider::UsageScanner| {
+            let (input, cached, output) = scanner.tokens();
+            reservation.settle(
+                Usage {
+                    input: input.max(0) as u64,
+                    cached: cached.max(0) as u64,
+                    output: output.max(0) as u64,
+                },
+                None,
+            )
+        };
         loop {
             let event = tokio::select! {
+                _ = &mut stopped, if !peer_stopped => {
+                    if sse && scanner.finished() {
+                        peer_stopped = true;
+                        drain.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(2));
+                        continue;
+                    }
+                    return Err(failed(()));
+                }
+                _ = &mut drain, if peer_stopped => {
+                    return settle_from_scanner(&scanner);
+                }
                 _ = &mut job, if !ended => { ended = true; continue; },
                 event = events.recv() => event,
             };
@@ -124,21 +153,44 @@ impl Node {
                         )
                         .await;
                     }
-                    let sse = meta
-                        .get("content-type")
-                        .is_some_and(|v| v.starts_with("text/event-stream"));
+                    sse = provider::streams(
+                        p,
+                        &head.path,
+                        meta.get("content-type").map(String::as_str).unwrap_or(""),
+                    );
                     write(tx, &Reply::Stream { sse }).await?;
                 }
                 Some(Event::Data(data)) => {
-                    tx.write_all(&(data.len() as u32).to_be_bytes())
-                        .await
-                        .map_err(failed)?;
-                    tx.write_all(&data).await.map_err(failed)?;
+                    if sse {
+                        scanner.feed(&data);
+                    }
+                    if !peer_stopped {
+                        let wrote = tx
+                            .write_all(&(data.len() as u32).to_be_bytes())
+                            .await
+                            .is_ok()
+                            && tx.write_all(&data).await.is_ok();
+                        if !wrote {
+                            if sse && scanner.finished() {
+                                peer_stopped = true;
+                                drain
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + Duration::from_secs(2));
+                            } else {
+                                return Err(failed(()));
+                            }
+                        }
+                    }
                 }
                 Some(Event::End(usage)) => {
                     reservation.settle(usage, None)?;
-                    tx.write_all(&[0; 4]).await.map_err(failed)?;
+                    if !peer_stopped {
+                        tx.write_all(&[0; 4]).await.map_err(failed)?;
+                    }
                     return Ok(());
+                }
+                _ if peer_stopped && sse && scanner.finished() => {
+                    return settle_from_scanner(&scanner);
                 }
                 _ => return Err(failed(())),
             }

@@ -179,9 +179,7 @@ impl Node {
                     let node = self.clone();
                     let conn = conn.clone();
                     jobs.spawn(async move {
-                        let stopped = send.stopped();
                         tokio::select! {
-                            _ = stopped => {},
                             _ = conn.closed() => {},
                             _ = timeout(Duration::from_secs(900), node.serve(&conn, &mut send, &mut recv)) => {},
                         }
