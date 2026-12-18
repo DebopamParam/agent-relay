@@ -18,7 +18,7 @@ Ubuntu 22.04 or 24.04, 2 GB of RAM and 15 GB of free disk are enough (budget bel
 ```bash
 curl -fsSL https://get.docker.com | sudo sh     # Docker's apt repository, Engine and the compose plugin
 sudo usermod -aG docker "$USER" && newgrp docker
-git clone https://github.com/DebopamParam/agent-pooling.git agent-relay && cd agent-relay
+git clone https://github.com/DebopamParam/agent-relay.git && cd agent-relay
 ```
 
 Nothing else may listen on ports 80 and 443 (`sudo ss -ltnp 'sport = :80 or sport = :443'`). An old v1 gateway on 127.0.0.1:8787 can keep running beside this stack until it is retired: this gateway listens only inside the compose network.

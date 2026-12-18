@@ -43,7 +43,7 @@ Each computer runs the **Agent Relay** app (or its terminal twin, `relay`) and k
 ## Try it on one machine
 
 ```bash
-git clone https://github.com/DebopamParam/agent-pooling.git && cd agent-pooling
+git clone https://github.com/DebopamParam/agent-relay.git && cd agent-relay
 cargo build --release -p relay-gateway -p relay-core
 RELAY_ADMIN_TOKEN=local-admin-token-123 RELAY_PUBLIC_URL=http://127.0.0.1:8787 target/release/relay-gateway   # http://127.0.0.1:8787
 ```
@@ -59,7 +59,7 @@ You need a VPS with a subdomain pointed at it, at least one computer signed in t
 The gateway runs in Docker with Caddy (HTTPS), Bugsink (error reports) and VictoriaLogs (logs), all state in `/srv/agent-relay`, started and backed up by one script:
 
 ```bash
-git clone https://github.com/DebopamParam/agent-pooling.git agent-relay && cd agent-relay
+git clone https://github.com/DebopamParam/agent-relay.git && cd agent-relay
 deploy/relay init      # writes deploy/.env and deploy/bugsink.env, prints the admin token
 # set RELAY_DOMAIN and RELAY_PUBLIC_URL in deploy/.env
 deploy/relay up
