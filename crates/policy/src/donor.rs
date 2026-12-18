@@ -245,6 +245,9 @@ impl DonorState {
 /// One donor device, with everything the relay knows and guesses about it.
 #[derive(Clone, Debug)]
 pub struct Donor {
+    /// Gateway-owned availability, independent of the sharing socket. The first
+    /// deadline covers the lease, the second mandatory quota freshness.
+    pub hosted: BTreeMap<Provider, (f64, f64, f64)>,
     pub id: String,
     /// The device's original donor id for an additional login.
     pub account_of: Option<String>,
@@ -319,6 +322,7 @@ impl Donor {
         shares: BTreeMap<Provider, BTreeMap<Window, f64>>,
     ) -> Donor {
         Donor {
+            hosted: BTreeMap::new(),
             id: id.into(),
             account_of: None,
             name: name.into(),
@@ -763,6 +767,12 @@ impl Donor {
             }
     }
 
+    pub fn available(&self, provider: Provider, t: f64) -> bool {
+        self.hosted
+            .get(&provider)
+            .map_or_else(|| self.alive(t), |(until, _, _)| t < *until)
+    }
+
     pub fn free_slots(&self) -> i64 {
         self.slots - self.active_jobs - self.jobs.len() as i64
     }
@@ -771,6 +781,13 @@ impl Donor {
     /// and for Antigravity, a fresh available quota/model reading). Used by duplicate
     /// arbitration so an unreachable/broken donor never shadows a healthy one.
     pub fn duplicate_healthy(&self, provider: Provider, t: f64) -> bool {
+        if self
+            .hosted
+            .get(&provider)
+            .is_some_and(|(until, fresh, _)| t >= *until || t >= *fresh)
+        {
+            return false;
+        }
         if self.faults.get(&provider).is_some_and(|f| f.until > t) {
             return false;
         }
@@ -805,7 +822,23 @@ impl Donor {
                 };
             }
         }
-        if self.logins.as_ref().is_some_and(|l| !l.contains(&provider)) {
+        if let Some((until, fresh, stop_at)) = self.hosted.get(&provider) {
+            if t >= *until {
+                return ProviderState::NoLogin;
+            }
+            if t >= *fresh {
+                return ProviderState::Unreachable;
+            }
+            if *stop_at <= 0.0
+                || self
+                    .current(provider, Window::Week, t)
+                    .is_some_and(|w| w.pct >= *stop_at)
+            {
+                return ProviderState::Ceiling;
+            }
+        } else if (!self.hosted.is_empty() && !self.alive(t))
+            || self.logins.as_ref().is_some_and(|l| !l.contains(&provider))
+        {
             return ProviderState::NoLogin;
         }
         if self.duplicate.contains(&provider) {
@@ -847,7 +880,7 @@ impl Donor {
         if self.paused_by().is_some() {
             return DonorState::Paused;
         }
-        if !self.alive(t) {
+        if !self.alive(t) && !self.hosted.values().any(|(end, _, _)| t < *end) {
             return DonorState::Offline;
         }
         let states: Vec<ProviderState> = self
@@ -903,7 +936,8 @@ impl Donor {
     /// that reset early (a banked reset) would otherwise keep the login out until the old
     /// window's end. One request at a time, with a growing wait while the account stays full.
     pub fn probe_due(&self, cfg: &Config, provider: Provider, t: f64) -> bool {
-        if (provider == Provider::Codex && self.codex_polling)
+        if self.hosted.contains_key(&provider)
+            || (provider == Provider::Codex && self.codex_polling)
             || provider == Provider::Antigravity
             || self.paused_by().is_some()
             || !self.alive(t)
@@ -949,7 +983,7 @@ impl Donor {
     /// that may show the estimate was high, so a request may wait for it.
     pub fn eligible_soon(&self, cfg: &Config, provider: Provider, t: f64) -> bool {
         self.paused_by().is_none()
-            && self.alive(t)
+            && self.available(provider, t)
             && get0(&self.inflight, provider) > 0.0
             && self.provider_state(cfg, provider, t, true) == ProviderState::Ok
     }
@@ -1011,6 +1045,7 @@ impl Donor {
                 p.as_str().into(),
                 json!({
                     "name": p.name(),
+                    "hosted": self.hosted.contains_key(p),
                     "state": self.provider_state(cfg, *p, t, false).as_str(),
                     "donation": donation,
                     "quota": self.quota.get(p),

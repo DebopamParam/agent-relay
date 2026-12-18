@@ -87,6 +87,14 @@ h3 { font-size: 12px; font-weight: 500; color: var(--muted); }
 .sub { color: var(--faint); font-size: 12px; }
 .note { color: var(--muted); font-size: 12px; line-height: 1.5; }
 .note code { color: var(--text); overflow-wrap: anywhere; }
+.modes { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin: 8px 0; }
+.modes > .note { grid-column: 1 / -1; margin: 0; }
+.mode { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12px; line-height: 1.45; }
+.mode p { margin: 0 0 4px; }
+.mode ul { margin: 0; padding-left: 16px; }
+.mode ul + ul { margin-top: 4px; }
+.mode .pros li::marker { content: '+  '; color: var(--ok); }
+.mode .cons li::marker { content: '−  '; color: var(--bad); }
 .err {
   margin: 0; padding: 9px 12px; border-radius: 10px; font-size: 12px; line-height: 1.45;
   color: #ffb3b6; background: color-mix(in srgb, var(--bad) 12%, transparent); border: 1px solid color-mix(in srgb, var(--bad) 28%, transparent);

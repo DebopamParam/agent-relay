@@ -240,17 +240,19 @@ impl Session {
         }
 
         for donor in link.donor.iter().chain(link.accounts.values()) {
-            if donor.providers.contains(&Provider::Antigravity) {
+            let account = donor.folder.as_ref().map(Folder::key);
+            if donor.providers.contains(&Provider::Antigravity)
+                && !link.hosted.has(Provider::Antigravity, account.as_deref())
+            {
                 tasks.push(tokio::spawn(crate::antigravity::watch(donor.clone())));
             }
             if opts.refresh {
                 tasks.push(tokio::spawn(refresh::watch(donor.clone())));
             }
-            if let Some(target) = donor
-                .codex_usage_target
-                .as_ref()
-                .filter(|_| donor.providers.contains(&Provider::Codex))
-            {
+            if let Some(target) = donor.codex_usage_target.as_ref().filter(|_| {
+                donor.providers.contains(&Provider::Codex)
+                    && !link.hosted.has(Provider::Codex, account.as_deref())
+            }) {
                 tasks.push(tokio::spawn(crate::codex_usage::watch(
                     donor.clone(),
                     target.clone(),

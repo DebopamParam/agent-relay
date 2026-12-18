@@ -504,6 +504,7 @@ export function initPeople(ctx) {
                   <${Chip} p=${a.provider} />
                   <span class="who">
                     ${identity.includes('@') ? html`<${Email} key=${identity} text=${identity} />` : identity}
+                    <em>${agent?.hosted ? 'Gateway-direct (verified upstream)' : 'Local machine'}</em>
                     <em>${a.renew_failed ? 'Login could not be renewed' : `${Fmt.compact(agent?.used_tokens || 0)} tokens`}</em>
                   </span>
                   <button class="btn btn-sm btn-quiet" type="button" onClick=${() => onSelect('donor', a.donor_id)}>Share →</button>
@@ -696,6 +697,12 @@ export function initPeople(ctx) {
         <${RelayControl} snap=${snap} />
         <${Updates} snap=${snap} />
         <${PoolInApps} snap=${snap} />
+        <section class="block"><header><h3>Gateway-direct sharing</h3></header>
+          <p>${snap.gateway.hosted_access ? snap.gateway.hosted_access.providers.join(', ') + ' · offline for up to ' + Fmt.span(snap.gateway.hosted_access.max_offline_seconds) : 'Off · the operator must enable each provider.'}</p>
+          <p class="hint"><b>Local machine</b> (default) · + Logins and refresh tokens never leave the donor’s computer; the provider sees the donor’s own address. − Sharing stops when that computer sleeps or goes offline, and the donor’s app receives prompts and could change answers.</p>
+          <p class="hint"><b>Gateway-direct (verified upstream)</b> (each donor opts in per login) · + Keeps serving while the donor’s computer sleeps, until the access token or offline window ends; the gateway calls the provider over verified HTTPS, so donors cannot fake answers and never see prompts. − This server holds short-lived access tokens in memory (never refresh tokens or state.json), so a compromised server or operator could use them outside donors’ limits until they expire, and all hosted requests leave from this server’s shared address.</p>
+          <p class="hint">The gateway sees prompts and answers in both modes. Donors can pause, cap or Stop &amp; wipe a hosted token from their app or their private remote link.</p>
+        </section>
         <${Observability} snap=${snap} />
         <${SlackSettings} snap=${snap} />
         <h3 class="pane-sub">Models seen in the last 7 days</h3>

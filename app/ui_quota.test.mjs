@@ -10,6 +10,7 @@ import {
   quotaBucketText,
   QuotaSummary,
   Logins,
+  MODES,
   UpdateNotice,
   usedText,
 } from './ui/app.js';
@@ -357,4 +358,51 @@ test('UpdateNotice renders incompatible-version warning with direct Update or Se
   }} act=${() => {}} setTab=${() => {}} />`);
   assert.match(softUpdate.textContent, /Agent Relay 0\.1\.10 is available/);
   assert.match(softUpdate.textContent, /Update to 0\.1\.10/);
+});
+
+test('Logins offer an honest Local machine vs Gateway-direct choice, then show the offline window and Stop & wipe', () => {
+  const now = Date.now() / 1000;
+  const base = {
+    id: 'codex-primary', provider: 'codex', name: 'Codex', folder: '~/.codex', found: true,
+    shared: true, enabled: true, email: 'dev@example.com', expires: now + 7200,
+    shares: { '5h': 30, week: 30 }, view: { state: 'ok' },
+  };
+  const v = {
+    skill: '/tmp/skill/SKILL.md', connected: true,
+    admin: { codex: { '5h': 50, week: 50 } },
+    device: { gateway: 'https://relay.example', gateway_host: 'relay.example' },
+    hosted_access: { version: 1, providers: ['codex'], max_offline_seconds: 43200 },
+    logins: [base],
+  };
+  const local = renderToDom(html`<${Logins} v=${v} act=${() => {}} preview=${false} />`).textContent;
+  assert.match(local, /Local machine/);
+  assert.match(local, /Gateway-direct \(access token only\)/);
+  // Both modes, with what each gives up, are on screen before anything is chosen.
+  for (const m of MODES) {
+    assert.match(local, new RegExp(m.name.replace(/[()]/g, '\\$&')));
+    for (const line of [...m.pros, ...m.cons]) assert.ok(local.includes(line), line);
+  }
+  assert.match(local, /refresh token stays on the donor’s computer/);
+  assert.match(local, /compromised gateway or operator could use it/);
+
+  // Not offered when the gateway does not advertise the provider.
+  const off = renderToDom(html`<${Logins} v=${{ ...v, hosted_access: null }} act=${() => {}} preview=${false} />`).textContent;
+  assert.doesNotMatch(off, /Gateway-direct \(access token only\)/);
+
+  const direct = { ...base, direct: true, hosted: { grant: 'g', state: 'active_offline', until: now + 42 * 60 + 30, revision: 2,
+    owner: { paused: false, five_hour: 30, week: 30 } } };
+  const acts = [];
+  const root = renderToDom(html`<${Logins} v=${{ ...v, logins: [direct] }} act=${(cmd, args) => acts.push([cmd, args])} preview=${false} />`);
+  const text = root.textContent;
+  assert.match(text, /Gateway-direct · Gateway still sharing/);
+  assert.match(text, /Offline window left · 42 min/);
+  assert.match(text, /Copy remote owner link/);
+  const stop = root.findAll((n) => n.tagName === 'button').find((b) => b.textContent === 'Stop & wipe token');
+  assert.ok(stop, 'Stop & wipe button');
+  const [[type, listener]] = [...stop._listeners]; // Preact's proxy, under its own event name
+  listener.call(stop, { type, target: stop });
+  assert.deepEqual(acts, [['set_hosted', { id: 'codex-primary', enabled: false }]]);
+
+  const pending = renderToDom(html`<${Logins} v=${{ ...v, connected: false, logins: [{ ...direct, wipe_pending: true }] }} act=${() => {}} preview=${false} />`).textContent;
+  assert.match(pending, /Removal pending/);
 });

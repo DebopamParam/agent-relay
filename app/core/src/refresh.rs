@@ -96,6 +96,10 @@ impl Renewer {
 
     /// Looks at one login and renews it if it is near its expiry.
     pub async fn check(&mut self, provider: Provider, now: f64) -> Outcome {
+        self.check_login(provider, now, false).await
+    }
+
+    async fn check_login(&mut self, provider: Provider, now: f64, rejected: bool) -> Outcome {
         let Some(before) = self.logins.expiry(provider) else {
             self.failed.remove(&provider);
             return Outcome::Fine;
@@ -109,7 +113,7 @@ impl Renewer {
         // ACP refreshes expired access tokens, so checking an unexpired Antigravity
         // login would mark it as failed before the CLI has a reason to renew it.
         if (provider == Provider::Antigravity && before > now)
-            || (provider != Provider::Antigravity && before - now > WINDOW_SECONDS)
+            || (!rejected && provider != Provider::Antigravity && before - now > WINDOW_SECONDS)
         {
             return Outcome::Fine;
         }
@@ -292,7 +296,11 @@ pub async fn watch(donor: Arc<Donor>) {
             {
                 continue;
             }
-            if renewer.check(p, crate::config::now()).await == Outcome::Renewed {
+            if renewer
+                .check_login(p, crate::config::now(), donor.take_rejection(p))
+                .await
+                == Outcome::Renewed
+            {
                 donor.login_renewed(p);
             }
         }

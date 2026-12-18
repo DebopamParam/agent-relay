@@ -218,6 +218,7 @@ function DonorPanel({ d, snap, view, events, relProps, onClose }) {
         const login = several(p) && who(l, p);
         return html`<section class="block share" key=${l.id + p}>
           <header><${Chip} p=${p} />${login ? (login.includes('@') ? html`<${Email} key=${login} text=${login} />` : html`<span class="sub">${login}</span>`) : null}${a.state === 'ok' ? null : html`<${StatePill} state=${agentState(a)} />`}<span class="sub num">${Fmt.compact(a.used_tokens)} tokens</span></header>
+          <p class="hint">${a.hosted ? 'Gateway-direct (verified upstream) · The gateway holds an access token in memory and verifies provider HTTPS. Requests use its IP, even while this computer sleeps.' : 'Local machine · The login stays on this device. It must be online, sees prompts and can change responses.'}</p>
           ${row('5-hour share', h, q ? q.primary_pct : null, q && q.primary_reset_at)}
           ${row('Weekly share', w, q ? q.secondary_pct : null, q && q.secondary_reset_at)}
         </section>`;

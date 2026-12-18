@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Remote sharing · Agent Relay</title>
+<link rel="stylesheet" href="/assets/ui.css">
+<script src="/assets/owner.js" defer></script>
+</head><body data-page="login"><main class="login"><div class="login-card">
+<h1>Gateway-direct</h1>
+<p class="lede" id="state" role="status">Checking your login…</p>
+<form id="controls" hidden>
+<div class="field"><label for="five">5-hour share (%)</label><input class="input" id="five" type="number" step="any" min="0" max="90" required></div>
+<div class="field"><label for="week">Weekly share (%)</label><input class="input" id="week" type="number" step="any" min="0" max="90" required></div>
+<label><input id="paused" type="checkbox"> Pause new requests</label>
+<p class="hint">The admin’s caps still apply. Running answers finish when paused.</p>
+<button class="btn" type="submit">Save changes</button>
+<button class="btn" id="stop" type="button">Stop &amp; wipe token</button>
+</form><p class="hint">Wiping stops running requests and disables this grant. Revoke access with the provider if you suspect a copy was made.</p>
+</div></main></body></html>

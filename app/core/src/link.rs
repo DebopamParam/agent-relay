@@ -86,6 +86,7 @@ impl Fatal {
 /// What the gateway said in `welcome`.
 #[derive(Clone, Debug)]
 pub struct Welcomed {
+    pub hosted_access: Option<protocol::messages::HostedAccess>,
     pub person: String,
     pub roles: Vec<Role>,
     pub warning: Option<String>,
@@ -157,6 +158,7 @@ struct State {
 }
 
 pub struct Link {
+    pub hosted: crate::hosted::Hosted,
     pub device: Device,
     key: DeviceKey,
     target: Target,
@@ -191,6 +193,10 @@ impl Link {
     pub fn new(device: Device, key: DeviceKey, donor: Option<Arc<Donor>>) -> Result<Link, String> {
         let target = Target::parse(&device.gateway)?;
         Ok(Link {
+            hosted: donor
+                .as_ref()
+                .map(|d| crate::hosted::Hosted::load(&d.paths, &key))
+                .unwrap_or_default(),
             device,
             key,
             target,
@@ -374,6 +380,23 @@ impl Link {
 
     pub fn fatal(&self) -> Option<Fatal> {
         self.lock().fatal.clone()
+    }
+
+    pub fn hosted_owner(
+        &self,
+        id: Option<&str>,
+        change: impl Fn(&mut protocol::messages::HostedOwner),
+    ) -> Result<(), String> {
+        let messages = self.hosted.set_owner(id, change)?;
+        for msg in messages {
+            self.lock()
+                .out
+                .as_ref()
+                .ok_or("Gateway offline. Use remote owner controls.")?
+                .try_send(Message::text(msg.encode()))
+                .map_err(|_| "Gateway busy. Try again.")?;
+        }
+        Ok(())
     }
 
     pub fn welcome(&self) -> Option<Welcomed> {
@@ -581,6 +604,7 @@ impl Link {
                     errors,
                     alerts,
                     providers,
+                    hosted_access,
                     ..
                 }))) => {
                     break Welcomed {
@@ -591,6 +615,7 @@ impl Link {
                         errors,
                         alerts,
                         providers,
+                        hosted_access,
                     }
                 }
                 Ok(Ok(Ok(Control::Refused { reason }))) => {
@@ -654,6 +679,9 @@ impl Link {
                 let msg = me.status();
                 if !send(&status_out, &msg).await {
                     break;
+                }
+                if matches!(msg, Control::Status { share: true, .. }) {
+                    me.hosted.status(&me, &status_out).await;
                 }
                 me.send_errors(&status_out).await;
                 let changed = me.changed.notified();
@@ -746,7 +774,7 @@ impl Link {
             (Some(d), true) => d.report(),
             _ => (Vec::new(), 1, serde_json::Value::Null, Vec::new()),
         };
-        logins.retain(|&p| include(p));
+        logins.retain(|&p| include(p) && !self.hosted.has(p, None));
         renew_failed.retain(|&p| include(p));
         let mut accounts = Vec::new();
         if let Some(donor) = self.donor.as_ref().filter(|_| share) {
@@ -786,6 +814,13 @@ impl Link {
                 ));
             }
         }
+        for a in &mut accounts {
+            if self.hosted.has(a.provider, a.key.as_deref()) {
+                a.available = false;
+                a.codex_usage = None;
+                a.antigravity_usage = None;
+            }
+        }
         Control::Status {
             logins,
             slots,
@@ -801,6 +836,13 @@ impl Link {
     /// Handles one control message. False closes the socket.
     async fn control(self: &Arc<Self>, msg: Control, out: &Out) -> bool {
         match msg {
+            Control::HostedState(_)
+            | Control::HostedChallenge { .. }
+            | Control::HostedRefresh { .. } => self.hosted.control(self, msg, out).await,
+            Control::HostedToken(_)
+            | Control::HostedOffer(_)
+            | Control::HostedRevoke { .. }
+            | Control::HostedOwner { .. } => return false,
             Control::ResHead { id, status, meta } => self.event(id, Event::Head { status, meta }),
             Control::ResEnd { id, usage, .. } => {
                 self.event(id, Event::End(usage));
@@ -834,8 +876,10 @@ impl Link {
             } => match account
                 .as_ref()
                 .map_or(self.donor.as_ref(), |key| self.accounts.get(key))
-                .filter(|d| d.providers.contains(&provider))
-            {
+                .filter(|d| {
+                    d.providers.contains(&provider)
+                        && !self.hosted.has(provider, account.as_deref())
+                }) {
                 Some(d) => {
                     d.job(out.clone(), id, provider, path, headers, body_len, rid)
                         .await
@@ -884,6 +928,7 @@ impl Link {
                 errors,
                 alerts,
                 providers,
+                hosted_access,
                 ..
             } => {
                 self.lock().welcome = Some(Welcomed {
@@ -894,6 +939,7 @@ impl Link {
                     errors,
                     alerts,
                     providers,
+                    hosted_access,
                 });
                 self.changed.notify_one();
             }
@@ -1194,6 +1240,7 @@ mod tests {
 
         // 0.1.5 gateway welcome: no `providers`, `shares` has only codex/claude.
         link.lock().welcome = Some(Welcomed {
+            hosted_access: None,
             person: "Ada".into(),
             roles: vec![Role::Shares],
             warning: None,
@@ -1211,6 +1258,7 @@ mod tests {
 
         // 0.1.6 gateway welcome with antigravity share enabled.
         link.lock().welcome = Some(Welcomed {
+            hosted_access: None,
             person: "Ada".into(),
             roles: vec![Role::Shares],
             warning: None,

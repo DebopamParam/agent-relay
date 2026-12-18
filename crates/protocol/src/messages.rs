@@ -127,6 +127,8 @@ pub struct PoolWindows {
 /// One donor online, in a `pool` view: names, a state and percentages only.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PoolDonor {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hosted: bool,
     /// The person's name.
     pub name: String,
     /// The device's name.
@@ -230,10 +232,86 @@ pub struct CodexUsageReport {
     pub reading: Option<provider::CodexUsageReading>,
 }
 
+/// Advertised only on gateways that accept access-only leases.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedAccess {
+    pub version: u8,
+    pub providers: Vec<Provider>,
+    pub max_offline_seconds: u32,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedOffer {
+    pub provider: Provider,
+    pub account: Option<String>,
+    /// SHA-256 of the random, grant-specific remote control key.
+    pub grant: String,
+    /// Random app nonce changed whenever the credential rotates.
+    pub generation: String,
+    pub max_offline_seconds: u32,
+    pub stop_at: f64,
+}
+
+/// The sole credential-bearing message. No generic login, metadata or headers.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedToken {
+    pub challenge: String,
+    pub access_token: String,
+    pub expires_at: i64,
+    pub chatgpt_account_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedOwner {
+    pub paused: bool,
+    pub five_hour: f64,
+    pub week: f64,
+}
+impl HostedOwner {
+    pub fn valid(&self) -> bool {
+        [self.five_hour, self.week]
+            .iter()
+            .all(|x| (0.0..=100.0).contains(x))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HostedState {
+    pub grant: String,
+    pub state: String,
+    pub until: Option<i64>,
+    pub revision: u64,
+    pub owner: HostedOwner,
+}
+
 /// One control message.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Control {
+    HostedOffer(HostedOffer),
+    HostedChallenge {
+        grant: String,
+        generation: String,
+        challenge: String,
+    },
+    HostedToken(HostedToken),
+    HostedRefresh {
+        grant: String,
+        generation: String,
+        rejected: bool,
+    },
+    HostedState(HostedState),
+    HostedOwner {
+        grant: String,
+        revision: u64,
+        owner: HostedOwner,
+    },
+    HostedRevoke {
+        grant: String,
+    },
     /// gw → app on connect: a fresh nonce (base64, 32 bytes), the server time, the minimum
     /// version and when it applies (None: never; `i64::MIN`: now).
     Challenge {
@@ -253,6 +331,8 @@ pub enum Control {
     /// gw → app: the person, roles, admin shares and policy; `warning` when the app is below
     /// a minimum that applies later.
     Welcome {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hosted_access: Option<HostedAccess>,
         person: String,
         roles: Vec<Role>,
         #[serde(default)]
@@ -274,9 +354,13 @@ pub enum Control {
         providers: Vec<String>,
     },
     /// gw → app: the socket closes.
-    Refused { reason: String },
+    Refused {
+        reason: String,
+    },
     /// gw → app: then close code 4426.
-    UpgradeRequired { min_version: String },
+    UpgradeRequired {
+        min_version: String,
+    },
     /// app → gw every 5 s and on change: logins, slots, the owner's settings, version.
     /// `share` is true only on the one socket of a device that takes jobs (`relay share`);
     /// other sockets of the device (a `relay claude` next to it) leave the donor alone.
@@ -337,12 +421,21 @@ pub enum Control {
         first_byte_ms: Option<u64>,
     },
     /// donor → gw → consumer: the provider stream broke.
-    ResAbort { id: RequestId, reason: String },
+    ResAbort {
+        id: RequestId,
+        reason: String,
+    },
     /// Either way: drop the request.
-    Cancel { id: RequestId, reason: String },
+    Cancel {
+        id: RequestId,
+        reason: String,
+    },
     /// Receiver → sender of a response stream: `bytes` more of the request's window are free
     /// (see [`crate::frame::WINDOW`]). Sent as the receiver passes data on, never ahead of it.
-    Ack { id: RequestId, bytes: u64 },
+    Ack {
+        id: RequestId,
+        bytes: u64,
+    },
     /// gw → app (sharing), after each `status`: the gateway's view of the device's donor, as
     /// the v1 heartbeat's `donor`, for the owner's page on the device.
     DonorView {
@@ -351,7 +444,10 @@ pub enum Control {
         accounts: std::collections::BTreeMap<String, serde_json::Value>,
     },
     /// gw → app.
-    Notice { kind: NoticeKind, text: String },
+    Notice {
+        kind: NoticeKind,
+        text: String,
+    },
     /// gw → app: upload logs to `POST /v2/logs` with `token` (good for one upload, 15
     /// minutes), only after a person or admin pressed "Send logs".
     LogsRequest {
@@ -363,7 +459,9 @@ pub enum Control {
     LogsOffer {},
     /// app → gw: one error event (Sentry's event JSON), already scrubbed on the device. The
     /// gateway scrubs it again and forwards it to its error tracker, if it has one.
-    ErrorReport { event: serde_json::Value },
+    ErrorReport {
+        event: serde_json::Value,
+    },
     /// app → gw: the person pressed "Ask donors to come online". Sent only when `welcome`
     /// carried `alerts`; the gateway answers with `ask_donors_result`.
     AskDonors {},
@@ -410,6 +508,10 @@ fn short(s: &str, max: usize) -> bool {
     s.len() <= max && s.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 
+fn valid_grant(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn account_key(s: &str) -> bool {
     s.len() == 32
         && s.bytes()
@@ -441,6 +543,13 @@ impl Control {
     /// The `type` value.
     pub fn kind(&self) -> &'static str {
         match self {
+            Control::HostedOffer(_) => "hosted_offer",
+            Control::HostedChallenge { .. } => "hosted_challenge",
+            Control::HostedToken(_) => "hosted_token",
+            Control::HostedRefresh { .. } => "hosted_refresh",
+            Control::HostedState(_) => "hosted_state",
+            Control::HostedOwner { .. } => "hosted_owner",
+            Control::HostedRevoke { .. } => "hosted_revoke",
             Control::Challenge { .. } => "challenge",
             Control::Hello { .. } => "hello",
             Control::Welcome { .. } => "welcome",
@@ -481,6 +590,51 @@ impl Control {
     /// The caps every received message must meet.
     pub fn validate(&self) -> Result<(), MessageError> {
         match self {
+            Control::HostedOffer(o) => check(
+                o.account.as_deref().is_none_or(account_key)
+                    && account_key(&o.generation)
+                    && valid_grant(&o.grant)
+                    && o.max_offline_seconds > 0
+                    && (0.0..=100.0).contains(&o.stop_at),
+                "hosted_offer",
+            ),
+            Control::HostedToken(upload) => check(
+                valid_grant(&upload.challenge)
+                    && (1..=16384).contains(&upload.access_token.len())
+                    && upload
+                        .access_token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+                    && upload.chatgpt_account_id.as_deref().is_none_or(|s| {
+                        !s.is_empty()
+                            && s.len() <= MAX_SHORT
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                    }),
+                "hosted_token",
+            ),
+            Control::HostedOwner { grant, owner, .. } => {
+                check(valid_grant(grant) && owner.valid(), "hosted_owner")
+            }
+            Control::HostedRevoke { grant } => check(valid_grant(grant), "grant"),
+            Control::HostedState(v) => check(
+                valid_grant(&v.grant) && short(&v.state, MAX_SHORT) && v.owner.valid(),
+                "hosted_state",
+            ),
+            Control::HostedChallenge {
+                grant,
+                generation,
+                challenge,
+            } => check(
+                valid_grant(grant) && account_key(generation) && valid_grant(challenge),
+                "hosted_challenge",
+            ),
+            Control::HostedRefresh {
+                grant, generation, ..
+            } => check(
+                valid_grant(grant) && account_key(generation),
+                "hosted_refresh",
+            ),
             Control::Challenge {
                 nonce, min_version, ..
             } => {

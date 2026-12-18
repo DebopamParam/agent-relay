@@ -37,7 +37,7 @@ flowchart LR
 | Part | Holds | Never holds |
 | --- | --- | --- |
 | Using computer | its device key (`device.key`, mode 600), the local proxy key (`local.json`), its relay CLI profiles | any provider login of the pool |
-| Gateway | device public keys, invite hashes, budgets, routing state | any provider login, any private key, prompt bodies on disk |
+| Gateway | device public keys, invite hashes, budgets, routing state; in memory only, the access tokens of Gateway-direct logins | any provider login file or refresh token, any private key, prompt bodies on disk, any access token on disk |
 | Sharing computer | its provider logins (read in place), its device key | anything about the consumer except the request itself |
 
 Every computer only makes **outbound** connections. The sharing app holds a socket open to the gateway, so it works behind NAT with no open port. One app process can share and use over the same socket.
@@ -141,7 +141,7 @@ What each hop changes:
 | Sharing app | Checks path, fields and model family again with the same policy crate (it trusts the gateway no more than it must). Keeps only its own header allowlist. Adds its login: **Codex** `Authorization: Bearer <access_token>` + `ChatGPT-Account-ID`. **Claude** `Authorization: Bearer <OAuth accessToken>` and appends `oauth-2025-04-20` to `anthropic-beta`, which is what lets the API take a subscription token. Sends to the fixed upstream (`chatgpt.com/backend-api/codex` or `api.anthropic.com`). |
 | Way back | The sharing app passes the status, the stream and only the quota headers (`x-codex-*`, `anthropic-ratelimit-unified-*`, and `retry-after` for all providers). On an error it scrubs every string of its login from the body first. The gateway reads token usage from the stream and the usage percents from the headers. A missing SSE terminal event or an in-band error aborts the answer without replay. |
 
-What the provider sees, then: the owner's account, coming from the sharing computer's IP, with the consumer's real CLI `user-agent` and session ids, so prompt caching works per session. It never sees the local key, the device key or the consumer's IP.
+What the provider sees, then: the owner's account, coming from the sharing computer's IP (the gateway's for a Gateway-direct login, below), with the consumer's real CLI `user-agent` and session ids, so prompt caching works per session. It never sees the local key, the device key or the consumer's IP.
 
 The app reads the login file on every request, so when the owner's own CLI refreshes a token it picks it up. When a login is about to expire, it runs the agent's own CLI on it to renew it in place, never on a copy. A provider 401 makes it stop offering that login until the file changes.
 
@@ -206,6 +206,32 @@ flowchart LR
 ```
 
 A consumer can change its client however it likes. All it can send is a request the gateway then reduces to the allowlist, under its budget. The `user-agent` check (`client_allowed`) only keeps honest tools out. The model, path and field checks are what bind a route.
+
+### Gateway-direct logins (optional)
+
+A donor may opt a single login into Gateway-direct on a gateway whose operator enabled it
+for that provider. The app then sends only that login's short-lived access token to the
+gateway (`hosted_token`, after a single-use challenge); the refresh token stays on the
+donor's computer. The gateway keeps the token in memory (`gateway/src/hosted.rs`) and calls
+the fixed provider host itself through the shared client in `crates/upstream`, so jobs for
+that login never go over the donor's socket.
+
+```mermaid
+flowchart LR
+  C["consumer"] --> GW["gateway: same policy,<br/>routing and budgets"]
+  GW -- "job (Local machine)" --> DN["donor's app<br/>holds the whole login"]
+  DN --> P["provider"]
+  GW -- "HTTPS with the hosted access token<br/>(Gateway-direct)" --> P
+  DN -. "access token only, renewed<br/>while online (hosted_refresh)" .-> GW
+```
+
+Routing, owner shares, admin caps, the weekly stop, benches and budgets stay one pipeline:
+a hosted login is a donor whose availability comes from its lease (until the token expires
+or the offline window ends) instead of its socket, and whose quota comes from the gateway's
+own readings. The donor can pause, change shares or Stop & wipe from the app or a private
+`/owner#hown_…` link while the computer sleeps. The trade-off: the donor's computer no longer
+sees prompts or can fake answers for that login, but the gateway now holds a usable access
+token and all hosted calls leave from its address (`docs/SECURITY.md`, 2026-12-17).
 
 ## Using the relay as an account in another app
 

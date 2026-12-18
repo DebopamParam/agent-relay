@@ -2,16 +2,17 @@
 
 use crate::donor::{fingerprint, Donor, Login};
 use crate::{config, net};
-use bytes::Bytes;
-use provider::{CodexUsageReading, Provider, Quota, CODEX_USAGE_INTERVAL};
-use serde::Deserialize;
+use provider::{CodexUsageReading, Provider, CODEX_USAGE_INTERVAL};
+#[cfg(test)]
+use upstream::parse_codex as parse;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
-const URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+use upstream::CODEX_USAGE as URL;
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 const INTERVAL: Duration = Duration::from_secs(CODEX_USAGE_INTERVAL);
 const LOGIN_CHECK: Duration = Duration::from_secs(30);
@@ -33,73 +34,16 @@ pub(crate) fn target() -> Result<Option<net::Target>, String> {
     }
 }
 
-#[derive(Deserialize)]
-struct Usage {
-    rate_limit: Limits,
-}
-
-#[derive(Deserialize)]
-struct Limits {
-    limit_reached: bool,
-    primary_window: Option<UsageWindow>,
-    secondary_window: Option<UsageWindow>,
-}
-
-#[derive(Deserialize)]
-struct UsageWindow {
-    used_percent: f64,
-    limit_window_seconds: u32,
-    reset_at: f64,
-}
-
-fn parse(body: &[u8], read_at: f64) -> Option<CodexUsageReading> {
-    let limits = serde_json::from_slice::<Usage>(body).ok()?.rate_limit;
-    let mut quota = Quota::default();
-    for window in [limits.primary_window, limits.secondary_window]
-        .into_iter()
-        .flatten()
-    {
-        match window.limit_window_seconds {
-            18_000 => {
-                quota.primary_pct = Some(window.used_percent);
-                quota.primary_reset_at = Some(window.reset_at);
-            }
-            604_800 => {
-                quota.secondary_pct = Some(window.used_percent);
-                quota.secondary_reset_at = Some(window.reset_at);
-            }
-            _ => {}
-        }
-    }
-    let reading = CodexUsageReading {
-        read_at,
-        quota,
-        limit_reached: limits.limit_reached,
-    };
-    reading.valid().then_some(reading)
-}
-
 async fn read(donor: &Donor, target: &net::Target, login: Login) -> Option<CodexUsageReading> {
-    let read_at = config::now();
-    let mut headers = login.headers;
-    headers.push(("User-Agent".into(), "codex_cli_rs".into()));
-    let path = if target.path.is_empty() { "/" } else { "" };
-    let mut response = net::request(target, "GET", path, &headers, Bytes::new())
+    let reading = upstream::codex_usage(target, &login.headers, config::now())
         .await
         .ok()?;
-    if response.status != 200 {
-        return None;
-    }
-    let body = response.read_limited(128 * 1024 + 1).await.ok()?;
-    if body.len() > 128 * 1024 {
-        return None;
-    }
     // Discard a reply if this folder changed accounts during the request. A token rotation
     // also discards one sample, and the next scheduled request uses the new token.
-    if donor.logins.read(Provider::Codex).ok()?.headers != headers[..headers.len() - 1] {
+    if donor.logins.read(Provider::Codex).ok()?.headers != login.headers {
         return None;
     }
-    parse(&body, read_at)
+    Some(reading)
 }
 
 #[derive(Default)]

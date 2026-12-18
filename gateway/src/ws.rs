@@ -670,6 +670,12 @@ impl Session {
 
     async fn control(&mut self, msg: Control) -> Result<(), &'static str> {
         match msg {
+            Control::HostedOffer(_)
+            | Control::HostedToken(_)
+            | Control::HostedOwner { .. }
+            | Control::HostedRevoke { .. } => {
+                crate::hosted::control(&self.relay, self.conn, &self.device_id, msg)
+            }
             Control::Status {
                 logins,
                 slots,
@@ -877,13 +883,19 @@ impl Session {
                 && r.provider == Provider::Codex
                 && shares.contains_key(&Provider::Codex)
         });
-        let (usage_changed, mut usage_sampled) = crate::donor::apply_codex_usage(
-            main,
-            default_codex.and_then(|r| r.codex_usage.as_ref()),
-            t,
-        );
+        let (usage_changed, mut usage_sampled) = if main.hosted.contains_key(&Provider::Codex) {
+            (false, false)
+        } else {
+            crate::donor::apply_codex_usage(
+                main,
+                default_codex.and_then(|r| r.codex_usage.as_ref()),
+                t,
+            )
+        };
         changed |= usage_changed;
-        if shares.contains_key(&Provider::Antigravity) {
+        if shares.contains_key(&Provider::Antigravity)
+            && !main.hosted.contains_key(&Provider::Antigravity)
+        {
             if let Some(sample) = reports
                 .iter()
                 .find(|r| r.key.is_none() && r.provider == Provider::Antigravity)
@@ -929,14 +941,16 @@ impl Session {
                     .into_iter()
                     .collect();
                 changed |= crate::donor::apply_report(d, cfg, t, logins, slots, report.owner);
-                let (usage_changed, sampled) =
-                    crate::donor::apply_codex_usage(d, report.codex_usage.as_ref(), t);
-                changed |= usage_changed;
-                usage_sampled |= sampled;
-                if let Some(sample) = &report.antigravity_usage {
-                    let sampled = d.note_antigravity_usage(sample, t);
-                    changed |= sampled;
+                if !d.hosted.contains_key(&account.provider) {
+                    let (usage_changed, sampled) =
+                        crate::donor::apply_codex_usage(d, report.codex_usage.as_ref(), t);
+                    changed |= usage_changed;
                     usage_sampled |= sampled;
+                    if let Some(sample) = &report.antigravity_usage {
+                        let sampled = d.note_antigravity_usage(sample, t);
+                        changed |= sampled;
+                        usage_sampled |= sampled;
+                    }
                 }
                 active.insert(id, Some(key.clone()));
             }
@@ -989,6 +1003,7 @@ impl Session {
                 d.last_seen = 0.0;
             }
         }
+        created |= crate::hosted::reconcile(inner, &self.device_id);
         let dup_changed = crate::donor::reconcile_duplicates(inner, t);
         if !dup_changed.is_empty() {
             changed = true;
@@ -1463,6 +1478,9 @@ pub async fn ack_donor(relay: &Relay, id: RequestId, bytes: u64) {
 /// The request is over or moves on (with the lock held): if its donor is still sending,
 /// tell it to stop.
 pub fn drop_wire(inner: &mut Inner, job_id: &str, reason: &str) {
+    if let Some(live) = inner.live.get_mut(job_id) {
+        live.direct.take();
+    }
     let Some(wid) = inner.live.get_mut(job_id).and_then(|l| l.donor_wire.take()) else {
         return;
     };
@@ -1578,6 +1596,7 @@ fn welcome_for(
         .map(|d| crate::devices::shares_json(&d.shares))
         .unwrap_or(serde_json::Value::Null);
     Control::Welcome {
+        hosted_access: inner.hosted.access.clone(),
         person: device
             .person
             .chars()

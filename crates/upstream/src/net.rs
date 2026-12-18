@@ -200,7 +200,12 @@ pub async fn request(
         if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") {
             continue;
         }
-        req = req.header(k.as_str(), v.as_str());
+        let mut value = hyper::header::HeaderValue::from_str(v)
+            .map_err(|_| io::Error::other("invalid header"))?;
+        if k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("chatgpt-account-id") {
+            value.set_sensitive(true);
+        }
+        req = req.header(k.as_str(), value);
     }
     let req = req
         .header("content-length", body.len().to_string())

@@ -94,7 +94,12 @@ impl Gateway {
         cmd.env("RELAY_ADMIN_TOKEN", ADMIN)
             .env("RELAY_PORT", port.to_string())
             .env("RELAY_DATA", &data)
-            .stdout(Stdio::null());
+            // The log lines, kept next to the data folder for tests that check what is logged.
+            .stdout(
+                data.parent()
+                    .and_then(|dir| std::fs::File::create(dir.join("gateway.log")).ok())
+                    .map_or_else(Stdio::null, Stdio::from),
+            );
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -244,6 +249,14 @@ impl Gateway {
     fn donor(&self, name: &str) -> Device {
         let token = self.invite(json!({"name": name, "shares": {"codex": {"5h": 90, "week": 90}}}));
         self.join(&token, name).expect("joins")
+    }
+
+    /// Everything the gateway has logged so far.
+    fn log(&self) -> String {
+        self.data
+            .parent()
+            .and_then(|dir| std::fs::read_to_string(dir.join("gateway.log")).ok())
+            .unwrap_or_default()
     }
 
     fn donor_state(&self, donor_id: &str) -> Value {
@@ -909,13 +922,17 @@ async fn sockets_are_pinged_capped_and_donors_go_offline() {
     assert_eq!((status, end), (403, End::Done));
     assert!(String::from_utf8_lossy(&body).contains("does not use the pool"));
 
-    // A frame over 256 KiB closes the socket.
-    ws.sock
+    // A frame over 256 KiB closes the socket. The gateway may reset it while the frame is
+    // still being written, which is the same outcome.
+    if ws
+        .sock
         .send(Message::Binary(vec![0u8; MAX_FRAME + 1].into()))
         .await
-        .unwrap();
-    ws.expect("close", 5 * SECOND, |m| matches!(m, Msg::Closed(_)))
-        .await;
+        .is_ok()
+    {
+        ws.expect("close", 5 * SECOND, |m| matches!(m, Msg::Closed(_)))
+            .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1314,7 +1331,10 @@ const PIECE: usize = 64 * 1024;
 
 /// Answers two jobs: "slow" streams [`SLOW_TOTAL`] bytes within its window, "fast" a little
 /// and ends at once.
-async fn backpressure_donor(mut da: Ws) -> DonorReport {
+async fn backpressure_donor(
+    mut da: Ws,
+    mut done: tokio::sync::oneshot::Receiver<()>,
+) -> DonorReport {
     let mut ids: HashMap<String, RequestId> = HashMap::new();
     while ids.len() < 2 {
         let (wid, body) = da.job(10 * SECOND).await;
@@ -1391,8 +1411,19 @@ async fn backpressure_donor(mut da: Ws) -> DonorReport {
         first_byte_ms: Some(1),
     })
     .await;
-    // Keep the socket (and its status) up until the consumer is done.
-    let _ = da.next(5 * SECOND).await;
+    // Keep the socket (and its status) up until the consumer is done. Late acks may still
+    // arrive: closing on the first one could cut the answer before the gateway passes its end.
+    let until = Instant::now() + 10 * SECOND;
+    while Instant::now() < until {
+        tokio::select! {
+            _ = &mut done => break,
+            m = da.next(Duration::from_millis(200)) => {
+                if matches!(m, Some(Msg::Closed(_))) {
+                    break;
+                }
+            }
+        }
+    }
     report
 }
 
@@ -1406,7 +1437,8 @@ async fn a_slow_request_pauses_alone_while_others_on_the_socket_flow() {
 
     let slow = cc.req(&codex_body("slow")).await;
     let fast = cc.req(&codex_body("fast")).await;
-    let donor = tokio::spawn(backpressure_donor(da));
+    let (consumer_done, done) = tokio::sync::oneshot::channel();
+    let donor = tokio::spawn(backpressure_donor(da, done));
 
     // Read everything, ack only the fast request, until it ends and the slow one has been
     // quiet for a second: its window is full and it waits, the socket does not.
@@ -1454,6 +1486,7 @@ async fn a_slow_request_pauses_alone_while_others_on_the_socket_flow() {
     assert_eq!(end, End::Done);
     assert_eq!(slow_bytes + rest.len(), SLOW_TOTAL);
 
+    let _ = consumer_done.send(());
     let report = donor.await.unwrap();
     let stalled = report.sent_at_stall.expect("the donor waited for window");
     // At most the consumer's window plus the donor's own were in flight before the ack.
@@ -4164,7 +4197,13 @@ async fn relay_pause_stops_new_requests_persists_and_resumes() {
         "{}",
         String::from_utf8_lossy(&d2)
     );
-    assert!(dws.next(Duration::from_millis(200)).await.is_none());
+    // Only a late flow-control ack for the first answer may still reach the donor.
+    while let Some(m) = dws.next(Duration::from_millis(200)).await {
+        assert!(
+            matches!(m, Msg::Text(Control::Ack { id, .. }) if id == j1),
+            "{m:?}"
+        );
+    }
 
     // Admin resumes the relay: new requests route cleanly again.
     let (status, got) = gw.json("POST", "/api/relay/pause", json!({"paused": false}));
@@ -4178,4 +4217,286 @@ async fn relay_pause_stops_new_requests_persists_and_resumes() {
 
     cws.close().await;
     dws.close().await;
+}
+
+// Only test builds expose a literal-loopback provider transport.
+#[cfg(debug_assertions)]
+mod hosted {
+    use super::*;
+    use protocol::messages::{HostedOffer, HostedToken};
+    const KEY: &str = "hown_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const GOOD: &str = "sk-standin-hosted-access-123456789";
+    /// A Codex terminal event: a stream without one is reported as truncated.
+    const LAST: &[u8] = b"data: {\"type\":\"response.completed\",\"response\":{}}\n\n";
+    fn grant() -> String {
+        policy::request::digest(KEY)
+    }
+    fn owner(gw: &Gateway, body: Value) -> (u16, Value) {
+        let (status, _, bytes) = gw.call(
+            "POST",
+            "/v2/hosted/owner",
+            Some(body.to_string().as_bytes()),
+            &[
+                ("content-type", "application/json".into()),
+                ("authorization", format!("Bearer {KEY}")),
+            ],
+        );
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+    fn gateway(seconds: &str) -> Gateway {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        tokio::spawn(async move {
+            use axum::{
+                body::{Body, Bytes},
+                http::HeaderMap,
+                response::Response,
+            };
+            let app=axum::Router::new().fallback(|uri:axum::http::Uri,headers:HeaderMap|async move{
+                let auth=headers["authorization"].to_str().unwrap();
+                if uri.path()=="/wham/usage"{
+                    let body=json!({"rate_limit":{"limit_reached":false,
+                        "primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_at":now()+18000},
+                        "secondary_window":{"used_percent":5,"limit_window_seconds":604800,"reset_at":now()+604800}}});
+                    return Response::new(Body::from(body.to_string()))
+                }
+                assert_eq!(uri.path(),"/responses");
+                if auth=="Bearer reject-this-credential" {
+                    return Response::builder().status(401).body(Body::from("secret-error-canary")).unwrap()
+                }
+                assert_eq!(auth,format!("Bearer {GOOD}"));
+                let stream=futures_util::stream::iter([b"data: first\n\n".as_slice(),LAST]).then(|b|async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok::<_,std::io::Error>(Bytes::from_static(b))
+                });
+                Response::builder().header("content-type","text/event-stream").body(Body::from_stream(stream)).unwrap()
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+        Gateway::start(
+            "hosted",
+            &[
+                ("RELAY_HOSTED_ACCESS_TOKENS", "1"),
+                ("RELAY_HOSTED_PROVIDERS", "codex"),
+                ("RELAY_HOSTED_MAX_OFFLINE_SECONDS", seconds),
+                ("RELAY_HOSTED_TEST_UPSTREAM", &url),
+                ("RELAY_QUEUE_SECONDS", "1"),
+            ],
+        )
+    }
+    async fn status(ws: &mut Ws) {
+        ws.send(&Control::Status {
+            logins: vec![Provider::Claude],
+            share: true,
+            slots: 2,
+            version: VERSION.into(),
+            pool: true,
+            owner: Value::Null,
+            renew_failed: vec![],
+            accounts: vec![AccountStatus {
+                key: None,
+                provider: Provider::Codex,
+                available: false,
+                owner: Value::Null,
+                folder: "standin".into(),
+                email: Some("test@fixture.invalid".into()),
+                renew_failed: false,
+                codex_usage: None,
+                antigravity_usage: None,
+            }],
+        })
+        .await;
+    }
+    async fn offer(ws: &mut Ws, generation: &str) {
+        ws.send(&Control::HostedOffer(HostedOffer {
+            provider: Provider::Codex,
+            account: None,
+            grant: grant(),
+            generation: generation.into(),
+            max_offline_seconds: 43200,
+            stop_at: 90.,
+        }))
+        .await;
+    }
+    async fn upload(gw: &Gateway, ws: &mut Ws, generation: &str, token: &str) {
+        offer(ws, generation).await;
+        let Msg::Text(Control::HostedChallenge { challenge, .. }) = ws
+            .expect("challenge", 3 * SECOND, |m| {
+                matches!(m, Msg::Text(Control::HostedChallenge { .. }))
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        ws.send(&Control::HostedToken(HostedToken {
+            challenge,
+            access_token: token.into(),
+            expires_at: now() + 3600,
+            chatgpt_account_id: None,
+        }))
+        .await;
+        let until = Instant::now() + 3 * SECOND;
+        loop {
+            let s = owner(gw, json!({"action":"state"})).1;
+            if s["state"] == "active" {
+                break;
+            }
+            assert!(Instant::now() < until, "{s}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    #[tokio::test]
+    async fn off_by_default() {
+        let gw = Gateway::start("no-hosting", &[]);
+        let d = gw.donor("Ada");
+        let (welcome, mut ws) = hello(gw.port, &d.id, &d.key, VERSION, 0).await.welcomed();
+        assert!(!welcome.encode().contains("hosted_access"));
+        status(&mut ws).await;
+        offer(&mut ws, &protocol::token_hex(16)).await;
+        ws.expect("refused", 3 * SECOND, |m| {
+            matches!(m, Msg::Closed(Some(close::PROTOCOL)))
+        })
+        .await;
+    }
+    #[tokio::test]
+    async fn sleeping_mixed_donor_streams_and_remote_revision_survives_reconnect() {
+        let gw = gateway("120");
+        let d = gw.member(
+            "Ada",
+            "Laptop",
+            json!({"shares":{"codex":{"5h":90,"week":90},"claude":{"5h":90,"week":90}}}),
+        );
+        let mut app = connect(&gw, &d).await;
+        status(&mut app).await;
+        let generation = protocol::token_hex(16);
+        upload(&gw, &mut app, &generation, GOOD).await;
+        let mut consumer = connect(&gw, &gw.consumer("Bob")).await;
+        let id = consumer.req(&codex_body("no spoof")).await;
+        app.answer(id, b"fake").await;
+        let (_, body, end) = consumer.response(id, 5 * SECOND).await;
+        assert_eq!(end, End::Done);
+        assert_eq!(body, [b"data: first\n\n".as_slice(), LAST].concat());
+        app.close().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let snapshot = gw.donor_state(&d.donor_id());
+        assert_eq!(snapshot["providers"]["claude"]["state"], "no_login");
+        assert_eq!(snapshot["providers"]["codex"]["hosted"], true);
+        assert_eq!(
+            owner(&gw, json!({"action":"state"})).1["state"],
+            "active_offline"
+        );
+        let id = consumer.req(&codex_body("while asleep")).await;
+        consumer
+            .expect(
+                "first chunk",
+                3 * SECOND,
+                |m| matches!(m,Msg::Bin(i,b) if *i==id && b==b"data: first\n\n"),
+            )
+            .await;
+        assert_eq!(consumer.response(id, 3 * SECOND).await.1, LAST);
+        let update = |revision: u64, paused: bool, week: u32| {
+            owner(
+                &gw,
+                json!({"action":"update","revision":revision,"owner":{"five_hour":23,"week":week,"paused":paused}}),
+            )
+        };
+        assert_eq!(update(1, true, 10).0, 200);
+        let mut app = connect(&gw, &d).await;
+        status(&mut app).await;
+        offer(&mut app, &generation).await;
+        app.expect("still paused",3*SECOND,|m|matches!(m,Msg::Text(Control::HostedState(s)) if s.state=="paused" && s.revision==2)).await;
+        assert_eq!(update(1, false, 50).0, 409);
+        assert_eq!(
+            gw.donor_state(&d.donor_id())["providers"]["codex"]["state"],
+            "paused"
+        );
+        assert_eq!(update(2, false, 0).0, 200);
+        assert_eq!(
+            gw.donor_state(&d.donor_id())["providers"]["codex"]["state"],
+            "exhausted"
+        );
+        assert_eq!(update(3, false, 10).0, 200);
+        app.close().await;
+        let id = consumer.req(&codex_body("wipe me")).await;
+        consumer
+            .expect("live", 3 * SECOND, |m| matches!(m,Msg::Bin(i,_) if *i==id))
+            .await;
+        assert_eq!(owner(&gw, json!({"action":"revoke"})).1["state"], "revoked");
+        assert!(matches!(
+            consumer.response(id, 3 * SECOND).await.2,
+            End::Abort(_)
+        ));
+        let mut app = connect(&gw, &d).await;
+        status(&mut app).await;
+        offer(&mut app, &generation).await;
+        app.expect(
+            "revoked",
+            3 * SECOND,
+            |m| matches!(m,Msg::Text(Control::HostedState(s)) if s.state=="revoked"),
+        )
+        .await;
+        let log = gw.log();
+        assert!(
+            log.contains("\"rid\""),
+            "the gateway logged the hosted requests"
+        );
+        for text in [
+            gw.state().to_string(),
+            std::fs::read_to_string(gw.data.join("state.json")).unwrap(),
+            log,
+        ] {
+            for secret in [GOOD, KEY, "secret-error-canary", "while asleep"] {
+                assert!(!text.contains(secret), "{secret} leaked");
+            }
+        }
+    }
+    #[tokio::test]
+    async fn rejection_requests_refresh_and_offline_expiry_requires_new_upload() {
+        let gw = gateway("2");
+        let d = gw.donor("Ada");
+        let mut app = connect(&gw, &d).await;
+        status(&mut app).await;
+        upload(
+            &gw,
+            &mut app,
+            &protocol::token_hex(16),
+            "reject-this-credential",
+        )
+        .await;
+        let mut user = connect(&gw, &gw.consumer("Bob")).await;
+        let id = user.req(&codex_body("reject")).await;
+        app.expect("refresh", 4 * SECOND, |m| {
+            matches!(m, Msg::Text(Control::HostedRefresh { rejected: true, .. }))
+        })
+        .await;
+        assert!(
+            !String::from_utf8_lossy(&user.response(id, 5 * SECOND).await.1)
+                .contains("secret-error-canary")
+        );
+        let generation = protocol::token_hex(16);
+        upload(&gw, &mut app, &generation, GOOD).await;
+        app.close().await;
+        let id = user.req(&codex_body("resumed")).await;
+        assert_eq!(user.response(id, 3 * SECOND).await.0, 200);
+        tokio::time::sleep(3 * SECOND).await;
+        assert_eq!(
+            owner(&gw, json!({"action":"state"})).1["state"],
+            "token_expired"
+        );
+        let mut app = connect(&gw, &d).await;
+        status(&mut app).await;
+        offer(&mut app, &generation).await;
+        app.expect("renew", 3 * SECOND, |m| {
+            matches!(
+                m,
+                Msg::Text(Control::HostedRefresh {
+                    rejected: false,
+                    ..
+                })
+            )
+        })
+        .await;
+    }
 }

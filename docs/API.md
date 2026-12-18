@@ -177,7 +177,7 @@ For SSE, both the donor and gateway check for a terminal event. Codex ends with 
 
 ## Dashboard endpoints
 
-All need an admin login, except `/login`, `POST /api/login` and `/health`. A login is a random session id in the `relay_admin` cookie. It lasts 12 hours; logging out ends it, and so does a gateway restart. An open event stream ends with its login.
+All need an admin login, except `/login`, `POST /api/login`, `/health`, and the Gateway-direct owner routes (`/owner`, `POST /v2/hosted/owner`), which take a grant's owner key instead. A login is a random session id in the `relay_admin` cookie. It lasts 12 hours; logging out ends it, and so does a gateway restart. An open event stream ends with its login.
 
 | Method and path | Result |
 | --- | --- |
@@ -185,6 +185,8 @@ All need an admin login, except `/login`, `POST /api/login` and `/health`. A log
 | `GET /present` | Presentation deck. |
 | `GET /login` | Login page. |
 | `GET /assets/<file>` | Static files from `gateway/web/`. |
+| `GET /owner` | Gateway-direct remote owner page; the owner key rides in the URL fragment. See Gateway-direct. |
+| `POST /v2/hosted/owner` | `Authorization: Bearer hown_…`, body `{"action": "state" \| "update" \| "revoke", "revision", "owner"}`: one grant's `hosted_state`. 401, 403, 409 as in Gateway-direct. |
 | `POST /api/login` | Body `{"token": "..."}`. Sets the `relay_admin` cookie. 204, 401, or 429 after 10 wrong tokens from one address in 15 minutes. |
 | `POST /api/logout` | Ends the session and clears the cookie. 204. |
 | `GET /api/state` | Snapshot, described below. |
@@ -354,7 +356,7 @@ An invite works once. The device keeps its key in a file only it can read (mode 
 1. The gateway sends `{"type": "challenge", "nonce": "<base64, 32 bytes>", "time": <Unix seconds>, "min_version": "2.1.0" or null, "deadline": <Unix seconds> or null}`.
 2. The app answers within 10 s with `{"type": "hello", "device_id", "version", "os", "time", "signature"}`. The signature is Ed25519 over `"relay-v2-hello" ‖ nonce ‖ device_id ‖ time (8 bytes, big-endian)`, and `time` must be within 300 s of the gateway's clock.
 3. The gateway answers with one of:
-   - `{"type": "welcome", "person", "roles", "shares", "policy", "warning", "errors", "alerts"}`, where `errors` is true when the gateway forwards error reports (see `error_report`), `alerts` is the person's Slack alerts (see Slack alerts; left out by a gateway without them, and the app then sends no `ask_donors`), and `shares` is the admin's share for this device in the form of `POST /api/invites` (`{"codex": {"5h": 20, "week": 10}}`, or null when it shares nothing; the app caps the owner's sliders at it) and `warning` is set while the app is older than a minimum that applies later;
+   - `{"type": "welcome", "person", "roles", "shares", "policy", "warning", "errors", "alerts", "hosted_access"}`, where `errors` is true when the gateway forwards error reports (see `error_report`), `alerts` is the person's Slack alerts (see Slack alerts; left out by a gateway without them, and the app then sends no `ask_donors`), and `shares` is the admin's share for this device in the form of `POST /api/invites` (`{"codex": {"5h": 20, "week": 10}}`, or null when it shares nothing; the app caps the owner's sliders at it) and `warning` is set while the app is older than a minimum that applies later;
    - `{"type": "refused", "reason"}` and close 4403, where `reason` is `unknown_device`, `bad_signature`, `clock_skew`, `bad_key` or `protocol`;
    - `{"type": "upgrade_required", "min_version"}` and close 4426, once the minimum applies.
 
@@ -416,6 +418,49 @@ The gateway checks every field's bounds and closes the socket with 4400 on a mes
 | 4409 | Another process of the device took over sharing. | Keeps the socket for its own use and stops sharing. |
 | 4426 | Upgrade required. | Stops and says which version is needed. |
 
+### Gateway-direct (hosted access tokens)
+
+Off unless the operator sets `RELAY_HOSTED_ACCESS_TOKENS=1` and lists providers in
+`RELAY_HOSTED_PROVIDERS` (`codex`, `claude`, `antigravity`, comma-separated), with an
+`https://` public URL; `RELAY_HOSTED_MAX_OFFLINE_SECONDS` (default 43200) caps how long a
+login keeps serving after its app was last connected. Such a gateway adds
+`"hosted_access": {"version": 1, "providers": ["codex"], "max_offline_seconds": 43200}` to
+`welcome`; others leave it out, and an app then never offers a token. Only the sharing
+socket of the device that owns a grant may send these messages; anything else closes the
+socket with 4400.
+
+| Type | Direction | Fields and meaning |
+| --- | --- | --- |
+| `hosted_offer` | app → gw | `provider`, `account` (null or the extra login's key), `grant` (64 hex: SHA-256 of the grant's owner key), `generation` (32 hex, new whenever the local token changes), `max_offline_seconds`, `stop_at` (the owner's weekly stop, 0–100). Sent with each `status` for every login the donor opted in. A new grant needs the provider in `hosted_access` and in the device's share grant, and no other live grant for the same login. A known lease of the same generation only renews presence. |
+| `hosted_challenge` | gw → app | `grant`, `generation`, `challenge` (64 hex, single use, 30 s, bound to this socket). |
+| `hosted_token` | app → gw | `challenge`, `access_token` (1–16384 bytes of `A–Z a–z 0–9 - . _ ~ + / =`), `expires_at` (Unix seconds), `chatgpt_account_id` (Codex only, else null). Unknown fields are refused. There is no refresh token, ID token or login object in the schema. |
+| `hosted_state` | gw → app | `grant`, `state`, `until` (Unix seconds the lease ends, or null), `revision`, `owner` (`paused`, `five_hour`, `week`). `state` is `awaiting_upload`, `active`, `active_offline` (serving while the app is away), `paused`, `quota_unavailable` (no fresh gateway quota reading yet), `token_expired`, `login_rejected` (the provider answered 401) or `revoked`. |
+| `hosted_refresh` | gw → app | `grant`, `generation`, `rejected`. Renew this login: about 5 minutes before expiry, after expiry when the app reconnects, or at once (`rejected: true`) after a provider 401. The app renews with the agent's own CLI, as Keep logins fresh does, and offers the new generation. It never takes a command, path or URL from this message. |
+| `hosted_owner` | app → gw | `grant`, `revision`, `owner`. Applied only when `revision` is the current one; otherwise the gateway answers with the current `hosted_state`. Shares are still capped by the admin. |
+| `hosted_revoke` | app → gw | `grant`. Stop & wipe: new requests stop at once, running ones are cut, the token is dropped and the grant can never be used again. |
+
+The lease lasts until the earlier of `expires_at` − 60 s and the app's last offer plus the
+offline limit. A hosted login is routed only through the gateway's own provider calls, never
+as a socket `job`. Codex and Antigravity logins route only while the gateway's own usage
+reading, taken with the token, is fresh. The donor's `status` leaves hosted logins out of
+`logins` and its `accounts` mark them unavailable, so the app's reports cannot override the
+gateway's. The gateway's own calls answer as a sharing app does: a provider 5xx, or a provider
+error inside a unary HTTP 200, carries `relay-reason: upstream_error` (an outage, not a login
+fault); a 429 keeps only a bounded `retry-after` (a valid header first, then Codex's
+`resets_at`/`resets_in_seconds`) and a generic body; and Antigravity follows
+`x-relay-max-effort` and the login's own model catalog.
+
+The snapshot's `gateway.hosted_access` mirrors the welcome field, and each donor's
+`providers.<agent>.hosted` is true for a Gateway-direct login. Grants (owner settings,
+revision, revoked flag) persist in `state.json` as `hosted_grants`; tokens never do.
+
+**Remote owner page.** `GET /owner` serves a page that reads the owner key from the URL
+fragment (`/owner#hown_…`, never sent to the server in the URL) and calls
+`POST /v2/hosted/owner` with `Authorization: Bearer hown_…` and
+`{"action": "state" | "update" | "revoke", "revision", "owner"}`. It answers the grant's
+`hosted_state` (409 with the current state for a stale revision; 401 without a key; 403 for
+an unknown one). The key controls one grant only.
+
 ### Pool view
 
 What every app sees while the admin turns on **Show the pool in the apps** (`POST /api/pool-view`). Read-only: it rides the device's own socket, and nothing in it lets the app change anything. The gateway builds it from an explicit list of fields, never by copying the dashboard's snapshot, and the whole `pool` message stays under 64 KB: until it fits, the gateway halves the board's lists, then leaves `board` out, then halves the donor lists; the sums stay whole.
@@ -430,7 +475,7 @@ What every app sees while the admin turns on **Show the pool in the apps** (`POS
   "board": { } } }
 ```
 
-- `agents`: one entry per agent. `donors` lists online donor accounts (at most 100), available first, with the person's and computer's names and a `state` of `ready`, `busy`, `exhausted` (its share is used), `ceiling` (its account is nearly used up), `limited` (the provider limited it, with `until` when known), `paused` (by its owner or the admin), `owner_off` (its owner shares 0%) or `unavailable` (no login, login rejected, provider unreachable). `mine` marks every account on the viewing device and the same person's other devices. `windows` gives the share and what is left of it, in percent of the account, with the provider's reset time when known. `pool` sums `share` and `left` over every `ready` and `busy` account outside that person's devices.
+- `agents`: one entry per agent. `donors` lists online donor accounts (at most 100), available first, with the person's and computer's names, `hosted: true` for a Gateway-direct login (left out otherwise), and a `state` of `ready`, `busy`, `exhausted` (its share is used), `ceiling` (its account is nearly used up), `limited` (the provider limited it, with `until` when known), `paused` (by its owner or the admin), `owner_off` (its owner shares 0%) or `unavailable` (no login, login rejected, provider unreachable). `mine` marks every account on the viewing device and the same person's other devices. `windows` gives the share and what is left of it, in percent of the account, with the provider's reset time when known. `pool` sums `share` and `left` over every `ready` and `busy` account outside that person's devices.
 - `budget`: this device's own consumer budget and use (tokens this hour and today, requests at once), or null for a computer that only shares.
 - `board`: the dashboard's main view, in the snapshot's shapes but with fewer fields. Ids are aliases (`d…`, `c…`, `r…` and 12 hex digits) that stay the same while the gateway runs and match across the lists, never the gateway's own ids:
   - `gateway`: `queued`, `providers`, `policy.cache_seconds`.

@@ -348,7 +348,7 @@ impl Pool {
         let donor = job.donor.as_deref().and_then(|id| self.donor(id));
         if job.claimed {
             let Some(donor) = donor else { return false };
-            if donor.alive(t) && t - job.claimed_at < CLAIM_SECONDS {
+            if donor.available(job.provider, t) && t - job.claimed_at < CLAIM_SECONDS {
                 return false;
             }
             let id = donor.id.clone();
@@ -389,6 +389,11 @@ impl Pool {
     /// `_next_for`: the oldest request this donor may take, from its own queue or the shared
     /// one. A shared one is placed on the donor; either is taken off its queue.
     pub fn next_for(&mut self, donor_id: &str, t: f64) -> Option<String> {
+        self.next_transport(donor_id, t, false)
+    }
+
+    /// A socket can never claim a gateway-direct attempt, even for the same donor id.
+    pub fn next_transport(&mut self, donor_id: &str, t: f64, hosted: bool) -> Option<String> {
         let di = self.donors.iter().position(|d| d.id == donor_id)?;
         if self.donors[di].paused_by().is_some()
             || (self.donors[di].jobs.is_empty() && self.waiting.is_empty())
@@ -403,7 +408,12 @@ impl Pool {
         let ok: HashMap<Provider, bool> = donor
             .shares
             .keys()
-            .map(|p| (*p, donor.eligible(&self.cfg, *p, t)))
+            .map(|p| {
+                (
+                    *p,
+                    donor.hosted.contains_key(p) == hosted && donor.eligible(&self.cfg, *p, t),
+                )
+            })
             .collect();
         let ok = |p: Provider| ok.get(&p).copied().unwrap_or(false);
         let own = donor.jobs.iter().find(|id| {

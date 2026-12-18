@@ -394,6 +394,7 @@ impl Flow {
                 return;
             };
             let mut event = json!({
+                "hosted": inner.live.get(&job.id).is_some_and(|l|l.direct.is_some()),
                 "id": job.id, "phase": phase, "at": provider::py_round(crate::now(), 3),
                 "consumer_id": job.consumer_id, "provider": job.provider,
                 "donor_id": job.donor, "session": policy::json::py_prefix(&job.session, 8),
@@ -525,7 +526,7 @@ impl Flow {
         let alive = donor_id
             .as_deref()
             .and_then(|d| inner.pool.donor(d))
-            .map(|d| d.alive(t));
+            .map(|d| d.available(self.provider, t));
         let taken = match (&donor_id, alive) {
             (Some(d), None) => {
                 inner.pool.release(&self.job_id);
@@ -670,6 +671,13 @@ impl Flow {
                 // A second donor refused it too, or there is no other to ask: pass the answer on.
                 fault = None;
             }
+            if fault == Some(DonorFault::Limit) && failovers >= MAX_FAILOVERS {
+                let mut inner = self.relay.lock();
+                inner
+                    .pool
+                    .bench(&donor_id, self.provider, &meta, crate::now());
+                self.relay.save(&inner);
+            }
             let Some(fault) = fault.filter(|_| failovers < MAX_FAILOVERS) else {
                 break (status, meta);
             };
@@ -739,7 +747,7 @@ impl Flow {
             .job(&self.job_id)
             .and_then(|j| j.donor.as_deref())
             .and_then(|d| inner.pool.donor(d))
-            .is_some_and(|d| d.alive(t))
+            .is_some_and(|d| d.available(self.provider, t))
     }
 
     /// The next piece of the donor's answer (`next_chunk`). `Empty` when the consumer left,
@@ -780,6 +788,7 @@ impl Flow {
                 _ = tokio::time::sleep(wait) => Err(()),
             };
             match piece {
+                Ok(Some(Piece::Direct(b, _permit))) => return Next::Data(b),
                 Ok(Some(Piece::Data(b))) => return Next::Data(b),
                 Ok(Some(Piece::End)) => return Next::End,
                 Ok(Some(Piece::Abort)) => return Next::Abort(Cut::Donor),

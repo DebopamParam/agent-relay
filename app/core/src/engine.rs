@@ -24,6 +24,8 @@ pub struct AppFile {
     /// First run finished: Start was pressed.
     #[serde(default)]
     pub started: bool,
+    #[serde(default)]
+    pub hosted: std::collections::BTreeMap<String, crate::hosted::Consent>,
     /// Renew a shared login near its expiry. On by default (spike a).
     #[serde(default = "yes")]
     pub keep_fresh: bool,
@@ -50,6 +52,7 @@ impl Default for AppFile {
     fn default() -> AppFile {
         AppFile {
             started: false,
+            hosted: Default::default(),
             keep_fresh: true,
             name: String::new(),
             relay_command: false,
@@ -413,6 +416,9 @@ impl Engine {
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), String> {
+        if let Some(link) = self.lock().session.as_ref().map(|s| s.link.clone()) {
+            link.hosted_owner(None, |o| o.paused = paused)?;
+        }
         let owner = logic::set_paused(&self.owner(), &self.shared_agents(), paused);
         crate::say(if paused {
             "■ sharing paused by the owner"
@@ -437,7 +443,18 @@ impl Engine {
         };
         let next = logic::set_share(&self.owner(), &self.admin(), p, w, value)
             .ok_or("Choose a share within the admin's limit for that agent and window.")?;
+        self.hosted_share(p.as_str(), w, value)?;
         self.save_owner(&next)
+    }
+
+    fn hosted_share(&self, id: &str, w: Window, value: f64) -> Result<(), String> {
+        if let Some(link) = self.lock().session.as_ref().map(|s| s.link.clone()) {
+            link.hosted_owner(Some(id), |o| match w {
+                Window::FiveHour => o.five_hour = value,
+                Window::Week => o.week = value,
+            })?;
+        }
+        Ok(())
     }
 
     fn candidates(&self, f: &AppFile) -> Vec<Candidate> {
@@ -492,7 +509,96 @@ impl Engine {
         Ok("Folder added.".into())
     }
 
+    pub fn owner_link(&self, id: &str) -> Result<String, String> {
+        let (device, key) = self.joined().ok_or("No joined device.")?;
+        self.app_file()
+            .hosted
+            .get(id)
+            .and_then(|c| c.owner_link(&device, &key))
+            .ok_or("No hosted login.".into())
+    }
+
+    pub async fn set_hosted(self: &Arc<Self>, id: &str, enabled: bool) -> Result<(), String> {
+        let _change = self.settings_change.lock().await;
+        let mut f = self.app_file();
+        let link = self
+            .lock()
+            .session
+            .as_ref()
+            .map(|s| s.link.clone())
+            .ok_or("Start sharing first.")?;
+        if enabled {
+            if f.hosted.contains_key(id) {
+                return Err("Stop the previous grant first.".into());
+            }
+            let candidate = self
+                .candidates(&f)
+                .into_iter()
+                .find(|c| c.id() == id)
+                .ok_or("Unknown login.")?;
+            let p = candidate.folder.provider;
+            let account = (!candidate.primary).then(|| candidate.folder.key());
+            let donor = account
+                .as_ref()
+                .map_or(link.donor.as_ref(), |k| link.accounts.get(k))
+                .filter(|d| d.providers.contains(&p))
+                .ok_or("Enable sharing for this login first.")?;
+            let mut welcome = link.welcome();
+            if welcome.is_none() {
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    welcome = link.welcome();
+                    if welcome.is_some() {
+                        break;
+                    }
+                }
+            }
+            let welcome = welcome.ok_or("Reconnecting to the gateway. Try again in a moment.")?;
+            let access = welcome
+                .shares
+                .get(p.as_str())
+                .and(welcome.hosted_access)
+                .ok_or("Hosting unavailable.")?;
+            f.hosted.insert(
+                id.into(),
+                crate::hosted::Consent::new(&link.device, donor, p, account, &access)?,
+            );
+        } else {
+            let Some(c) = f.hosted.get_mut(id) else {
+                return Ok(());
+            };
+            c.pending = true;
+            link.hosted.stop(id);
+            self.save_app_file(&f)?;
+            link.changed.notify_one();
+            for _ in 0..50 {
+                if !link.connected() || link.hosted.state(id).is_some_and(|s| s.state == "revoked")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if !link.hosted.state(id).is_some_and(|s| s.state == "revoked") {
+                return Err("Removal pending. The gateway has not confirmed the wipe. Use remote controls or revoke access with the provider.".into());
+            }
+            let c = f.hosted.remove(id).expect("marked pending");
+            if c.account.is_none() {
+                f.disabled_defaults.push(c.provider);
+            } else {
+                f.shared_folders.retain(|folder| folder.key() != id);
+            }
+        }
+        self.save_app_file(&f)?;
+        self.restart_if_started(f.started).await
+    }
+
     pub async fn set_login(self: &Arc<Self>, id: &str, enabled: bool) -> Result<(), String> {
+        if self.app_file().hosted.contains_key(id) {
+            if enabled {
+                return Err("Stop the hosted grant before switching modes.".into());
+            }
+            return self.set_hosted(id, false).await;
+        }
         let _change = self.settings_change.lock().await;
         let mut f = self.app_file();
         let candidate = self
@@ -550,6 +656,7 @@ impl Engine {
         );
         let owner = logic::set_share(&owner, &self.admin(), p, w, value)
             .ok_or("Choose a share within the admin's limit for that agent and window.")?;
+        self.hosted_share(id, w, value)?;
         if let Some(donor) = donor {
             donor.set_owner(&owner.to_json());
             Ok(())
@@ -755,7 +862,10 @@ impl Engine {
                     .flat_map(|windows| windows.keys())
                     .map(|w| (w.as_str().into(), json!(logic::effective(&account_owner, &admin, p, *w))))
                     .collect();
+                let hosted=link.as_ref().and_then(|l|l.hosted.state(&id));
+                let shares=hosted.as_ref().map_or(Value::Object(shares),|h|json!({"5h":h.owner.five_hour,"week":h.owner.week}));
                 json!({
+                    "direct":f.hosted.contains_key(&id), "hosted":hosted, "wipe_pending":f.hosted.get(&id).is_some_and(|c|c.pending),
                     "id": id, "primary": c.primary, "provider": p, "name": p.name(),
                     "folder": c.folder.label(), "duplicates": c.duplicates,
                     "found": c.found, "email": identity.email, "plan": identity.plan,
@@ -793,6 +903,7 @@ impl Engine {
             "shares": device.shares(), "uses": device.uses(),
         });
         v["connected"] = json!(link.as_ref().is_some_and(|l| l.connected()));
+        v["hosted_access"] = json!(welcome.as_ref().and_then(|w| w.hosted_access.as_ref()));
         v["welcomed"] = json!(welcome.is_some());
         v["offline_for"] = json!(status.offline_for.as_secs());
         v["fatal"] = json!(link.as_ref().and_then(|l| l.fatal()).map(|f| f.message()));
