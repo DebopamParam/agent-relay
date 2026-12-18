@@ -275,6 +275,7 @@ enum Cut {
     Client,
     /// The donor ended the answer broken (`res_abort`, a `cancel`, or a window breach).
     Donor,
+    Truncated,
     /// The donor's socket closed, or it stopped sending its status.
     DonorLost,
     /// Nothing arrived for `STREAM_IDLE_SECONDS`.
@@ -287,7 +288,7 @@ impl Cut {
     fn as_str(self) -> &'static str {
         match self {
             Cut::Client => "client",
-            Cut::Donor => "donor",
+            Cut::Donor | Cut::Truncated => "donor",
             Cut::DonorLost => "donor_lost",
             Cut::Idle => "idle",
             Cut::Limit => "limit",
@@ -782,6 +783,7 @@ impl Flow {
                 Ok(Some(Piece::Data(b))) => return Next::Data(b),
                 Ok(Some(Piece::End)) => return Next::End,
                 Ok(Some(Piece::Abort)) => return Next::Abort(Cut::Donor),
+                Ok(Some(Piece::Truncated)) => return Next::Abort(Cut::Truncated),
                 Ok(Some(Piece::Lost)) => return Next::Abort(Cut::DonorLost),
                 Ok(None) => return Next::Empty(Cut::DonorLost),
                 Err(()) => {
@@ -810,12 +812,16 @@ impl Flow {
     /// `stream_back`: the donor's answer, as it arrives, to the consumer.
     async fn stream_back(&mut self, status: u16, meta: provider::Meta) {
         self.emit_with("dispatched", json!({}));
-        let adjusted = {
+        let (adjusted, streaming) = {
             let mut inner = self.relay.lock();
             let t = crate::now();
             let donor_id = inner.pool.job(&self.job_id).and_then(|j| j.donor.clone());
             if let (Some(q), Some(d)) = (
-                quota_from_meta(self.provider, &meta),
+                if policy::routing::provider_failure(status, &meta) {
+                    None
+                } else {
+                    quota_from_meta(self.provider, &meta)
+                },
                 donor_id.and_then(|d| inner.pool.donor_mut(&d)),
             ) {
                 d.quota.insert(self.provider, q);
@@ -824,7 +830,16 @@ impl Flow {
             inner
                 .pool
                 .job(&self.job_id)
-                .map(|j| j.adjusted.clone())
+                .map(|j| {
+                    (
+                        j.adjusted.clone(),
+                        provider::streams(
+                            self.provider,
+                            &j.path,
+                            meta.get("content-type").map_or("", String::as_str),
+                        ),
+                    )
+                })
                 .unwrap_or_default()
         };
         let ok = status == 200;
@@ -865,6 +880,9 @@ impl Flow {
                     if !sent {
                         cut = Some(Cut::Client);
                     }
+                    if ok && streaming && scanner.failed() {
+                        break;
+                    }
                 }
                 Next::End => {
                     complete = true;
@@ -897,6 +915,15 @@ impl Flow {
         {
             scanner.finish_json();
         }
+        // Also check older donors that send res_end on a clean but premature EOF.
+        // The response head is committed. Abort this stream without another dispatch.
+        if ok && streaming && scanner.failed() {
+            complete = false;
+            cut = Some(Cut::Donor);
+        } else if ok && streaming && complete && !scanner.finished() {
+            complete = false;
+            cut = Some(Cut::Truncated);
+        }
         let usage = scanner.tokens();
         sink.finish(sent, complete, usage, first_byte_ms).await;
         let ms = (self.began.elapsed().as_secs_f64() * 1000.0).round() as i64;
@@ -923,7 +950,11 @@ impl Flow {
             );
         } else {
             self.failed();
-            let reason = if ok {
+            let reason = if ok && streaming && scanner.failed() {
+                "Provider stream error".to_string()
+            } else if cut == Some(Cut::Truncated) {
+                "Stream truncated".to_string()
+            } else if ok {
                 "Stream interrupted".to_string()
             } else {
                 format!("Provider returned {status}")

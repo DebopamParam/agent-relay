@@ -50,6 +50,8 @@ pub const CODEX: Spec = Spec {
         "x-client-request-id",
         "x-codex-window-id",
         "x-codex-beta-features",
+        "x-codex-exclude",
+        "x-codex-exclude-stream-fields",
         "x-openai-internal-codex-responses-lite",
         "accept",
     ],
@@ -323,6 +325,21 @@ pub fn client_allowed(cfg: &Config, provider: Provider, headers: &(impl Headers 
     }
 }
 
+/// Only the response omissions observed from native Codex. Never let a client hide
+/// completion, usage counters, or errors from the relay's scanner.
+pub(crate) fn safe_exclusions(name: &str, value: &str) -> bool {
+    let allowed = match name {
+        "x-codex-exclude" => ["tools", "usage.attribution"],
+        "x-codex-exclude-stream-fields" => {
+            ["delta.sequence_number", "reasoning.added.encrypted_content"]
+        }
+        _ => return true,
+    };
+    value
+        .split(',')
+        .all(|field| allowed.contains(&field.trim()))
+}
+
 /// The allowed consumer headers, in table order, or None if one is malformed (longer than
 /// 2048 bytes or not printable ASCII). Empty values are dropped.
 pub fn clean_headers(
@@ -340,7 +357,9 @@ pub fn clean_headers(
         if value.len() > 2048 || !printable_ascii(value) {
             return None;
         }
-        out.push((name.to_string(), value.to_string()));
+        if safe_exclusions(name, value) {
+            out.push((name.to_string(), value.to_string()));
+        }
     }
     Some(out)
 }

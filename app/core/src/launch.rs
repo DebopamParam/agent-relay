@@ -226,9 +226,10 @@ fn merge_paths(login: &str, current: &str, home: &Path) -> String {
 }
 
 /// The CLI on the PATH, falling back to common installer folders ([`INSTALL_DIRS`]) on Unix
-/// so non-interactive shells still find CLIs like `~/.local/bin/agy`. On Windows a name is
-/// looked up with the extensions of `PATHEXT` (`claude.exe`, or npm's `claude.cmd` shim),
-/// never as the extensionless file npm also writes for Git Bash, which Windows cannot run.
+/// so non-interactive shells still find CLIs like `~/.local/bin/agy`, and to T3 Code's bundled
+/// Antigravity binary for `agy`. On Windows a name is looked up with the extensions of `PATHEXT`
+/// (`claude.exe`, or npm's `claude.cmd` shim), never as the extensionless file npm also writes
+/// for Git Bash, which Windows cannot run.
 pub fn which(name: &str) -> Option<PathBuf> {
     let pathext = std::env::var("PATHEXT").ok();
     if let Some(path) = std::env::var_os("PATH") {
@@ -237,7 +238,12 @@ pub fn which(name: &str) -> Option<PathBuf> {
         }
     }
     if !cfg!(windows) {
-        return which_in_install_dirs(name, &config::home_dir());
+        if let Some(found) = which_in_install_dirs(name, &config::home_dir()) {
+            return Some(found);
+        }
+    }
+    if name == "agy" {
+        return crate::antigravity::t3_bundled_cli().filter(|p| is_executable(p));
     }
     None
 }

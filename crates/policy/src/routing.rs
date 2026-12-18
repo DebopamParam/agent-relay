@@ -143,9 +143,23 @@ impl DonorFault {
     }
 }
 
+/// A provider outage is returned to the caller without penalizing or rotating accounts.
+/// Legacy donors use an empty meta for their own 502/503 and include content-type upstream.
+pub fn provider_failure(status: u16, meta: &Meta) -> bool {
+    (500..600).contains(&status)
+        && match meta.get("relay-reason").map(String::as_str) {
+            Some("upstream_error") => true,
+            None | Some("") => meta.contains_key("content-type") || !matches!(status, 502 | 503),
+            _ => false,
+        }
+}
+
 /// `donor_fault()`: older donors send 502/503 with no provider headers (no content-type),
 /// which a provider's own answer always has.
 pub fn donor_fault(status: u16, meta: &Meta) -> Option<DonorFault> {
+    if provider_failure(status, meta) {
+        return None;
+    }
     let reason = meta.get("relay-reason").map(String::as_str);
     if status == 503 && reason == Some("donor_paused") {
         return Some(DonorFault::Paused);
@@ -297,6 +311,22 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_outages_are_neither_login_faults_nor_limits() {
+        for status in [500, 502, 503, 504, 529] {
+            for meta in [
+                Meta::from([("content-type".into(), "application/json".into())]),
+                Meta::from([("relay-reason".into(), "upstream_error".into())]),
+            ] {
+                assert!(provider_failure(status, &meta));
+                assert_eq!(donor_fault(status, &meta), None);
+            }
+        }
+        for status in [429, 502, 503] {
+            assert!(!provider_failure(status, &Meta::new()));
+        }
+    }
 
     #[test]
     fn donor_fault_triggers_failover_on_502_unreachable_and_not_on_consumer_404() {

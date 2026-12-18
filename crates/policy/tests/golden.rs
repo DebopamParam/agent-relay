@@ -346,6 +346,15 @@ fn apply_policy_matches_server_py() {
         };
         let want = match case.get("refused") {
             Some(refused) => json!({ "refused": refused }),
+            // v1 passed two Messages fields through to count_tokens. Compare the
+            // entire recorded output in its original order, minus just those fields.
+            None if case["path"] == "/v1/messages/count_tokens" => {
+                let (mut expected, _) =
+                    canonical_body(case["out"].as_str().unwrap().as_bytes()).unwrap();
+                expected.remove("metadata");
+                expected.remove("context_management");
+                json!({"adjusted": case["adjusted"], "out": Json::Object(expected).dumps()})
+            }
             None => json!({"adjusted": case["adjusted"], "out": case["out"]}),
         };
         r.check(name, same(&want, &got), || {

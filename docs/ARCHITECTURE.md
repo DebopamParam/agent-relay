@@ -139,7 +139,7 @@ What each hop changes:
 | Local proxy | Removes the local key, `Host`, `Content-Length`, `Accept-Encoding` and other hop-by-hop headers. Makes the request id. Body untouched. |
 | Gateway | The socket's handshake already proved the device. **Rebuilds**: header allowlist per provider (`crates/policy/src/spec.rs`), body field allowlist, duplicate JSON keys refused, effort and Claude `max_tokens` capped if the operator set `RELAY_MAX_EFFORT` or `RELAY_MAX_OUTPUT_TOKENS` (no caps by default), Codex `store` forced to `false` and `service_tier` dropped, hosted tools other than search refused. Re-encodes the body so the provider gets exactly what was checked. Adds `X-Relay-Adjusted` to the response if it changed anything. |
 | Sharing app | Checks path, fields and model family again with the same policy crate (it trusts the gateway no more than it must). Keeps only its own header allowlist. Adds its login: **Codex** `Authorization: Bearer <access_token>` + `ChatGPT-Account-ID`. **Claude** `Authorization: Bearer <OAuth accessToken>` and appends `oauth-2025-04-20` to `anthropic-beta`, which is what lets the API take a subscription token. Sends to the fixed upstream (`chatgpt.com/backend-api/codex` or `api.anthropic.com`). |
-| Way back | The sharing app passes the status, the stream and only the quota headers (`x-codex-*`, `anthropic-ratelimit-unified-*`, and Claude's `retry-after`). On an error it scrubs every string of its login from the body first. The gateway reads token usage from the stream and the usage percents from the headers. |
+| Way back | The sharing app passes the status, the stream and only the quota headers (`x-codex-*`, `anthropic-ratelimit-unified-*`, and `retry-after` for all providers). On an error it scrubs every string of its login from the body first. The gateway reads token usage from the stream and the usage percents from the headers. A missing SSE terminal event or an in-band error aborts the answer without replay. |
 
 What the provider sees, then: the owner's account, coming from the sharing computer's IP, with the consumer's real CLI `user-agent` and session ids, so prompt caching works per session. It never sees the local key, the device key or the consumer's IP.
 
@@ -174,7 +174,7 @@ and can take jobs for its own provider only. The router pins a session to the do
 that served it and benches that record if its provider limits it. Consumer exclusion uses
 the original device donor ID, so it covers every account on that device.
 
-A provider limit benches that agent on that donor only until the window that is full resets: a 5-hour limit does not wait for the weekly reset. Without a full window, the provider's `retry-after` or a short, doubling wait decides. The bench is saved at once, so a gateway restart keeps it.
+A provider limit benches that agent on that donor only until the window that is full resets: a 5-hour limit does not wait for the weekly reset. Without a full window, the relay uses a numeric `retry-after`, a bounded Codex quota reset hint, or a short, doubling wait, in that order. The bench is saved at once, so a gateway restart keeps it.
 
 The router uses the owner's chosen share or 70% if unset, capped by the admin's maximum. The owner sets theirs in the app (or on the page `relay share` serves), and the app sends it with every `status`:
 

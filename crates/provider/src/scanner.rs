@@ -11,6 +11,7 @@ pub struct UsageScanner {
     buffer: Vec<u8>,
     usage: Map<String, Value>,
     finished: bool,
+    failed: bool,
 }
 
 impl UsageScanner {
@@ -23,14 +24,25 @@ impl UsageScanner {
             buffer: Vec::new(),
             usage: Map::new(),
             finished: false,
+            failed: false,
         }
     }
 
     fn markers(&self) -> &'static [&'static [u8]] {
         match self.provider {
-            Provider::Codex => &[b"response.completed", b"response.incomplete"],
-            Provider::Claude => &[b"message_start", b"message_delta", b"message_stop"],
-            Provider::Antigravity => &[b"usageMetadata", b"finishReason"],
+            Provider::Codex => &[
+                b"response.completed",
+                b"response.incomplete",
+                b"response.failed",
+                b"error",
+            ],
+            Provider::Claude => &[
+                b"message_start",
+                b"message_delta",
+                b"message_stop",
+                b"error",
+            ],
+            Provider::Antigravity => &[b"usageMetadata", b"finishReason", b"error", b"blockReason"],
         }
     }
 
@@ -59,6 +71,12 @@ impl UsageScanner {
     }
 
     fn parse(&mut self, block: &[u8]) {
+        if block.split(|b| *b == b'\n').any(|line| {
+            line.strip_prefix(b"event:")
+                .is_some_and(|name| strip(name) == b"error")
+        }) {
+            self.failed = true;
+        }
         let data: Vec<&[u8]> = block
             .split(|b| *b == b'\n')
             .filter(|line| line.starts_with(b"data:"))
@@ -74,6 +92,14 @@ impl UsageScanner {
             return;
         };
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        // Inspect event fields only. Never interpret text deltas or tool arguments as errors.
+        if kind == "error"
+            || (self.provider == Provider::Codex && kind == "response.failed")
+            || event.get("error").is_some_and(Value::is_object)
+        {
+            self.failed = true;
+            return;
+        }
         if matches!(
             (self.provider, kind),
             (
@@ -84,12 +110,21 @@ impl UsageScanner {
             self.finished = true;
         }
         if self.provider == Provider::Antigravity
-            && event
-                .get("candidates")
-                .and_then(Value::as_array)
-                .is_some_and(|candidates| {
-                    candidates.iter().any(|c| c.get("finishReason").is_some())
-                })
+            && (event
+                .get("promptFeedback")
+                .and_then(|p| p.get("blockReason"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || event
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .is_some_and(|candidates| {
+                        candidates.iter().any(|c| {
+                            c.get("finishReason")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty() && s != "FINISH_REASON_UNSPECIFIED")
+                        })
+                    }))
         {
             self.finished = true;
         }
@@ -127,7 +162,12 @@ impl UsageScanner {
     /// `response.incomplete`, `message_stop`): the client has the whole answer, even if the
     /// stream itself did not end yet.
     pub fn finished(&self) -> bool {
-        self.finished
+        self.finished && !self.failed
+    }
+
+    /// A provider error inside HTTP 200 takes precedence over any later completion marker.
+    pub fn failed(&self) -> bool {
+        self.failed
     }
 
     /// (input tokens including cached, cached input tokens, output tokens)
@@ -258,6 +298,50 @@ mod tests {
         s.feed(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
         assert!(s.finished());
         assert_eq!(s.tokens(), (0, 0, 4));
+    }
+
+    #[test]
+    fn split_stream_errors_are_sticky_and_do_not_match_generated_text() {
+        for (provider, error) in [
+            (
+                Provider::Codex,
+                r#"{"type":"response.failed","response":{"error":{"code":"server_error"}}}"#,
+            ),
+            (
+                Provider::Codex,
+                r#"{"type":"error","code":"rate_limit_exceeded"}"#,
+            ),
+            (
+                Provider::Claude,
+                r#"{"type":"error","error":{"type":"overloaded_error"}}"#,
+            ),
+            (Provider::Antigravity, r#"{"error":{"code":503}}"#),
+        ] {
+            let mut s = UsageScanner::new(provider);
+            s.feed(b"data: {\"delta\":\"error response.failed\",\"nested\":{\"error\":{}}}\n\n");
+            assert!(!s.failed());
+            for byte in format!("data: {error}\r\n\r\n").as_bytes() {
+                s.feed(&[*byte]);
+            }
+            assert!(s.failed());
+            s.feed(b"data: {\"type\":\"response.completed\"}\n\n");
+            assert!(!s.finished());
+        }
+        let mut s = UsageScanner::new(Provider::Claude);
+        s.feed(b"event: error\ndata: {}\n\n");
+        assert!(s.failed());
+    }
+
+    #[test]
+    fn incomplete_sse_blocks_are_not_terminal() {
+        let mut s = UsageScanner::new(Provider::Codex);
+        s.feed(b"data: {\"type\":\"response.completed\"}\n");
+        assert!(!s.finished());
+        let mut s = UsageScanner::new(Provider::Antigravity);
+        s.feed(b"data: {\"candidates\":[{\"finishReason\":null}]}\n\n");
+        assert!(!s.finished());
+        s.feed(b"data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n");
+        assert!(s.finished());
     }
 
     #[test]
