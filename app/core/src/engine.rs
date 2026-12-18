@@ -84,6 +84,7 @@ struct St {
 }
 
 pub struct Engine {
+    pub(crate) circle_service: tokio::sync::Mutex<Option<crate::circle::Service>>,
     pub paths: Paths,
     st: Mutex<St>,
     login_candidates: Mutex<Option<(Instant, Vec<Candidate>)>>,
@@ -95,6 +96,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(paths: Paths) -> Arc<Engine> {
         Arc::new(Engine {
+            circle_service: Default::default(),
             paths,
             st: Mutex::new(St::default()),
             login_candidates: Mutex::new(None),
@@ -792,6 +794,7 @@ impl Engine {
         let base = json!({
             "version": config::version(),
             "phase": phase,
+            "circle_configured": crate::circle::configured(&self.paths),
             "tray": tray.as_str(),
             "joining": st.joining,
             "hint_gateway": hint_gateway,

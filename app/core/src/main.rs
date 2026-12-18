@@ -17,6 +17,7 @@
 //! One process may share and serve at once, over one socket.
 
 use relay_core::account::{self, exit};
+use relay_core::circle;
 use relay_core::config::{self, Paths};
 use relay_core::donor::Logins;
 use relay_core::link::Link;
@@ -27,7 +28,18 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-const HELP: &str = "relay: use or share Codex and Claude Code through an Agent Relay gateway.
+const HELP: &str = "relay: use or share Codex, Claude Code and Antigravity through a gateway or a private circle.
+
+  relay circle create <name> | join [invite-code]   omit the code to paste privately
+  relay circle start [--port P] [--new-key]         run the circle and local proxy (also relay serve)
+  relay circle invite | peers                       pair one friend or compare four words
+                       add --json to any circle command for machine-readable output
+  relay circle approve <id> --phrase 'four words here' [--label NAME] [--share] [--receive]
+                       --share lets them spend quota, --receive lets them see prompts
+                       optional per-friend token caps: all of --5h N --week N --slots N
+  relay circle limits --providers codex,claude,antigravity --5h N --week N --slots N
+                       select authorized default logins and total token caps, or --providers none
+  relay circle revoke <id>
 
   relay join <invite link> [--name NAME] [--force]
                        join the relay with the link the admin sent
@@ -38,6 +50,7 @@ const HELP: &str = "relay: use or share Codex and Claude Code through an Agent R
                        share this device's logins with the pool
   relay serve [--port P] [--new-key] [--share]
                        keep the local proxy running for apps that start the CLI themselves
+                       (with a circle this runs relay circle start; share with relay circle limits)
   relay codex [args]   start Codex through the relay (arguments pass through)
   relay claude [args]  start Claude Code through the relay
   relay agy [args]     start Antigravity through the relay
@@ -146,6 +159,19 @@ fn main() -> ExitCode {
             "codex" | "run" => run_agent("codex", rest, &paths).await,
             "claude" => run_agent("claude", rest, &paths).await,
             "agy" => run_agent("agy", rest, &paths).await,
+            "circle" => cmd_circle(Args { rest }, &paths).await,
+            "serve" if circle::configured(&paths) && rest.iter().any(|a| a == "--share") => fail(
+                "In a circle, choose shared logins with relay circle limits, then run relay serve",
+            ),
+            "serve" if circle::configured(&paths) => {
+                cmd_circle(
+                    Args {
+                        rest: std::iter::once("start".into()).chain(rest).collect(),
+                    },
+                    &paths,
+                )
+                .await
+            }
             "join" => cmd_join(Args { rest }, &paths).await,
             "web" => cmd_web(Args { rest }, &paths).await,
             "share" => cmd_share(Args { rest }, &paths, true).await,
@@ -171,6 +197,150 @@ fn main() -> ExitCode {
             other => fail(format!("unknown command: {other}\n\n{HELP}")),
         }
     })
+}
+
+async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
+    use serde_json::json;
+    let action = if args.rest.is_empty() {
+        "peers".into()
+    } else {
+        args.rest.remove(0)
+    };
+    if action == "start" {
+        let renew = args.flag("--new-key");
+        let port = match args.parsed("--port") {
+            Ok(v) => v.unwrap_or(config::SERVE_PORT),
+            Err(e) => return fail(e),
+        };
+        if let Err(e) = args.done() {
+            return fail(e);
+        }
+        let service = match circle::start(paths, port, renew, &json!({})).await {
+            Ok(s) => s,
+            Err(e) => return fail(e),
+        };
+        println!("Circle running on 127.0.0.1:{}. Keep this open. Use relay circle invite or relay circle peers in another terminal.",service.port);
+        wait_for_stop().await;
+        return ExitCode::SUCCESS;
+    }
+    let parsed = (|| -> Result<_, String> {
+        let mut a = json!({"op":action});
+        let as_json = args.flag("--json");
+        match action.as_str() {
+            "create" if args.rest.len() == 1 => a["name"] = json!(args.rest.remove(0)),
+            "join" if args.rest.len() <= 1 => {
+                let mut code = args.rest.pop().unwrap_or_default();
+                if code.is_empty() {
+                    eprintln!("Paste the private invite code");
+                    std::io::stdin()
+                        .read_line(&mut code)
+                        .map_err(|_| "Cannot read invite")?;
+                }
+                a["code"] = json!(code.trim());
+            }
+            "invite" | "peers" => {}
+            "approve" | "revoke" | "limits" => {
+                if action == "approve" {
+                    a["phrase"] = json!(args.value("--phrase")?);
+                    if let Some(label) = args.value("--label")? {
+                        a["label"] = json!(label);
+                    }
+                    a["may_consume"] = json!(args.flag("--share"));
+                    a["may_receive_prompts"] = json!(args.flag("--receive"));
+                }
+                if action == "limits" {
+                    let list = args
+                        .value("--providers")?
+                        .ok_or("Choose --providers codex,claude,antigravity or none")?;
+                    a["providers"] = if list == "none" {
+                        json!([])
+                    } else {
+                        json!(list.split(',').collect::<Vec<_>>())
+                    };
+                }
+                if action != "revoke" {
+                    let five: Option<u64> = args.parsed("--5h")?;
+                    let week: Option<u64> = args.parsed("--week")?;
+                    let slots: Option<u32> = args.parsed("--slots")?;
+                    if action == "limits" || five.is_some() || week.is_some() || slots.is_some() {
+                        a["limits"] = json!({"five_hours":five.ok_or("Set --5h, --week and --slots")?,
+                            "week":week.ok_or("Set --5h, --week and --slots")?,"slots":slots.ok_or("Set --5h, --week and --slots")?});
+                    }
+                }
+                if action != "limits" {
+                    a["id"] = json!(args
+                        .rest
+                        .pop()
+                        .ok_or("Supply the friend ID from relay circle peers")?);
+                }
+            }
+            _ => return Err(HELP.into()),
+        }
+        if !args.rest.is_empty() {
+            return Err("Invalid circle arguments. See relay help.".into());
+        }
+        Ok((a, as_json))
+    })();
+    let (a, as_json) = match parsed {
+        Ok(a) => a,
+        Err(e) => return fail(e),
+    };
+    let view = match circle::command(paths, &a).await {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    if as_json {
+        println!("{view}");
+    } else if let Some(code) = view["code"].as_str() {
+        println!("{code}");
+    } else {
+        let providers: Vec<_> = view["providers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        let agents = if providers.is_empty() {
+            "none".into()
+        } else {
+            providers.join(", ")
+        };
+        let lim = &view["limits"];
+        println!(
+            "{} · {}\nShared agents: {} · Limits: {} / 5h, {} / week, {} slots",
+            view["name"].as_str().unwrap_or_default(),
+            view["id"].as_str().unwrap_or_default(),
+            agents,
+            lim["five_hours"].as_u64().unwrap_or_default(),
+            lim["week"].as_u64().unwrap_or_default(),
+            lim["slots"].as_u64().unwrap_or_default(),
+        );
+        for p in view["peers"].as_array().into_iter().flatten() {
+            let id = p["id"].as_str().unwrap_or_default();
+            let short = &id[..id.len().min(12)];
+            let label = p["label"].as_str().unwrap_or_default();
+            let who = if label.is_empty() {
+                short.to_string()
+            } else {
+                format!("{label} ({short})")
+            };
+            let pl = &p["limits"];
+            println!(
+                "{who}  {}  \"{}\"  share={} receive={}  ({}/5h, {}/wk, {} slots)",
+                p["status"].as_str().unwrap_or_default(),
+                p["phrase"].as_str().unwrap_or_default(),
+                p["may_consume"].as_bool().unwrap_or(false),
+                p["may_receive_prompts"].as_bool().unwrap_or(false),
+                pl["five_hours"].as_u64().unwrap_or_default(),
+                pl["week"].as_u64().unwrap_or_default(),
+                pl["slots"].as_u64().unwrap_or_default(),
+            );
+        }
+        if matches!(action.as_str(), "join" | "create") {
+            println!("Run relay circle start. Compare all four words before approving a friend.");
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 async fn cmd_join(mut args: Args, paths: &Paths) -> ExitCode {
@@ -650,41 +820,62 @@ async fn run_agent(agent: &str, extra: Vec<String>, paths: &Paths) -> ExitCode {
             .unwrap_or("");
         return fail(format!("{agent} CLI not found. Install it with: {how}"));
     };
-    let (device, key) = match config::load(paths) {
-        Ok(d) => d,
-        Err(e) => return fail(e),
-    };
-    if !device.uses() {
-        return fail(
+    let mut _service = None;
+    let (local, local_key) = if circle::configured(paths) {
+        let port = account::proxy_port(paths, None);
+        let (url, key) = match account::prepare(paths, port) {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        };
+        match account::probe(&url, &key).await {
+            account::Probe::Ready { gateway, .. } if gateway == "circle" => {}
+            account::Probe::NotRunning(_) => {
+                _service = match circle::start(paths, port, false, &serde_json::Value::Null).await {
+                    Ok(s) => Some(s),
+                    Err(e) => return fail(e),
+                };
+            }
+            _ => return fail("Another proxy is running on the circle port"),
+        }
+        (url, key)
+    } else {
+        let (device, key) = match config::load(paths) {
+            Ok(d) => d,
+            Err(e) => return fail(e),
+        };
+        if !device.uses() {
+            return fail(
             "This device was not invited to use the pool. Ask the admin for an invite that does.",
         );
-    }
-    if let Err(e) = launch::ensure_profiles(paths, config::DEFAULT_MODEL) {
-        return fail(format!("Cannot create the relay profiles: {e}"));
-    }
-    std::env::set_var("RELAY_QUIET", "1");
-    let link = match Link::new(device, key, None) {
-        Ok(l) => Arc::new(l),
-        Err(e) => return fail(e),
+        }
+        if let Err(e) = launch::ensure_profiles(paths, config::DEFAULT_MODEL) {
+            return fail(format!("Cannot create the relay profiles: {e}"));
+        }
+        std::env::set_var("RELAY_QUIET", "1");
+        let link = match Link::new(device, key, None) {
+            Ok(l) => Arc::new(l),
+            Err(e) => return fail(e),
+        };
+        tokio::spawn(link.clone().run());
+        let listener = match proxy::bind(0).await {
+            Ok(l) => l,
+            Err(e) => return fail(format!("Cannot start the local proxy: {e}")),
+        };
+        let local = match listener.local_addr() {
+            Ok(a) => format!("http://127.0.0.1:{}", a.port()),
+            Err(e) => return fail(e),
+        };
+        let local_key = config::new_local_key();
+        let proxy = Arc::new(Proxy {
+            link: link.clone(),
+            key: local_key.clone(),
+            paths: paths.clone(),
+        });
+        tokio::spawn(async move {
+            let _ = proxy::serve(listener, proxy).await;
+        });
+        (local, local_key)
     };
-    tokio::spawn(link.clone().run());
-    let listener = match proxy::bind(0).await {
-        Ok(l) => l,
-        Err(e) => return fail(format!("Cannot start the local proxy: {e}")),
-    };
-    let local = match listener.local_addr() {
-        Ok(a) => format!("http://127.0.0.1:{}", a.port()),
-        Err(e) => return fail(e),
-    };
-    let local_key = config::new_local_key();
-    let proxy = Arc::new(Proxy {
-        link: link.clone(),
-        key: local_key.clone(),
-        paths: paths.clone(),
-    });
-    tokio::spawn(async move {
-        let _ = proxy::serve(listener, proxy).await;
-    });
     let mut child =
         match launch::agent_command(agent, &found, paths, &local, &local_key, &extra).spawn() {
             Ok(c) => c,
@@ -1003,8 +1194,8 @@ async fn cmd_account(mut args: Args, paths: &Paths) -> ExitCode {
         }
         ExitCode::from(exit::NOT_SET_UP)
     };
-    let device = match config::load(paths) {
-        Ok((d, _)) => d,
+    let device = match circle::device(paths) {
+        Ok(d) => d,
         Err(e) => {
             return not_set_up(
                 e,

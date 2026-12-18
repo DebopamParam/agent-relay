@@ -23,6 +23,7 @@
 pub mod account;
 pub mod alerts;
 mod antigravity;
+pub mod circle;
 mod codex_usage;
 pub mod config;
 pub mod donor;

@@ -308,6 +308,13 @@ impl Job {
     }
 }
 
+/// Rank a recipient-specific circle offer without pretending it contains
+/// authoritative account measurements. Lower is better, as in `route`.
+pub fn peer_score(pinned: bool, size: f64, cached: f64, active: usize) -> (bool, u64) {
+    let cost = request_cost(&Config::default(), size, cached);
+    (!pinned, (cost * (active + 1) as f64) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

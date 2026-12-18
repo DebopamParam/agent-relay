@@ -93,7 +93,123 @@ const TRAY = {
 
 // --- First run: join ------------------------------------------------------------------
 
+// Circles are independent of gateway membership. Draft edits stay local while
+// status refreshes, and each friend gets their own explicit approval.
+function CircleLimits({ value, set }) {
+  return html`<div class="circle-limits">${[['five_hours', '5-hour tokens'], ['week', 'Weekly tokens'], ['slots', 'Slots']].map(([key, title]) =>
+    html`<label class="field">${title}<input type="number" min="0" max=${key === 'slots' ? 10 : 1000000000}
+      value=${value[key]} onInput=${e => set({ ...value, [key]: e.target.valueAsNumber })} /></label>`)}</div>`;
+}
+
+export function CircleFriend({ peer, run, busy }) {
+  const [share, setShare] = useState(peer.may_consume);
+  const [receive, setReceive] = useState(peer.may_receive_prompts);
+  const [limits, setLimits] = useState(peer.limits);
+  const [verified, setVerified] = useState(false);
+  const [label, setLabel] = useState(peer.label || '');
+  const id = peer.id;
+  return html`<section class="card">
+    <header><h2 class="grow">${peer.label || id.slice(0, 12)}</h2>
+      <span class=${'pill ' + (peer.status.startsWith('Ready') ? 'ok' : '')}>${peer.status}</span>
+      <button class="small revoke" disabled=${busy} onClick=${() => run({ op: 'revoke', id })}>Revoke</button></header>
+    <p class="note">${peer.offers?.map(p => NAMES[p]).join(' · ') || 'No offers'} · ${tokens(peer.served)} tokens charged this week</p>
+    ${!peer.approved && html`<div class="circle-verify">
+      <p>Compare these words on a call or in person. If they differ, revoke this friend.</p>
+      <strong>${peer.phrase}</strong>
+      <label><input type="checkbox" checked=${verified} onChange=${e => setVerified(e.target.checked)} /> All four words match</label>
+    </div>`}
+    <label class="field">Friend’s name on this computer<input type="text" maxlength="40" value=${label} placeholder=${id.slice(0, 12)} onInput=${e => setLabel(e.target.value)} /></label>
+    <div class="row">
+      <label><input type="checkbox" checked=${share} onChange=${e => setShare(e.target.checked)} /> Can use my quota</label>
+      <label><input type="checkbox" checked=${receive} onChange=${e => setReceive(e.target.checked)} /> Can receive my prompts</label>
+    </div>
+    ${share && html`<${CircleLimits} value=${limits} set=${setLimits} />`}
+    ${receive && html`<p class="note">This friend can see code and prompts and return tool calls. Failover may send a request to any friend you enable here.</p>`}
+    <button class="main" disabled=${busy || (!peer.approved && !verified)}
+      onClick=${() => run({ op: 'approve', id, label, phrase: peer.phrase, may_consume: share, may_receive_prompts: receive, limits })}>
+      ${peer.approved ? 'Save permissions' : 'Approve friend'}</button>
+  </section>`;
+}
+
+function CircleSharing({ view, run, busy }) {
+  const [providers, setProviders] = useState(view.providers);
+  const [limits, setLimits] = useState(view.limits);
+  return html`<section class="card">
+    <header><h2 class="grow">Sharing across all friends</h2><span class="pill">${view.providers.length ? view.providers.map(p => NAMES[p]).join(' · ') : 'Off'}</span></header>
+    <p class="note">Select only default logins you’re allowed to share. Use one sharing device per account. Limits include active reservations.</p>
+    <div class="row">${Object.entries(NAMES).map(([p, name]) => html`<label><input type="checkbox" checked=${providers.includes(p)}
+       onChange=${e => setProviders(e.target.checked ? [...providers, p] : providers.filter(x => x !== p))} /> ${name}</label>`)}</div>
+    <${CircleLimits} value=${limits} set=${setLimits} />
+    <button disabled=${busy} onClick=${() => run({ op: 'limits', providers, limits })}>Save sharing limits</button>
+  </section>`;
+}
+
+function Circles({ configured }) {
+  const [view, setView] = useState(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [name, setName] = useState('');
+  const [code, setCode] = useState('');
+  const [invite, setInvite] = useState('');
+  const generation = useRef(0);
+  const run = async action => {
+    const current = ++generation.current;
+    setBusy(true); setErr('');
+    try {
+      const result = await call('circle', { action });
+      if (current !== generation.current) return;
+      if (result.code) { setInvite(result.code); await copy(result.code); }
+      else { setView(result); setCode(''); if (['revoke', 'stop'].includes(action.op)) setInvite(''); }
+    } catch (e) { setErr(String(e)); }
+    finally { setBusy(false); }
+  };
+  useEffect(() => {
+    let live = true;
+    const refresh = async () => {
+      const stamp = generation.current;
+      try {
+        const next = await call('circle', { action: { op: 'peers' } });
+        if (live && stamp === generation.current) setView(next);
+      } catch (e) { if (live) setErr(String(e)); }
+    };
+    if (busy) return;
+    refresh();
+    const timer = setInterval(refresh, 2000);
+    return () => { live = false; clearInterval(timer); };
+  }, [busy]);
+  const running = !!view?.peers;
+  return html`<main class="circles">
+    <${Intro} title=${view?.name || 'Private circle'}>Connect directly with up to ten friends. No VPN or gateway setup. An encrypted relay helps when direct connections fail.<//>
+    ${err && html`<p class="err" role="alert">${err}</p>`}
+    ${!running && (configured || view?.configured || view?.stopped) ? html`<button class="main big" disabled=${busy} onClick=${() => run({ op: 'start' })}>Start circle</button>`
+    : html`${running ? html`<section class="card">
+      <header><h2 class="grow">${view.peers.length} of 10 friends</h2><button class="small" disabled=${busy} onClick=${() => run({ op: 'stop' })}>Stop circle</button></header>
+      <p class="note">Pair separately with each friend. Keep this app running while they join.</p>
+      <button class="main" disabled=${busy || view.peers.length >= 10} onClick=${() => run({ op: 'invite' })}>Copy a new invite</button>
+      ${invite && html`<${Cmd} text=${invite} shown="Single use · expires in 10 minutes" />`}
+    </section>` : html`<section class="card">
+      <label class="field">Circle name<input type="text" maxlength="64" placeholder="Friday Club" value=${name} onInput=${e => setName(e.target.value)} /></label>
+      <button id="circle-create" class="main" disabled=${busy || !name.trim()} onClick=${() => run({ op: 'create', name: name.trim() })}>Create circle</button>
+    </section>`}
+    <section class="card">
+      <label class="field">Have an invite?<input type="text" autocomplete="off" spellcheck="false" placeholder="Paste a circle code" value=${code} onInput=${e => setCode(e.target.value)} /></label>
+      <button disabled=${busy || !code.trim()} onClick=${() => run({ op: 'join', code: code.trim() })}>Pair with a friend</button>
+    </section>
+    ${running && html`${view.peers.map(peer => html`<${CircleFriend} key=${peer.id + peer.phrase} peer=${peer} run=${run} busy=${busy} />`)}
+      <${CircleSharing} view=${view} run=${run} busy=${busy} />
+      <p class="note">Use <code>relay codex</code>, <code>relay claude</code> or <code>relay agy</code> from a terminal on this computer.</p>`}`}
+  </main>`;
+}
+
 function Join({ v }) {
+  const [tab, setTab] = useState(v.circle_configured ? 'circle' : 'gateway');
+  return html`<nav class="tabs join-tabs" aria-label="Connection">
+    <button class=${tab === 'gateway' ? 'on' : ''} disabled=${v.circle_configured} onClick=${() => setTab('gateway')}>Gateway</button>
+    <button id="tab-circles" class=${tab === 'circle' ? 'on' : ''} onClick=${() => setTab('circle')}>Circles</button>
+  </nav>${tab === 'circle' ? html`<${Circles} configured=${v.circle_configured} />` : html`<${GatewayJoin} v=${v} />`}`;
+}
+
+function GatewayJoin({ v }) {
   const [link, setLink] = useState('');
   const [name, setName] = useState(v.host_name || '');
   const [busy, setBusy] = useState(false);

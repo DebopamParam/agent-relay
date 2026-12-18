@@ -1,5 +1,7 @@
 # Zed
 
+For `"gateway": "circle"` in `relay account --json`, keep the same account settings. Check availability with `relay circle peers`. Run `relay circle start` on each computer. If the app sends a custom Codex client name, its real name must be in `RELAY_CODEX_CLIENTS` on both sides. Gateway admin steps below apply only to gateway mode.
+
 From Zed's docs and settings source; not run end to end. Zed runs agents through ACP adapters; `agent_servers` takes extra named agents with their own environment.
 
 Add to `~/.config/zed/settings.json` (Windows: `%APPDATA%\Zed\settings.json`; JSON with comments: edit as text):

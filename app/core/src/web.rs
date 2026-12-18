@@ -259,6 +259,7 @@ fn f64_arg(args: &Value, key: &str) -> Result<f64, String> {
 
 async fn dispatch(engine: &Arc<Engine>, cmd: &str, args: &Value) -> Result<Value, String> {
     match cmd {
+        "circle" => engine.circle(args["action"].clone()).await,
         "view" => {
             let midnight = args.get("midnight").and_then(Value::as_f64).unwrap_or(0.0);
             let mut v = engine.view(midnight);

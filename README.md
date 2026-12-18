@@ -1,13 +1,52 @@
 # Agent Relay
 
-Use Codex, Claude Code, or Antigravity on one computer with the login of another. A gateway on a VPS sits in the middle and enforces the rules. The computer that shares its login only relays requests; it never runs prompts or tools.
+Use Codex, Claude Code, or Antigravity on one computer with the login of another. Choose a [private circle](#private-circles) or a gateway on a VPS. The computer that shares its login only relays requests; it never runs prompts or tools.
 
 ![Dashboard with live traffic: consumers and donors joined through the gateway, one donor selected so only the consumers it serves stay lit, with its shares, relations and activity beside the map](docs/images/dashboard.png)
 
 > [!WARNING]
 > This is a demo. Read [docs/SECURITY.md](docs/SECURITY.md) before going further.
 
-## How it works
+## Private circles
+
+Choose **Circles** on the desktop or `relay web` join screen. Create a circle or paste a friend's code. There is no VPN, gateway deployment or permanent host. Each computer can pair with up to ten friends. Use a fresh app home for a circle. An existing gateway membership stays separate.
+
+1. Choose **Copy a new invite** and send it privately to one friend. Keep the inviter online. Each code works once and expires in ten minutes.
+2. Compare the four words in person or on a call. Each of you approves the other separately. **Can use my quota** lets the friend spend your allowance. **Can receive my prompts** lets your proxy send that friend code and prompts, including on failover. They can return tool calls. Keep your CLI sandbox and approval settings enabled.
+3. Select the default logins you have permission to share and save the rolling five-hour and weekly token caps and concurrent slots. Sharing starts off. Each friend's limits also apply. **Revoke** disconnects one friend immediately. **Stop circle** disconnects everyone until you start it again.
+
+Pair each additional relationship directly. Two friends of the creator need their own pairing to keep working together when the creator leaves. The app uses iroh's public relays to meet and tries to switch to a direct connection. QUIC protects prompts and answers on either path. The selected friend and the provider see plaintext. Peers may learn each other's IP addresses. Public relay availability and capacity are outside your control.
+
+### Terminal walkthrough
+
+On the first computer, run the following commands.
+
+```sh
+relay circle create "Friday Club"
+relay circle start
+```
+
+Leave it running and run `relay circle invite` in a second terminal. On the friend's computer, run `relay circle join` and paste the code on stdin to keep it out of shell history. The positional form `relay circle join <invite-code>` also works. Run `relay circle start` there too. In another terminal on each computer, run `relay circle peers`. Replace the example ID and phrase with the ones you verified.
+
+```sh
+# Donor
+relay circle approve abcdef123456 --phrase "harbor mango velvet comet" --share
+relay circle limits --providers codex,claude,antigravity --5h 1000000 --week 4000000 --slots 2
+
+# Consumer, using the donor's ID
+relay circle approve 123456abcdef --phrase "harbor mango velvet comet" --receive
+relay codex
+relay claude
+relay agy
+```
+
+Use both flags to share both ways. Repeating `approve` replaces the permissions. Add `--label "Friend"` to give a friend a local display name, and `--5h 500000 --week 2000000 --slots 1` to change an individual friend's defaults. Use `--providers none` with the same limits command to stop new spending. Run `relay circle revoke <id>` to disconnect a friend. Use only one sharing device and app home per provider account.
+
+`relay serve` also starts an existing circle. Launchers reuse its loopback proxy or start it for the duration of the CLI. Bare agent commands keep using their own logins. `relay account --json` reports `"gateway": "circle"`. The client check tests local compatibility without spending quota. For an app with a custom Codex client name, set `RELAY_CODEX_CLIENTS` to the actual name on both computers before starting.
+
+Limits count input plus output tokens across selected providers. Admission reserves canonical request bytes plus 128,000 tokens for Codex or 8,192 for Claude and Antigravity. Set caps high enough for at least one reservation. Provider usage replaces the estimate on completion. Interrupted or unmetered work keeps its reservation. These are local admission limits. Provider billing, images and uncapped Codex outputs can differ. See [security decisions](docs/SECURITY.md) for the trade-offs.
+
+## How the gateway works
 
 ```
  Using computer              VPS                          Sharing computer           Providers
