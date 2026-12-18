@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=1280,height=720">
+  <title>Agent Relay · Desktop, Circles and Pool</title>
+  <link rel="stylesheet" href="shared.css">
+  <style>
+    main {width:1280px;height:720px}
+    .stage {transform:scale(.666666667); transform-origin:top left}
+    .desktop {position:absolute; inset:0; gap:36px}
+    .desktop img {width:1512px; border:2px solid var(--edge); border-radius:25px}
+    .desktop .row {width:1512px; font-size:46px; font-weight:600}
+    .desktop .sub {font-weight:500}
+  </style>
+</head>
+<body>
+  <main data-composition-id="demo" data-fps="30" data-no-timeline data-start="0" data-duration="12" data-width="1280" data-height="720">
+    <div class="stage">
+      <div id="desktop" class="desktop stack">
+        <header class="row spread">Choose what you share.<span class="sub">Desktop app</span></header>
+        <img src="assets/desktop.png" alt="Alice’s three provider logins side by side">
+      </div>
+      <section class="clip" id="circle" data-start="1.85" data-duration="3.95" data-track-index="1"></section>
+      <section class="clip" id="pool" data-start="5.8" data-duration="3.8" data-track-index="2"></section>
+    </div>
+  </main>
+  <script src="shared.js"></script>
+  <script src="timeline.js"></script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+/audio/
+.hyperframes/
+renders/
+snapshots/
+*.mp4
+*.gif
