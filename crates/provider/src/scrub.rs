@@ -502,8 +502,10 @@ mod tests {
 
     #[test]
     fn slack_webhooks_are_removed() {
-        let hook =
-            concat!("https://hooks.slack.com/services/", "T0AAAA1111/B0BBBB2222/Ab12Cd34Ef56Gh78Ij90Kl12");
+        let hook = concat!(
+            "https://hooks.slack.com/services/",
+            "T0AAAA1111/B0BBBB2222/Ab12Cd34Ef56Gh78Ij90Kl12"
+        );
         let t = clean(&format!("posting to {hook} failed"));
         assert!(!t.contains("T0AAAA1111") && !t.contains("Ab12Cd34"), "{t}");
         assert!(
