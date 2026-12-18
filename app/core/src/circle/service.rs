@@ -1,8 +1,9 @@
 use super::*;
-use crate::{launch, net, proxy};
+use crate::{launch, proxy};
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use protocol::messages::Role;
+use upstream::net;
 
 pub fn configured(paths: &Paths) -> bool {
     paths.home.join("circle.json").exists()

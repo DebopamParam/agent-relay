@@ -1,6 +1,6 @@
 //! Real loopback UDP, QUIC, HTTP and SSE, with no global environment changes.
 use super::*;
-use crate::{net, proxy};
+use crate::proxy;
 use axum::{
     body::Body,
     extract::Request,
@@ -11,6 +11,7 @@ use request::{Head, Reply};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use tokio::task::JoinSet;
 use tokio::time::sleep;
+use upstream::net;
 
 #[derive(Default)]
 struct ProviderState {
