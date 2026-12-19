@@ -408,6 +408,47 @@ impl Engine {
         }
     }
 
+    /// Leaves the currently joined gateway: attempts to revoke any active Gateway-direct grants
+    /// while connected, stops the session, clears `device.json` / device key / `owner.json`, and
+    /// resets gateway state in `app.json` so the app returns cleanly to the Gateway / Circles join
+    /// screen. Local provider logins are never touched.
+    pub async fn leave_relay(&self) -> Result<(), String> {
+        let _change = self.settings_change.lock().await;
+        let mut f = self.app_file();
+        if !f.hosted.is_empty() {
+            let link = self.lock().session.as_ref().map(|s| s.link.clone());
+            if let Some(link) = link {
+                let ids: Vec<String> = f.hosted.keys().cloned().collect();
+                for id in &ids {
+                    link.hosted.stop(id);
+                }
+                link.changed.notify_one();
+                for _ in 0..20 {
+                    if !link.connected()
+                        || ids
+                            .iter()
+                            .all(|id| link.hosted.state(id).is_some_and(|s| s.state == "revoked"))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        self.stop().await;
+        config::clear_device(&self.paths)?;
+        f.started = false;
+        f.hosted.clear();
+        f.name.clear();
+        f.disabled_defaults.clear();
+        f.shared_folders.clear();
+        self.save_app_file(&f)?;
+        *self.lock() = St::default();
+        crate::say("■ left relay");
+        self.changed.notify_one();
+        Ok(())
+    }
+
     /// The agents this device shares (from the invite).
     fn shared_agents(&self) -> Vec<Provider> {
         let admin = self.admin();
@@ -1373,5 +1414,56 @@ mod tests {
         let v = e.view(0.0);
         assert_eq!(v["phase"], "join");
         assert_eq!(v["tray"], "attention");
+    }
+
+    #[tokio::test]
+    async fn leave_relay_clears_membership_and_returns_to_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        let key = protocol::DeviceKey::generate();
+        let device = Device {
+            gateway: "https://old-gateway.example.com".into(),
+            device_id: "dev_old".into(),
+            person: "Alice".into(),
+            roles: vec![
+                protocol::messages::Role::Shares,
+                protocol::messages::Role::Uses,
+            ],
+            own_donor: None,
+        };
+        config::write_json(&paths.device(), &device).unwrap();
+        config::save_key(&paths.key(), &key).unwrap();
+        config::write_json(&paths.owner(), &json!({"paused": ["claude"]})).unwrap();
+        let e = Engine::new(paths.clone());
+        let mut f = e.app_file();
+        f.started = true;
+        f.name = "Old Mac".into();
+        f.disabled_defaults = vec![Provider::Codex];
+        f.keep_fresh = false;
+        f.relay_command = true;
+        e.save_app_file(&f).unwrap();
+        assert_eq!(
+            e.gateway().as_deref(),
+            Some("https://old-gateway.example.com")
+        );
+
+        e.leave_relay().await.unwrap();
+
+        assert!(e.gateway().is_none());
+        assert!(!paths.device().exists());
+        assert!(!paths.key().exists());
+        assert!(!paths.owner().exists());
+        let after = e.app_file();
+        assert!(!after.started);
+        assert!(after.name.is_empty());
+        assert!(after.hosted.is_empty());
+        assert!(after.disabled_defaults.is_empty());
+        assert!(after.shared_folders.is_empty());
+        assert!(!after.keep_fresh);
+        assert!(after.relay_command);
+        let v = e.view(0.0);
+        assert_eq!(v["phase"], "join");
     }
 }

@@ -278,6 +278,10 @@ async fn dispatch(engine: &Arc<Engine>, cmd: &str, args: &Value) -> Result<Value
             engine.join(link, name).await?;
             Ok(Value::Null)
         }
+        "leave_relay" => {
+            engine.leave_relay().await?;
+            Ok(Value::Null)
+        }
         "start" => {
             let shares = args.get("shares").filter(|v| !v.is_null()).cloned();
             let keep_fresh = args

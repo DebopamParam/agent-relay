@@ -43,6 +43,7 @@ const HELP: &str = "relay: use or share Codex, Claude Code and Antigravity throu
 
   relay join <invite link> [--name NAME] [--force]
                        join the relay with the link the admin sent
+  relay leave          leave the joined gateway and clear local device credentials
   relay web [install | url | status | uninstall] [--port P] [--new-key] [--start]
                        run the full Agent Relay web app on loopback (default port 47900),
                        or install it as a 24/7 systemd user service for SSH port forwarding
@@ -183,6 +184,7 @@ fn main() -> ExitCode {
             "ask-donors" => cmd_ask_donors(Args { rest }, &paths).await,
             "pool" => cmd_pool(Args { rest }, &paths).await,
             "owner" => cmd_owner(rest, &paths),
+            "leave" => cmd_leave(Args { rest }, &paths).await,
             // Windows: the installer's uninstall step takes the command off the PATH.
             #[cfg(windows)]
             "windows-path" => cmd_windows_path(rest),
@@ -197,6 +199,22 @@ fn main() -> ExitCode {
             other => fail(format!("unknown command: {other}\n\n{HELP}")),
         }
     })
+}
+
+async fn cmd_leave(args: Args, paths: &Paths) -> ExitCode {
+    if let Err(e) = args.done() {
+        return fail(e);
+    }
+    let gateway = config::load(paths).ok().map(|(d, _)| d.gateway);
+    let engine = relay_core::engine::Engine::new(paths.clone());
+    if let Err(e) = engine.leave_relay().await {
+        return fail(e);
+    }
+    match gateway {
+        Some(gw) => println!("Left {gw}. Local device credentials cleared."),
+        None => println!("Not joined to a gateway. Cleared any leftover local relay state."),
+    }
+    ExitCode::SUCCESS
 }
 
 async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {

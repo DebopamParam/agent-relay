@@ -199,6 +199,11 @@ async fn join(engine: State<'_, Arc<Engine>>, link: String, name: String) -> Res
 }
 
 #[tauri::command]
+async fn leave_relay(engine: State<'_, Arc<Engine>>) -> Result<(), String> {
+    engine.leave_relay().await
+}
+
+#[tauri::command]
 async fn start(
     engine: State<'_, Arc<Engine>>,
     app: AppHandle,
@@ -383,6 +388,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             view,
             join,
+            leave_relay,
             circle,
             start,
             set_paused,

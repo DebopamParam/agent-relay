@@ -418,6 +418,40 @@ pub fn key_place(paths: &Paths) -> String {
     paths.key().display().to_string()
 }
 
+/// Removes the cached and stored device key (both `device.key` and the macOS login keychain item).
+pub fn delete_device_key(paths: &Paths) -> Result<(), String> {
+    {
+        let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = keys.as_mut() {
+            map.remove(&paths.home);
+        }
+    }
+    if let Err(e) = fs::remove_file(paths.key()) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(format!("Cannot remove device key: {e}"));
+        }
+    }
+    if key_in_keychain() {
+        crate::keychain::Keychain::from_env()
+            .delete(KEY_SERVICE, &key_account(paths))
+            .map_err(|e| format!("Cannot remove device key from keychain: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Clears this computer's saved gateway membership (`device.json`, device key, and `owner.json`).
+/// Local provider logins and any separate Private Circle state are left untouched.
+pub fn clear_device(paths: &Paths) -> Result<(), String> {
+    for path in [paths.device(), paths.owner()] {
+        if let Err(e) = fs::remove_file(&path) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(format!("Cannot remove {}: {e}", path.display()));
+            }
+        }
+    }
+    delete_device_key(paths)
+}
+
 pub fn load_key(path: &Path) -> Option<DeviceKey> {
     parse_key(&fs::read(path).ok()?)
 }

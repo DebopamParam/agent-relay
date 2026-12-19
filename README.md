@@ -33,7 +33,7 @@ Pair separately with each friend. Bob and Charlie need their own pairing to keep
 <a id="team-pool"></a>
 ## Option 2 · Team pool
 
-**Have an invite?** Open the link, review the gateway and your permissions, then select **Open in Agent Relay** or paste the link into **Gateway**. Review the shares and press **Start**. Nothing is shared before that. You can skip the hosting steps.
+**Have an invite?** Open the link, review the gateway and your permissions, then select **Open in Agent Relay** or paste the link into **Gateway**. Review the shares and press **Start**. Nothing is shared before that. To disconnect from a gateway later (or switch to a Private Circle), open **Settings → Leave this relay** (or run `relay leave`). You can skip the hosting steps.
 
 ### Host a gateway
 
@@ -120,6 +120,7 @@ The `.deb` puts `relay` on the PATH. With the AppImage, on a Mac or on Windows, 
 
 ```bash
 relay join 'https://relay.example.com/join#inv_…'  # once per computer; key in ~/.config/agent-relay (mode 600)
+relay leave                                        # disconnect from the joined gateway and clear local device credentials
 relay web install                                  # install & start 24/7 systemd user service + web UI on 127.0.0.1:47900
 relay web                                          # run the full web app in foreground (forward via ssh -L 47900:127.0.0.1:47900 <host>)
 relay web url                                      # show the browser link and SSH command

@@ -834,7 +834,19 @@ function UpdateRequired({ v }) {
 
 function Settings({ v, act }) {
   const [logs, setLogs] = useState('');
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  const [leaving, setLeaving] = useState(false);
+  const [leaveErr, setLeaveErr] = useState('');
   const d = v.device;
+  const leave = async () => {
+    setLeaving(true); setLeaveErr('');
+    try {
+      await call('leave_relay');
+      setConfirmLeave(false);
+      window.dispatchEvent(new Event('relay-refresh'));
+    } catch (x) { setLeaveErr(String(x)); }
+    setLeaving(false);
+  };
   return html`
     ${(!v.headless || d.shares) && html`<section class="card"><header><h2>This app</h2></header>
       ${!v.headless && html`<label class="check ruled"><span><b>Start with this computer</b><span class="sub">Agent Relay waits in the tray.</span></span>
@@ -844,7 +856,14 @@ function Settings({ v, act }) {
     <section class="card"><header><h2>Relay</h2></header>
       <dl class="kv"><div><dt>Gateway</dt><dd id="gateway" class="code">${d.gateway}</dd></div><div><dt>Person</dt><dd>${d.person}</dd></div>
         <div><dt>Computer</dt><dd>${d.name}</dd></div><div><dt>Device</dt><dd class="code">${d.device_id}</dd></div>
-        <div><dt>Version</dt><dd>Agent Relay ${v.version}</dd></div></dl></section>
+        <div><dt>Version</dt><dd>Agent Relay ${v.version}</dd></div></dl>
+      ${confirmLeave ? html`<p class="note">Disconnect this computer from <span class="code">${d.gateway}</span> and return to the Gateway / Circles screen. Your local provider logins are untouched.</p>
+        <div class="row">
+          <button id="confirm-leave-relay" class="danger" disabled=${leaving} onClick=${leave}>${leaving ? 'Leaving…' : 'Confirm leave'}</button>
+          <button id="cancel-leave-relay" disabled=${leaving} onClick=${() => { setConfirmLeave(false); setLeaveErr(''); }}>Cancel</button>
+        </div>`
+        : html`<button id="leave-relay" onClick=${() => setConfirmLeave(true)}>Leave this relay</button>`}
+      ${leaveErr && html`<p class="err">${leaveErr}</p>`}</section>
     <section class="card"><header class="card-head"><h2>Updates</h2>
       <span class="sub" id="update-state">${!v.update?.enabled ? 'from the gateway\'s page' : v.update.available ? `${v.update.available} available` : v.update.checked_at ? 'up to date' : ''}</span></header>
       ${v.update?.enabled ? html`<p class="note">Updates come from ${d.gateway_host}. The app checks each one is signed with the Agent Relay key before installing it.</p>

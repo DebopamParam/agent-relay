@@ -1,4 +1,14 @@
 {
+  "0.2.0": {
+    "summary": "Private P2P Circles, opt-in Gateway-direct sharing, containerized PostgreSQL 17 gateway, and Leave relay",
+    "changes": [
+      "Added zero-VPN Private P2P Circles (up to 10 friends over end-to-end encrypted iroh QUIC with 4-word SAS verification and per-friend token caps)",
+      "Added opt-in Gateway-direct donor mode (short-lived access tokens kept in gateway RAM only) with private /owner remote pause, share sliders, and instant Stop & wipe token",
+      "Added Leave this relay in Settings (and `relay leave` CLI) to disconnect from a gateway cleanly and switch to another gateway or a Private Circle",
+      "Moved containerized gateway state to an isolated PostgreSQL 17 container with zero published host ports (`deploy/compose.standalone.yaml` and `docs/HOSTING.md`)",
+      "Standardized Antigravity CLI launching on `relay agy` with T3 Code bundled binary fallback and polished the desktop app UI"
+    ]
+  },
   "0.1.10": {
     "summary": "Antigravity T3 Code & CLI fixes, in-app update notices, and automated Slack release alerts",
     "changes": [
