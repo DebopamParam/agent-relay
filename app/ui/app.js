@@ -136,10 +136,8 @@ export function validateCircleLimits(raw) {
   };
   const f5 = parseIntField(raw?.five_hours, 1_000_000_000, '5-hour tokens');
   const fw = parseIntField(raw?.week, 1_000_000_000, 'Weekly tokens');
-  const fs = parseIntField(raw?.slots, 10, 'Slots');
   if (f5.err) errors.five_hours = f5.err;
   if (fw.err) errors.week = fw.err;
-  if (fs.err) errors.slots = fs.err;
   if (!f5.err && !fw.err && f5.value > fw.value) {
     errors.five_hours = '5-hour cap cannot exceed the weekly cap.';
   }
@@ -147,7 +145,7 @@ export function validateCircleLimits(raw) {
   return {
     ok,
     errors,
-    limits: ok ? { five_hours: f5.value, week: fw.value, slots: fs.value } : null,
+    limits: ok ? { five_hours: f5.value, week: fw.value, slots: 0 } : null,
   };
 }
 
@@ -155,7 +153,6 @@ function limitsToDraft(l) {
   return {
     five_hours: String(l?.five_hours ?? 0),
     week: String(l?.week ?? 0),
-    slots: String(l?.slots ?? 0),
   };
 }
 
@@ -163,7 +160,6 @@ function CircleLimits({ idPrefix, value, set, errors = {} }) {
   const fields = [
     ['five_hours', '5-hour tokens', 1_000_000_000],
     ['week', 'Weekly tokens', 1_000_000_000],
-    ['slots', 'Concurrent slots', 10],
   ];
   return html`<div>
     <div class="circle-limits">${fields.map(([key, title, max]) => {
@@ -177,7 +173,7 @@ function CircleLimits({ idPrefix, value, set, errors = {} }) {
         ${hasErr && html`<span id=${errId} class="field-err" role="alert">${errors[key]}</span>`}
       </label>`;
     })}</div>
-    <p class="note">Rolling windows across requests (0 disables sharing for that window; slots cap parallel requests up to 10).</p>
+    <p class="note">Rolling token windows across requests (0 disables sharing for that window).</p>
   </div>`;
 }
 
@@ -291,12 +287,12 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
     <label class="field">Friend’s name on this computer<input type="text" maxLength="40" value=${label} placeholder=${id.slice(0, 12)}
       onInput=${(e) => { setLabel(e.target.value); setDirty(true); }} /></label>
     <div class="row">
-      <label><input type="checkbox" checked=${share} onChange=${(e) => { setShare(e.target.checked); setDirty(true); }} /> Can use my shared accounts</label>
-      <label><input type="checkbox" checked=${receive} onChange=${(e) => { setReceive(e.target.checked); setDirty(true); }} /> Send my prompts to their accounts</label>
+      <label><input type="checkbox" checked=${share} onChange=${(e) => { setShare(e.target.checked); setDirty(true); }} /> Contribute to Pool</label>
+      <label><input type="checkbox" checked=${receive} onChange=${(e) => { setReceive(e.target.checked); setDirty(true); }} /> Use Pool</label>
     </div>
     ${receive && html`<p class="note">Lets this friend’s machine see your code and prompts and return tool calls when routing your requests to their quota. If their limit runs out, requests automatically fail over to another available friend in this circle.</p>`}
     ${share && peer.approved && html`<div class="circle-custom-limits">
-      <label><input type="checkbox" checked=${customLimits} onChange=${(e) => { setCustomLimits(e.target.checked); setDirty(true); }} /> Use custom token & slot limits for ${displayName}</label>
+      <label><input type="checkbox" checked=${customLimits} onChange=${(e) => { setCustomLimits(e.target.checked); setDirty(true); }} /> Use custom token limits for ${displayName}</label>
       ${customLimits
         ? html`<${CircleLimits} idPrefix=${`peer-${id.slice(0, 8)}`} value=${limits} set=${(next) => { setLimits(next); setDirty(true); }} errors=${check.errors} />`
         : html`<p class="note">Sharing from this circle’s pool limits. Need separate accounts or rules for another group? Create another circle from <b>+ New connection</b>.</p>`}
@@ -326,6 +322,21 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       ${peer.may_consume ? ` · ${myOffers.length ? `You share: ${myOffers.map((p) => NAMES[p]).join(' · ')}` : 'Not offering yet'}` : ''}
       ${peer.last_active_at ? ` · last used ${formatRelativeAge(peer.last_active_at, nowSec)}` : ''}
     </p>
+    ${peer.approved && peer.offers?.length > 0 && !peer.may_receive_prompts && html`
+      <div class="notice" role="status">
+        <span class="grow">${displayName} is offering ${peer.offers.map((p) => NAMES[p]).join(' · ')}, but <b>Use Pool</b> is off.</span>
+        <button type="button" class="small" disabled=${busy} onClick=${() => run({
+          op: 'approve',
+          id,
+          label: peer.label || '',
+          phrase: peer.phrase,
+          may_consume: !!peer.may_consume,
+          may_receive_prompts: true,
+          custom_limits: !!peer.custom_limits,
+          ...(peer.custom_limits ? { limits: peer.limits } : {}),
+        })}>Enable</button>
+      </div>
+    `}
     ${peer.approved && peer.may_consume && !myOffers.length && peer.my_offer_reason && html`
       <p class="note t-warn" role="status">${peer.my_offer_reason}</p>
     `}
@@ -333,7 +344,7 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       <${UsageBar} label="5-hour used" used=${served5h} limit=${effectiveLimits?.five_hours ?? 0} />
       <${UsageBar} label="Weekly used" used=${servedWeek} limit=${effectiveLimits?.week ?? 0} />
       <div class="circle-friend-meta">
-        <span>Slots: <b>${activeSlots} / ${effectiveLimits?.slots ?? 0}</b>${peer.custom_limits ? ' (custom cap)' : ' (circle pool)'}</span>
+        <span>Active: <b>${activeSlots}</b>${peer.custom_limits ? ' · custom cap' : ' · circle pool'}</span>
         <span>${tokens(servedWeek)} tokens charged this week${peer.served_requests_week ? ` (${peer.served_requests_week} req)` : ''}</span>
         ${byProv.length > 0 && html`<span class="circle-prov-split">${byProv.map(([p, st]) => `${NAMES[p] || p}: ${tokens(st.week)}`).join(' · ')}</span>`}
       </div>
@@ -457,7 +468,6 @@ export function CircleLiveActivity({ view, nowSec = Math.floor(Date.now() / 1000
   const activity = view?.recent_activity || [];
   const peers = (view?.peers || []).filter((p) => p.approved && (p.may_consume || (p.served_week ?? p.served ?? 0) > 0 || (p.active ?? 0) > 0));
   const activeSlots = usage.active_slots ?? inFlight.length;
-  const maxSlots = view?.limits?.slots ?? 0;
 
   return html`<section class="card" id="circle-live-activity">
     <header class="card-head">
@@ -466,8 +476,9 @@ export function CircleLiveActivity({ view, nowSec = Math.floor(Date.now() / 1000
     </header>
     <div class="circle-summary-grid">
       <div class="circle-kpi">
-        <span>Active slots</span>
-        <b>${activeSlots}${maxSlots > 0 ? ` / ${maxSlots}` : ''}</b>
+        <span>Active requests</span>
+        <b>${activeSlots}</b>
+        <em>no concurrency cap</em>
       </div>
       <div class="circle-kpi">
         <span>5-hour served</span>
@@ -658,7 +669,7 @@ export function CircleSharing({ view, localLogins = [], v, act, run, busy, nowSe
     ${addMsg && html`<p class="note" role="status">${addMsg}</p>`}
 
     <details class="login-options circle-caps-divider" open=${dirty || conflict || !check.ok}>
-      <summary>Advanced pool caps · ${tokens(view.limits?.five_hours || 0)} / 5h · ${tokens(view.limits?.week || 0)} / week · ${view.limits?.slots || 0} slots</summary>
+      <summary>Advanced pool caps · ${tokens(view.limits?.five_hours || 0)} / 5h · ${tokens(view.limits?.week || 0)} / week</summary>
       ${conflict && html`<div class="notice" role="alert">
         <span class="grow">Sharing limits were updated elsewhere while you were editing.</span>
         <button type="button" class="small" onClick=${reloadLatest}>Reload latest</button>

@@ -60,9 +60,19 @@ impl Node {
                     .is_some_and(|p| p.approved && p.may_consume)
         };
         if !authorized {
+            crate::say(&format!(
+                "■ circle refused {} from peer {} (not approved to use quota)",
+                head.provider.name(),
+                &conn.remote_id().to_string()[..8]
+            ));
             return write(tx, &Reply::Refused(403)).await;
         }
         if head.len > BODY {
+            crate::say(&format!(
+                "■ circle refused {} ({} bytes exceeds limit)",
+                head.provider.name(),
+                head.len
+            ));
             return write(tx, &Reply::Refused(413)).await;
         }
         let Ok(permit) = self.uploads.try_acquire() else {
@@ -79,7 +89,14 @@ impl Node {
         let p = head.provider;
         let vetted = match vet_request(&policy_config(), p, &head.path, &head.headers, &raw) {
             Ok(v) => v,
-            Err(e) => return write(tx, &Reply::Refused(e.code)).await,
+            Err(e) => {
+                crate::say(&format!(
+                    "■ circle donor rejected {} request by policy ({})",
+                    p.name(),
+                    e.code
+                ));
+                return write(tx, &Reply::Refused(e.code)).await;
+            }
         };
         drop(raw);
         drop(permit);
@@ -325,7 +342,14 @@ impl Node {
         }
         let vetted = match vet_request(&policy_config(), provider, &path, &headers, &body) {
             Ok(v) => v,
-            Err(e) => return fail(e.code, "Circle request rejected by policy"),
+            Err(e) => {
+                crate::say(&format!(
+                    "■ circle local {} request rejected by policy ({})",
+                    provider.name(),
+                    e.code
+                ));
+                return fail(e.code, "Circle request rejected by policy");
+            }
         };
         let session = policy::session_key("circle", provider, &headers, Some(&vetted.parsed));
         let marks = prefix_chain(provider, Some(&vetted.parsed));
@@ -430,12 +454,41 @@ impl Node {
                     return stream(rx, placement, sse);
                 }
                 Reply::Refused(code) if (400..=599).contains(&code) => {
-                    return fail(code, "Friend declined the request")
+                    crate::say(&format!(
+                        "■ circle friend declined {} request ({code})",
+                        provider.name()
+                    ));
+                    return fail(code, "Friend declined the request");
                 }
                 _ => return fail(502, "Invalid circle response"),
             }
         }
-        let mut resp = fail(503, "No approved friend has capacity for this agent");
+        let offering_but_prompts_off = {
+            let st = self.lock();
+            st.record.peers.iter().any(|(id, peer)| {
+                peer.approved
+                    && !peer.may_receive_prompts
+                    && st.runtime.live.get(id).is_some_and(|l| {
+                        l.remote_approved
+                            && l.at.elapsed() < IO
+                            && l.conn.close_reason().is_none()
+                            && l.offers.contains(&provider)
+                    })
+            })
+        };
+        let msg = if offering_but_prompts_off {
+            format!(
+                "Friends are offering {}, but 'Use Pool' is off in Agent Relay -> Circle -> Member settings",
+                provider.name()
+            )
+        } else {
+            format!(
+                "No approved friend has capacity for {} right now",
+                provider.name()
+            )
+        };
+        crate::say(&format!("■ circle 503: {msg}"));
+        let mut resp = fail(503, &msg);
         resp.headers_mut().insert(
             axum::http::header::HeaderName::from_static("x-should-retry"),
             axum::http::HeaderValue::from_static("false"),

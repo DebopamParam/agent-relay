@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "agent-relay"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
@@ -4255,7 +4255,7 @@ dependencies = [
 
 [[package]]
 name = "policy"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "protocol",
@@ -4467,7 +4467,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
@@ -4481,7 +4481,7 @@ dependencies = [
 
 [[package]]
 name = "provider"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4741,7 +4741,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relay-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4764,7 +4764,7 @@ dependencies = [
 
 [[package]]
 name = "relay-gateway"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4789,7 +4789,7 @@ dependencies = [
 
 [[package]]
 name = "relay-tests"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "rand 0.8.8",
@@ -6918,7 +6918,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "upstream"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bytes",
  "http-body-util",

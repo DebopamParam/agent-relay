@@ -625,7 +625,7 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .join-tabs { max-width: 568px; margin: 0; width: 100%; }
 .join-update { max-width: 568px; margin: 12px auto 0; width: calc(100% - 32px); }
 .circles { display: flex; flex-direction: column; gap: 12px; max-width: 860px; width: 100%; }
-.circles .circle-limits { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.circles .circle-limits { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 @media (max-width: 479px) {
   .circles .circle-limits { grid-template-columns: 1fr; }
 }

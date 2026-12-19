@@ -209,7 +209,7 @@ impl Node {
                         String::new(),
                         folder.clone(),
                         Settings {
-                            slots: 10,
+                            slots: 64,
                             stop_at: 85.0,
                         },
                     ) {
@@ -332,7 +332,7 @@ impl Node {
                 _ = &mut control => break,
                 _ = conn.closed() => break,
                 Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
-                stream = conn.accept_bi(), if jobs.len() < 12 => {
+                stream = conn.accept_bi(), if jobs.len() < 64 => {
                     let Ok((mut send, mut recv)) = stream else { break };
                     let node = self.clone();
                     let conn = conn.clone();

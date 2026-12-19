@@ -214,7 +214,7 @@ impl Node {
                     _ if !p.approved => "Verify phrase",
                     None => "Offline",
                     Some(l) if !l.remote_approved => "Awaiting friend",
-                    Some(l) if l.offers.is_empty() => "Online · No free slots",
+                    Some(l) if l.offers.is_empty() => "Online · Not sharing",
                     Some(l)
                         if l.conn
                             .paths()
@@ -513,10 +513,12 @@ impl Node {
 }
 
 fn limits(args: &Value) -> Result<Limits> {
-    let limits: Limits = serde_json::from_value(args["limits"].clone())
-        .map_err(|_| "Enter token limits and slots")?;
-    if limits.slots > 10 || limits.week > 1_000_000_000 || limits.five_hours > limits.week {
-        return Err("Use 0–10 slots and a five-hour cap no higher than the weekly cap (up to 1 billion tokens)".into());
+    let limits: Limits =
+        serde_json::from_value(args["limits"].clone()).map_err(|_| "Enter token limits")?;
+    if limits.week > 1_000_000_000 || limits.five_hours > limits.week {
+        return Err(
+            "Use a five-hour cap no higher than the weekly cap (up to 1 billion tokens)".into(),
+        );
     }
     Ok(limits)
 }

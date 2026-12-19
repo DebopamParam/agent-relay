@@ -382,15 +382,11 @@ async fn ten_peers() {
     finish(s).await;
     assert!(n[3].lock().record.ledger.bench[&Provider::Codex] > now());
 
-    // Isolate slot, five-hour and weekly checks. The winning upstream remains
+    // Isolate five-hour and weekly token cap checks. The winning upstream remains
     // blocked until both consumers have received their first SSE chunks.
-    for (slots, short, week) in [
-        (1, 500_000, 500_000),
-        (2, 10_000, 500_000),
-        (2, 10_000, 10_000),
-    ] {
+    for (short, week) in [(10_000, 500_000), (10_000, 10_000)] {
         n[3].action(&json!({"op":"limits","providers":Provider::ALL,
-            "limits":{"slots":slots,"five_hours":short,"week":week}}))
+            "limits":{"slots":0,"five_hours":short,"week":week}}))
             .await
             .unwrap();
         wait(|| {
@@ -719,6 +715,56 @@ async fn multi_account_failover_and_realtime_activity_and_gateway_pause_isolatio
         .action(&json!({"op":"account","id":"codex","provider":"codex","stop_at_week":120}))
         .await
         .is_err());
+
+    // Re-enable backup Codex and turn off `may_receive_prompts` on consumer -> truthful 503 hint!
+    donor
+        .action(&json!({
+            "op": "account",
+            "id": extra_id,
+            "provider": "codex",
+            "paused": false,
+        }))
+        .await
+        .unwrap();
+    wait(|| {
+        consumer
+            .lock()
+            .runtime
+            .live
+            .get(&donor.endpoint.id())
+            .is_some_and(|l| l.offers.contains(&Provider::Codex))
+    })
+    .await;
+    let donor_id = donor.endpoint.id();
+    let phrase = consumer.lock().record.peers[&donor_id].phrase.clone();
+    consumer
+        .action(&json!({
+            "op": "approve",
+            "id": donor_id,
+            "phrase": phrase,
+            "may_consume": false,
+            "may_receive_prompts": false,
+        }))
+        .await
+        .unwrap();
+    wait(|| {
+        consumer
+            .lock()
+            .runtime
+            .live
+            .get(&donor_id)
+            .is_some_and(|l| l.offers.contains(&Provider::Codex))
+    })
+    .await;
+    let blocked = proxy::circle("local", &consumer, request(Provider::Codex, "prompts-off")).await;
+    assert_eq!(blocked.status(), 503);
+    let blocked_body =
+        String::from_utf8_lossy(&blocked.into_body().collect().await.unwrap().to_bytes())
+            .to_string();
+    assert!(
+        blocked_body.contains("Use Pool"),
+        "expected truthful Use Pool 503 hint, got: {blocked_body}"
+    );
 
     tasks.shutdown().await;
 }

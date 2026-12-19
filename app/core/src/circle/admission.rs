@@ -455,8 +455,7 @@ impl Node {
             return false;
         };
         let member_ok = if friend.custom_limits {
-            st.runtime.active.get(&id).copied().unwrap_or_default() < friend.limits.slots
-                && r.ledger.fits(Some(id), friend.limits, cost)
+            r.ledger.fits(Some(id), friend.limits, cost)
         } else {
             true
         };
@@ -464,7 +463,6 @@ impl Node {
             && friend.approved
             && friend.may_consume
             && member_ok
-            && st.runtime.active.values().sum::<u32>() < r.limits.slots
             && r.ledger.fits(None, r.limits, cost)
     }
 
@@ -497,14 +495,6 @@ impl Node {
         });
         if !any_enabled {
             return Some("No accounts enabled for sharing".into());
-        }
-        if friend.custom_limits
-            && st.runtime.active.get(&id).copied().unwrap_or_default() >= friend.limits.slots
-        {
-            return Some("Member's concurrent slots are full".into());
-        }
-        if st.runtime.active.values().sum::<u32>() >= r.limits.slots {
-            return Some("Circle concurrent slots are full".into());
         }
         let min_cost = cost(Provider::Claude, 1);
         if friend.custom_limits && !r.ledger.fits(Some(id), friend.limits, min_cost) {

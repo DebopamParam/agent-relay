@@ -58,6 +58,7 @@ struct Peer {
 struct Limits {
     five_hours: u64,
     week: u64,
+    #[serde(default)]
     slots: u32,
 }
 
@@ -66,7 +67,7 @@ impl Default for Limits {
         Self {
             five_hours: 500_000,
             week: 2_000_000,
-            slots: 1,
+            slots: 0,
         }
     }
 }
@@ -365,7 +366,7 @@ impl Node {
                 providers: vec![],
                 accounts: BTreeMap::new(),
                 limits: Limits {
-                    slots: 4,
+                    slots: 0,
                     five_hours: 2_000_000,
                     week: 8_000_000,
                 },
@@ -379,7 +380,7 @@ impl Node {
         }
         let transport = iroh::endpoint::QuicTransportConfig::builder()
             .max_concurrent_uni_streams(0u32.into())
-            .max_concurrent_bidi_streams(13u32.into())
+            .max_concurrent_bidi_streams(128u32.into())
             .stream_receive_window((protocol::WINDOW as u32).into())
             .receive_window((4u32 * 1024 * 1024).into())
             .build();
@@ -401,7 +402,7 @@ impl Node {
             String::new(),
             logins,
             Settings {
-                slots: 10,
+                slots: 64,
                 stop_at: 85.0,
             },
         )?;
@@ -415,7 +416,7 @@ impl Node {
                 record,
                 runtime: Runtime::default(),
             }),
-            uploads: Semaphore::new(8),
+            uploads: Semaphore::new(64),
             started: Instant::now(),
             loopback,
             _lock: lock,

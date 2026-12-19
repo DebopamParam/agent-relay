@@ -424,8 +424,8 @@ test('Circles keep approval and prompt access separate from sharing', () => {
   };
   const pending = renderToDom(html`<${CircleFriend} peer=${peer} />`);
   assert.match(pending.textContent, /harbor mango velvet comet/);
-  assert.match(pending.textContent, /Can use my shared accounts/);
-  assert.match(pending.textContent, /Send my prompts to their accounts/);
+  assert.match(pending.textContent, /Contribute to Pool/);
+  assert.match(pending.textContent, /Use Pool/);
   assert.match(pending.textContent, /Revoke/);
   const activePool = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: true, status: 'Ready · Direct' }} circleLimits=${{ five_hours: 2_000_000, week: 8_000_000, slots: 4 }} />`);
   assert.doesNotMatch(activePool.textContent, /harbor mango/);
@@ -438,17 +438,19 @@ test('Circles keep approval and prompt access separate from sharing', () => {
   assert.match(activeCustom.textContent, /Weekly tokens/);
   const noPerms = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: false, may_receive_prompts: false, status: 'Offline' }} />`);
   assert.match(noPerms.textContent, /neither direction is enabled yet/);
+  const offeringBlocked = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: true, may_receive_prompts: false, offers: ['codex'], status: 'Ready · Direct' }} />`);
+  assert.match(offeringBlocked.textContent, /is offering Codex, but Use Pool is off/);
+  assert.match(offeringBlocked.textContent, /Enable/);
 });
 
 test('validateCircleLimits checks integers, bounds, and 5h <= week inline', () => {
-  assert.equal(validateCircleLimits({ five_hours: '500000', week: '2000000', slots: '2' }).ok, true);
-  const blank = validateCircleLimits({ five_hours: '', week: '2000000', slots: '2' });
+  assert.equal(validateCircleLimits({ five_hours: '500000', week: '2000000' }).ok, true);
+  const blank = validateCircleLimits({ five_hours: '', week: '2000000' });
   assert.equal(blank.ok, false);
   assert.match(blank.errors.five_hours, /whole number/);
-  const inv = validateCircleLimits({ five_hours: '3000000', week: '2000000', slots: '12' });
+  const inv = validateCircleLimits({ five_hours: '3000000', week: '2000000' });
   assert.equal(inv.ok, false);
   assert.match(inv.errors.five_hours, /cannot exceed/);
-  assert.match(inv.errors.slots, /between 0 and 10/);
 });
 
 test('updateStatusLabel never reports up to date when an update check failed', () => {
