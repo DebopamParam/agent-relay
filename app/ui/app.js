@@ -209,15 +209,17 @@ function UsageBar({ used = 0, limit = 0, label }) {
   </div>`;
 }
 
-export function CircleFriend({ peer, revision, run, busy, nowSec = Math.floor(Date.now() / 1000) }) {
-  const [share, setShare] = useState(!!peer.may_consume);
+export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec = Math.floor(Date.now() / 1000) }) {
+  const [share, setShare] = useState(() => (peer.approved ? !!peer.may_consume : true));
   const [receive, setReceive] = useState(!!peer.may_receive_prompts);
+  const [customLimits, setCustomLimits] = useState(!!peer.custom_limits);
   const [limits, setLimits] = useState(() => limitsToDraft(peer.limits));
   const [verified, setVerified] = useState(false);
   const [label, setLabel] = useState(peer.label || '');
   const [dirty, setDirty] = useState(false);
   const [conflict, setConflict] = useState(false);
   const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const lastRev = useRef(revision);
   const id = peer.id;
 
@@ -225,20 +227,23 @@ export function CircleFriend({ peer, revision, run, busy, nowSec = Math.floor(Da
   useEffect(() => {
     const revChanged = revision != null && lastRev.current != null && revision !== lastRev.current;
     if (!dirty) {
-      setShare(!!peer.may_consume);
+      setShare(peer.approved ? !!peer.may_consume : true);
       setReceive(!!peer.may_receive_prompts);
+      setCustomLimits(!!peer.custom_limits);
       setLimits(limitsToDraft(peer.limits));
       setLabel(peer.label || '');
       setConflict(false);
       lastRev.current = revision;
     } else if (revChanged) {
       setConflict(true);
+      setSettingsOpen(true);
     }
-  }, [revision, peer.may_consume, peer.may_receive_prompts, peer.label, peer.limits?.five_hours, peer.limits?.week, peer.limits?.slots, dirty]);
+  }, [revision, peer.approved, peer.may_consume, peer.may_receive_prompts, peer.custom_limits, peer.label, peer.limits?.five_hours, peer.limits?.week, peer.limits?.slots, dirty]);
 
   const reloadLatest = () => {
-    setShare(!!peer.may_consume);
+    setShare(peer.approved ? !!peer.may_consume : true);
     setReceive(!!peer.may_receive_prompts);
+    setCustomLimits(!!peer.custom_limits);
     setLimits(limitsToDraft(peer.limits));
     setLabel(peer.label || '');
     setDirty(false);
@@ -246,7 +251,9 @@ export function CircleFriend({ peer, revision, run, busy, nowSec = Math.floor(Da
     lastRev.current = revision;
   };
 
-  const check = share ? validateCircleLimits(limits) : { ok: true, errors: {}, limits: peer.limits };
+  const check = (share && customLimits)
+    ? validateCircleLimits(limits)
+    : { ok: true, errors: {}, limits: peer.limits };
   const displayName = peer.label || id.slice(0, 12);
   const save = async (force = false) => {
     if (!check.ok) return;
@@ -257,8 +264,9 @@ export function CircleFriend({ peer, revision, run, busy, nowSec = Math.floor(Da
       phrase: peer.phrase,
       may_consume: share,
       may_receive_prompts: receive,
-      limits: check.limits,
+      custom_limits: customLimits,
     };
+    if (customLimits) action.limits = check.limits;
     if (!force && lastRev.current != null) action.expected_revision = lastRev.current;
     const ok = await run(action);
     if (ok) {
@@ -271,8 +279,35 @@ export function CircleFriend({ peer, revision, run, busy, nowSec = Math.floor(Da
   const served5h = peer.served_5h ?? 0;
   const servedWeek = peer.served_week ?? peer.served ?? 0;
   const activeSlots = peer.active ?? 0;
+  const effectiveLimits = peer.custom_limits ? peer.limits : (circleLimits || peer.limits);
   const byProv = Object.entries(peer.by_provider || {}).filter(([, st]) => (st?.week || 0) > 0);
   const myOffers = peer.my_offers || [];
+
+  const controls = html`
+    ${conflict && html`<div class="notice" role="alert">
+      <span class="grow">Saved settings for ${displayName} changed elsewhere while you were editing.</span>
+      <button type="button" class="small" onClick=${reloadLatest}>Reload latest</button>
+    </div>`}
+    <label class="field">Friend’s name on this computer<input type="text" maxLength="40" value=${label} placeholder=${id.slice(0, 12)}
+      onInput=${(e) => { setLabel(e.target.value); setDirty(true); }} /></label>
+    <div class="row">
+      <label><input type="checkbox" checked=${share} onChange=${(e) => { setShare(e.target.checked); setDirty(true); }} /> Can use my shared accounts</label>
+      <label><input type="checkbox" checked=${receive} onChange=${(e) => { setReceive(e.target.checked); setDirty(true); }} /> Send my prompts to their accounts</label>
+    </div>
+    ${receive && html`<p class="note">Lets this friend’s machine see your code and prompts and return tool calls when routing your requests to their quota. If their limit runs out, requests automatically fail over to another available friend in this circle.</p>`}
+    ${share && peer.approved && html`<div class="circle-custom-limits">
+      <label><input type="checkbox" checked=${customLimits} onChange=${(e) => { setCustomLimits(e.target.checked); setDirty(true); }} /> Use custom token & slot limits for ${displayName}</label>
+      ${customLimits
+        ? html`<${CircleLimits} idPrefix=${`peer-${id.slice(0, 8)}`} value=${limits} set=${(next) => { setLimits(next); setDirty(true); }} errors=${check.errors} />`
+        : html`<p class="note">Sharing from this circle’s pool limits. Need separate accounts or rules for another group? Create another circle from <b>+ New connection</b>.</p>`}
+    </div>`}
+    <div class="row">
+      <button type="button" class="main" disabled=${busy || !check.ok || (!peer.approved && !verified)}
+        onClick=${() => save(conflict)}>
+        ${conflict ? 'Overwrite saved permissions' : peer.approved ? 'Save member settings' : 'Approve friend'}</button>
+      ${dirty && peer.approved && html`<button type="button" class="small" disabled=${busy} onClick=${reloadLatest}>Discard edits</button>`}
+    </div>
+  `;
 
   return html`<section class="card">
     <header><h2 class="grow">${displayName}</h2>
@@ -288,45 +323,35 @@ export function CircleFriend({ peer, revision, run, busy, nowSec = Math.floor(Da
     </div>`}
     <p class="note">
       ${peer.offers?.length ? `Offering you: ${peer.offers.map((p) => NAMES[p]).join(' · ')}` : 'No active offers from friend'}
-      ${peer.may_consume ? ` · ${myOffers.length ? `You offer: ${myOffers.map((p) => NAMES[p]).join(' · ')}` : 'Not offering yet'}` : ''}
+      ${peer.may_consume ? ` · ${myOffers.length ? `You share: ${myOffers.map((p) => NAMES[p]).join(' · ')}` : 'Not offering yet'}` : ''}
       ${peer.last_active_at ? ` · last used ${formatRelativeAge(peer.last_active_at, nowSec)}` : ''}
     </p>
     ${peer.approved && peer.may_consume && !myOffers.length && peer.my_offer_reason && html`
       <p class="note t-warn" role="status">${peer.my_offer_reason}</p>
     `}
-    ${(peer.may_consume || servedWeek > 0) && html`<div class="circle-friend-usage">
-      <${UsageBar} label="5-hour used" used=${served5h} limit=${peer.limits?.five_hours ?? 0} />
-      <${UsageBar} label="Weekly used" used=${servedWeek} limit=${peer.limits?.week ?? 0} />
+    ${peer.approved && (peer.may_consume || servedWeek > 0) && html`<div class="circle-friend-usage">
+      <${UsageBar} label="5-hour used" used=${served5h} limit=${effectiveLimits?.five_hours ?? 0} />
+      <${UsageBar} label="Weekly used" used=${servedWeek} limit=${effectiveLimits?.week ?? 0} />
       <div class="circle-friend-meta">
-        <span>Slots: <b>${activeSlots} / ${peer.limits?.slots ?? 0}</b></span>
+        <span>Slots: <b>${activeSlots} / ${effectiveLimits?.slots ?? 0}</b>${peer.custom_limits ? ' (custom cap)' : ' (circle pool)'}</span>
         <span>${tokens(servedWeek)} tokens charged this week${peer.served_requests_week ? ` (${peer.served_requests_week} req)` : ''}</span>
         ${byProv.length > 0 && html`<span class="circle-prov-split">${byProv.map(([p, st]) => `${NAMES[p] || p}: ${tokens(st.week)}`).join(' · ')}</span>`}
       </div>
     </div>`}
-    ${!peer.approved && html`<div class="circle-verify">
-      <p>Compare these words on a call or in person. If they differ, revoke this friend.</p>
-      <strong>${peer.phrase}</strong>
-      <label><input type="checkbox" checked=${verified} onChange=${(e) => setVerified(e.target.checked)} /> All four words match</label>
-    </div>`}
-    ${peer.approved && !peer.may_consume && !peer.may_receive_prompts && html`<p class="note">Paired — neither direction is enabled yet. Turn on a permission below and save to share or send requests.</p>`}
-    ${conflict && html`<div class="notice" role="alert">
-      <span class="grow">Saved settings for ${displayName} changed elsewhere while you were editing.</span>
-      <button type="button" class="small" onClick=${reloadLatest}>Reload latest</button>
-    </div>`}
-    <label class="field">Friend’s name on this computer<input type="text" maxLength="40" value=${label} placeholder=${id.slice(0, 12)}
-      onInput=${(e) => { setLabel(e.target.value); setDirty(true); }} /></label>
-    <div class="row">
-      <label><input type="checkbox" checked=${share} onChange=${(e) => { setShare(e.target.checked); setDirty(true); }} /> Can use my quota</label>
-      <label><input type="checkbox" checked=${receive} onChange=${(e) => { setReceive(e.target.checked); setDirty(true); }} /> Can receive my prompts</label>
-    </div>
-    ${share && html`<${CircleLimits} idPrefix=${`peer-${id.slice(0, 8)}`} value=${limits} set=${(next) => { setLimits(next); setDirty(true); }} errors=${check.errors} />`}
-    ${receive && html`<p class="note">This friend can see code and prompts and return tool calls. Failover may send a request to any friend you enable here.</p>`}
-    <div class="row">
-      <button type="button" class="main" disabled=${busy || !check.ok || (!peer.approved && !verified)}
-        onClick=${() => save(conflict)}>
-        ${conflict ? 'Overwrite saved permissions' : peer.approved ? 'Save permissions' : 'Approve friend'}</button>
-      ${dirty && peer.approved && html`<button type="button" class="small" disabled=${busy} onClick=${reloadLatest}>Discard edits</button>`}
-    </div>
+    ${!peer.approved ? html`
+      <div class="circle-verify">
+        <p>Compare these words on a call or in person. If they differ, revoke this friend.</p>
+        <strong>${peer.phrase}</strong>
+        <label><input type="checkbox" checked=${verified} onChange=${(e) => setVerified(e.target.checked)} /> All four words match</label>
+      </div>
+      ${controls}
+    ` : html`
+      ${!peer.may_consume && !peer.may_receive_prompts && html`<p class="note">Paired — neither direction is enabled yet. Open <b>Member settings</b> below to share or use their accounts.</p>`}
+      <details class="login-options" open=${settingsOpen || dirty || conflict} onToggle=${(e) => setSettingsOpen(e.currentTarget.open)}>
+        <summary>Member settings${peer.custom_limits ? ' · custom limits' : ''}</summary>
+        <div class="circle-member-settings">${controls}</div>
+      </details>
+    `}
   </section>`;
 }
 
@@ -470,12 +495,13 @@ export function CircleLiveActivity({ view, nowSec = Math.floor(Date.now() / 1000
       <h3>Usage by friend</h3>
       <ul class="circle-peer-list">${peers.map((p) => {
         const name = p.label || (p.id || '').slice(0, 12);
+        const eff = p.custom_limits ? p.limits : (view?.limits || p.limits);
         const byProv = Object.entries(p.by_provider || {}).filter(([, st]) => (st?.week || 0) > 0);
         return html`<li key=${p.id} class="circle-peer-row">
           <div class="row">
             <b class="grow">${name}</b>
             ${(p.active || 0) > 0 && html`<${Pill} tone="live">${p.active} active<//>`}
-            <span class="sub">5h: <b>${tokens(p.served_5h || 0)}</b> / ${tokens(p.limits?.five_hours || 0)} · week: <b>${tokens(p.served_week ?? p.served ?? 0)}</b> / ${tokens(p.limits?.week || 0)}</span>
+            <span class="sub">5h: <b>${tokens(p.served_5h || 0)}</b> / ${tokens(eff?.five_hours || 0)} · week: <b>${tokens(p.served_week ?? p.served ?? 0)}</b> / ${tokens(eff?.week || 0)}</span>
           </div>
           ${byProv.length > 0 && html`<span class="sub">${byProv.map(([pr, st]) => `${NAMES[pr] || pr}: ${tokens(st.week)} (${st.requests} req)`).join(' · ')}</span>`}
         </li>`;
@@ -631,8 +657,8 @@ export function CircleSharing({ view, localLogins = [], v, act, run, busy, nowSe
     </form>`}
     ${addMsg && html`<p class="note" role="status">${addMsg}</p>`}
 
-    <div class="circle-caps-divider">
-      <h3>Circle-wide caps across all friends</h3>
+    <details class="login-options circle-caps-divider" open=${dirty || conflict || !check.ok}>
+      <summary>Advanced pool caps · ${tokens(view.limits?.five_hours || 0)} / 5h · ${tokens(view.limits?.week || 0)} / week · ${view.limits?.slots || 0} slots</summary>
       ${conflict && html`<div class="notice" role="alert">
         <span class="grow">Sharing limits were updated elsewhere while you were editing.</span>
         <button type="button" class="small" onClick=${reloadLatest}>Reload latest</button>
@@ -640,10 +666,10 @@ export function CircleSharing({ view, localLogins = [], v, act, run, busy, nowSe
       <${CircleLimits} idPrefix="circle-global" value=${limits} set=${(next) => { setLimits(next); setDirty(true); }} errors=${check.errors} />
       <div class="row">
         <button type="button" class="main" disabled=${busy || !check.ok} onClick=${() => saveCaps(conflict)}>
-          ${conflict ? 'Overwrite saved limits' : 'Save sharing limits'}</button>
+          ${conflict ? 'Overwrite saved limits' : 'Save pool caps'}</button>
         ${dirty && html`<button type="button" class="small" disabled=${busy} onClick=${reloadLatest}>Discard edits</button>`}
       </div>
-    </div>
+    </details>
   </section>`;
 }
 
@@ -871,7 +897,7 @@ function CircleView({ v, act, circleId, isNew = false, onCreated, onLeft, setTab
             return html`<${Pill} tone=${tone}>${label}<//>`;
           })()}
         </header>
-        <p class="note">${peers.length} of ${maxFriends} friends${pendingInvites ? ` · ${pendingInvites} pending invite${pendingInvites === 1 ? '' : 's'}` : ''}${slotsLeft === 0 ? ' · Circle capacity full' : ''}.${external ? html` Managed by a terminal <code>relay circle start</code> process; changes here sync directly with it.` : ''}</p>
+        <p class="note">${peers.length} of ${maxFriends} friends${pendingInvites ? ` · ${pendingInvites} pending invite${pendingInvites === 1 ? '' : 's'}` : ''}${slotsLeft === 0 ? ' · Circle capacity full' : ''}. Everyone approved here shares one pool — if one account or friend hits a limit, requests automatically fail over to another available one. Want separate rules for another group? Create another circle from <b>+ New connection</b>.${external ? html` Managed by a terminal <code>relay circle start</code> process; changes here sync directly with it.` : ''}</p>
         <div class="row">
           ${running ? html`
             <button type="button" class="main" disabled=${busy || slotsLeft === 0} onClick=${() => run({ op: 'invite' })}>Copy a new invite</button>
@@ -900,7 +926,7 @@ function CircleView({ v, act, circleId, isNew = false, onCreated, onLeft, setTab
         <button type="submit" disabled=${busy || !code.trim()}>Pair with a friend</button>
       </form>`}
 
-      ${peers.map((peer) => html`<${CircleFriend} key=${peer.id + peer.phrase} peer=${peer} revision=${view?.revision} run=${run} busy=${busy} nowSec=${tickNow} />`)}
+      ${peers.map((peer) => html`<${CircleFriend} key=${peer.id + peer.phrase} peer=${peer} circleLimits=${view?.limits} revision=${view?.revision} run=${run} busy=${busy} nowSec=${tickNow} />`)}
 
       ${view?.limits && html`<${CircleSharing} view=${view} localLogins=${v.local_logins || []} v=${v} act=${act} run=${run} busy=${busy} nowSec=${tickNow} />`}
 

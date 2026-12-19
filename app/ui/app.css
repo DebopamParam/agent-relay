@@ -730,6 +730,8 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .circle-stop-head b { color: var(--text); font-weight: 600; }
 .circle-stop-head em { font-style: normal; color: var(--faint); margin-left: 4px; }
 .circle-caps-divider { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid var(--line); margin-top: 4px; }
+.circle-member-settings { display: flex; flex-direction: column; gap: 10px; padding-top: 6px; }
+.circle-custom-limits { display: flex; flex-direction: column; gap: 8px; }
 .pill.mini { font-size: 10.5px; padding: 1px 6px; min-height: 18px; }
 .dot.live { width: 7px; height: 7px; border-radius: 99px; background: var(--live); display: inline-block; }
 

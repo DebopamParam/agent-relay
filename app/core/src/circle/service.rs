@@ -232,6 +232,7 @@ pub fn summary_in(base: &Paths, id: &str) -> Option<Value> {
                 "may_consume": p.may_consume,
                 "may_receive_prompts": p.may_receive_prompts,
                 "limits": p.limits,
+                "custom_limits": p.custom_limits,
                 "status": if p.approved { "Stopped" } else { "Verify phrase" },
                 "offers": Value::Null,
                 "active": 0,

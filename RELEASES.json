@@ -1,10 +1,11 @@
 {
   "0.2.4": {
-    "summary": "Multi-account Private Circle sharing with automatic 429 failover, per-account quota sliders, honest offer diagnostics, and realtime usage & activity",
+    "summary": "Pool-first Private Circles: multi-account sharing with automatic 429 & cross-friend failover, per-account quota sliders, honest offer diagnostics, and realtime usage & activity",
     "changes": [
-      "Added multi-account sharing to Private Circles: discover default and custom login folders (plus Add a folder…), toggle each account independently, and automatically fail over to other shared accounts for the same agent when one hits 429 or a login fault",
+      "Simplified Private Circles into a clean pool-first UX: approved members share from the circle pool by default (no redundant per-friend token boxes on every card; custom per-member limits and advanced pool caps sit cleanly under expandable settings), and when one account or friend hits a limit, requests automatically fail over to another available account or friend in the circle",
+      "Added multi-account sharing to Private Circles: discover default and custom login folders (plus Add a folder…), toggle each account independently, and automatically fail over across your shared accounts for the same agent on 429 or login faults",
       "Added per-account Pause/Resume, editable 5-hour and weekly stop-at percentage sliders (5–100%), live background Codex & Antigravity quota polling, and truthful status pills (429 countdown, At quota cap, Paused, Login needed)",
-      "Added a Live usage & activity panel and enriched friend cards showing active in-flight slots, 5-hour & weekly token meters per friend, per-provider breakdown, recent request activity, and explicit offer-suppression reasons (why a friend sees no offers)",
+      "Added a Live usage & activity panel and enriched friend cards showing active in-flight slots, 5-hour & weekly token meters per friend, per-provider breakdown, recent request activity, and explicit offer-suppression reasons",
       "Decoupled Private Circle admission from Team Gateway's owner.json pause flag so pausing a gateway login never silently blocks Circle sharing"
     ]
   },

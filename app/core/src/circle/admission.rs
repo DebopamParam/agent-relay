@@ -454,13 +454,18 @@ impl Node {
         let Some(friend) = r.peers.get(&id) else {
             return false;
         };
+        let member_ok = if friend.custom_limits {
+            st.runtime.active.get(&id).copied().unwrap_or_default() < friend.limits.slots
+                && r.ledger.fits(Some(id), friend.limits, cost)
+        } else {
+            true
+        };
         !r.paused
             && friend.approved
             && friend.may_consume
-            && st.runtime.active.get(&id).copied().unwrap_or_default() < friend.limits.slots
+            && member_ok
             && st.runtime.active.values().sum::<u32>() < r.limits.slots
             && r.ledger.fits(None, r.limits, cost)
-            && r.ledger.fits(Some(id), friend.limits, cost)
     }
 
     pub(super) fn offers(&self, st: &State, id: EndpointId) -> Vec<Provider> {
@@ -493,18 +498,20 @@ impl Node {
         if !any_enabled {
             return Some("No accounts enabled for sharing".into());
         }
-        if st.runtime.active.get(&id).copied().unwrap_or_default() >= friend.limits.slots {
-            return Some("Friend's concurrent slots are full".into());
+        if friend.custom_limits
+            && st.runtime.active.get(&id).copied().unwrap_or_default() >= friend.limits.slots
+        {
+            return Some("Member's concurrent slots are full".into());
         }
         if st.runtime.active.values().sum::<u32>() >= r.limits.slots {
             return Some("Circle concurrent slots are full".into());
         }
         let min_cost = cost(Provider::Claude, 1);
-        if !r.ledger.fits(Some(id), friend.limits, min_cost) {
-            return Some("Friend's rolling token cap reached".into());
+        if friend.custom_limits && !r.ledger.fits(Some(id), friend.limits, min_cost) {
+            return Some("Member's custom token cap reached".into());
         }
         if !r.ledger.fits(None, r.limits, min_cost) {
-            return Some("Circle rolling token cap reached".into());
+            return Some("Circle pool token cap reached".into());
         }
         let now_sec = now();
         let mut reasons = Vec::new();

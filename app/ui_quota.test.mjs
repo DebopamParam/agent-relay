@@ -419,18 +419,23 @@ test('Circles keep approval and prompt access separate from sharing', () => {
   const peer = {
     id: 'abc123456789', phrase: 'harbor mango velvet comet', status: 'Verify phrase',
     may_consume: false, may_receive_prompts: false, approved: false, served: 0,
+    custom_limits: false,
     limits: { five_hours: 100000, week: 500000, slots: 1 },
   };
   const pending = renderToDom(html`<${CircleFriend} peer=${peer} />`);
   assert.match(pending.textContent, /harbor mango velvet comet/);
-  assert.match(pending.textContent, /Can use my quota/);
-  assert.match(pending.textContent, /Can receive my prompts/);
+  assert.match(pending.textContent, /Can use my shared accounts/);
+  assert.match(pending.textContent, /Send my prompts to their accounts/);
   assert.match(pending.textContent, /Revoke/);
-  const active = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: true, status: 'Ready · Direct' }} />`);
-  assert.doesNotMatch(active.textContent, /harbor mango/);
-  assert.match(active.textContent, /Ready · Direct/);
-  assert.match(active.textContent, /5-hour tokens/);
-  assert.match(active.textContent, /Weekly tokens/);
+  const activePool = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: true, status: 'Ready · Direct' }} circleLimits=${{ five_hours: 2_000_000, week: 8_000_000, slots: 4 }} />`);
+  assert.doesNotMatch(activePool.textContent, /harbor mango/);
+  assert.match(activePool.textContent, /Ready · Direct/);
+  assert.match(activePool.textContent, /circle pool/);
+  assert.match(activePool.textContent, /Member settings/);
+  const activeCustom = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: true, custom_limits: true, status: 'Ready · Direct' }} />`);
+  assert.match(activeCustom.textContent, /custom cap/);
+  assert.match(activeCustom.textContent, /5-hour tokens/);
+  assert.match(activeCustom.textContent, /Weekly tokens/);
   const noPerms = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: false, may_receive_prompts: false, status: 'Offline' }} />`);
   assert.match(noPerms.textContent, /neither direction is enabled yet/);
 });

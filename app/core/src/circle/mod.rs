@@ -50,6 +50,8 @@ struct Peer {
     may_consume: bool,
     may_receive_prompts: bool,
     limits: Limits,
+    #[serde(default)]
+    custom_limits: bool,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -363,9 +365,9 @@ impl Node {
                 providers: vec![],
                 accounts: BTreeMap::new(),
                 limits: Limits {
-                    slots: 2,
-                    five_hours: 1_000_000,
-                    week: 4_000_000,
+                    slots: 4,
+                    five_hours: 2_000_000,
+                    week: 8_000_000,
                 },
                 ledger,
                 paused: false,

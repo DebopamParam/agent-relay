@@ -150,6 +150,7 @@ impl Node {
                     may_consume: false,
                     may_receive_prompts: false,
                     limits: Limits::default(),
+                    custom_limits: false,
                 },
             );
             Ok(())
@@ -236,6 +237,7 @@ impl Node {
                     "may_consume": p.may_consume,
                     "may_receive_prompts": p.may_receive_prompts,
                     "limits": p.limits,
+                    "custom_limits": p.custom_limits,
                     "status": status,
                     "offers": live.map(|l| &l.offers),
                     "active": active,
@@ -477,8 +479,22 @@ impl Node {
                         p.may_consume = args["may_consume"].as_bool().unwrap_or(false);
                         p.may_receive_prompts =
                             args["may_receive_prompts"].as_bool().unwrap_or(false);
-                        if !args["limits"].is_null() {
-                            p.limits = limits(args)?;
+                        match args["custom_limits"].as_bool() {
+                            Some(false) => {
+                                p.custom_limits = false;
+                            }
+                            Some(true) => {
+                                p.custom_limits = true;
+                                if !args["limits"].is_null() {
+                                    p.limits = limits(args)?;
+                                }
+                            }
+                            None => {
+                                if !args["limits"].is_null() {
+                                    p.limits = limits(args)?;
+                                    p.custom_limits = true;
+                                }
+                            }
                         }
                     }
                     Ok(())
