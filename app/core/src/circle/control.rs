@@ -84,7 +84,12 @@ impl Node {
         Ok(safe)
     }
 
+    #[cfg(test)]
     pub(super) async fn invite(&self) -> Result<String> {
+        self.invite_with_meta().await.map(|(code, _, _)| code)
+    }
+
+    pub(super) async fn invite_with_meta(&self) -> Result<(String, u64, usize)> {
         if !self.loopback {
             let _ = timeout(IO, self.endpoint.online()).await;
         }
@@ -93,11 +98,12 @@ impl Node {
         if st.record.peers.len() + st.runtime.invitations.len() >= FRIENDS {
             return Err("All ten friend or pending invite spots are taken".into());
         }
+        let expires = now() + 600;
         let invite = Invite {
             name: st.record.name.clone(),
             circle: st.record.circle.clone(),
             addr: self.address()?,
-            expires: now() + 600,
+            expires,
             nonce: config::new_local_key(),
         };
         let msg = [DOMAIN, &serde_json::to_vec(&invite).map_err(failed)?].concat();
@@ -109,7 +115,8 @@ impl Node {
         st.runtime
             .invitations
             .insert(policy::request::digest(&code), invite.expires);
-        Ok(code)
+        let pending = st.runtime.invitations.len();
+        Ok((code, expires, pending))
     }
 
     fn add(&self, conn: &Connection, addr: EndpointAddr, code: &str, incoming: bool) -> Result<()> {
@@ -183,7 +190,11 @@ impl Node {
     }
 
     pub(super) fn view(&self) -> Value {
-        let st = self.lock();
+        let mut st = self.lock();
+        let t = now();
+        st.runtime.invitations.retain(|_, exp| *exp > t);
+        let pending_invites = st.runtime.invitations.len();
+        let next_invite_expires_at = st.runtime.invitations.values().copied().min();
         let peers: Vec<_> = st
             .record
             .peers
@@ -214,13 +225,46 @@ impl Node {
                 "offers":live.map(|l| &l.offers), "served":st.record.ledger.served(*id)})
             })
             .collect();
-        json!({"name":st.record.name,"id":st.record.id,"peers":peers,"limits":st.record.limits,"providers":st.record.providers})
+        json!({
+            "configured": true,
+            "running": true,
+            "name": st.record.name,
+            "id": st.record.id,
+            "peers": peers,
+            "limits": st.record.limits,
+            "providers": st.record.providers,
+            "paused": st.record.paused,
+            "revision": st.record.revision,
+            "pending_invites": pending_invites,
+            "next_invite_expires_at": next_invite_expires_at,
+            "max_friends": FRIENDS,
+            "ready_logins": st.runtime.logins,
+        })
     }
 
     pub(super) async fn action(&self, args: &Value) -> Result<Value> {
+        let expected_rev = args["expected_revision"].as_u64();
         match args["op"].as_str().unwrap_or("") {
             "peers" => {}
-            "invite" => return Ok(json!({"code":self.invite().await?})),
+            "invite" => {
+                let (code, expires_at, pending_invites) = self.invite_with_meta().await?;
+                return Ok(json!({
+                    "code": code,
+                    "expires_at": expires_at,
+                    "pending_invites": pending_invites,
+                }));
+            }
+            "clear_invites" => {
+                self.lock().runtime.invitations.clear();
+            }
+            "pause" => {
+                let paused = args["paused"].as_bool().unwrap_or(true);
+                let mut st = self.lock();
+                self.update(&mut st, |r| {
+                    r.paused = paused;
+                    Ok(())
+                })?;
+            }
             "join" => timeout(IO * 2, self.join(args["code"].as_str().ok_or(BAD)?))
                 .await
                 .map_err(failed)??,
@@ -229,6 +273,9 @@ impl Node {
                     .map_err(|_| "Select providers")?;
                 let limits = limits(args)?;
                 let mut st = self.lock();
+                if expected_rev.is_some_and(|rev| rev != st.record.revision) {
+                    return Err("Sharing settings changed elsewhere while you were editing. Reload the latest values or save again to overwrite.".into());
+                }
                 self.update(&mut st, |r| {
                     r.limits = limits;
                     r.providers = providers;
@@ -237,6 +284,9 @@ impl Node {
             }
             op @ ("approve" | "revoke") => {
                 let mut st = self.lock();
+                if op == "approve" && expected_rev.is_some_and(|rev| rev != st.record.revision) {
+                    return Err("Friend settings changed elsewhere while you were editing. Reload the latest values or save again to overwrite.".into());
+                }
                 let prefix = args["id"]
                     .as_str()
                     .filter(|s| s.len() >= 8)

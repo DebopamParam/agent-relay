@@ -17,7 +17,7 @@ description: Adds Agent Relay as a separate Claude Code, Codex, or Antigravity a
 
 1. Run `relay account --json`.
    - `relay` not found: the Agent Relay app is missing, or (macOS, Windows, AppImage) its command is not installed: Relay account tab → Install the relay command (on Windows, then open a new terminal). Stop and tell the person.
-   - `gateway` is `circle`: use the same local account values. Start with `relay circle start` or `relay serve`. Run `relay circle peers` to check offers. The account check verifies local policy only. The person must compare the four words, approve recipients and choose permitted logins themselves. Never request or paste an invite in chat, change limits, or grant trust for them.
+   - `gateway` is `circle`: use the same local account values. Start with `relay circle start` or `relay serve` (or in the desktop app under **Circle** and **Other apps**). Run `relay circle peers` to check offers, `relay circle stop` to stop, or `relay circle leave` to remove local circle membership. The account check verifies local policy only. The person must compare the four words, approve recipients and choose permitted logins themselves. Never request or paste an invite in chat, change limits, or grant trust for them.
    - `joined` false: follow `hint`. Joining needs the invite link from the person.
    - `proxy.running` false: follow `proxy.hint` (prefer the app over `proxy.start.background`), then run it again.
 2. Ask which app, unless the person said. Read its recipe in `references/` next to this file:

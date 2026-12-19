@@ -40,6 +40,8 @@ const HELP: &str = "relay: use or share Codex, Claude Code and Antigravity throu
   relay circle limits --providers codex,claude,antigravity --5h N --week N --slots N
                        select authorized default logins and total token caps, or --providers none
   relay circle revoke <id>
+  relay circle leave | stop | pause | resume | clear-invites
+                       leave deletes local circle membership (active budget ledger kept)
 
   relay join <invite link> [--name NAME] [--force]
                        join the relay with the link the admin sent
@@ -161,10 +163,20 @@ fn main() -> ExitCode {
             "claude" => run_agent("claude", rest, &paths).await,
             "agy" => run_agent("agy", rest, &paths).await,
             "circle" => cmd_circle(Args { rest }, &paths).await,
-            "serve" if circle::configured(&paths) && rest.iter().any(|a| a == "--share") => fail(
-                "In a circle, choose shared logins with relay circle limits, then run relay serve",
+            "serve" if circle::detect_mode(&paths) == circle::Mode::Conflict => fail(
+                "Both gateway and private circle files exist in this app home. Run `relay leave` or `relay circle leave` first.",
             ),
-            "serve" if circle::configured(&paths) => {
+            "serve" if circle::detect_mode(&paths) == circle::Mode::CorruptCircle => fail(
+                "Saved private circle state is unreadable. Run `relay circle leave` to reset it.",
+            ),
+            "serve" if circle::detect_mode(&paths) == circle::Mode::Circle
+                && rest.iter().any(|a| a == "--share") =>
+            {
+                fail(
+                    "In a circle, choose shared logins with relay circle limits, then run relay serve",
+                )
+            }
+            "serve" if circle::detect_mode(&paths) == circle::Mode::Circle => {
                 cmd_circle(
                     Args {
                         rest: std::iter::once("start".into()).chain(rest).collect(),
@@ -237,8 +249,12 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
             Ok(s) => s,
             Err(e) => return fail(e),
         };
+        let shutdown = service.shutdown_signal();
         println!("Circle running on 127.0.0.1:{}. Keep this open. Use relay circle invite or relay circle peers in another terminal.",service.port);
-        wait_for_stop().await;
+        tokio::select! {
+            _ = wait_for_stop() => {}
+            _ = shutdown.notified() => {}
+        }
         return ExitCode::SUCCESS;
     }
     let parsed = (|| -> Result<_, String> {
@@ -256,7 +272,18 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
                 }
                 a["code"] = json!(code.trim());
             }
-            "invite" | "peers" => {}
+            "invite" | "peers" | "leave" | "stop" => {}
+            "clear-invites" | "clear_invites" => {
+                a["op"] = json!("clear_invites");
+            }
+            "pause" => {
+                a["op"] = json!("pause");
+                a["paused"] = json!(true);
+            }
+            "resume" => {
+                a["op"] = json!("pause");
+                a["paused"] = json!(false);
+            }
             "approve" | "revoke" | "limits" => {
                 if action == "approve" {
                     a["phrase"] = json!(args.value("--phrase")?);
@@ -309,6 +336,10 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
     };
     if as_json {
         println!("{view}");
+    } else if view["left"].as_bool() == Some(true) {
+        println!("Left the private circle. Local circle credentials cleared.");
+    } else if view["stopped"].as_bool() == Some(true) {
+        println!("Circle stopped.");
     } else if let Some(code) = view["code"].as_str() {
         println!("{code}");
     } else {
@@ -839,7 +870,18 @@ async fn run_agent(agent: &str, extra: Vec<String>, paths: &Paths) -> ExitCode {
         return fail(format!("{agent} CLI not found. Install it with: {how}"));
     };
     let mut _service = None;
-    let (local, local_key) = if circle::configured(paths) {
+    let mode = circle::detect_mode(paths);
+    if mode == circle::Mode::Conflict {
+        return fail(
+            "Both gateway and private circle files exist in this app home. Open Agent Relay to choose one, or run `relay leave` or `relay circle leave`.",
+        );
+    }
+    if mode == circle::Mode::CorruptCircle {
+        return fail(
+            "Saved private circle state is unreadable. Run `relay circle leave` to reset it.",
+        );
+    }
+    let (local, local_key) = if mode == circle::Mode::Circle {
         let port = account::proxy_port(paths, None);
         let (url, key) = match account::prepare(paths, port) {
             Ok(v) => v,

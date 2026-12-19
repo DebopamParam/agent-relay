@@ -1,4 +1,14 @@
 {
+  "0.2.2": {
+    "summary": "Unified persistent app shell, full Private Circle parity & leave flow, recovery escape hatches, and UX polish",
+    "changes": [
+      "Unified the desktop window into a persistent shell with always-available Connections and Settings tabs across Gateway, Private Circles, Welcome, and Update Required states",
+      "Added Leave circle in the UI and `relay circle leave` / `stop` / `pause` / `resume` / `clear-invites` CLI commands, preserving active rolling budget ledgers across resets",
+      "Added full Circle parity: Other apps setup, local login readiness, CLI install, auto-resume on launch and update restart, external CLI circle adoption, tray status/pause awareness, invite countdown & capacity, inline limit validation, dirty-form conflict protection, and inline revoke confirmation",
+      "Added Leave this relay directly on Welcome and Update Required screens, Gateway join 20s timeout + Cancel button, pending Gateway-direct remote wipe link preservation on offline leave, and mode-conflict recovery",
+      "Improved medium-width sidebar layout, WCAG AA secondary-text contrast, truthful connecting/update-check/account-check statuses, view-poll retry banner, dismissible deep-link notices, and keyboard/ARIA accessibility"
+    ]
+  },
   "0.2.1": {
     "summary": "Configurable signed in-app updater defaulting to official releases (works in both Gateway and Private Circles)",
     "changes": [

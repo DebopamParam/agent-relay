@@ -753,7 +753,7 @@ pub async fn check(
             r.fail(
                 "joined",
                 e,
-                "Ask your relay admin for an invite link, install the Agent Relay app from the gateway's /get/app page, and open the link (or run `relay join '<invite link>'`).",
+                "Open Agent Relay to join a gateway with an invite link (`relay join '<invite link>'`) or create a Private Circle (`relay circle create <name>`).",
                 exit::NOT_SET_UP,
             );
             return r;

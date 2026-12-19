@@ -19,6 +19,14 @@ struct Charge {
 }
 
 impl Ledger {
+    pub(super) fn prune(&mut self) {
+        let t = now();
+        self.charges.retain(|c| c.at + WEEK > t);
+        self.bench.retain(|_, until| *until > t);
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.charges.is_empty() && self.bench.is_empty()
+    }
     pub fn served(&self, id: EndpointId) -> u64 {
         self.charges
             .iter()
@@ -98,7 +106,8 @@ impl Node {
         let Some(friend) = r.peers.get(&id) else {
             return false;
         };
-        friend.approved
+        !r.paused
+            && friend.approved
             && friend.may_consume
             && r.providers.contains(&p)
             && st.runtime.active.get(&id).copied().unwrap_or_default() < friend.limits.slots

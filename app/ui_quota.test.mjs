@@ -14,6 +14,11 @@ import {
   CircleFriend,
   UpdateNotice,
   usedText,
+  validateCircleLimits,
+  updateStatusLabel,
+  Settings,
+  Workspace,
+  tabsFor,
 } from './ui/app.js';
 
 // Minimal DOM shim sufficient for Preact's `render()` and DOM assertions.
@@ -424,4 +429,82 @@ test('Circles keep approval and prompt access separate from sharing', () => {
   assert.match(active.textContent, /Ready · Direct/);
   assert.match(active.textContent, /5-hour tokens/);
   assert.match(active.textContent, /Weekly tokens/);
+  const noPerms = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: false, may_receive_prompts: false, status: 'Offline' }} />`);
+  assert.match(noPerms.textContent, /neither direction is enabled yet/);
+});
+
+test('validateCircleLimits checks integers, bounds, and 5h <= week inline', () => {
+  assert.equal(validateCircleLimits({ five_hours: '500000', week: '2000000', slots: '2' }).ok, true);
+  const blank = validateCircleLimits({ five_hours: '', week: '2000000', slots: '2' });
+  assert.equal(blank.ok, false);
+  assert.match(blank.errors.five_hours, /whole number/);
+  const inv = validateCircleLimits({ five_hours: '3000000', week: '2000000', slots: '12' });
+  assert.equal(inv.ok, false);
+  assert.match(inv.errors.five_hours, /cannot exceed/);
+  assert.match(inv.errors.slots, /between 0 and 10/);
+});
+
+test('updateStatusLabel never reports up to date when an update check failed', () => {
+  assert.equal(updateStatusLabel({ update: { enabled: false } }), 'manual download');
+  assert.equal(updateStatusLabel({ update: { enabled: true, installing: true }, settings: { update_host: 'a.test' } }), 'updating…');
+  assert.equal(updateStatusLabel({ update: { enabled: true, checking: true }, settings: { update_host: 'a.test' } }), 'checking…');
+  assert.equal(updateStatusLabel({ update: { enabled: true, checked_at: 123, error: 'timeout' }, settings: { update_host: 'a.test' } }), 'check failed');
+  assert.equal(updateStatusLabel({ update: { enabled: true, available: '0.2.2' }, settings: { update_host: 'a.test' } }), '0.2.2 available');
+  assert.equal(updateStatusLabel({ update: { enabled: true }, settings: { update_host: null } }), 'off');
+  assert.equal(updateStatusLabel({ update: { enabled: true, checked_ok_at: 123 }, settings: { update_host: 'a.test' } }), 'up to date');
+});
+
+test('Workspace keeps Connections and Settings reachable across all modes and recovery states', () => {
+  const baseSettings = { keep_fresh: true, autostart: false, update_source: 'official', update_host: 'agent-relay.debopamchowdhury.com', default_update_host: 'agent-relay.debopamchowdhury.com', default_update_url: 'https://agent-relay.debopamchowdhury.com' };
+  // Gateway main includes Connections so Circles is discoverable.
+  const mainTabs = tabsFor({ mode: 'gateway', phase: 'main', device: { shares: true, uses: true }, settings: baseSettings });
+  assert.ok(mainTabs.some(([k]) => k === 'connections'));
+  assert.ok(mainTabs.some(([k]) => k === 'settings'));
+
+  // Offline Welcome exposes Start (disabled) and Leave this relay plus Settings & Connections.
+  const welcomeRoot = renderToDom(html`<${Workspace} v=${{
+    version: '0.2.2', mode: 'gateway', phase: 'welcome', tray: 'attention', ui_status: 'connecting',
+    headline: 'Press Start to finish setting up', welcomed: false, connected: false,
+    device: { gateway: 'https://gw.test', gateway_host: 'gw.test', person: 'Deb', name: 'mac', device_id: 'd1', shares: true, uses: true },
+    logins: [], settings: baseSettings, update: { enabled: true },
+  }} />`);
+  assert.match(welcomeRoot.textContent, /Leave this relay/);
+  assert.match(welcomeRoot.textContent, /Connections/);
+  assert.match(welcomeRoot.textContent, /Settings/);
+
+  // UpdateRequired stays inside the shell with Settings and Leave reachable, without blaming gateway when Official is selected.
+  const upgRoot = renderToDom(html`<${Workspace} v=${{
+    version: '0.2.2', mode: 'gateway', phase: 'main', upgrade: '9.0.0', tray: 'attention', ui_status: 'attention',
+    headline: 'Update required', device: { gateway: 'https://gw.test', gateway_host: 'gw.test', person: 'Deb', name: 'mac', device_id: 'd1', shares: true, uses: true },
+    settings: baseSettings, update: { enabled: true, checked_ok_at: 100 },
+  }} />`);
+  assert.match(upgRoot.textContent, /Update required/);
+  assert.match(upgRoot.textContent, /Update settings/);
+  assert.match(upgRoot.textContent, /Leave this relay/);
+  assert.doesNotMatch(upgRoot.textContent, /Ask the admin to upload it/);
+
+  // Circle mode exposes Circle, This computer, Other apps, Connections, and Settings.
+  const circleTabs = tabsFor({ mode: 'circle', phase: 'join', circle_configured: true, settings: baseSettings });
+  assert.deepEqual(circleTabs.map(([k]) => k), ['circle', 'computer', 'apps', 'connections', 'settings']);
+
+  // Poll error banner keeps workspace visible with Retry button; global notice renders cleanly.
+  const errRoot = renderToDom(html`<${Workspace} v=${{
+    version: '0.2.2', mode: 'none', phase: 'join', tray: 'attention', ui_status: 'setup',
+    headline: 'Choose a Gateway or Private Circle', notice: 'Invite ignored; already connected.',
+    settings: baseSettings, update: { enabled: false },
+  }} pollErr="Connection refused" lastOkAt=${1700000000} onRetryPoll=${() => {}} />`);
+  assert.match(errRoot.textContent, /Cannot refresh Agent Relay state/);
+  assert.match(errRoot.textContent, /Retry/);
+  assert.match(errRoot.textContent, /Invite ignored; already connected/);
+
+  // Settings renders unconfirmed Gateway-direct pending revocations.
+  const settingsRoot = renderToDom(html`<${Settings} v=${{
+    version: '0.2.2', mode: 'none', headless: false, host_name: 'mac',
+    settings: baseSettings, update: { enabled: true, error: 'network down', checked_at: 100 },
+    pending_revocations: [{ id: 'codex-primary', gateway_host: 'old.test', provider_name: 'Codex', expires_at: 1900000000, expired: false }],
+  }} act=${() => {}} />`);
+  assert.match(settingsRoot.textContent, /Unconfirmed Gateway-direct revocations/);
+  assert.match(settingsRoot.textContent, /Copy remote wipe link/);
+  assert.match(settingsRoot.textContent, /check failed/);
+  assert.doesNotMatch(settingsRoot.textContent, /up to date/);
 });

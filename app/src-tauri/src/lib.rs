@@ -125,8 +125,17 @@ fn menu_event(app: &AppHandle, id: &str) {
     match id {
         "open" => show(app),
         "pause" => {
-            let engine = app.state::<Arc<Engine>>();
-            let _ = engine.set_paused(!engine.paused());
+            let engine = app.state::<Arc<Engine>>().inner().clone();
+            let next_paused = !engine.paused();
+            if relay_core::circle::detect_mode(&engine.paths) == relay_core::circle::Mode::Circle {
+                tauri::async_runtime::spawn(async move {
+                    let _ = engine
+                        .circle(serde_json::json!({"op": "pause", "paused": next_paused}))
+                        .await;
+                });
+            } else {
+                let _ = engine.set_paused(next_paused);
+            }
         }
         "quit" => quit(app),
         _ => {}
@@ -224,6 +233,36 @@ async fn join(engine: State<'_, Arc<Engine>>, link: String, name: String) -> Res
 #[tauri::command]
 async fn leave_relay(engine: State<'_, Arc<Engine>>) -> Result<(), String> {
     engine.leave_relay().await
+}
+
+#[tauri::command]
+async fn cancel_join(engine: State<'_, Arc<Engine>>) -> Result<(), String> {
+    engine.cancel_join();
+    Ok(())
+}
+
+#[tauri::command]
+async fn clear_notice(engine: State<'_, Arc<Engine>>) -> Result<(), String> {
+    engine.clear_notice();
+    Ok(())
+}
+
+#[tauri::command]
+async fn resolve_conflict(engine: State<'_, Arc<Engine>>, keep: String) -> Result<(), String> {
+    engine.inner().clone().resolve_conflict(&keep).await
+}
+
+#[tauri::command]
+async fn pending_revocation_link(
+    engine: State<'_, Arc<Engine>>,
+    id: String,
+) -> Result<String, String> {
+    engine.pending_revocation_link(&id)
+}
+
+#[tauri::command]
+async fn dismiss_revocation(engine: State<'_, Arc<Engine>>, id: String) -> Result<(), String> {
+    engine.dismiss_revocation(&id)
 }
 
 #[tauri::command]
@@ -412,6 +451,11 @@ pub fn run() {
             view,
             join,
             leave_relay,
+            cancel_join,
+            clear_notice,
+            resolve_conflict,
+            pending_revocation_link,
+            dismiss_revocation,
             circle,
             start,
             set_paused,

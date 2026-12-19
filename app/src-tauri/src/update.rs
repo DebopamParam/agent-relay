@@ -101,6 +101,7 @@ struct St {
     available: Option<String>,
     notes: Option<String>,
     checked_at: Option<f64>,
+    checked_ok_at: Option<f64>,
     error: Option<String>,
 }
 
@@ -143,7 +144,7 @@ impl Updates {
         json!({
             "enabled": self.enabled, "checking": s.checking, "installing": s.installing,
             "available": s.available, "notes": s.notes, "checked_at": s.checked_at,
-            "error": s.error,
+            "checked_ok_at": s.checked_ok_at, "error": s.error,
         })
     }
 
@@ -170,11 +171,13 @@ impl Updates {
                 Ok(Some(u)) => {
                     s.available = Some(u.version.clone());
                     s.notes = u.body.clone();
+                    s.checked_ok_at = s.checked_at;
                     s.error = None;
                 }
                 Ok(None) => {
                     s.available = None;
                     s.notes = None;
+                    s.checked_ok_at = s.checked_at;
                     s.error = None;
                 }
                 Err(e) => s.error = Some(e),

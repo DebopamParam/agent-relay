@@ -8,7 +8,9 @@ mod service;
 #[cfg(test)]
 mod tests;
 
-pub use service::{command, configured, device, start, Service};
+pub use service::{
+    command, configured, detect_mode, device, leave, probe_external, start, summary, Mode, Service,
+};
 
 use crate::config::{self, Paths};
 use crate::donor::{Donor, Logins, Settings};
@@ -74,6 +76,10 @@ struct Record {
     limits: Limits,
     providers: Vec<Provider>,
     ledger: admission::Ledger,
+    #[serde(default)]
+    paused: bool,
+    #[serde(default)]
+    revision: u64,
 }
 
 struct Live {
@@ -120,6 +126,7 @@ impl Node {
     ) -> Result<T> {
         let mut next = state.record.clone();
         let result = change(&mut next)?;
+        next.revision = next.revision.saturating_add(1);
         config::write_json(&self.donor.paths.home.join("circle.json"), &next).map_err(storage)?;
         state.record = next;
         Ok(result)
@@ -174,6 +181,12 @@ impl Node {
             config::read_json(&file).ok_or_else(|| storage(()))?
         } else {
             let (name, circle) = init.ok_or("Create or join a circle first")?;
+            // Carry over active rolling-window accounting and 429 benches from a prior circle so
+            // leaving and recreating cannot bypass budget or bench protection.
+            let ledger_path = keys.home.join("ledger.json");
+            let mut ledger: admission::Ledger = config::read_json(&ledger_path).unwrap_or_default();
+            ledger.prune();
+            let _ = std::fs::remove_file(&ledger_path);
             Record {
                 name,
                 circle,
@@ -185,7 +198,9 @@ impl Node {
                     five_hours: 1_000_000,
                     week: 4_000_000,
                 },
-                ledger: Default::default(),
+                ledger,
+                paused: false,
+                revision: 0,
             }
         };
         if record.id != secret.public() {

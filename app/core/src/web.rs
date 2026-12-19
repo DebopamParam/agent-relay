@@ -282,6 +282,25 @@ async fn dispatch(engine: &Arc<Engine>, cmd: &str, args: &Value) -> Result<Value
             engine.leave_relay().await?;
             Ok(Value::Null)
         }
+        "cancel_join" => {
+            engine.cancel_join();
+            Ok(Value::Null)
+        }
+        "clear_notice" => {
+            engine.clear_notice();
+            Ok(Value::Null)
+        }
+        "resolve_conflict" => {
+            engine.resolve_conflict(&str_arg(args, "keep")?).await?;
+            Ok(Value::Null)
+        }
+        "pending_revocation_link" => engine
+            .pending_revocation_link(&str_arg(args, "id")?)
+            .map(Value::String),
+        "dismiss_revocation" => {
+            engine.dismiss_revocation(&str_arg(args, "id")?)?;
+            Ok(Value::Null)
+        }
         "start" => {
             let shares = args.get("shares").filter(|v| !v.is_null()).cloned();
             let keep_fresh = args
@@ -365,7 +384,7 @@ async fn dispatch(engine: &Arc<Engine>, cmd: &str, args: &Value) -> Result<Value
             Err("Start at boot is managed by your server (for example systemd) in web mode.".into())
         }
         "check_update" | "install_update" => {
-            Err("Download new releases from your gateway's /get/app page in web mode.".into())
+            Err("In-app updates run in the desktop app. Download new releases from https://agent-relay.debopamchowdhury.com.".into())
         }
         _ => Err(format!("unknown command: {cmd}")),
     }

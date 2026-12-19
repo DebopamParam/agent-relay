@@ -90,15 +90,22 @@ pub async fn join(paths: &Paths, link: &str, name: &str) -> Result<Device, Strin
     };
     let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let headers = [("content-type".to_string(), "application/json".to_string())];
-    let mut resp = net::request(&target, "POST", "/v2/join", &headers, Bytes::from(body))
-        .await
-        .map_err(|e| format!("Cannot reach {gateway}: {e}"))?;
-    let raw = resp.read_limited(64 * 1024).await.unwrap_or_default();
+    let (status, raw) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let mut resp = net::request(&target, "POST", "/v2/join", &headers, Bytes::from(body))
+            .await
+            .map_err(|e| format!("Cannot reach {gateway}: {e}"))?;
+        let raw = resp.read_limited(64 * 1024).await.unwrap_or_default();
+        Ok::<_, String>((resp.status, raw))
+    })
+    .await
+    .map_err(|_| {
+        format!("Timed out waiting for {gateway}. Check the address and your connection, then try again.")
+    })??;
     let error = serde_json::from_slice::<serde_json::Value>(&raw)
         .ok()
         .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
         .unwrap_or_default();
-    match resp.status {
+    match status {
         200 => {}
         409 if error == "pool_limit" => {
             return Err(

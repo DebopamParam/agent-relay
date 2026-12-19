@@ -33,7 +33,7 @@ Pair separately with each friend. Bob and Charlie need their own pairing to keep
 <a id="team-pool"></a>
 ## Option 2 · Team pool
 
-**Have an invite?** Open the link, review the gateway and your permissions, then select **Open in Agent Relay** or paste the link into **Gateway**. Review the shares and press **Start**. Nothing is shared before that. To disconnect from a gateway later (or switch to a Private Circle), open **Settings → Leave this relay** (or run `relay leave`). You can skip the hosting steps.
+**Have an invite?** Open the link, review the gateway and your permissions, then select **Open in Agent Relay** or paste the link into **Connections → Team Gateway**. Review the shares and press **Start**. Nothing is shared before that. Open **Connections** (or **Settings**) at any time to see your active mode, leave a gateway (`relay leave`) or leave a Private Circle (`relay circle leave`) and switch cleanly. You can skip the hosting steps.
 
 ### Host a gateway
 
@@ -169,7 +169,7 @@ relay claude
 relay agy
 ```
 
-Use both flags to share both ways. Repeating `approve` replaces the permissions. Add `--label "Friend"` to give a friend a local display name, and `--5h 500000 --week 2000000 --slots 1` to change an individual friend's defaults. Use `--providers none` with the same limits command to stop new spending. Run `relay circle revoke <id>` to disconnect a friend. Use only one sharing device and app home per provider account.
+Use both flags to share both ways. Repeating `approve` replaces the permissions. Add `--label "Friend"` to give a friend a local display name, and `--5h 500000 --week 2000000 --slots 1` to change an individual friend's defaults. Use `--providers none` with the same limits command (or `relay circle pause` / `resume`) to stop new spending. Run `relay circle revoke <id>` to disconnect a friend, `relay circle clear-invites` to invalidate unused invites, `relay circle stop` to stop a running circle, or `relay circle leave` to remove the circle and switch back to a Team Gateway. Use only one sharing device and app home per provider account.
 
 `relay serve` also starts an existing circle. Launchers reuse its loopback proxy or start it for the duration of the CLI. Bare agent commands keep using their own logins. `relay account --json` reports `"gateway": "circle"`. The client check tests local compatibility without spending quota. For an app with a custom Codex client name, set `RELAY_CODEX_CLIENTS` to the actual name on both computers before starting.
 

@@ -31,7 +31,44 @@ pub struct Consent {
     pub pending: bool,
 }
 
+/// Saved recovery record when this computer disconnects locally while a Gateway-direct hosted
+/// grant has not yet been confirmed wiped by the gateway. Keeps the self-contained remote owner
+/// control link so the owner can pause or wipe the token once the gateway is reachable again,
+/// without keeping the gateway device key or blocking local leave.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingRevocation {
+    pub id: String,
+    pub gateway: String,
+    pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub owner_link: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
 impl Consent {
+    pub fn pending_revocation(
+        &self,
+        id: &str,
+        d: &Device,
+        key: &DeviceKey,
+        until: Option<u64>,
+    ) -> Option<PendingRevocation> {
+        let now = config::now() as u64;
+        let owner_link = self.owner_link(d, key)?;
+        let expires_at = until.unwrap_or_else(|| now.saturating_add(u64::from(self.seconds)));
+        Some(PendingRevocation {
+            id: id.to_string(),
+            gateway: self.gateway.clone(),
+            provider: self.provider,
+            account: self.account.clone(),
+            owner_link,
+            created_at: now,
+            expires_at,
+        })
+    }
+
     pub fn new(
         device: &Device,
         donor: &Donor,
