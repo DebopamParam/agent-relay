@@ -118,11 +118,31 @@ const INSTALL_DIRS: &[&str] = &[
     "~/.local/bin",
     "~/.claude/local",
     "~/.npm-global/bin",
+    "~/.pnpm-global/bin",
+    "~/Library/pnpm",
+    "~/.local/share/pnpm",
+    "~/.yarn/bin",
+    "~/.config/yarn/global/node_modules/.bin",
     "~/.bun/bin",
     "~/.volta/bin",
+    "~/.cargo/bin",
+    "~/.nvm/current/bin",
+    "~/.fnm/current/bin",
+    "~/.local/share/fnm/aliases/default/bin",
+    "~/Library/Application Support/fnm/aliases/default/bin",
+    "~/.fnm/aliases/default/bin",
+    "~/.local/share/mise/shims",
+    "~/.asdf/shims",
+    "/usr/local/share/npm-global/bin",
     "/opt/homebrew/bin",
     "/usr/local/bin",
 ];
+
+/// Minimum wait between live login-shell / Windows-registry PATH refreshes when a CLI is missing.
+const REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+static REFRESHED_PATH: std::sync::Mutex<Option<(std::time::Instant, String)>> =
+    std::sync::Mutex::new(None);
 
 /// Gives a desktop app the PATH the person's terminal has. On macOS an app opened from the
 /// Finder or at login gets only `/usr/bin:/bin:/usr/sbin:/sbin`, where neither `claude` nor
@@ -204,32 +224,232 @@ fn login_shell_env(shell: &str) -> Option<[Option<String>; 3]> {
     }))
 }
 
-/// `login`, then `current`, then the [`INSTALL_DIRS`] that exist: once each, empty and
+type Semver = (u64, u64, u64);
+
+fn parse_semver_dir(name: &str) -> Option<Semver> {
+    let s = name.strip_prefix('v').unwrap_or(name);
+    let mut parts = s.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|p| p.split('-').next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// Lists versioned Node `bin` folders under `root` (e.g. `~/.nvm/versions/node`), newest first.
+fn versioned_bin_dirs(root: &Path, tail: &[&str]) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<(Option<Semver>, String, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let mut p = e.path();
+            for seg in tail {
+                p = p.join(seg);
+            }
+            p.is_dir().then(|| (parse_semver_dir(&name), name, p))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    versions.into_iter().map(|(_, _, p)| p).collect()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expand_windows_vars(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let name = &after[..end];
+            if !name.is_empty() {
+                if let Some(val) = lookup(name) {
+                    out.push_str(&val);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(name);
+            out.push('%');
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn push_unique(out: &mut Vec<PathBuf>, dir: PathBuf) {
+    if dir.is_absolute() && !out.contains(&dir) {
+        out.push(dir);
+    }
+}
+
+/// Common CLI installer and Node version-manager folders for `home`.
+fn extra_search_dirs_for(home: &Path, windows: bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if windows {
+        let env_dir = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        if let Some(appdata) = env_dir("APPDATA") {
+            push_unique(&mut out, appdata.join("npm"));
+        } else {
+            push_unique(&mut out, home.join("AppData").join("Roaming").join("npm"));
+        }
+        if let Some(local) = env_dir("LOCALAPPDATA") {
+            push_unique(&mut out, local.join("pnpm"));
+            push_unique(&mut out, local.join("Volta").join("bin"));
+        } else {
+            push_unique(&mut out, home.join("AppData").join("Local").join("pnpm"));
+        }
+        for key in ["PNPM_HOME", "NPM_CONFIG_PREFIX", "NVM_SYMLINK"] {
+            if let Some(dir) = env_dir(key) {
+                push_unique(&mut out, dir);
+            }
+        }
+        for key in ["VOLTA_HOME", "BUN_INSTALL"] {
+            if let Some(dir) = env_dir(key) {
+                push_unique(&mut out, dir.join("bin"));
+            }
+        }
+        push_unique(&mut out, home.join(".bun").join("bin"));
+        push_unique(&mut out, home.join(".volta").join("bin"));
+        push_unique(&mut out, home.join("scoop").join("shims"));
+        push_unique(&mut out, home.join(".local").join("bin"));
+        push_unique(&mut out, home.join(".cargo").join("bin"));
+        if let Some(pf) = env_dir("ProgramFiles") {
+            push_unique(&mut out, pf.join("nodejs"));
+        }
+        return out;
+    }
+
+    for d in INSTALL_DIRS {
+        let dir = match d.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(d),
+        };
+        push_unique(&mut out, dir);
+    }
+    if let Some(dir) = std::env::var_os("PNPM_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        push_unique(&mut out, dir);
+    }
+    for key in ["NPM_CONFIG_PREFIX", "VOLTA_HOME", "BUN_INSTALL"] {
+        if let Some(dir) = std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            push_unique(&mut out, dir.join("bin"));
+        }
+    }
+    let nvm_root = std::env::var_os("NVM_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".nvm"));
+    for dir in versioned_bin_dirs(&nvm_root.join("versions").join("node"), &["bin"]) {
+        push_unique(&mut out, dir);
+    }
+    for fnm_root in [
+        home.join(".local/share/fnm/node-versions"),
+        home.join("Library/Application Support/fnm/node-versions"),
+        home.join(".fnm/node-versions"),
+    ] {
+        for dir in versioned_bin_dirs(&fnm_root, &["installation", "bin"]) {
+            push_unique(&mut out, dir);
+        }
+    }
+    out
+}
+
+fn macos_codex_app_cli_in(home: &Path, applications: &Path) -> Option<PathBuf> {
+    [
+        applications.join("Codex.app/Contents/Resources/codex"),
+        home.join("Applications/Codex.app/Contents/Resources/codex"),
+    ]
+    .into_iter()
+    .find(|p| is_executable(p))
+}
+
+fn cached_refreshed_path() -> Option<String> {
+    REFRESHED_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(_, p)| p.clone())
+        .filter(|p| !p.is_empty())
+}
+
+/// Reads the user's current PATH from a fresh login shell (Unix) or the user registry
+/// (Windows), throttled to at most once every [`REFRESH_COOLDOWN`]. Never mutates the
+/// process environment so it is safe to call from any thread.
+fn refresh_user_path() -> Option<String> {
+    {
+        let guard = REFRESHED_PATH.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, path)) = guard.as_ref() {
+            if at.elapsed() < REFRESH_COOLDOWN {
+                return (!path.is_empty()).then(|| path.clone());
+            }
+        }
+    }
+    let fresh = if cfg!(windows) {
+        #[cfg(windows)]
+        {
+            crate::windows::user_path()
+                .ok()
+                .flatten()
+                .map(|(raw, _)| expand_windows_vars(&raw, |k| std::env::var(k).ok()))
+                .unwrap_or_default()
+        }
+        #[cfg(not(windows))]
+        {
+            String::new()
+        }
+    } else if std::env::var_os("RELAY_NO_LOGIN_SHELL").is_some() {
+        String::new()
+    } else {
+        login_shell_env(&login_shell())
+            .and_then(|env| env[0].clone())
+            .unwrap_or_default()
+    };
+    let mut guard = REFRESHED_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((std::time::Instant::now(), fresh.clone()));
+    (!fresh.is_empty()).then_some(fresh)
+}
+
+/// `login`, then `current`, then the existing installer folders: once each, empty and
 /// relative entries left out.
 fn merge_paths(login: &str, current: &str, home: &Path) -> String {
-    let extra = INSTALL_DIRS.iter().map(|d| match d.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => PathBuf::from(d),
-    });
+    let extra = extra_search_dirs_for(home, cfg!(windows));
     let mut seen: Vec<PathBuf> = Vec::new();
     let all = std::env::split_paths(login)
         .chain(std::env::split_paths(current))
-        .chain(extra.filter(|d| d.is_dir()));
+        .chain(extra.into_iter().filter(|d| d.is_dir()));
     for dir in all {
-        if dir.is_absolute() && !seen.contains(&dir) {
-            seen.push(dir);
-        }
+        push_unique(&mut seen, dir);
     }
     std::env::join_paths(seen)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| current.to_string())
 }
 
-/// The CLI on the PATH, falling back to common installer folders ([`INSTALL_DIRS`]) on Unix
-/// so non-interactive shells still find CLIs like `~/.local/bin/agy`, and to T3 Code's bundled
-/// Antigravity binary for `agy`. On Windows a name is looked up with the extensions of `PATHEXT`
-/// (`claude.exe`, or npm's `claude.cmd` shim), never as the extensionless file npm also writes
-/// for Git Bash, which Windows cannot run.
+/// Fast filesystem lookup for `name`: checks the current `PATH`, any previously refreshed user
+/// `PATH`, common installer / version-manager folders (including nvm/fnm/pnpm and Windows npm),
+/// macOS's bundled Codex app CLI for `codex`, and T3 Code's bundled Antigravity binary for `agy`.
+/// Never spawns a shell, so it is safe in tight UI polling loops.
 pub fn which(name: &str) -> Option<PathBuf> {
     let pathext = std::env::var("PATHEXT").ok();
     if let Some(path) = std::env::var_os("PATH") {
@@ -237,8 +457,17 @@ pub fn which(name: &str) -> Option<PathBuf> {
             return Some(found);
         }
     }
-    if !cfg!(windows) {
-        if let Some(found) = which_in_install_dirs(name, &config::home_dir()) {
+    if let Some(refreshed) = cached_refreshed_path() {
+        if let Some(found) = which_in(name, std::ffi::OsStr::new(&refreshed), pathext.as_deref()) {
+            return Some(found);
+        }
+    }
+    let home = config::home_dir();
+    if let Some(found) = which_in_install_dirs(name, &home, pathext.as_deref()) {
+        return Some(found);
+    }
+    if cfg!(target_os = "macos") && name == "codex" {
+        if let Some(found) = macos_codex_app_cli_in(&home, Path::new("/Applications")) {
             return Some(found);
         }
     }
@@ -248,14 +477,23 @@ pub fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn which_in_install_dirs(name: &str, home: &Path) -> Option<PathBuf> {
-    INSTALL_DIRS
-        .iter()
-        .map(|d| match d.strip_prefix("~/") {
-            Some(rest) => home.join(rest),
-            None => PathBuf::from(d),
-        })
-        .map(|dir| dir.join(name))
+/// Like [`which`], and if not found yet, reads the user's fresh login shell `PATH` (Unix) or
+/// registry user `PATH` (Windows) so CLIs installed after the terminal or Agent Relay app
+/// opened are found without restarting.
+pub fn which_fresh(name: &str) -> Option<PathBuf> {
+    if let Some(found) = which(name) {
+        return Some(found);
+    }
+    let pathext = std::env::var("PATHEXT").ok();
+    let refreshed = refresh_user_path()?;
+    which_in(name, std::ffi::OsStr::new(&refreshed), pathext.as_deref())
+}
+
+fn which_in_install_dirs(name: &str, home: &Path, pathext: Option<&str>) -> Option<PathBuf> {
+    let names = candidates(name, pathext, cfg!(windows));
+    extra_search_dirs_for(home, cfg!(windows))
+        .into_iter()
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)).collect::<Vec<_>>())
         .find(|p| is_executable(p))
 }
 
@@ -295,6 +533,60 @@ pub fn resolve(cmd: &Path) -> PathBuf {
     }
 }
 
+/// Like [`resolve`], also checking the fresh user `PATH` ([`which_fresh`]) when a bare CLI
+/// name was installed after this process started.
+pub fn resolve_fresh(cmd: &Path) -> PathBuf {
+    let bare = cmd.components().count() == 1;
+    match cmd.to_str() {
+        Some(name) if bare => which_fresh(name).unwrap_or_else(|| cmd.to_path_buf()),
+        _ => cmd.to_path_buf(),
+    }
+}
+
+/// Child `PATH` that keeps `current` in order, prepending `found`'s folder when `found` came
+/// from a fallback location so `#!/usr/bin/env node` / npm shims find their sibling `node`,
+/// and appending any refreshed/installer directories that exist.
+fn child_path_in(
+    found: &Path,
+    current: &std::ffi::OsStr,
+    refreshed: Option<&str>,
+    extra: Vec<PathBuf>,
+) -> Option<std::ffi::OsString> {
+    let current_dirs: Vec<PathBuf> = std::env::split_paths(current).collect();
+    let parent = found.parent().filter(|p| p.is_absolute());
+    let mut seen: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = parent {
+        if !current_dirs.iter().any(|d| d == dir) {
+            push_unique(&mut seen, dir.to_path_buf());
+        }
+    }
+    for dir in current_dirs {
+        push_unique(&mut seen, dir);
+    }
+    if let Some(r) = refreshed {
+        for dir in std::env::split_paths(r) {
+            push_unique(&mut seen, dir);
+        }
+    }
+    for dir in extra.into_iter().filter(|d| d.is_dir()) {
+        push_unique(&mut seen, dir);
+    }
+    std::env::join_paths(seen).ok()
+}
+
+/// Builds a `tokio::process::Command` for `found` with a `PATH` that includes `found`'s own
+/// folder (when resolved via fallback) and refreshed/installer dirs so Node-based shims work.
+pub fn command_for(found: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(found);
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let refreshed = cached_refreshed_path();
+    let extra = extra_search_dirs_for(&config::home_dir(), cfg!(windows));
+    if let Some(path) = child_path_in(found, &current, refreshed.as_deref(), extra) {
+        cmd.env("PATH", path);
+    }
+    cmd
+}
+
 fn is_executable(p: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -318,7 +610,7 @@ pub fn agent_command(
     key: &str,
     extra: &[String],
 ) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(found);
+    let mut cmd = command_for(found);
     for var in SCRUB {
         cmd.env_remove(var);
     }
@@ -465,10 +757,85 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(
-                which_in_install_dirs("agy-fallback-test", dir.path()),
+                which_in_install_dirs("agy-fallback-test", dir.path(), None),
                 Some(agy)
             );
-            assert_eq!(which_in_install_dirs("no-such-cli-x", dir.path()), None);
+            assert_eq!(
+                which_in_install_dirs("no-such-cli-x", dir.path(), None),
+                None
+            );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_version_manager_and_codex_app_clis_and_propagates_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        // nvm: newest semver version wins over older ones (v22.14.0 > v20.18.1 > v9.0.0).
+        for ver in ["v9.0.0", "v20.18.1", "v22.14.0"] {
+            let bin = home.join(".nvm/versions/node").join(ver).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let cli = bin.join("codex-nvm-test");
+            std::fs::write(&cli, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let expected_nvm = home.join(".nvm/versions/node/v22.14.0/bin/codex-nvm-test");
+        assert_eq!(
+            which_in_install_dirs("codex-nvm-test", home, None),
+            Some(expected_nvm.clone())
+        );
+
+        // fnm: node-versions/<ver>/installation/bin fallback.
+        let fnm_bin = home.join(".local/share/fnm/node-versions/v22.5.0/installation/bin");
+        std::fs::create_dir_all(&fnm_bin).unwrap();
+        let fnm_cli = fnm_bin.join("codex-fnm-test");
+        std::fs::write(&fnm_cli, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fnm_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            which_in_install_dirs("codex-fnm-test", home, None),
+            Some(fnm_cli)
+        );
+
+        // macOS Codex.app bundled CLI fallback.
+        let apps = home.join("Apps");
+        let app_cli = apps.join("Codex.app/Contents/Resources/codex");
+        std::fs::create_dir_all(app_cli.parent().unwrap()).unwrap();
+        std::fs::write(&app_cli, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&app_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(macos_codex_app_cli_in(home, &apps), Some(app_cli));
+
+        // Child PATH: fallback parent is prepended so `#!/usr/bin/env node` finds sibling node,
+        // while an already-on-PATH parent keeps existing PATH order untouched.
+        let cur = std::ffi::OsStr::new("/usr/bin:/bin");
+        let child = child_path_in(&expected_nvm, cur, Some("/opt/custom/bin"), vec![]).unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&child).collect();
+        assert_eq!(dirs[0], expected_nvm.parent().unwrap());
+        assert_eq!(dirs[1], PathBuf::from("/usr/bin"));
+        assert!(dirs.contains(&PathBuf::from("/opt/custom/bin")));
+
+        let on_path = child_path_in(Path::new("/bin/codex"), cur, None, vec![]).unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&on_path).collect();
+        assert_eq!(dirs[0], PathBuf::from("/usr/bin"));
+        assert_eq!(dirs[1], PathBuf::from("/bin"));
+    }
+
+    #[test]
+    fn windows_env_vars_expand_in_registry_path() {
+        let got =
+            expand_windows_vars(
+                r"%APPDATA%\npm;%USERPROFILE%\.bun\bin;%MISSING%\x",
+                |k| match k {
+                    "APPDATA" => Some(r"C:\Users\alice\AppData\Roaming".into()),
+                    "USERPROFILE" => Some(r"C:\Users\alice".into()),
+                    _ => None,
+                },
+            );
+        assert_eq!(
+            got,
+            r"C:\Users\alice\AppData\Roaming\npm;C:\Users\alice\.bun\bin;%MISSING%\x"
+        );
     }
 }

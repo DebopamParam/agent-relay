@@ -154,14 +154,15 @@ impl Renewer {
             Provider::Antigravity => unreachable!("handled by ACP renewal"),
             Provider::Codex => {
                 let mut c =
-                    tokio::process::Command::new(crate::launch::resolve(&self.commands.codex));
+                    crate::launch::command_for(&crate::launch::resolve_fresh(&self.commands.codex));
                 c.args(["mcp", "list"])
                     .env("CODEX_HOME", &self.logins.codex_home);
                 c
             }
             Provider::Claude => {
-                let mut c =
-                    tokio::process::Command::new(crate::launch::resolve(&self.commands.claude));
+                let mut c = crate::launch::command_for(&crate::launch::resolve_fresh(
+                    &self.commands.claude,
+                ));
                 c.args(["-p", "/status"]);
                 let config = match self.claude_implicit {
                     Some(implicit) => (!implicit).then(|| self.logins.claude_dir.clone()),

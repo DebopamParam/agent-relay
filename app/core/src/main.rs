@@ -1005,13 +1005,15 @@ async fn wait_for_stop() {
 }
 
 async fn run_agent(agent: &str, extra: Vec<String>, paths: &Paths) -> ExitCode {
-    let Some(found) = launch::which(agent) else {
+    let Some(found) = launch::which_fresh(agent) else {
         let how = launch::INSTALL
             .iter()
             .find(|(a, _)| *a == agent)
             .map(|(_, h)| *h)
             .unwrap_or("");
-        return fail(format!("{agent} CLI not found. Install it with: {how}"));
+        return fail(format!(
+            "{agent} CLI not found. Install it with: {how} (if you just installed it, open a new terminal and try again)"
+        ));
     };
     let mut _service = None;
     let mode = circle::detect_mode(paths);

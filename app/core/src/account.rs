@@ -339,7 +339,7 @@ pub fn account_json(
             } else {
                 a.as_str()
             };
-            let found = launch::which(cli);
+            let found = launch::which_fresh(cli);
             (
                 a.as_str().to_string(),
                 account(paths, a, url, key).to_json(found.as_deref()),
@@ -813,7 +813,7 @@ pub async fn check(
         } else {
             agent.as_str()
         };
-        match launch::which(a) {
+        match launch::which_fresh(a) {
             Some(found) => r.ok(&format!("cli:{a}"), found.display().to_string()),
             None => {
                 let how = launch::INSTALL
