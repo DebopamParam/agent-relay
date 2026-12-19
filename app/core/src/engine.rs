@@ -1953,12 +1953,18 @@ impl Engine {
                 .as_ref()
                 .and_then(|s| s["accounts"].as_array())
                 .is_some_and(|accts| accts.iter().any(|a| a["state"] == "benched"));
+            let any_duplicate = circle_live
+                .as_ref()
+                .and_then(|s| s["accounts"].as_array())
+                .is_some_and(|accts| accts.iter().any(|a| a["state"] == "duplicate"));
             v["ui_status"] = json!(if !circle_running {
                 "stopped"
             } else if shares && (paused || all_accounts_paused) {
                 "paused"
             } else if shares && !offering && any_benched {
                 "benched"
+            } else if shares && !offering && any_duplicate {
+                "duplicate"
             } else if shares && !offering && ready_logins {
                 "limited"
             } else if shares && !ready_logins {

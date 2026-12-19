@@ -39,6 +39,7 @@ pub(super) enum AccountBlock {
     LoginRejected,
     Benched(u64),
     Limited(&'static str, f64, f64),
+    Duplicate(String),
 }
 
 impl AccountBlock {
@@ -49,6 +50,7 @@ impl AccountBlock {
             Self::LoginMissing | Self::LoginRejected => "login_needed",
             Self::Benched(_) => "benched",
             Self::Limited(_, _, _) => "limited",
+            Self::Duplicate(_) => "duplicate",
         }
     }
 
@@ -66,6 +68,9 @@ impl AccountBlock {
             Self::Limited(win, pct, cap) => {
                 let w = if *win == "5h" { "5-hour" } else { "weekly" };
                 format!("{name} {w} usage reached {pct:.0}% (cap {cap:.0}%)")
+            }
+            Self::Duplicate(winner) => {
+                format!("Paused here because {winner} started sharing this {name} account earlier — takes over automatically if they stop")
             }
         }
     }
@@ -356,7 +361,7 @@ pub(super) fn cost(provider: Provider, bytes: usize) -> u64 {
 }
 
 impl Node {
-    pub(super) fn account_block(
+    fn local_account_block(
         &self,
         st: &State,
         account_id: &str,
@@ -385,6 +390,164 @@ impl Node {
                 return Some(AccountBlock::LoginRejected);
             }
             return Some(AccountBlock::LoginMissing);
+        }
+        None
+    }
+
+    /// Returns the winning peer's display name if another active approved peer in this circle
+    /// started sharing the same underlying account earlier and is currently healthy.
+    pub(super) fn duplicate_winner(
+        &self,
+        st: &State,
+        account_id: &str,
+        p: Provider,
+        primary: bool,
+        donor: Option<&Donor>,
+    ) -> Option<String> {
+        if st.record.paused {
+            return None;
+        }
+        let cfg = st.record.account_cfg(account_id, p, primary);
+        if !cfg.enabled || cfg.paused {
+            return None;
+        }
+        let identity = donor
+            .map(|d| d.logins.identity(p))
+            .or_else(|| {
+                st.runtime
+                    .candidates
+                    .iter()
+                    .find(|c| c.id() == account_id)
+                    .map(|c| c.identity.clone())
+            })
+            .unwrap_or_default();
+        let tag = account_tag(&st.record.circle, p, &identity)?;
+        let local_healthy = self
+            .local_account_block(st, account_id, p, primary, donor)
+            .is_none();
+        let local_since = st
+            .runtime
+            .sharing_since
+            .get(account_id)
+            .copied()
+            .unwrap_or_else(now);
+
+        let mut contenders: Vec<(bool, u64, String, Option<String>)> = Vec::new();
+        if local_healthy {
+            contenders.push((false, local_since, self.endpoint.id().to_string(), None));
+        }
+        for (peer_id, peer) in &st.record.peers {
+            if !peer.approved {
+                continue;
+            }
+            let Some(live) = st.runtime.live.get(peer_id).filter(|l| {
+                l.remote_approved && l.at.elapsed() < IO && l.conn.close_reason().is_none()
+            }) else {
+                continue;
+            };
+            for claim in &live.claims {
+                if claim.provider == p && claim.tag == tag && claim.healthy {
+                    let label = if peer.label.is_empty() {
+                        peer_id.to_string().chars().take(12).collect()
+                    } else {
+                        peer.label.clone()
+                    };
+                    contenders.push((false, claim.since, peer_id.to_string(), Some(label)));
+                }
+            }
+        }
+        if contenders.is_empty() {
+            return None;
+        }
+        contenders.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+        contenders
+            .into_iter()
+            .next()
+            .and_then(|(_, _, _, winner)| winner)
+    }
+
+    /// Builds privacy-preserving account claims for the heartbeat so peers can arbitrate
+    /// duplicate shared accounts without exchanging raw emails.
+    pub(super) fn local_claims(&self, st: &State) -> Vec<AccountClaim> {
+        if st.record.paused {
+            return Vec::new();
+        }
+        let mut entries: Vec<(bool, Provider, String)> = Vec::new();
+        for p in Provider::ALL {
+            entries.push((true, p, p.as_str().to_string()));
+        }
+        for c in &st.runtime.candidates {
+            if !c.primary {
+                let id = c.id();
+                if !entries.iter().any(|(_, _, e)| e == &id) {
+                    entries.push((false, c.folder.provider, id));
+                }
+            }
+        }
+        for (id, cfg) in &st.record.accounts {
+            if cfg.enabled && !entries.iter().any(|(_, _, e)| e == id) {
+                entries.push((id == cfg.provider.as_str(), cfg.provider, id.clone()));
+            }
+        }
+        let mut claims = Vec::new();
+        for (primary, p, aid) in entries {
+            let cfg = st.record.account_cfg(&aid, p, primary);
+            if !cfg.enabled || cfg.paused {
+                continue;
+            }
+            let donor = self.donor_for(&aid);
+            let identity = donor
+                .as_ref()
+                .map(|d| d.logins.identity(p))
+                .or_else(|| {
+                    st.runtime
+                        .candidates
+                        .iter()
+                        .find(|c| c.id() == aid)
+                        .map(|c| c.identity.clone())
+                })
+                .unwrap_or_default();
+            let Some(tag) = account_tag(&st.record.circle, p, &identity) else {
+                continue;
+            };
+            let healthy = self
+                .local_account_block(st, &aid, p, primary, donor.as_deref())
+                .is_none();
+            if !healthy {
+                continue;
+            }
+            let since = st
+                .runtime
+                .sharing_since
+                .get(&aid)
+                .copied()
+                .unwrap_or_else(now);
+            claims.push(AccountClaim {
+                provider: p,
+                tag,
+                since,
+                healthy,
+            });
+            if claims.len() >= 24 {
+                break;
+            }
+        }
+        claims
+    }
+
+    pub(super) fn account_block(
+        &self,
+        st: &State,
+        account_id: &str,
+        p: Provider,
+        primary: bool,
+        donor: Option<&Donor>,
+    ) -> Option<AccountBlock> {
+        if let Some(block) = self.local_account_block(st, account_id, p, primary, donor) {
+            return Some(block);
+        }
+        if let Some(winner) = self.duplicate_winner(st, account_id, p, primary, donor) {
+            return Some(AccountBlock::Duplicate(winner));
         }
         None
     }

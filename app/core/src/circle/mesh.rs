@@ -41,6 +41,8 @@ struct Summary {
     approved: bool,
     offers: Vec<Provider>,
     address: EndpointAddr,
+    #[serde(default)]
+    claims: Vec<AccountClaim>,
 }
 
 impl Node {
@@ -241,8 +243,8 @@ impl Node {
                 }
             }
 
-            // Build the check list: (account_id, provider, donor, stop_at_5h, stop_at_week)
-            let mut to_check: Vec<(String, Provider, Arc<Donor>, f64, f64)> = Vec::new();
+            // Build the check list: (account_id, provider, primary, donor, stop_at_5h, stop_at_week)
+            let mut to_check: Vec<(String, Provider, bool, Arc<Donor>, f64, f64)> = Vec::new();
             let mut primary_agy_enabled = false;
             for p in Provider::ALL {
                 let id = p.as_str().to_string();
@@ -251,7 +253,14 @@ impl Node {
                     if p == Provider::Antigravity {
                         primary_agy_enabled = true;
                     }
-                    to_check.push((id, p, self.donor.clone(), cfg.stop_at_5h, cfg.stop_at_week));
+                    to_check.push((
+                        id,
+                        p,
+                        true,
+                        self.donor.clone(),
+                        cfg.stop_at_5h,
+                        cfg.stop_at_week,
+                    ));
                 }
             }
             {
@@ -263,6 +272,7 @@ impl Node {
                         to_check.push((
                             id.clone(),
                             p,
+                            false,
                             entry.donor.clone(),
                             cfg.stop_at_5h,
                             cfg.stop_at_week,
@@ -272,18 +282,14 @@ impl Node {
             }
 
             let primary_donor = self.donor.clone();
+            let check_inputs: Vec<_> = to_check
+                .iter()
+                .map(|(id, p, _, d, s5, sw)| (id.clone(), *p, d.clone(), *s5, *sw))
+                .collect();
             let (ready_accounts, ready_providers) = tokio::task::spawn_blocking(move || {
-                primary_donor.set_view(if primary_agy_enabled {
-                    json!({"providers":{"antigravity":{}}})
-                } else {
-                    Value::Null
-                });
                 let mut accts = Vec::new();
                 let mut provs = Vec::new();
-                for (id, p, donor, s5, sw) in to_check {
-                    if p == Provider::Antigravity && !Arc::ptr_eq(&donor, &primary_donor) {
-                        donor.set_view(json!({"providers":{"antigravity":{}}}));
-                    }
+                for (id, p, donor, s5, sw) in check_inputs {
                     if donor.circle_ready_at(p, s5, sw) {
                         accts.push(id);
                         if !provs.contains(&p) {
@@ -296,11 +302,65 @@ impl Node {
             .await
             .unwrap_or_default();
 
+            let mut primary_providers_view = serde_json::Map::new();
+            let mut extra_views: Vec<(Arc<Donor>, Provider, bool)> = Vec::new();
             {
                 let mut st = self.lock();
                 st.runtime.candidates = candidates;
-                st.runtime.ready_accounts = ready_accounts;
+                st.runtime.ready_accounts = ready_accounts.clone();
                 st.runtime.logins = ready_providers;
+
+                // Track when each actively enabled, unpaused, ready account started sharing
+                // (in memory only, matching Gateway's `sharing_since` arbitration).
+                let t_now = now();
+                let mut active_ids = std::collections::HashSet::new();
+                if !st.record.paused {
+                    for (id, p, primary, _, _, _) in &to_check {
+                        let cfg = st.record.account_cfg(id, *p, *primary);
+                        if cfg.enabled
+                            && !cfg.paused
+                            && st.runtime.ready_accounts.iter().any(|r| r == id)
+                        {
+                            active_ids.insert(id.clone());
+                            st.runtime.sharing_since.entry(id.clone()).or_insert(t_now);
+                        }
+                    }
+                }
+                st.runtime
+                    .sharing_since
+                    .retain(|id, _| active_ids.contains(id));
+
+                // Propagate duplicate state to Donor views so shadowed accounts pause background
+                // quota polling (`codex_usage` / `antigravity`) and token refresh (`refresh`).
+                for (id, p, primary, donor, _, _) in &to_check {
+                    let is_dup = self
+                        .duplicate_winner(&st, id, *p, *primary, Some(donor))
+                        .is_some();
+                    if *primary {
+                        if is_dup {
+                            primary_providers_view
+                                .insert(p.as_str().into(), json!({"state": "duplicate"}));
+                        } else if *p == Provider::Antigravity && primary_agy_enabled {
+                            primary_providers_view.insert("antigravity".into(), json!({}));
+                        }
+                    } else {
+                        extra_views.push((donor.clone(), *p, is_dup));
+                    }
+                }
+            }
+            primary_donor.set_view(if primary_providers_view.is_empty() {
+                Value::Null
+            } else {
+                json!({"providers": primary_providers_view})
+            });
+            for (donor, p, is_dup) in extra_views {
+                if is_dup {
+                    donor.set_view(json!({"providers": { p.as_str(): {"state": "duplicate"} }}));
+                } else if p == Provider::Antigravity {
+                    donor.set_view(json!({"providers": {"antigravity": {}}}));
+                } else {
+                    donor.set_view(Value::Null);
+                }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -319,6 +379,7 @@ impl Node {
                 Live {
                     conn: conn.clone(),
                     offers: vec![],
+                    claims: vec![],
                     at: Instant::now(),
                     remote_approved: false,
                 },
@@ -367,6 +428,7 @@ impl Node {
                     approved: p.approved,
                     offers: self.offers(&st, id),
                     address: self.address()?,
+                    claims: self.local_claims(&st),
                 }
             };
             let remote: Summary = timeout(IO, async {
@@ -375,7 +437,11 @@ impl Node {
             })
             .await
             .map_err(failed)??;
-            if remote.address.id != id || remote.offers.len() > 3 {
+            if remote.address.id != id
+                || remote.offers.len() > 3
+                || remote.claims.len() > 24
+                || remote.claims.iter().any(|c| c.tag.len() > 64)
+            {
                 return Err(failed(()));
             }
             let addr = self.checked_addr(remote.address)?;
@@ -393,6 +459,7 @@ impl Node {
                 let live = st.runtime.live.get_mut(&id).ok_or("revoked")?;
                 live.at = Instant::now();
                 live.offers = remote.offers;
+                live.claims = remote.claims;
                 live.remote_approved = remote.approved;
             }
             tokio::time::sleep(Duration::from_secs(2)).await;

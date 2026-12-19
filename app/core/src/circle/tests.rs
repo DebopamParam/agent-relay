@@ -768,3 +768,133 @@ async fn multi_account_failover_and_realtime_activity_and_gateway_pause_isolatio
 
     tasks.shutdown().await;
 }
+
+#[tokio::test]
+async fn duplicate_account_shadowed_and_automatic_handoff() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
+    let mut tasks = JoinSet::new();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let st_a = Arc::new(ProviderState::default());
+    let st_b = Arc::new(ProviderState::default());
+
+    let node_a = node(
+        Paths {
+            home: dir_a.path().into(),
+        },
+        0,
+        &mut tasks,
+        st_a,
+    )
+    .await;
+    let node_b = node(
+        Paths {
+            home: dir_b.path().into(),
+        },
+        1,
+        &mut tasks,
+        st_b,
+    )
+    .await;
+
+    // Give both peers the exact same Codex email (in id_token JWT payload) to trigger duplicate arbitration.
+    let jwt_payload = B64.encode(r#"{"email":"shared@example.com"}"#);
+    let fake_id_token = format!("eyJhbGciOiJub25lIn0.{jwt_payload}.sig");
+    for (i, n) in [&node_a, &node_b].iter().enumerate() {
+        config::write_json(
+            &n.donor.logins.file(Provider::Codex),
+            &json!({"tokens":{"access_token":format!("standin-{i}"),"id_token":fake_id_token}}),
+        )
+        .unwrap();
+    }
+
+    // Pair mutually with both peers contributing Codex.
+    let code = node_a.invite().await.unwrap();
+    node_b.join(&code).await.unwrap();
+    let id_a = node_a.endpoint.id();
+    let id_b = node_b.endpoint.id();
+    let phrase = node_a.lock().record.peers[&id_b].phrase.clone();
+    node_a
+        .action(&json!({"op":"approve","id":id_b,"phrase":phrase,"label":"Bob","may_consume":true,"may_receive_prompts":true}))
+        .await
+        .unwrap();
+    node_b
+        .action(&json!({"op":"approve","id":id_a,"phrase":phrase,"label":"Alice","may_consume":true,"may_receive_prompts":true}))
+        .await
+        .unwrap();
+
+    // Node A starts sharing earlier than Node B.
+    node_a
+        .lock()
+        .runtime
+        .sharing_since
+        .insert("codex".into(), 1000);
+    node_b
+        .lock()
+        .runtime
+        .sharing_since
+        .insert("codex".into(), 2000);
+    node_a
+        .action(&json!({"op":"limits","providers":[Provider::Codex],"limits":{"slots":0,"five_hours":500_000,"week":2_000_000}}))
+        .await
+        .unwrap();
+    node_b
+        .action(&json!({"op":"limits","providers":[Provider::Codex],"limits":{"slots":0,"five_hours":500_000,"week":2_000_000}}))
+        .await
+        .unwrap();
+
+    // Wait for heartbeats to settle: Alice stays active (`sharing`), Bob is shadowed (`duplicate`)!
+    wait(|| {
+        let va = node_a.view();
+        let vb = node_b.view();
+        let a_codex = va["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "codex")
+            .unwrap();
+        let b_codex = vb["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "codex")
+            .unwrap();
+        a_codex["state"] == "sharing" && b_codex["state"] == "duplicate"
+    })
+    .await;
+
+    let vb = node_b.view();
+    let b_codex = vb["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "codex")
+        .unwrap();
+    assert_eq!(b_codex["state"], "duplicate");
+    assert!(b_codex["reason"].as_str().unwrap_or("").contains("Alice"));
+    assert!(vb["offering_providers"].as_array().unwrap().is_empty());
+
+    // Alice pauses sharing -> Bob automatically takes over and becomes `sharing`!
+    node_a
+        .action(&json!({"op":"pause","paused":true}))
+        .await
+        .unwrap();
+    wait(|| {
+        let vb = node_b.view();
+        let b_codex = vb["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "codex")
+            .unwrap();
+        b_codex["state"] == "sharing"
+            && vb["offering_providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == "codex")
+    })
+    .await;
+
+    tasks.shutdown().await;
+}

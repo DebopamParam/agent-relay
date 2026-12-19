@@ -1,8 +1,9 @@
 {
   "0.2.5": {
-    "summary": "Removed Private Circle concurrent slot limit, added 1-click prompt-routing warning & truthful 503 diagnostics, and logged Circle errors to app.log",
+    "summary": "Removed Private Circle concurrent slot cap, added Circle duplicate-account arbitration & handoff, simplified to Use Pool / Contribute to Pool, and added Circle diagnostics",
     "changes": [
-      "Removed the artificial concurrent connection/slot cap in Private Circles (since circles are already capped at 10 peers and bounded safely at the QUIC transport layer), enabling parallel sub-agents and concurrent friend requests without hitting 'No free slots'",
+      "Removed the artificial concurrent connection/slot cap in Private Circles (circles already cap peers at 10 and bound QUIC streams safely), enabling parallel sub-agents and concurrent friend requests without hitting 'No free slots'",
+      "Added privacy-preserving duplicate-account arbitration across Circle peers (matching Team Gateway): when two peers contribute the same underlying account, only the earliest active donor shares it while the second is shadowed ('Shared elsewhere') with background polling/refresh paused, and automatically takes over if the first pauses, hits a limit, or goes offline (uses a circle-scoped hash so raw emails never leave the device)",
       "Simplified Private Circle member permissions to 'Contribute to Pool' and 'Use Pool', added an inline warning with a 1-click Enable button whenever a friend is offering an agent while 'Use Pool' is off, plus a truthful 503 error message explaining that exact setting",
       "Added metadata-only diagnostic logging to app.log for Circle dispatch failures, policy rejections, and donor refusals (zero prompts or secrets)"
     ]

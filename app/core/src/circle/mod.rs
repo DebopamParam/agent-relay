@@ -195,9 +195,37 @@ pub(super) struct ExtraAccount {
     pub _tasks: tokio::task::JoinSet<()>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct AccountClaim {
+    pub provider: Provider,
+    pub tag: String,
+    pub since: u64,
+    pub healthy: bool,
+}
+
+/// Circle-scoped privacy-preserving digest of an account identity so peers can arbitrate
+/// duplicate shared accounts without ever sending raw email addresses over the wire.
+pub(super) fn account_tag(
+    circle_secret: &str,
+    provider: Provider,
+    identity: &crate::donor::Identity,
+) -> Option<String> {
+    use sha2::{Digest as _, Sha256};
+    let key = identity.canonical_key()?;
+    let mut hash = Sha256::new();
+    hash.update(b"agent-relay/circle/1/account\0");
+    hash.update(circle_secret.as_bytes());
+    hash.update(b"\0");
+    hash.update(provider.as_str().as_bytes());
+    hash.update(b"\0");
+    hash.update(key.as_bytes());
+    Some(crate::keychain::hex(&hash.finalize()[..16]))
+}
+
 struct Live {
     conn: Connection,
     offers: Vec<Provider>,
+    claims: Vec<AccountClaim>,
     at: Instant,
     remote_approved: bool,
 }
@@ -208,6 +236,7 @@ struct Runtime {
     logins: Vec<Provider>,
     ready_accounts: Vec<String>,
     candidates: Vec<crate::login_finder::Candidate>,
+    sharing_since: HashMap<String, u64>,
     invitations: HashMap<String, u64>,
     active: HashMap<EndpointId, u32>,
     active_by_account: HashMap<String, u32>,

@@ -602,6 +602,25 @@ impl Identity {
         self.email.is_none() && self.plan.is_none()
     }
 
+    /// Normalized canonical account identifier for duplicate-account arbitration across peers.
+    /// Prefers normalized email (matching Gateway arbitration), falling back to user/account IDs.
+    pub fn canonical_key(&self) -> Option<String> {
+        if let Some(email) = self
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(format!("email:{}", email.to_ascii_lowercase()));
+        }
+        match (self.account_id.as_deref(), self.user_id.as_deref()) {
+            (Some(a), Some(u)) if !a.is_empty() && !u.is_empty() => Some(format!("id:{a}:{u}")),
+            (Some(a), None) if !a.is_empty() => Some(format!("id:{a}")),
+            (None, Some(u)) if !u.is_empty() => Some(format!("user:{u}")),
+            _ => None,
+        }
+    }
+
     /// `riya@example.com · Claude Max`, or either alone; None when nothing is known.
     pub fn label(&self) -> Option<String> {
         let parts: Vec<&str> = [self.email.as_deref(), self.plan.as_deref()]

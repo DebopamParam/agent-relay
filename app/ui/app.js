@@ -115,6 +115,7 @@ const STATUS_PILL = {
   connected_no_logins: ['warn', 'No logins ready'],
   benched: ['warn', 'Rate-limited (429)'],
   limited: ['warn', 'At quota cap'],
+  duplicate: ['warn', 'Shared elsewhere'],
   connecting: ['live', 'Connecting'],
   paused: ['warn', 'Paused'],
   stopped: ['mute', 'Stopped'],
@@ -371,6 +372,7 @@ const CIRCLE_ACCOUNT_PILL = {
   paused: ['warn', 'Paused'],
   benched: ['warn', 'Rate-limited (429)'],
   limited: ['warn', 'At quota cap'],
+  duplicate: ['warn', 'Shared elsewhere'],
   login_needed: ['warn', 'Login needed'],
   stopped: ['mute', 'Stopped'],
   off: ['mute', 'Off'],
@@ -433,7 +435,7 @@ function CircleAccountRow({ account: a, busy, run, nowSec, onTouched }) {
       ${a.email && html`<${Email} key=${a.email} text=${a.email} />`}${a.email && a.plan ? ' · ' : ''}${a.plan || ''}
     </span>`}
     ${!a.email && !a.plan && a.folder && html`<span class="acct">${a.folder}</span>`}
-    ${a.enabled && a.reason && html`<p class=${`note ${a.state === 'benched' || a.state === 'limited' || a.state === 'login_needed' ? 't-warn' : ''}`}>${a.reason}</p>`}
+    ${a.enabled && a.reason && html`<p class=${`note ${['benched', 'limited', 'login_needed', 'duplicate'].includes(a.state) ? 't-warn' : ''}`}>${a.reason}</p>`}
     ${a.renew_failed && html`<p class="t-bad">Login could not be renewed — sign in again in this folder.</p>`}
     ${a.enabled && html`
       <div class="row circle-acct-actions">
@@ -898,12 +900,14 @@ function CircleView({ v, act, circleId, isNew = false, onCreated, onLeft, setTab
             const offering = (view?.offering_providers || []).length > 0;
             const anyBenched = (view?.accounts || []).some((a) => a.enabled && a.state === 'benched');
             const anyLimited = (view?.accounts || []).some((a) => a.enabled && a.state === 'limited');
-            const tone = !running ? 'mute' : view?.paused && hasProviders ? 'warn' : hasProviders && !offering && (anyBenched || anyLimited) ? 'warn' : 'ok';
+            const anyDuplicate = (view?.accounts || []).some((a) => a.enabled && a.state === 'duplicate');
+            const tone = !running ? 'mute' : view?.paused && hasProviders ? 'warn' : hasProviders && !offering && (anyBenched || anyLimited || anyDuplicate) ? 'warn' : 'ok';
             const label = !running ? 'Stopped'
               : external ? `Running via CLI (:${view.port})`
               : view?.paused && hasProviders ? 'Sharing paused'
               : hasProviders && !offering && anyBenched ? 'Rate-limited (429)'
               : hasProviders && !offering && anyLimited ? 'At quota cap'
+              : hasProviders && !offering && anyDuplicate ? 'Shared elsewhere'
               : 'Running';
             return html`<${Pill} tone=${tone}>${label}<//>`;
           })()}
