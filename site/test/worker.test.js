@@ -78,3 +78,42 @@ test('installer HEAD, conditional GET and manifest revalidation', async () => {
   assert.match(manifest.headers.get('content-disposition'), /^inline/);
   await manifest.text();
 });
+
+test('v2/update serves signed Tauri manifests from R2 downloads/latest.json', async () => {
+  const bucket = await worker.getR2Bucket('RELEASES');
+  await bucket.put('downloads/latest.json', JSON.stringify({
+    version: '0.2.1',
+    notes: 'Configurable updater',
+    pub_date: '2026-12-19T10:00:00Z',
+    platforms: {
+      'darwin-aarch64': { url: 'agent-relay_universal.app.tar.gz', signature: 'SIG_MAC' },
+      'linux-x86_64': { url: 'agent-relay_x86_64.AppImage', signature: 'SIG_APPIMAGE' },
+      'linux-x86_64-deb': { url: 'agent-relay_amd64.deb', signature: 'SIG_DEB' },
+    },
+  }));
+
+  const mac = await get('/v2/update/darwin/aarch64/0.2.0?bundle=app');
+  assert.equal(mac.status, 200);
+  assert.equal(mac.headers.get('cache-control'), 'no-cache');
+  const macBody = await mac.json();
+  assert.equal(macBody.version, '0.2.1');
+  assert.equal(macBody.url, 'https://site.test/downloads/agent-relay_universal.app.tar.gz');
+  assert.equal(macBody.signature, 'SIG_MAC');
+
+  const deb = await get('/v2/update/linux/x86_64/0.2.0?bundle=deb');
+  assert.equal(deb.status, 200);
+  const debBody = await deb.json();
+  assert.equal(debBody.url, 'https://site.test/downloads/agent-relay_amd64.deb');
+  assert.equal(debBody.signature, 'SIG_DEB');
+
+  for (const same of ['/v2/update/darwin/aarch64/0.2.1?bundle=app', '/v2/update/darwin/aarch64/0.3.0',
+    '/v2/update/windows/x86_64/0.2.0?bundle=nsis']) {
+    const res = await get(same);
+    assert.equal(res.status, 204, same);
+  }
+  for (const bad of ['/v2/update/darwin/aarch64/not-a-semver', '/v2/update/bad-target/aarch64/0.2.0', '/v2/update/only/two']) {
+    const res = await get(bad);
+    assert.equal(res.status, 404, bad);
+    await res.text();
+  }
+});

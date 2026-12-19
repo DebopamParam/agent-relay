@@ -203,10 +203,14 @@ function Circles({ configured }) {
 
 function Join({ v }) {
   const [tab, setTab] = useState(v.circle_configured ? 'circle' : 'gateway');
+  const act = async (cmd, args) => {
+    try { await call(cmd, args); window.dispatchEvent(new Event('relay-refresh')); } catch {}
+  };
   return html`<nav class="tabs join-tabs" aria-label="Connection">
     <button class=${tab === 'gateway' ? 'on' : ''} disabled=${v.circle_configured} onClick=${() => setTab('gateway')}>Gateway</button>
     <button id="tab-circles" class=${tab === 'circle' ? 'on' : ''} onClick=${() => setTab('circle')}>Circles</button>
-  </nav>${tab === 'circle' ? html`<${Circles} configured=${v.circle_configured} />` : html`<${GatewayJoin} v=${v} />`}`;
+  </nav>${v.update?.available && html`<div class="join-update"><${UpdateNotice} v=${v} act=${act} /></div>`}
+  ${tab === 'circle' ? html`<${Circles} configured=${v.circle_configured} />` : html`<${GatewayJoin} v=${v} />`}`;
 }
 
 function GatewayJoin({ v }) {
@@ -837,6 +841,11 @@ function Settings({ v, act }) {
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [leaveErr, setLeaveErr] = useState('');
+  const savedSource = v.settings?.update_source || 'official';
+  const [updSource, setUpdSource] = useState(savedSource);
+  const [updUrl, setUpdUrl] = useState(v.settings?.update_url || '');
+  const [updErr, setUpdErr] = useState('');
+  const [updBusy, setUpdBusy] = useState(false);
   const d = v.device;
   const leave = async () => {
     setLeaving(true); setLeaveErr('');
@@ -847,6 +856,18 @@ function Settings({ v, act }) {
     } catch (x) { setLeaveErr(String(x)); }
     setLeaving(false);
   };
+  const saveUpdateSource = async (source, url) => {
+    setUpdBusy(true); setUpdErr('');
+    try {
+      await call('set_update_source', { source, url: url ?? null });
+      window.dispatchEvent(new Event('relay-refresh'));
+    } catch (x) { setUpdErr(String(x)); }
+    setUpdBusy(false);
+  };
+  const updateHost = v.settings?.update_host;
+  const defaultHost = v.settings?.default_update_host || 'agent-relay.debopamchowdhury.com';
+  const defaultUrl = v.settings?.default_update_url || 'https://agent-relay.debopamchowdhury.com';
+  const overridden = !!v.settings?.update_overridden;
   return html`
     ${(!v.headless || d.shares) && html`<section class="card"><header><h2>This app</h2></header>
       ${!v.headless && html`<label class="check ruled"><span><b>Start with this computer</b><span class="sub">Agent Relay waits in the tray.</span></span>
@@ -865,10 +886,31 @@ function Settings({ v, act }) {
         : html`<button id="leave-relay" onClick=${() => setConfirmLeave(true)}>Leave this relay</button>`}
       ${leaveErr && html`<p class="err">${leaveErr}</p>`}</section>
     <section class="card"><header class="card-head"><h2>Updates</h2>
-      <span class="sub" id="update-state">${!v.update?.enabled ? 'from the gateway\'s page' : v.update.available ? `${v.update.available} available` : v.update.checked_at ? 'up to date' : ''}</span></header>
-      ${v.update?.enabled ? html`<p class="note">Updates come from ${d.gateway_host}. The app checks each one is signed with the Agent Relay key before installing it.</p>
-        <${UpdateButton} v=${v} act=${act} />`
-        : html`<p class="note">This build updates by hand: download the new version from the gateway's page.</p><${Cmd} text=${`${d.gateway.replace(/\/$/, '')}/get/app`} />`}
+      <span class="sub" id="update-state">${!v.update?.enabled ? 'manual download' : !updateHost ? 'off' : v.update.available ? `${v.update.available} available` : v.update.checked_at ? 'up to date' : ''}</span></header>
+      ${!v.headless && html`<label class="field">Update source
+        <select id="update-source" value=${updSource} disabled=${updBusy || overridden} onChange=${(e) => {
+          const next = e.target.value;
+          setUpdSource(next);
+          setUpdErr('');
+          if (next !== 'custom') saveUpdateSource(next, null);
+        }}>
+          <option value="official">Official (${defaultHost})</option>
+          <option value="gateway">Joined gateway (${d.gateway_host})</option>
+          <option value="custom">Custom HTTPS URL</option>
+          <option value="off">Off (manual only)</option>
+        </select></label>
+        ${updSource === 'custom' && !overridden && html`<form class="row" onSubmit=${(e) => { e.preventDefault(); saveUpdateSource('custom', updUrl); }}>
+          <input type="text" id="update-url" class="grow" value=${updUrl} onInput=${(e) => setUpdUrl(e.target.value)} placeholder="https://updates.example.com" autocomplete="off" spellcheck="false" />
+          <button type="submit" id="save-update-url" disabled=${updBusy || !updUrl.trim()}>Save</button>
+        </form>`}
+        ${overridden && html`<p class="note">Overridden by <code>RELAY_UPDATE_URL</code>.</p>`}
+        ${updErr && html`<p class="err">${updErr}</p>`}`}
+      ${v.update?.enabled
+        ? (updateHost
+          ? html`<p class="note">Updates come from ${updateHost}. The app checks each one is signed with the Agent Relay key before installing it.</p>
+            <${UpdateButton} v=${v} act=${act} />`
+          : html`<p class="note">Automatic updates are off. Download new releases from ${defaultHost}.</p>`)
+        : html`<p class="note">This build updates by hand: download the latest release from ${defaultHost}.</p><${Cmd} text=${defaultUrl} />`}
       ${v.update?.error && html`<p class="err">${v.update.error}</p>`}</section>
     <section class="card"><header><h2>Problems?</h2></header>
       <p class="note">Send logs sends this app's log to your relay admin. It holds ids and timings, never prompts or logins.</p>

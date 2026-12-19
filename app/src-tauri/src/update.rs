@@ -38,11 +38,11 @@ pub fn explain(e: Error) -> String {
             "The update's signature does not match this app's key, so it was not installed. Tell the admin.".into()
         }
         Error::InsecureTransportProtocol => {
-            "Updates need the gateway on https. Download the new version from the gateway's page.".into()
+            "Updates need the update server on https. Download the new version manually.".into()
         }
         Error::InvalidUpdaterFormat => "The update is not an installer for this computer.".into(),
         Error::DebInstallFailed | Error::PackageInstallFailed | Error::AuthenticationFailed => {
-            "The package could not be installed. Download it from the gateway's page and open it.".into()
+            "The package could not be installed. Download it manually and open it.".into()
         }
         other => format!("Could not update: {other}"),
     }
@@ -147,6 +147,14 @@ impl Updates {
         })
     }
 
+    /// Clears cached check status when the update source changes.
+    pub fn reset(&self) {
+        let mut s = self.lock();
+        if !s.installing {
+            *s = St::default();
+        }
+    }
+
     /// Asks the gateway; remembers the answer for the window.
     pub async fn refresh<R: Runtime>(&self, app: &AppHandle<R>, gateway: &str) -> Value {
         if !self.enabled {
@@ -202,7 +210,7 @@ impl Updates {
             Ok(Some(_)) => Ok(true),
             Ok(None) => {
                 s.available = None;
-                let e = "There is no newer version on the gateway yet. Ask the admin to upload it.";
+                let e = "No newer signed release is published on that update server yet.";
                 s.error = Some(e.into());
                 Err(e.into())
             }

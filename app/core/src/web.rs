@@ -337,6 +337,12 @@ async fn dispatch(engine: &Arc<Engine>, cmd: &str, args: &Value) -> Result<Value
             engine.set_keep_fresh(bool_arg(args, "on")?).await?;
             Ok(Value::Null)
         }
+        "set_update_source" => {
+            let source = str_arg(args, "source")?;
+            let url = args.get("url").and_then(Value::as_str).map(str::to_owned);
+            engine.set_update_source(&source, url)?;
+            Ok(Value::Null)
+        }
         "send_logs" => Ok(Value::String(engine.send_logs().await?)),
         "ask_donors" => engine.ask_donors().await,
         "account_check" => {

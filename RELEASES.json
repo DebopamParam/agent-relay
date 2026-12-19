@@ -1,4 +1,12 @@
 {
+  "0.2.1": {
+    "summary": "Configurable signed in-app updater defaulting to official releases (works in both Gateway and Private Circles)",
+    "changes": [
+      "Defaulted in-app updates to https://agent-relay.debopamchowdhury.com so both Private Circles and self-hosted Gateway users receive signed updates automatically",
+      "Added Update source setting in Settings -> Updates (Official, Joined gateway, Custom HTTPS URL, or Off) plus RELAY_UPDATE_URL and compile-time RELAY_DEFAULT_UPDATE_URL overrides",
+      "Added /v2/update/<target>/<arch>/<version> signed manifest endpoint to the Cloudflare Worker release host"
+    ]
+  },
   "0.2.0": {
     "summary": "Private P2P Circles, opt-in Gateway-direct sharing, containerized PostgreSQL 17 gateway, and Leave relay",
     "changes": [

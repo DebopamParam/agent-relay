@@ -18,6 +18,85 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+/// Default update server for official builds. Forks can override this at compile time via
+/// `RELAY_DEFAULT_UPDATE_URL` without editing source code.
+pub const DEFAULT_UPDATE_URL: &str = match option_env!("RELAY_DEFAULT_UPDATE_URL") {
+    Some(url) if !url.is_empty() => url,
+    _ => "https://agent-relay.debopamchowdhury.com",
+};
+
+/// Where the desktop app checks for signed updates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateSource {
+    /// Official signed releases (`DEFAULT_UPDATE_URL`), works for both Gateway and Private Circles.
+    #[default]
+    Official,
+    /// The gateway this computer joined (`<gateway>/v2/update/...`).
+    Gateway,
+    /// A user-configured HTTPS update server.
+    Custom,
+    /// Manual updates only; no automatic or button update checks.
+    Off,
+}
+
+impl UpdateSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::Gateway => "gateway",
+            Self::Custom => "custom",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "official" => Some(Self::Official),
+            "gateway" => Some(Self::Gateway),
+            "custom" => Some(Self::Custom),
+            "off" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Validates and normalizes an update server base URL (HTTPS required, except loopback HTTP for
+/// local tests). Rejects whitespace, control chars, query/fragment, and embedded credentials.
+pub fn clean_update_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Enter an https:// update server URL.".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Update URL cannot contain spaces or control characters.".into());
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        let host = r.split('/').next().unwrap_or("");
+        if !(host == "127.0.0.1"
+            || host.starts_with("127.0.0.1:")
+            || host == "localhost"
+            || host.starts_with("localhost:"))
+        {
+            return Err("Custom update servers must use https://.".into());
+        }
+        r
+    } else {
+        return Err("Custom update servers must start with https://.".into());
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err("Enter a plain https:// host (with an optional path), without credentials or query parameters.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 /// `app.json` in the app home: what the app itself remembers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppFile {
@@ -42,6 +121,10 @@ pub struct AppFile {
     pub shared_folders: Vec<Folder>,
     #[serde(default)]
     pub added_folders: Vec<Folder>,
+    #[serde(default)]
+    pub update_source: UpdateSource,
+    #[serde(default)]
+    pub update_url: String,
 }
 
 fn yes() -> bool {
@@ -59,6 +142,8 @@ impl Default for AppFile {
             disabled_defaults: Vec::new(),
             shared_folders: Vec::new(),
             added_folders: Vec::new(),
+            update_source: UpdateSource::Official,
+            update_url: String::new(),
         }
     }
 }
@@ -128,6 +213,58 @@ impl Engine {
     /// The gateway this computer joined.
     pub fn gateway(&self) -> Option<String> {
         self.joined().map(|(d, _)| d.gateway)
+    }
+
+    /// Effective update server base URL, honoring `RELAY_UPDATE_URL` first, then `app.json`.
+    pub fn update_target(&self) -> Option<String> {
+        let env_override = std::env::var("RELAY_UPDATE_URL").ok();
+        self.update_target_with_env(env_override.as_deref())
+    }
+
+    fn update_target_with_env(&self, env_override: Option<&str>) -> Option<String> {
+        if let Some(raw) = env_override {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("none")
+            {
+                return None;
+            }
+            if trimmed.eq_ignore_ascii_case("gateway") {
+                return self.gateway();
+            }
+            if trimmed.eq_ignore_ascii_case("official") {
+                return Some(DEFAULT_UPDATE_URL.trim_end_matches('/').to_string());
+            }
+            return clean_update_url(trimmed).ok();
+        }
+        let f = self.app_file();
+        match f.update_source {
+            UpdateSource::Official => Some(DEFAULT_UPDATE_URL.trim_end_matches('/').to_string()),
+            UpdateSource::Gateway => self.gateway(),
+            UpdateSource::Custom => clean_update_url(&f.update_url).ok(),
+            UpdateSource::Off => None,
+        }
+    }
+
+    /// Saves the person's chosen update source (`official`, `gateway`, `custom`, `off`).
+    pub fn set_update_source(&self, source: &str, url: Option<String>) -> Result<(), String> {
+        let parsed = UpdateSource::parse(source)
+            .ok_or("Choose official, gateway, custom, or off for updates.")?;
+        let mut f = self.app_file();
+        if parsed == UpdateSource::Custom {
+            let candidate = url.as_deref().unwrap_or(&f.update_url);
+            f.update_url = clean_update_url(candidate)?;
+        } else if let Some(u) = url {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() {
+                f.update_url = clean_update_url(trimmed)?;
+            }
+        }
+        f.update_source = parsed;
+        self.save_app_file(&f)?;
+        self.changed.notify_one();
+        Ok(())
     }
 
     /// The minimum version the gateway asked for, when it closed the link for being older.
@@ -861,8 +998,19 @@ impl Engine {
         });
         drop(st);
         let mut v = base;
+        let update_target = self.update_target();
+        let update_overridden = std::env::var_os("RELAY_UPDATE_URL").is_some();
         v["headline"] = json!(self.headline());
-        v["settings"] = json!({"keep_fresh": f.keep_fresh});
+        v["settings"] = json!({
+            "keep_fresh": f.keep_fresh,
+            "update_source": f.update_source.as_str(),
+            "update_url": f.update_url,
+            "update_target": update_target,
+            "update_host": update_target.as_deref().map(host_of),
+            "update_overridden": update_overridden,
+            "default_update_url": DEFAULT_UPDATE_URL,
+            "default_update_host": host_of(DEFAULT_UPDATE_URL),
+        });
         v["log_path"] = json!(self.log_path());
         let Some((device, _)) = joined else {
             return v;
@@ -1465,5 +1613,65 @@ mod tests {
         assert!(after.relay_command);
         let v = e.view(0.0);
         assert_eq!(v["phase"], "join");
+    }
+
+    #[test]
+    fn update_source_defaults_to_official_and_is_configurable() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        let e = Engine::new(paths.clone());
+
+        assert_eq!(
+            e.update_target_with_env(None).as_deref(),
+            Some(DEFAULT_UPDATE_URL.trim_end_matches('/'))
+        );
+
+        // Switching to gateway before joining yields None; joining enables it.
+        e.set_update_source("gateway", None).unwrap();
+        assert_eq!(e.update_target_with_env(None), None);
+        let key = protocol::DeviceKey::generate();
+        let device = Device {
+            gateway: "https://team.example.com".into(),
+            device_id: "dev_1".into(),
+            person: "Alice".into(),
+            roles: vec![protocol::messages::Role::Uses],
+            own_donor: None,
+        };
+        config::write_json(&paths.device(), &device).unwrap();
+        config::save_key(&paths.key(), &key).unwrap();
+        assert_eq!(
+            e.update_target_with_env(None).as_deref(),
+            Some("https://team.example.com")
+        );
+
+        // Custom requires https (or loopback http for tests) and rejects credentials/query.
+        assert!(e
+            .set_update_source("custom", Some("http://evil.example.com".into()))
+            .is_err());
+        assert!(e
+            .set_update_source("custom", Some("https://u:p@mirror.example.com".into()))
+            .is_err());
+        e.set_update_source("custom", Some("https://releases.corp.example/app/".into()))
+            .unwrap();
+        assert_eq!(
+            e.update_target_with_env(None).as_deref(),
+            Some("https://releases.corp.example/app")
+        );
+
+        // Off disables checks; env override takes precedence over saved settings.
+        e.set_update_source("off", None).unwrap();
+        assert_eq!(e.update_target_with_env(None), None);
+        assert_eq!(
+            e.update_target_with_env(Some("https://override.example.com/"))
+                .as_deref(),
+            Some("https://override.example.com")
+        );
+        assert_eq!(e.update_target_with_env(Some("off")), None);
+        assert_eq!(
+            e.update_target_with_env(Some("gateway")).as_deref(),
+            Some("https://team.example.com")
+        );
     }
 }

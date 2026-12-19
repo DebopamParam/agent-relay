@@ -110,7 +110,7 @@ relay codex
 relay agy
 ```
 
-For Codex and Claude Code, install the CLIs with `npm install -g @openai/codex @anthropic-ai/claude-code`. Use the Antigravity CLI or T3 Code’s bundled binary for Gemini. The app home defaults to `~/.config/agent-relay`, `~/Library/Application Support/Agent Relay` on macOS or `%APPDATA%\Agent Relay` on Windows. Set `RELAY_APP_HOME` to keep memberships separate.
+For Codex and Claude Code, install the CLIs with `npm install -g @openai/codex @anthropic-ai/claude-code`. Use the Antigravity CLI or T3 Code’s bundled binary for Gemini. The app home defaults to `~/.config/agent-relay`, `~/Library/Application Support/Agent Relay` on macOS or `%APPDATA%\Agent Relay` on Windows. Set `RELAY_APP_HOME` to keep memberships separate. Signed desktop app updates default to `https://agent-relay.debopamchowdhury.com` (works for both Private Circles and self-hosted gateways) and can be changed in **Settings → Updates** (Official, Joined gateway, Custom HTTPS URL, or Off) or overridden via `RELAY_UPDATE_URL` (compile-time default: `RELAY_DEFAULT_UPDATE_URL`).
 
 The `.deb` puts `relay` on the PATH. With the AppImage, on a Mac or on Windows, the app's **Install the relay command** button does it: a copy in `~/.local/bin`, a link in `/usr/local/bin` (macOS asks for the password), or on Windows the app's `bin` folder added to your own PATH, which terminals opened after that find (the uninstaller takes it off again). On Windows, `relay claude` and `relay codex` run npm's `claude.cmd` and `codex.cmd`, and the shell line `relay account` prints is for PowerShell. The key and files live in `%APPDATA%\Agent Relay`, readable only by you, SYSTEM and Administrators.
 

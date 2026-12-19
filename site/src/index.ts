@@ -74,11 +74,94 @@ async function release(request: Request, bucket: R2Bucket, key: string) {
   return new Response(object.body, { status: range ? 206 : 200, headers });
 }
 
+interface LatestManifest {
+  version?: string;
+  notes?: string;
+  pub_date?: string;
+  platforms?: Record<string, { url?: string; signature?: string }>;
+}
+
+function parseSemver(raw: string): [number, number, number, string] | null {
+  const clean = raw.trim().replace(/^v/, "").split("+", 1)[0];
+  const dash = clean.indexOf("-");
+  const core = dash === -1 ? clean : clean.slice(0, dash);
+  const pre = dash === -1 ? "" : clean.slice(dash + 1);
+  const parts = core.split(".");
+  if (parts.length !== 3 || !parts.every(p => /^\d+$/.test(p))) return null;
+  return [Number(parts[0]), Number(parts[1]), Number(parts[2]), pre];
+}
+
+function isNewer(latest: [number, number, number, string], current: [number, number, number, string]) {
+  for (let i = 0; i < 3; i++) {
+    if (latest[i] !== current[i]) return latest[i] > current[i];
+  }
+  if (!latest[3] && current[3]) return true;
+  if (latest[3] && !current[3]) return false;
+  return latest[3] > current[3];
+}
+
+async function updateCheck(request: Request, bucket: R2Bucket, url: URL) {
+  const rest = url.pathname.slice("/v2/update/".length);
+  const parts = rest.split("/");
+  if (parts.length !== 3) return error(404, "Not found");
+  const [target, arch, rawCurrent] = parts;
+  const short = (s: string) => /^[A-Za-z0-9_]{1,32}$/.test(s);
+  if (!short(target) || !short(arch)) return error(404, "Not found");
+  let decodedCurrent: string;
+  try {
+    decodedCurrent = decodeURIComponent(rawCurrent);
+  } catch {
+    return error(404, "Not found");
+  }
+  const current = parseSemver(decodedCurrent);
+  if (!current) return error(404, "Not found");
+
+  const rawBundle = url.searchParams.get("bundle") ?? "";
+  const bundle = short(rawBundle) && rawBundle !== "unknown" ? rawBundle : "";
+
+  const obj = await bucket.get("downloads/latest.json");
+  if (!obj) return new Response(null, { status: 204, headers: { "Cache-Control": "no-cache" } });
+  let latest: LatestManifest;
+  try {
+    latest = await obj.json<LatestManifest>();
+  } catch {
+    return new Response(null, { status: 204, headers: { "Cache-Control": "no-cache" } });
+  }
+  const latestVer = typeof latest.version === "string" ? parseSemver(latest.version) : null;
+  if (!latestVer || !isNewer(latestVer, current) || !latest.platforms) {
+    return new Response(null, { status: 204, headers: { "Cache-Control": "no-cache" } });
+  }
+
+  const keys = bundle ? [`${target}-${arch}-${bundle}`, `${target}-${arch}`] : [`${target}-${arch}`];
+  const entry = keys.map(k => Object.hasOwn(latest.platforms!, k) ? latest.platforms![k] : undefined).find(Boolean);
+  if (!entry || typeof entry.url !== "string" || typeof entry.signature !== "string" ||
+      !/^[\w-][\w.+-]*$/.test(entry.url) || !entry.signature.trim()) {
+    return new Response(null, { status: 204, headers: { "Cache-Control": "no-cache" } });
+  }
+
+  const body = JSON.stringify({
+    version: latest.version,
+    notes: typeof latest.notes === "string" ? latest.notes : "",
+    pub_date: typeof latest.pub_date === "string" ? latest.pub_date : "",
+    url: `${url.origin}/downloads/${entry.url}`,
+    signature: entry.signature,
+  });
+  const headers = {
+    "Content-Type": "application/json",
+    "Cache-Control": "no-cache",
+  };
+  return new Response(request.method === "HEAD" ? null : body, { status: 200, headers });
+}
+
 async function route(request: Request, env: Env) {
   if (!["GET", "HEAD"].includes(request.method)) {
     return error(405, "Method not allowed", { Allow: "GET, HEAD" });
   }
-  const path = new URL(request.url).pathname;
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (path.startsWith("/v2/update/")) {
+    return updateCheck(request, env.RELEASES, url);
+  }
   if (path.startsWith("/downloads/") || path.startsWith("/media/")) {
     return release(request, env.RELEASES, path.slice(1));
   }

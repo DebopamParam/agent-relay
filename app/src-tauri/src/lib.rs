@@ -168,22 +168,45 @@ async fn check_update(
     updates: State<'_, Arc<update::Updates>>,
     app: AppHandle,
 ) -> Result<Value, String> {
-    let gateway = engine.gateway().ok_or("Join a relay first")?;
-    Ok(updates.refresh(&app, &gateway).await)
+    let target = engine
+        .update_target()
+        .ok_or("Updates are turned off (or join a gateway first).")?;
+    Ok(updates.refresh(&app, &target).await)
 }
 
-/// Installs the gateway's newer release and restarts into it.
+/// Installs the newer signed release from the configured update server and restarts into it.
 #[tauri::command]
 async fn install_update(
     engine: State<'_, Arc<Engine>>,
     updates: State<'_, Arc<update::Updates>>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let gateway = engine.gateway().ok_or("Join a relay first")?;
-    if updates.install(&app, &gateway).await? {
+    let target = engine
+        .update_target()
+        .ok_or("Updates are turned off (or join a gateway first).")?;
+    if updates.install(&app, &target).await? {
         relay_core::say("■ updated, restarting");
         engine.stop().await;
         app.restart();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_update_source(
+    engine: State<'_, Arc<Engine>>,
+    updates: State<'_, Arc<update::Updates>>,
+    app: AppHandle,
+    source: String,
+    url: Option<String>,
+) -> Result<(), String> {
+    engine.set_update_source(&source, url)?;
+    updates.reset();
+    if let Some(target) = engine.update_target() {
+        let updates = updates.inner().clone();
+        tauri::async_runtime::spawn(async move {
+            updates.refresh(&app, &target).await;
+        });
     }
     Ok(())
 }
@@ -400,6 +423,7 @@ pub fn run() {
             set_login_share,
             set_keep_fresh,
             set_autostart,
+            set_update_source,
             check_update,
             install_update,
             send_logs,
@@ -479,19 +503,30 @@ pub fn run() {
                 }
             });
 
-            // Updates: a look at launch, every 6 hours, and at once when the gateway says
-            // this version is too old.
+            // Updates: a look at launch, every 6 hours, whenever the configured update server
+            // changes, and at once when the gateway says this version is too old. Works for both
+            // Gateway and Private Circles users.
             let (e, h) = (engine.clone(), handle.clone());
             tauri::async_runtime::spawn(async move {
                 let mut last: Option<std::time::Instant> = None;
+                let mut last_target: Option<String> = None;
                 let mut upgrade = false;
                 loop {
                     let now_upgrade = e.needs_upgrade();
+                    let target = e.update_target();
+                    let changed = target != last_target;
                     let due = last
                         .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(6 * 3600));
-                    if let (Some(gateway), true) = (e.gateway(), due || (now_upgrade && !upgrade)) {
-                        updates.refresh(&h, &gateway).await;
+                    if let (Some(url), true) =
+                        (&target, changed || due || (now_upgrade && !upgrade))
+                    {
+                        updates.refresh(&h, url).await;
                         last = Some(std::time::Instant::now());
+                        last_target = target;
+                    } else if target.is_none() && changed {
+                        updates.reset();
+                        last = None;
+                        last_target = None;
                     }
                     upgrade = now_upgrade;
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;

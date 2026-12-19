@@ -626,6 +626,7 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 }
 
 .join-tabs { max-width: 568px; margin: 18px auto 0; width: calc(100% - 32px); }
+.join-update { max-width: 568px; margin: 12px auto 0; width: calc(100% - 32px); }
 .circles .circle-limits { display: grid; grid-template-columns: 1fr 1fr .55fr; gap: 10px; }
 .circle-limits input { width: 100%; min-width: 0; background: var(--inset); border: 1px solid var(--line-2); border-radius: 8px; padding: 8px; }
 .circle-verify { padding: 12px; border-radius: 10px; background: var(--inset); display: grid; gap: 10px; }
