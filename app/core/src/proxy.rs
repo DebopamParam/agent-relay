@@ -173,6 +173,9 @@ async fn request(
         return with_rid(fail(413, "Request too large"), &rid);
     };
     let headers = pass_headers(&parts.headers);
+    let is_check = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(crate::account::CHECK_HEADER));
     if let Some(node) = circle {
         let path = if query.is_empty() {
             upstream
@@ -239,19 +242,49 @@ async fn request(
     }
     let paths = p.paths.clone();
     let tag = rid.clone();
-    let body = futures_util::stream::unfold(Some(stream), move |state| {
-        let paths = paths.clone();
-        let rid = tag.clone();
-        async move {
-            let mut stream = state?;
-            loop {
-                match stream.next().await {
-                    Some(Event::Data(d)) => return Some((Ok::<Bytes, io::Error>(d), Some(stream))),
-                    Some(Event::Head { .. }) => continue,
-                    Some(Event::End(usage)) => {
-                        let secs = started.elapsed().as_secs_f64();
+    // Forward data chunks on a dedicated task so `Event::End(usage)` is still recorded even if a
+    // CLI (such as Codex) closes the local HTTP response right after the final SSE completion
+    // event before draining EOF. Skip local usage recording for dry-run account check probes.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(8);
+    tokio::spawn(async move {
+        while let Some(ev) = stream.next().await {
+            match ev {
+                Event::Data(d) => {
+                    if tx.send(Ok(d)).await.is_err() {
+                        // Give the gateway a brief window to deliver the trailing `Event::End`.
+                        let deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                        while let Ok(Some(next)) =
+                            tokio::time::timeout_at(deadline, stream.next()).await
+                        {
+                            if let Event::End(usage) = next {
+                                let secs = started.elapsed().as_secs_f64();
+                                if !is_check {
+                                    crate::say(&format!(
+                                        "{} {tag}  {name}  {status}  {secs:.1}s  {} in {} out",
+                                        if status == 200 { "✓" } else { "✗" },
+                                        usage.input,
+                                        usage.output
+                                    ));
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::usage::record(&paths, provider, status, usage, secs)
+                                    });
+                                }
+                                return;
+                            }
+                            if matches!(next, Event::Abort(_)) {
+                                return;
+                            }
+                        }
+                        return;
+                    }
+                }
+                Event::Head { .. } => continue,
+                Event::End(usage) => {
+                    let secs = started.elapsed().as_secs_f64();
+                    if !is_check {
                         crate::say(&format!(
-                            "{} {rid}  {name}  {status}  {secs:.1}s  {} in {} out",
+                            "{} {tag}  {name}  {status}  {secs:.1}s  {} in {} out",
                             if status == 200 { "✓" } else { "✗" },
                             usage.input,
                             usage.output
@@ -259,16 +292,21 @@ async fn request(
                         tokio::task::spawn_blocking(move || {
                             crate::usage::record(&paths, provider, status, usage, secs)
                         });
-                        return None;
                     }
-                    // The stream broke: end the response short, so the agent sees it.
-                    Some(Event::Abort(_)) | None => {
-                        crate::say(&format!("✗ {rid}  {name}  stream interrupted"));
-                        return Some((Err(io::Error::other("stream interrupted")), None));
-                    }
+                    return;
+                }
+                Event::Abort(_) => {
+                    crate::say(&format!("✗ {tag}  {name}  stream interrupted"));
+                    let _ = tx.send(Err(io::Error::other("stream interrupted"))).await;
+                    return;
                 }
             }
         }
+        crate::say(&format!("✗ {tag}  {name}  stream interrupted"));
+        let _ = tx.send(Err(io::Error::other("stream interrupted"))).await;
+    });
+    let body = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
     });
     builder
         .body(Body::from_stream(body))

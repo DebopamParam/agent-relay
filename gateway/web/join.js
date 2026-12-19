@@ -5,7 +5,8 @@
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const token = decodeURIComponent(location.hash.slice(1)).trim();
+  let token = '';
+  try { token = decodeURIComponent(location.hash.slice(1)).trim(); } catch (_) { token = ''; }
   // The gateway's address as the app must reach it: this page lives at <gateway>/join.
   const gateway = location.origin + location.pathname.replace(/\/(join|get\/app)(\/.*)?$/, '');
   const AGENTS = { codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity' };

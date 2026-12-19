@@ -279,7 +279,11 @@ async fn dispatch(engine: &Arc<Engine>, cmd: &str, args: &Value) -> Result<Value
             Ok(Value::Null)
         }
         "leave_relay" => {
-            engine.leave_relay().await?;
+            let gid = args
+                .get("gateway_id")
+                .or_else(|| args.get("gatewayId"))
+                .and_then(Value::as_str);
+            engine.leave_gateway(gid).await?;
             Ok(Value::Null)
         }
         "cancel_join" => {
@@ -292,6 +296,18 @@ async fn dispatch(engine: &Arc<Engine>, cmd: &str, args: &Value) -> Result<Value
         }
         "resolve_conflict" => {
             engine.resolve_conflict(&str_arg(args, "keep")?).await?;
+            Ok(Value::Null)
+        }
+        "switch_connection" => {
+            let target = str_arg(args, "target")?;
+            let id = args
+                .get("gateway_id")
+                .or_else(|| args.get("gatewayId"))
+                .or_else(|| args.get("circle_id"))
+                .or_else(|| args.get("circleId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            engine.switch_connection(&target, id).await?;
             Ok(Value::Null)
         }
         "pending_revocation_link" => engine

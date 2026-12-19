@@ -222,7 +222,21 @@ async fn set_update_source(
 
 #[tauri::command]
 async fn circle(engine: State<'_, Arc<Engine>>, action: Value) -> Result<Value, String> {
-    engine.circle(action).await
+    engine.inner().clone().circle(action).await
+}
+
+#[tauri::command]
+async fn switch_connection(
+    engine: State<'_, Arc<Engine>>,
+    target: String,
+    circle_id: Option<String>,
+    gateway_id: Option<String>,
+) -> Result<(), String> {
+    engine
+        .inner()
+        .clone()
+        .switch_connection(&target, gateway_id.or(circle_id))
+        .await
 }
 
 #[tauri::command]
@@ -231,8 +245,11 @@ async fn join(engine: State<'_, Arc<Engine>>, link: String, name: String) -> Res
 }
 
 #[tauri::command]
-async fn leave_relay(engine: State<'_, Arc<Engine>>) -> Result<(), String> {
-    engine.leave_relay().await
+async fn leave_relay(
+    engine: State<'_, Arc<Engine>>,
+    gateway_id: Option<String>,
+) -> Result<(), String> {
+    engine.leave_gateway(gateway_id.as_deref()).await
 }
 
 #[tauri::command]
@@ -454,6 +471,7 @@ pub fn run() {
             cancel_join,
             clear_notice,
             resolve_conflict,
+            switch_connection,
             pending_revocation_link,
             dismiss_revocation,
             circle,

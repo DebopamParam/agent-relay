@@ -809,7 +809,7 @@ impl Donor {
         logins: Logins,
         settings: Settings,
     ) -> Result<Donor, String> {
-        let owner_path = paths.owner();
+        let owner_path = config::active_gateway_paths(&paths).owner();
         Self::open(paths, gateway, logins, settings, owner_path)
     }
 

@@ -1,4 +1,14 @@
 {
+  "0.2.3": {
+    "summary": "Independent sidebar workspace screens (multiple Gateways + Private Circles), + New connection, 1-click pause & switch, and QA fixes",
+    "changes": [
+      "Added a persistent Workspaces switcher in the sidebar with independent screens for each saved Team Gateway, each saved Private Circle, and + New connection (Team Gateway or Private Circle) — keep multiple gateways and circles saved side-by-side while strictly running one active workspace at a time",
+      "Added 1-click Pause active workspace and Pause & switch controls in the GUI plus `relay use gateway [ID]|circle [ID]|pause` and `relay circle list` CLI commands",
+      "Fixed CLI `relay circle stop` / `leave` cleanly terminating GUI-owned circles and refusing file deletion while locked; saved `circle.json.bak` before damaged-circle reset with inline confirmation",
+      "Fixed Consumer local usage recording on fast-closing Codex streams, excluded `AccountCheck` probes from local request counts, guarded repeat Send logs cooldown, and fixed malformed `/join#%` invite handling",
+      "Fixed missing-key gateway recovery without UI crashes, misleading No logins ready status in Circles, auto-clearing used invites with Show/Hide code toggle, fast fail on paused Circle 503s for Claude Code, 480px narrow-screen tab wrapping, and external proxy/headless update URL consistency"
+    ]
+  },
   "0.2.2": {
     "summary": "Unified persistent app shell, full Private Circle parity & leave flow, recovery escape hatches, and UX polish",
     "changes": [

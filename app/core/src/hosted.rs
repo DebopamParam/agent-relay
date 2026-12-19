@@ -222,8 +222,10 @@ impl Hosted {
     pub fn load(paths: &config::Paths, key: &DeviceKey) -> Self {
         let f: crate::engine::AppFile =
             config::read_json(&paths.home.join("app.json")).unwrap_or_default();
+        let gid = config::active_gateway_id(paths).unwrap_or_else(|| "default".into());
         Self(
-            f.hosted
+            f.gw_hosted(&gid)
+                .clone()
                 .into_iter()
                 .map(|(id, c)| {
                     let grant = digest(&key.hosted_owner_key(&c.nonce));

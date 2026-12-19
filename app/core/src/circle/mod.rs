@@ -9,7 +9,9 @@ mod service;
 mod tests;
 
 pub use service::{
-    command, configured, detect_mode, device, leave, probe_external, start, summary, Mode, Service,
+    active_circle_id, circle_paths, command, configured, detect_mode, device, leave, leave_circle,
+    list_circles, new_circle_id, probe_external, probe_external_in, start, start_circle,
+    stop_external_in, summary, summary_in, valid_circle, Mode, Service,
 };
 
 use crate::config::{self, Paths};
@@ -106,6 +108,7 @@ struct State {
 pub(crate) struct Node {
     endpoint: Endpoint,
     donor: Arc<Donor>,
+    circle_dir: std::path::PathBuf,
     state: Mutex<State>,
     uploads: Semaphore,
     started: Instant,
@@ -127,25 +130,44 @@ impl Node {
         let mut next = state.record.clone();
         let result = change(&mut next)?;
         next.revision = next.revision.saturating_add(1);
-        config::write_json(&self.donor.paths.home.join("circle.json"), &next).map_err(storage)?;
+        config::write_json(&self.circle_dir.join("circle.json"), &next).map_err(storage)?;
         state.record = next;
         Ok(result)
     }
 
+    #[cfg(test)]
     async fn open(
         paths: &Paths,
         init: Option<(String, String)>,
         logins: Logins,
         loopback: bool,
     ) -> Result<Arc<Self>> {
-        if paths.device().exists() {
-            return Err(
-                "Use a separate app home for Circles. Do not share one login from two pools."
-                    .into(),
-            );
+        Self::open_in(paths, paths, init, logins, loopback).await
+    }
+
+    async fn open_in(
+        base: &Paths,
+        circle_paths: &Paths,
+        init: Option<(String, String)>,
+        logins: Logins,
+        loopback: bool,
+    ) -> Result<Arc<Self>> {
+        if config::active_gateway_id(base).is_some() {
+            let active = config::read_json::<crate::engine::AppFile>(&base.home.join("app.json"))
+                .map(|f| f.active_connection)
+                .unwrap_or_default();
+            if matches!(
+                active,
+                crate::engine::ActiveConnection::Gateway | crate::engine::ActiveConnection::Auto
+            ) {
+                return Err(
+                    "Pause or switch away from your Team Gateway first (`relay use circle` or in Connections). Do not share one login from two pools."
+                        .into(),
+                );
+            }
         }
         let keys = Paths {
-            home: paths.home.join("circle"),
+            home: circle_paths.home.join("circle"),
         };
         config::make_dir(&keys.home).map_err(storage)?;
         let lock = std::fs::File::options()
@@ -157,7 +179,7 @@ impl Node {
             .map_err(storage)?;
         lock.try_lock()
             .map_err(|_| "This circle is already running")?;
-        let file = paths.home.join("circle.json");
+        let file = circle_paths.home.join("circle.json");
         let stored = if loopback {
             config::load_key(&keys.key())
         } else {
@@ -183,7 +205,7 @@ impl Node {
             let (name, circle) = init.ok_or("Create or join a circle first")?;
             // Carry over active rolling-window accounting and 429 benches from a prior circle so
             // leaving and recreating cannot bypass budget or bench protection.
-            let ledger_path = keys.home.join("ledger.json");
+            let ledger_path = base.home.join("circle/ledger.json");
             let mut ledger: admission::Ledger = config::read_json(&ledger_path).unwrap_or_default();
             ledger.prune();
             let _ = std::fs::remove_file(&ledger_path);
@@ -226,7 +248,7 @@ impl Node {
             builder.relay_mode(RelayMode::Default)
         };
         let donor = Donor::new(
-            paths.clone(),
+            base.clone(),
             String::new(),
             logins,
             Settings {
@@ -237,6 +259,7 @@ impl Node {
         Ok(Arc::new(Self {
             endpoint: builder.bind().await.map_err(failed)?,
             donor: Arc::new(donor),
+            circle_dir: circle_paths.home.clone(),
             state: Mutex::new(State {
                 record,
                 runtime: Runtime::default(),

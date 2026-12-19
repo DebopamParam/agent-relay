@@ -454,27 +454,67 @@ test('updateStatusLabel never reports up to date when an update check failed', (
   assert.equal(updateStatusLabel({ update: { enabled: true, checked_ok_at: 123 }, settings: { update_host: 'a.test' } }), 'up to date');
 });
 
-test('Workspace keeps Connections and Settings reachable across all modes and recovery states', () => {
+test('Workspace sidebar renders independent workspaces, Pause, and Settings across all modes and recovery states', () => {
   const baseSettings = { keep_fresh: true, autostart: false, update_source: 'official', update_host: 'agent-relay.debopamchowdhury.com', default_update_host: 'agent-relay.debopamchowdhury.com', default_update_url: 'https://agent-relay.debopamchowdhury.com' };
-  // Gateway main includes Connections so Circles is discoverable.
-  const mainTabs = tabsFor({ mode: 'gateway', phase: 'main', device: { shares: true, uses: true }, settings: baseSettings });
-  assert.ok(mainTabs.some(([k]) => k === 'connections'));
+  // Gateway main renders Settings and sidebar Workspaces (Team Gateway, saved circles, + New circle, Pause).
+  const mainTabs = tabsFor({ mode: 'gateway', phase: 'main', has_gateway: true, device: { shares: true, uses: true }, settings: baseSettings });
   assert.ok(mainTabs.some(([k]) => k === 'settings'));
 
-  // Offline Welcome exposes Start (disabled) and Leave this relay plus Settings & Connections.
+  const multiRoot = renderToDom(html`<${Workspace} v=${{
+    version: '0.2.3', mode: 'gateway', active_gateway: 'default', phase: 'main', has_gateway: true, tray: 'sharing', ui_status: 'sharing', connected: true,
+    headline: 'Sharing · mac',
+    device: { id: 'default', gateway: 'https://gw.test', gateway_host: 'gw.test', person: 'Deb', name: 'mac', device_id: 'd1', shares: true, uses: true },
+    gateways: [
+      { id: 'default', gateway: 'https://gw.test', gateway_host: 'gw.test', person: 'Deb', name: 'mac', device_id: 'd1', shares: true, uses: true, active: true, running: true, connected: true },
+      { id: 'g_2', gateway: 'https://work.test', gateway_host: 'work.test', person: 'Deb', name: 'mac', device_id: 'd2', shares: true, uses: true, active: false, running: false, connected: false },
+    ],
+    circles: [
+      { id: 'default', name: 'Friday Club', peers: 2, running: false },
+      { id: 'c_2', name: 'Studio Circle', peers: 1, running: false },
+    ],
+    logins: [], served_today: { requests: 0, input: 0, output: 0 }, settings: baseSettings, update: { enabled: true },
+  }} />`);
+  assert.match(multiRoot.textContent, /gw\.test/);
+  assert.match(multiRoot.textContent, /work\.test/);
+  assert.match(multiRoot.textContent, /Friday Club/);
+  assert.match(multiRoot.textContent, /Studio Circle/);
+  assert.match(multiRoot.textContent, /\+ New connection/);
+  assert.match(multiRoot.textContent, /Pause active workspace/);
+
+  // Offline Welcome exposes Start (disabled), Leave this relay, Workspaces switcher, and Settings.
   const welcomeRoot = renderToDom(html`<${Workspace} v=${{
-    version: '0.2.2', mode: 'gateway', phase: 'welcome', tray: 'attention', ui_status: 'connecting',
+    version: '0.2.3', mode: 'gateway', phase: 'welcome', has_gateway: true, tray: 'attention', ui_status: 'connecting',
     headline: 'Press Start to finish setting up', welcomed: false, connected: false,
     device: { gateway: 'https://gw.test', gateway_host: 'gw.test', person: 'Deb', name: 'mac', device_id: 'd1', shares: true, uses: true },
     logins: [], settings: baseSettings, update: { enabled: true },
   }} />`);
   assert.match(welcomeRoot.textContent, /Leave this relay/);
-  assert.match(welcomeRoot.textContent, /Connections/);
+  assert.match(welcomeRoot.textContent, /Workspaces/);
   assert.match(welcomeRoot.textContent, /Settings/);
+
+  // Corrupt gateway (device.json without device.key) renders recovery card without crashing.
+  const corruptGwRoot = renderToDom(html`<${Workspace} v=${{
+    version: '0.2.3', mode: 'corrupt_gateway', corrupt_gateway: true, has_gateway: false, phase: 'join', tray: 'attention', ui_status: 'attention',
+    headline: 'Saved gateway credentials are incomplete',
+    settings: baseSettings, update: { enabled: false },
+  }} />`);
+  assert.match(corruptGwRoot.textContent, /Incomplete Team Gateway credentials/);
+  assert.match(corruptGwRoot.textContent, /Reset gateway credentials/);
+
+  // Paused gateway exposes Resume Team Gateway button cleanly.
+  const pausedRoot = renderToDom(html`<${Workspace} v=${{
+    version: '0.2.3', mode: 'paused', has_gateway: true, phase: 'main', tray: 'paused', ui_status: 'paused',
+    headline: 'Paused · pick a workspace to resume',
+    gateway_summary: { gateway: 'https://gw.test', gateway_host: 'gw.test', person: 'Deb', name: 'mac', device_id: 'd1', shares: true, uses: true, running: false, connected: false },
+    circles: [{ id: 'default', name: 'Friday Club', peers: 1, running: false }],
+    settings: baseSettings, update: { enabled: true },
+  }} />`);
+  assert.match(pausedRoot.textContent, /Resume Team Gateway/);
+  assert.match(pausedRoot.textContent, /Friday Club/);
 
   // UpdateRequired stays inside the shell with Settings and Leave reachable, without blaming gateway when Official is selected.
   const upgRoot = renderToDom(html`<${Workspace} v=${{
-    version: '0.2.2', mode: 'gateway', phase: 'main', upgrade: '9.0.0', tray: 'attention', ui_status: 'attention',
+    version: '0.2.3', mode: 'gateway', phase: 'main', has_gateway: true, upgrade: '9.0.0', tray: 'attention', ui_status: 'attention',
     headline: 'Update required', device: { gateway: 'https://gw.test', gateway_host: 'gw.test', person: 'Deb', name: 'mac', device_id: 'd1', shares: true, uses: true },
     settings: baseSettings, update: { enabled: true, checked_ok_at: 100 },
   }} />`);
@@ -483,13 +523,13 @@ test('Workspace keeps Connections and Settings reachable across all modes and re
   assert.match(upgRoot.textContent, /Leave this relay/);
   assert.doesNotMatch(upgRoot.textContent, /Ask the admin to upload it/);
 
-  // Circle mode exposes Circle, This computer, Other apps, Connections, and Settings.
-  const circleTabs = tabsFor({ mode: 'circle', phase: 'join', circle_configured: true, settings: baseSettings });
-  assert.deepEqual(circleTabs.map(([k]) => k), ['circle', 'computer', 'apps', 'connections', 'settings']);
+  // Active Circle mode exposes Circle, This computer, Other apps, and Settings.
+  const circleTabs = tabsFor({ mode: 'circle', active_circle: 'default', phase: 'join', circle_configured: true, settings: baseSettings });
+  assert.deepEqual(circleTabs.map(([k]) => k), ['circle', 'computer', 'apps', 'settings']);
 
   // Poll error banner keeps workspace visible with Retry button; global notice renders cleanly.
   const errRoot = renderToDom(html`<${Workspace} v=${{
-    version: '0.2.2', mode: 'none', phase: 'join', tray: 'attention', ui_status: 'setup',
+    version: '0.2.3', mode: 'none', phase: 'join', tray: 'attention', ui_status: 'setup',
     headline: 'Choose a Gateway or Private Circle', notice: 'Invite ignored; already connected.',
     settings: baseSettings, update: { enabled: false },
   }} pollErr="Connection refused" lastOkAt=${1700000000} onRetryPoll=${() => {}} />`);
@@ -497,14 +537,16 @@ test('Workspace keeps Connections and Settings reachable across all modes and re
   assert.match(errRoot.textContent, /Retry/);
   assert.match(errRoot.textContent, /Invite ignored; already connected/);
 
-  // Settings renders unconfirmed Gateway-direct pending revocations.
+  // Settings renders unconfirmed Gateway-direct pending revocations and honors gateway manual download URL when headless.
   const settingsRoot = renderToDom(html`<${Settings} v=${{
-    version: '0.2.2', mode: 'none', headless: false, host_name: 'mac',
-    settings: baseSettings, update: { enabled: true, error: 'network down', checked_at: 100 },
+    version: '0.2.3', mode: 'gateway', headless: true, host_name: 'mac',
+    device: { gateway: 'https://team.test', gateway_host: 'team.test', person: 'Deb', name: 'mac', device_id: 'd1', shares: true, uses: true },
+    settings: { ...baseSettings, update_source: 'gateway', update_target: 'https://team.test', update_host: 'team.test' },
+    update: { enabled: false },
     pending_revocations: [{ id: 'codex-primary', gateway_host: 'old.test', provider_name: 'Codex', expires_at: 1900000000, expired: false }],
   }} act=${() => {}} />`);
   assert.match(settingsRoot.textContent, /Unconfirmed Gateway-direct revocations/);
   assert.match(settingsRoot.textContent, /Copy remote wipe link/);
-  assert.match(settingsRoot.textContent, /check failed/);
-  assert.doesNotMatch(settingsRoot.textContent, /up to date/);
+  assert.match(settingsRoot.textContent, /https:\/\/team\.test\/get\/app/);
+  assert.doesNotMatch(settingsRoot.textContent, /on by default/);
 });

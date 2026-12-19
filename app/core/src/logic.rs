@@ -149,6 +149,9 @@ pub struct Status {
 }
 
 pub fn tray_state(s: &Status) -> Tray {
+    if !s.running && !s.fatal && s.paused_by_owner {
+        return Tray::Paused;
+    }
     if !s.running || s.fatal {
         return Tray::Attention;
     }

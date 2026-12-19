@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::{ActiveConnection, AppFile};
 use crate::{launch, proxy};
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
@@ -7,14 +8,16 @@ use tokio::sync::Notify;
 use upstream::net;
 
 /// Centralized connection mode for an app home so GUI, tray, CLI launchers, and `relay account`
-/// never disagree about what is configured.
+/// never disagree about what is active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     None,
     Gateway,
     Circle,
+    Paused,
     Conflict,
     CorruptCircle,
+    CorruptGateway,
 }
 
 impl Mode {
@@ -23,47 +26,184 @@ impl Mode {
             Self::None => "none",
             Self::Gateway => "gateway",
             Self::Circle => "circle",
+            Self::Paused => "paused",
             Self::Conflict => "conflict",
             Self::CorruptCircle => "corrupt_circle",
+            Self::CorruptGateway => "corrupt_gateway",
         }
     }
 }
 
+/// Validates a circle profile identifier (`"default"` for legacy `<home>/circle.json`, or a
+/// short alphanumeric/underscore/dash id under `<home>/circles/<id>/`).
+pub fn circle_paths(base: &Paths, id: &str) -> Result<Paths> {
+    if id.is_empty() || id == "default" {
+        return Ok(base.clone());
+    }
+    if id.len() > 32
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Invalid circle profile ID".into());
+    }
+    Ok(Paths {
+        home: base.home.join("circles").join(id),
+    })
+}
+
+/// Allocates a new circle profile id (`"default"` when no legacy circle exists yet, else a unique
+/// `c_<hex>` directory under `<home>/circles/`).
+pub fn new_circle_id(base: &Paths) -> String {
+    if !base.home.join("circle.json").exists() {
+        return "default".into();
+    }
+    for _ in 0..16 {
+        let id = format!("c_{}", protocol::token_hex(4));
+        if !base.home.join("circles").join(&id).exists() {
+            return id;
+        }
+    }
+    format!("c_{}", protocol::token_hex(8))
+}
+
+/// Lists all saved circle profiles (legacy `"default"` + `<home>/circles/*/`).
+pub fn list_circles(base: &Paths) -> Vec<Value> {
+    let mut ids: Vec<String> = Vec::new();
+    if base.home.join("circle.json").exists() {
+        ids.push("default".into());
+    }
+    let dir = base.home.join("circles");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut extra: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().join("circle.json").exists())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|id| circle_paths(base, id).is_ok())
+            .collect();
+        extra.sort();
+        ids.extend(extra);
+    }
+    ids.into_iter()
+        .map(|id| {
+            let cp = circle_paths(base, &id).unwrap_or_else(|_| base.clone());
+            if let Some(r) = config::read_json::<Record>(&cp.home.join("circle.json")) {
+                json!({
+                    "id": id,
+                    "name": r.name,
+                    "endpoint_id": r.id,
+                    "peers": r.peers.len(),
+                    "max_friends": FRIENDS,
+                    "providers": r.providers,
+                    "paused": r.paused,
+                    "corrupt": false,
+                })
+            } else {
+                json!({
+                    "id": id,
+                    "name": "Unreadable circle",
+                    "peers": 0,
+                    "max_friends": FRIENDS,
+                    "providers": [],
+                    "paused": false,
+                    "corrupt": true,
+                })
+            }
+        })
+        .collect()
+}
+
+/// Returns the active circle profile id, falling back to the first saved circle if unset.
+pub fn active_circle_id(base: &Paths) -> Option<String> {
+    let saved = config::read_json::<AppFile>(&base.home.join("app.json"))
+        .map(|f| f.active_circle)
+        .unwrap_or_default();
+    if !saved.is_empty() {
+        if let Ok(cp) = circle_paths(base, &saved) {
+            if cp.home.join("circle.json").exists() {
+                return Some(saved);
+            }
+        }
+    }
+    list_circles(base)
+        .into_iter()
+        .find_map(|c| c["id"].as_str().map(String::from))
+}
+
 pub fn configured(paths: &Paths) -> bool {
-    paths.home.join("circle.json").exists()
+    active_circle_id(paths).is_some()
+}
+
+pub fn valid_circle(paths: &Paths) -> bool {
+    let Some(id) = active_circle_id(paths) else {
+        return false;
+    };
+    let Ok(cp) = circle_paths(paths, &id) else {
+        return false;
+    };
+    config::read_json::<Record>(&cp.home.join("circle.json")).is_some()
 }
 
 pub fn detect_mode(paths: &Paths) -> Mode {
-    let has_device = paths.device().exists();
-    let has_circle = configured(paths);
-    match (has_device, has_circle) {
-        (true, true) => Mode::Conflict,
-        (true, false) => Mode::Gateway,
-        (false, true) => {
-            if config::read_json::<Record>(&paths.home.join("circle.json")).is_some() {
-                Mode::Circle
-            } else {
-                Mode::CorruptCircle
-            }
-        }
-        (false, false) => Mode::None,
+    let gw_paths = config::active_gateway_paths(paths);
+    let has_device_file = gw_paths.device().exists();
+    let has_valid_gateway = config::load(&gw_paths).is_ok();
+    let has_circle_file = configured(paths);
+    let has_valid_circle = valid_circle(paths);
+    let active = config::read_json::<AppFile>(&paths.home.join("app.json"))
+        .map(|f| f.active_connection)
+        .unwrap_or(ActiveConnection::Auto);
+
+    if has_circle_file
+        && !has_valid_circle
+        && (!has_valid_gateway || active == ActiveConnection::Circle)
+    {
+        return Mode::CorruptCircle;
+    }
+    if has_device_file
+        && !has_valid_gateway
+        && (!has_valid_circle || active == ActiveConnection::Gateway)
+    {
+        return Mode::CorruptGateway;
+    }
+
+    match (has_valid_gateway, has_valid_circle, active) {
+        (true, true, ActiveConnection::Gateway) => Mode::Gateway,
+        (true, true, ActiveConnection::Circle) => Mode::Circle,
+        (true, true, ActiveConnection::Paused) => Mode::Paused,
+        (true, true, ActiveConnection::Auto) => Mode::Conflict,
+        (true, false, ActiveConnection::Paused) => Mode::Paused,
+        (true, false, _) => Mode::Gateway,
+        (false, true, ActiveConnection::Paused) => Mode::Paused,
+        (false, true, _) => Mode::Circle,
+        (false, false, _) => Mode::None,
     }
 }
 
 pub fn device(paths: &Paths) -> Result<config::Device> {
     match detect_mode(paths) {
         Mode::Conflict => Err(
-            "Both gateway and private circle files exist in this app home. Open Agent Relay to choose one, or run `relay leave` or `relay circle leave`."
+            "Both gateway and private circle profiles exist in this app home. Choose one in Agent Relay (or run `relay use gateway` or `relay use circle`)."
+                .into(),
+        ),
+        Mode::Paused => Err(
+            "Agent Relay is paused. Resume your Team Gateway or Private Circle in Agent Relay (or run `relay use gateway` / `relay use circle`)."
                 .into(),
         ),
         Mode::CorruptCircle => Err(
             "Saved private circle state is unreadable. Run `relay circle leave` or reset it in Agent Relay."
                 .into(),
         ),
-        Mode::Gateway | Mode::None => config::load(paths).map(|(d, _)| d),
+        Mode::CorruptGateway => Err(
+            "Saved gateway credentials are incomplete (missing device key). Run `relay leave` or reset in Agent Relay, then join with a new invite."
+                .into(),
+        ),
+        Mode::Gateway | Mode::None => config::load_active(paths).map(|(d, _)| d),
         Mode::Circle => {
+            let id = active_circle_id(paths).ok_or_else(|| storage(()))?;
+            let cp = circle_paths(paths, &id)?;
             let r: Record =
-                config::read_json(&paths.home.join("circle.json")).ok_or_else(|| storage(()))?;
+                config::read_json(&cp.home.join("circle.json")).ok_or_else(|| storage(()))?;
             Ok(config::Device {
                 gateway: "circle".into(),
                 device_id: r.id.to_string(),
@@ -75,15 +215,16 @@ pub fn device(paths: &Paths) -> Result<config::Device> {
     }
 }
 
-/// Safe, read-only offline summary of a configured Circle when no Circle process is running.
-pub fn summary(paths: &Paths) -> Option<Value> {
-    let r: Record = config::read_json(&paths.home.join("circle.json"))?;
+/// Safe, read-only offline summary of a specific Circle profile when not running.
+pub fn summary_in(base: &Paths, id: &str) -> Option<Value> {
+    let cp = circle_paths(base, id).ok()?;
+    let r: Record = config::read_json(&cp.home.join("circle.json"))?;
     let peers: Vec<_> = r
         .peers
         .iter()
-        .map(|(id, p)| {
+        .map(|(pid, p)| {
             json!({
-                "id": id,
+                "id": pid,
                 "phrase": p.phrase,
                 "label": p.label,
                 "approved": p.approved,
@@ -92,11 +233,12 @@ pub fn summary(paths: &Paths) -> Option<Value> {
                 "limits": p.limits,
                 "status": if p.approved { "Stopped" } else { "Verify phrase" },
                 "offers": Value::Null,
-                "served": r.ledger.served(*id),
+                "served": r.ledger.served(*pid),
             })
         })
         .collect();
     Some(json!({
+        "circle_id": id,
         "configured": true,
         "running": false,
         "external": false,
@@ -112,6 +254,11 @@ pub fn summary(paths: &Paths) -> Option<Value> {
         "max_friends": FRIENDS,
         "ready_logins": [],
     }))
+}
+
+pub fn summary(paths: &Paths) -> Option<Value> {
+    let id = active_circle_id(paths)?;
+    summary_in(paths, &id)
 }
 
 impl Node {
@@ -178,12 +325,14 @@ pub struct Service {
     node: Arc<Node>,
     tasks: tokio::task::JoinSet<()>,
     shutdown: Arc<Notify>,
+    pub circle_id: String,
     pub port: u16,
 }
 
 impl Service {
     pub fn snapshot(&self) -> Value {
         let mut v = self.node.view();
+        v["circle_id"] = json!(self.circle_id);
         v["external"] = json!(false);
         v["port"] = json!(self.port);
         v
@@ -201,11 +350,6 @@ impl Service {
         !self.node.lock().record.providers.is_empty()
     }
 
-    pub fn ready_logins_empty(&self) -> bool {
-        let st = self.node.lock();
-        !st.record.providers.is_empty() && st.runtime.logins.is_empty()
-    }
-
     pub fn set_paused_sync(&self, paused: bool) -> Result<()> {
         let mut st = self.node.lock();
         self.node.update(&mut st, |r| {
@@ -216,6 +360,16 @@ impl Service {
 
     pub fn shutdown_signal(&self) -> Arc<Notify> {
         self.shutdown.clone()
+    }
+
+    /// Aborts all background tasks (including the loopback proxy listener) and awaits their
+    /// completion so the TCP port and circle lock are released immediately before returning.
+    pub async fn stop(mut self) {
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+        for live in self.node.lock().runtime.live.values() {
+            live.conn.close(0u32.into(), b"offline");
+        }
     }
 }
 
@@ -228,29 +382,37 @@ impl Drop for Service {
     }
 }
 
-async fn open(paths: &Paths, init: &Value) -> Result<Arc<Node>> {
-    let setup = if !configured(paths) {
+fn validate_init(cp: &Paths, init: &Value) -> Result<Option<(String, String)>> {
+    let exists = cp.home.join("circle.json").exists();
+    if !exists {
         match init["op"].as_str() {
             Some("create") => {
                 let name = init["name"]
                     .as_str()
                     .filter(|s| control::valid_name(s))
                     .ok_or("Give the circle a short name")?;
-                Some((name.into(), protocol::token_urlsafe(24)))
+                Ok(Some((name.into(), protocol::token_urlsafe(24))))
             }
             Some("join") => {
                 let invite = control::Invite::decode(init["code"].as_str().unwrap_or(""))?;
-                Some((invite.name, invite.circle))
+                Ok(Some((invite.name, invite.circle)))
             }
-            _ => return Err("Create or join a circle first".into()),
+            _ => Err("Create or join a circle first".into()),
         }
     } else {
         if init["op"] == "create" {
-            return Err("You already have a circle".into());
+            return Err("You already have a circle with that ID".into());
         }
-        None
-    };
-    let node = Node::open(paths, setup, Logins::from_env(), false).await?;
+        if init["op"] == "join" {
+            let _ = control::Invite::decode(init["code"].as_str().unwrap_or(""))?;
+        }
+        Ok(None)
+    }
+}
+
+async fn open_in(base: &Paths, cp: &Paths, init: &Value) -> Result<Arc<Node>> {
+    let setup = validate_init(cp, init)?;
+    let node = Node::open_in(base, cp, setup, Logins::from_env(), false).await?;
     if init["op"] == "join" {
         node.action(init).await?;
     }
@@ -260,29 +422,39 @@ async fn open(paths: &Paths, init: &Value) -> Result<Arc<Node>> {
     Ok(node)
 }
 
-pub async fn start(paths: &Paths, port: u16, renew: bool, init: &Value) -> Result<Service> {
-    let listener = proxy::bind(port)
-        .await
-        .map_err(|_| "Local proxy port is already in use")?;
+pub async fn start_circle(
+    base: &Paths,
+    circle_id: &str,
+    port: u16,
+    renew: bool,
+    init: &Value,
+) -> Result<Service> {
+    let cp = circle_paths(base, circle_id)?;
+    let _ = validate_init(&cp, init)?;
+    let listener = proxy::bind(port).await.map_err(|_| {
+        format!(
+            "Local proxy port {port} is already in use by another process. Stop the other Agent Relay process, or run `relay circle start --port <port>`."
+        )
+    })?;
     let port = listener.local_addr().map_err(failed)?.port();
-    let node = open(paths, init).await?;
-    let local = config::local_settings(paths, renew)
+    let node = open_in(base, &cp, init).await?;
+    let local = config::local_settings(base, renew)
         .map_err(storage)?
         .local_key;
-    config::save_local_port(paths, port).map_err(storage)?;
-    launch::ensure_profiles(paths, config::DEFAULT_MODEL).map_err(storage)?;
-    launch::codex_serve_profile(paths, &format!("http://127.0.0.1:{port}")).map_err(storage)?;
-    let _ = crate::skill::ensure(paths);
+    config::save_local_port(base, port).map_err(storage)?;
+    launch::ensure_profiles(base, config::DEFAULT_MODEL).map_err(storage)?;
+    launch::codex_serve_profile(base, &format!("http://127.0.0.1:{port}")).map_err(storage)?;
+    let _ = crate::skill::ensure(base);
     let admin = Admin {
         port,
         key: config::new_local_key(),
     };
-    config::write_json(&paths.home.join("circle/admin.json"), &admin).map_err(storage)?;
+    config::write_json(&cp.home.join("circle/admin.json"), &admin).map_err(storage)?;
     let shutdown = Arc::new(Notify::new());
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(node.clone().run());
     tasks.spawn(crate::antigravity::watch(node.donor.clone()));
-    let keep_fresh = config::read_json::<crate::engine::AppFile>(&paths.home.join("app.json"))
+    let keep_fresh = config::read_json::<AppFile>(&base.home.join("app.json"))
         .map(|f| f.keep_fresh)
         .unwrap_or(true);
     if keep_fresh {
@@ -306,16 +478,22 @@ pub async fn start(paths: &Paths, port: u16, renew: bool, init: &Value) -> Resul
         node,
         tasks,
         shutdown,
+        circle_id: circle_id.to_string(),
         port,
     })
 }
 
-async fn request_external(
-    paths: &Paths,
+pub async fn start(paths: &Paths, port: u16, renew: bool, init: &Value) -> Result<Service> {
+    let id = active_circle_id(paths).unwrap_or_else(|| "default".into());
+    start_circle(paths, &id, port, renew, init).await
+}
+
+async fn request_external_in(
+    cp: &Paths,
     args: &Value,
     limit: Duration,
 ) -> Option<(u16, Result<Value>)> {
-    let admin: Admin = config::read_json(&paths.home.join("circle/admin.json"))?;
+    let admin: Admin = config::read_json(&cp.home.join("circle/admin.json"))?;
     let target = net::Target::parse(&format!("http://127.0.0.1:{}", admin.port)).ok()?;
     let headers = vec![
         ("x-circle-key".into(), admin.key),
@@ -337,12 +515,13 @@ async fn request_external(
     Some((admin.port, parsed))
 }
 
-/// Checks whether a separate `relay circle start` process is currently running for `paths`.
-pub async fn probe_external(paths: &Paths) -> Option<(u16, Value)> {
+pub async fn probe_external_in(base: &Paths, id: &str) -> Option<(u16, Value)> {
+    let cp = circle_paths(base, id).ok()?;
     let (port, res) =
-        request_external(paths, &json!({"op": "peers"}), Duration::from_millis(1500)).await?;
+        request_external_in(&cp, &json!({"op": "peers"}), Duration::from_millis(1500)).await?;
     let mut val = res.ok()?;
     if let Some(obj) = val.as_object_mut() {
+        obj.insert("circle_id".into(), json!(id));
         obj.insert("external".into(), json!(true));
         obj.insert("running".into(), json!(true));
         obj.insert("port".into(), json!(port));
@@ -350,30 +529,78 @@ pub async fn probe_external(paths: &Paths) -> Option<(u16, Value)> {
     Some((port, val))
 }
 
-/// Leaves and removes this computer's Private Circle membership and identity key.
-/// Active rolling-window accounting and 429 benches are preserved in `circle/ledger.json`
-/// so leaving and creating a new circle cannot weaken budget limits. Local provider logins
-/// and any separate gateway membership are left untouched.
-pub async fn leave(paths: &Paths) -> Result<()> {
-    if request_external(paths, &json!({"op": "stop"}), Duration::from_millis(1500))
-        .await
-        .is_some()
-    {
-        for _ in 0..15 {
-            if probe_external(paths).await.is_none() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-    let keys = Paths {
-        home: paths.home.join("circle"),
+pub async fn probe_external(paths: &Paths) -> Option<(u16, Value)> {
+    let id = active_circle_id(paths)?;
+    probe_external_in(paths, &id).await
+}
+
+pub async fn stop_external_in(base: &Paths, id: &str) -> bool {
+    let Ok(cp) = circle_paths(base, id) else {
+        return false;
     };
-    let file = paths.home.join("circle.json");
-    if let Some(mut record) = config::read_json::<Record>(&file) {
-        record.ledger.prune();
-        if !record.ledger.is_empty() {
-            let _ = config::write_json(&keys.home.join("ledger.json"), &record.ledger);
+    if request_external_in(&cp, &json!({"op": "stop"}), Duration::from_millis(1500))
+        .await
+        .is_none()
+    {
+        return false;
+    }
+    for _ in 0..30 {
+        if probe_external_in(base, id).await.is_none() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+fn try_acquire_lock(cp: &Paths) -> Result<std::fs::File> {
+    let keys_dir = cp.home.join("circle");
+    config::make_dir(&keys_dir).map_err(storage)?;
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(keys_dir.join("lock"))
+        .map_err(storage)?;
+    lock.try_lock().map_err(|_| {
+        "Another Agent Relay process is still running this circle. Stop it first and try again."
+            .to_string()
+    })?;
+    Ok(lock)
+}
+
+/// Leaves and removes a specific Private Circle profile, carrying over active rolling-window
+/// charges and 429 benches into the shared `<base>/circle/ledger.json`.
+pub async fn leave_circle(base: &Paths, id: &str) -> Result<()> {
+    let cp = circle_paths(base, id)?;
+    let _ = stop_external_in(base, id).await;
+    let mut lock = None;
+    for _ in 0..30 {
+        if let Ok(f) = try_acquire_lock(&cp) {
+            lock = Some(f);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _lock = lock.ok_or_else(|| {
+        "Another Agent Relay process is still running this circle. Stop it first, then run leave again."
+            .to_string()
+    })?;
+    let keys = Paths {
+        home: cp.home.join("circle"),
+    };
+    let file = cp.home.join("circle.json");
+    if file.exists() {
+        if let Some(mut record) = config::read_json::<Record>(&file) {
+            record.ledger.prune();
+            if !record.ledger.is_empty() {
+                let shared_dir = base.home.join("circle");
+                let _ = config::make_dir(&shared_dir);
+                let _ = config::write_json(&shared_dir.join("ledger.json"), &record.ledger);
+            }
+        } else {
+            let _ = std::fs::copy(&file, cp.home.join("circle.json.bak"));
         }
     }
     for path in [&file, &keys.home.join("admin.json")] {
@@ -384,40 +611,93 @@ pub async fn leave(paths: &Paths) -> Result<()> {
         }
     }
     config::delete_device_key(&keys)?;
+    drop(_lock);
+    if id != "default" {
+        let _ = std::fs::remove_dir_all(&cp.home);
+    }
     Ok(())
 }
 
+pub async fn leave(paths: &Paths) -> Result<()> {
+    let id = active_circle_id(paths).unwrap_or_else(|| "default".into());
+    leave_circle(paths, &id).await
+}
+
 /// CLI edits go through the running owner. Never write a second copy of its ledger.
-/// When no circle process holds the lock, `peers`, `limits`, `pause`, and `revoke` can safely
-/// read/update `circle.json` under the same exclusive file lock.
 pub async fn command(paths: &Paths, args: &Value) -> Result<Value> {
     const OFF: &str =
         "Start the circle in another terminal with relay circle start, or open Circles in the app";
+    let requested_id = args["circle_id"].as_str().map(String::from);
+    let create_new = args["new"].as_bool().unwrap_or(false);
+    let id = if create_new && matches!(args["op"].as_str(), Some("create" | "join")) {
+        new_circle_id(paths)
+    } else {
+        requested_id
+            .or_else(|| active_circle_id(paths))
+            .unwrap_or_else(|| "default".into())
+    };
+    let cp = circle_paths(paths, &id)?;
     if args["op"] == "leave" {
-        leave(paths).await?;
-        return Ok(json!({"left": true, "configured": false, "running": false}));
+        leave_circle(paths, &id).await?;
+        let mut f: AppFile = config::read_json(&paths.home.join("app.json")).unwrap_or_default();
+        f.circle_started = false;
+        if f.active_circle == id {
+            f.active_circle = active_circle_id(paths).unwrap_or_default();
+        }
+        if f.active_connection == ActiveConnection::Circle && f.active_circle.is_empty() {
+            f.active_connection = if config::load_active(paths).is_ok() {
+                ActiveConnection::Paused
+            } else {
+                ActiveConnection::Auto
+            };
+        }
+        let _ = config::write_json(&paths.home.join("app.json"), &f);
+        return Ok(
+            json!({"left": true, "circle_id": id, "configured": configured(paths), "running": false}),
+        );
     }
-    if !configured(paths) && matches!(args["op"].as_str(), Some("create" | "join")) {
-        let node = open(paths, args).await?;
-        return Ok(node.view());
+    if !cp.home.join("circle.json").exists()
+        && matches!(args["op"].as_str(), Some("create" | "join"))
+    {
+        let node = open_in(paths, &cp, args).await?;
+        let mut f: AppFile = config::read_json(&paths.home.join("app.json")).unwrap_or_default();
+        f.active_connection = ActiveConnection::Circle;
+        f.active_circle = id.clone();
+        let _ = config::write_json(&paths.home.join("app.json"), &f);
+        let mut out = node.view();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("circle_id".into(), json!(id));
+        }
+        return Ok(out);
     }
     if args["op"] == "create" {
         return Err("You already have a circle".into());
     }
-    if let Some((_, res)) = request_external(paths, args, IO * 3).await {
-        return res;
-    }
     if args["op"] == "stop" {
-        return Ok(json!({"stopped": true, "configured": configured(paths), "running": false}));
+        let stopped = stop_external_in(paths, &id).await;
+        let mut f: AppFile = config::read_json(&paths.home.join("app.json")).unwrap_or_default();
+        f.circle_started = false;
+        let _ = config::write_json(&paths.home.join("app.json"), &f);
+        return Ok(json!({
+            "stopped": true,
+            "was_running": stopped,
+            "circle_id": id,
+            "configured": configured(paths),
+            "running": false,
+        }));
+    }
+    if let Some((_, res)) = request_external_in(&cp, args, IO * 3).await {
+        return res;
     }
     if matches!(
         args["op"].as_str(),
         Some("peers" | "limits" | "pause" | "revoke")
-    ) && configured(paths)
+    ) && cp.home.join("circle.json").exists()
     {
-        let node = open(paths, &json!({})).await?;
+        let node = open_in(paths, &cp, &json!({})).await?;
         let mut out = node.action(args).await?;
         if let Some(obj) = out.as_object_mut() {
+            obj.insert("circle_id".into(), json!(id));
             obj.insert("running".into(), json!(false));
             obj.insert("external".into(), json!(false));
         }
@@ -427,48 +707,76 @@ pub async fn command(paths: &Paths, args: &Value) -> Result<Value> {
 }
 
 impl crate::engine::Engine {
-    pub async fn circle(&self, args: Value) -> Result<Value> {
+    pub async fn circle(self: &Arc<Self>, args: Value) -> Result<Value> {
         let op = args["op"].as_str().unwrap_or("");
+        let create_new = args["new"].as_bool().unwrap_or(false);
+        let target_id = if create_new && matches!(op, "create" | "join") {
+            new_circle_id(&self.paths)
+        } else if let Some(cid) = args["circle_id"].as_str().filter(|s| !s.is_empty()) {
+            cid.to_string()
+        } else {
+            active_circle_id(&self.paths).unwrap_or_else(|| "default".into())
+        };
+        let cp = circle_paths(&self.paths, &target_id)?;
+
         if op == "leave" {
-            {
+            let prev = {
                 let mut service = self.circle_service.lock().await;
-                service.take();
+                if service.as_ref().is_some_and(|s| s.circle_id == target_id) {
+                    service.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(prev) = prev {
+                prev.stop().await;
             }
-            leave(&self.paths).await?;
-            self.set_circle_started(false)?;
-            self.set_external_circle(None);
+            leave_circle(&self.paths, &target_id).await?;
+            self.after_circle_left(&target_id)?;
             self.changed.notify_one();
-            return Ok(json!({"left": true, "configured": false, "running": false}));
+            return Ok(
+                json!({"left": true, "circle_id": target_id, "configured": configured(&self.paths), "running": false}),
+            );
         }
+
         let mut service = self.circle_service.lock().await;
         if op == "stop" {
-            let had_local = service.take().is_some();
+            let prev = if service.as_ref().is_some_and(|s| s.circle_id == target_id) {
+                service.take()
+            } else {
+                None
+            };
+            drop(service);
+            let had_local = prev.is_some();
+            if let Some(prev) = prev {
+                prev.stop().await;
+            }
             if !had_local {
-                let _ = request_external(
-                    &self.paths,
-                    &json!({"op": "stop"}),
-                    Duration::from_millis(1500),
-                )
-                .await;
+                let _ = stop_external_in(&self.paths, &target_id).await;
             }
             let _ = self.set_circle_started(false);
             self.set_external_circle(None);
+            self.clear_circle_boot_error();
             self.changed.notify_one();
-            let mut out = summary(&self.paths).unwrap_or_else(
-                || json!({"configured": configured(&self.paths), "running": false}),
-            );
+            let mut out = summary_in(&self.paths, &target_id)
+                .unwrap_or_else(|| json!({"circle_id": target_id, "configured": cp.home.join("circle.json").exists(), "running": false}));
             out["stopped"] = json!(true);
             return Ok(out);
         }
-        if let Some(running) = service.as_ref() {
+
+        // If THIS target circle is currently running in-process:
+        if let Some(running) = service.as_ref().filter(|s| s.circle_id == target_id) {
             if op == "start" {
+                self.clear_circle_boot_error();
                 return Ok(running.snapshot());
             }
             let node = running.node.clone();
             let port = running.port;
+            let cid = running.circle_id.clone();
             drop(service);
             let mut res = node.action(&args).await?;
             if res.get("code").is_none() && res.is_object() {
+                res["circle_id"] = json!(cid);
                 res["external"] = json!(false);
                 res["port"] = json!(port);
             }
@@ -477,16 +785,19 @@ impl crate::engine::Engine {
             }
             return Ok(res);
         }
-        // Check if an external CLI-owned Circle is running before claiming stopped or spawning a rival.
-        if let Some((port, ext_view)) = probe_external(&self.paths).await {
+
+        // Check if THIS target circle is running externally (e.g. via `relay circle start`):
+        if let Some((port, ext_view)) = probe_external_in(&self.paths, &target_id).await {
+            self.clear_circle_boot_error();
             if op == "peers" || op == "start" {
                 self.set_external_circle(Some((port, ext_view.clone())));
                 self.changed.notify_one();
                 return Ok(ext_view);
             }
-            if let Some((_, res)) = request_external(&self.paths, &args, IO * 3).await {
+            if let Some((_, res)) = request_external_in(&cp, &args, IO * 3).await {
                 let mut val = res?;
                 if val.get("code").is_none() && val.is_object() {
+                    val["circle_id"] = json!(target_id);
                     val["external"] = json!(true);
                     val["running"] = json!(true);
                     val["port"] = json!(port);
@@ -495,40 +806,84 @@ impl crate::engine::Engine {
                 self.changed.notify_one();
                 return Ok(val);
             }
-        } else {
+        } else if self.external_circle_id().as_deref() == Some(target_id.as_str()) {
             self.set_external_circle(None);
         }
+
         if op == "peers" {
-            return Ok(match detect_mode(&self.paths) {
-                Mode::Circle => summary(&self.paths)
-                    .unwrap_or_else(|| json!({"configured": true, "running": false})),
-                Mode::CorruptCircle => {
-                    json!({"configured": true, "corrupt": true, "running": false})
-                }
-                Mode::Conflict => {
-                    json!({"configured": true, "conflict": true, "running": false})
-                }
-                Mode::Gateway | Mode::None => {
-                    json!({"configured": false, "running": false})
-                }
-            });
+            if let Some(s) = summary_in(&self.paths, &target_id) {
+                return Ok(s);
+            }
+            if cp.home.join("circle.json").exists() {
+                return Ok(
+                    json!({"circle_id": target_id, "configured": true, "corrupt": true, "running": false}),
+                );
+            }
+            return Ok(json!({"circle_id": target_id, "configured": false, "running": false}));
         }
-        if matches!(op, "limits" | "pause" | "revoke") && configured(&self.paths) {
+
+        if matches!(op, "limits" | "pause" | "revoke") && cp.home.join("circle.json").exists() {
             drop(service);
-            let out = command(&self.paths, &args).await?;
+            let mut forwarded = args.clone();
+            forwarded["circle_id"] = json!(target_id);
+            let out = command(&self.paths, &forwarded).await?;
             self.changed.notify_one();
             return Ok(out);
         }
+
         if !matches!(op, "create" | "join" | "start") {
-            return Err("Start the circle first.".into());
+            return Err("Start this circle first.".into());
         }
         if self.is_joining() {
             return Err("Finish or cancel the gateway join in progress first.".into());
         }
-        let started = start(&self.paths, config::SERVE_PORT, false, &args).await?;
+        let _ = validate_init(&cp, &args)?;
+
+        // Stop any OTHER running circle or active gateway first (strictly one active pool at a time!).
+        let prev = service.take();
+        drop(service);
+        if let Some(prev) = prev {
+            prev.stop().await;
+        }
+        self.prepare_circle_active(&target_id).await?;
+
+        let mut service = self.circle_service.lock().await;
+        let started =
+            match start_circle(&self.paths, &target_id, config::SERVE_PORT, false, &args).await {
+                Ok(s) => s,
+                Err(e) => {
+                    if !cp.home.join("circle.json").exists() {
+                        let _ = self.after_circle_left(&target_id);
+                    }
+                    return Err(e);
+                }
+            };
+        let shutdown = started.shutdown_signal();
         let view = started.snapshot();
         *service = Some(started);
+        drop(service);
+
+        let engine = self.clone();
+        let cid_for_watch = target_id.clone();
+        tokio::spawn(async move {
+            shutdown.notified().await;
+            let prev = {
+                let mut svc = engine.circle_service.lock().await;
+                if svc.as_ref().is_some_and(|s| s.circle_id == cid_for_watch) {
+                    svc.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(prev) = prev {
+                prev.stop().await;
+            }
+            let _ = engine.set_circle_started(false);
+            engine.set_external_circle(None);
+            engine.changed.notify_one();
+        });
         let _ = self.set_circle_started(true);
+        self.clear_circle_boot_error();
         self.changed.notify_one();
         Ok(view)
     }

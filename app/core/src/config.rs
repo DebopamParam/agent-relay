@@ -263,6 +263,96 @@ pub fn load(paths: &Paths) -> Result<(Device, DeviceKey), String> {
     Ok((device, key))
 }
 
+/// Validates a gateway profile identifier (`"default"` for legacy `<home>/device.json`, or a
+/// short alphanumeric/underscore/dash id under `<home>/gateways/<id>/`).
+pub fn gateway_paths(base: &Paths, id: &str) -> Result<Paths, String> {
+    if id.is_empty() || id == "default" {
+        return Ok(base.clone());
+    }
+    if id.len() > 32
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Invalid gateway profile ID".into());
+    }
+    Ok(Paths {
+        home: base.home.join("gateways").join(id),
+    })
+}
+
+/// Allocates a new gateway profile id (`"default"` when no legacy gateway exists yet, else a
+/// unique `g_<hex>` folder under `<home>/gateways/`).
+pub fn new_gateway_id(base: &Paths) -> String {
+    if !base.device().exists() {
+        return "default".into();
+    }
+    for _ in 0..16 {
+        let id = format!("g_{}", protocol::token_hex(4));
+        if !base.home.join("gateways").join(&id).exists() {
+            return id;
+        }
+    }
+    format!("g_{}", protocol::token_hex(8))
+}
+
+/// Lists all saved gateway profile IDs (`"default"` + `<home>/gateways/*/` containing `device.json`).
+pub fn list_gateway_ids(base: &Paths) -> Vec<String> {
+    let mut ids = Vec::new();
+    if base.device().exists() {
+        ids.push("default".into());
+    }
+    let dir = base.home.join("gateways");
+    if let Ok(rd) = fs::read_dir(&dir) {
+        let mut extra: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().join("device.json").exists())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|id| gateway_paths(base, id).is_ok())
+            .collect();
+        extra.sort();
+        ids.extend(extra);
+    }
+    ids
+}
+
+/// Returns the active gateway profile ID from `app.json`, falling back to the first saved gateway.
+pub fn active_gateway_id(base: &Paths) -> Option<String> {
+    let saved = read_json::<serde_json::Value>(&base.home.join("app.json"))
+        .and_then(|v| v.get("active_gateway")?.as_str().map(String::from))
+        .unwrap_or_default();
+    if !saved.is_empty() {
+        if let Ok(gp) = gateway_paths(base, &saved) {
+            if gp.device().exists() {
+                return Some(saved);
+            }
+        }
+    }
+    list_gateway_ids(base).into_iter().next()
+}
+
+/// Returns the `Paths` for the active saved gateway profile (or `base` if none is saved).
+pub fn active_gateway_paths(base: &Paths) -> Paths {
+    active_gateway_id(base)
+        .and_then(|id| gateway_paths(base, &id).ok())
+        .unwrap_or_else(|| base.clone())
+}
+
+/// Loads the active saved gateway's device and key.
+pub fn load_active(base: &Paths) -> Result<(Device, DeviceKey), String> {
+    load(&active_gateway_paths(base))
+}
+
+/// Removes a saved gateway profile's device credentials and directory (for non-default profiles).
+pub fn delete_gateway_profile(base: &Paths, id: &str) -> Result<(), String> {
+    let gp = gateway_paths(base, id)?;
+    clear_device(&gp)?;
+    if !id.is_empty() && id != "default" {
+        let _ = fs::remove_dir_all(&gp.home);
+    }
+    Ok(())
+}
+
 /// Where the device key is kept: the login keychain on macOS (unless `RELAY_KEY_STORE=file`),
 /// a mode-600 file elsewhere.
 pub fn key_in_keychain() -> bool {

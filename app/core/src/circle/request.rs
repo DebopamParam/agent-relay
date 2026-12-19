@@ -401,7 +401,12 @@ impl Node {
                 _ => return fail(502, "Invalid circle response"),
             }
         }
-        fail(503, "No approved friend has capacity for this agent")
+        let mut resp = fail(503, "No approved friend has capacity for this agent");
+        resp.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-should-retry"),
+            axum::http::HeaderValue::from_static("false"),
+        );
+        resp
     }
 }
 

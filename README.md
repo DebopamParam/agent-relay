@@ -33,7 +33,7 @@ Pair separately with each friend. Bob and Charlie need their own pairing to keep
 <a id="team-pool"></a>
 ## Option 2 · Team pool
 
-**Have an invite?** Open the link, review the gateway and your permissions, then select **Open in Agent Relay** or paste the link into **Connections → Team Gateway**. Review the shares and press **Start**. Nothing is shared before that. Open **Connections** (or **Settings**) at any time to see your active mode, leave a gateway (`relay leave`) or leave a Private Circle (`relay circle leave`) and switch cleanly. You can skip the hosting steps.
+**Have an invite?** Open the link, review the gateway and your permissions, then select **Open in Agent Relay** or click **+ New connection → Team Gateway** in the sidebar. Review the shares and press **Start**. Nothing is shared before that. Keep multiple Team Gateways and multiple Private Circles saved side-by-side in the sidebar **Workspaces** switcher — click **Pause active workspace** or switch between independent screens at any time (strictly one workspace runs at a time, or run `relay use gateway [ID] | circle [ID] | pause`). You can skip the hosting steps.
 
 ### Host a gateway
 
@@ -120,6 +120,7 @@ The `.deb` puts `relay` on the PATH. With the AppImage, on a Mac or on Windows, 
 
 ```bash
 relay join 'https://relay.example.com/join#inv_…'  # once per computer; key in ~/.config/agent-relay (mode 600)
+relay use gateway | circle [ID] | pause            # switch active workspace (strictly one runs at a time)
 relay leave                                        # disconnect from the joined gateway and clear local device credentials
 relay web install                                  # install & start 24/7 systemd user service + web UI on 127.0.0.1:47900
 relay web                                          # run the full web app in foreground (forward via ssh -L 47900:127.0.0.1:47900 <host>)
@@ -169,7 +170,7 @@ relay claude
 relay agy
 ```
 
-Use both flags to share both ways. Repeating `approve` replaces the permissions. Add `--label "Friend"` to give a friend a local display name, and `--5h 500000 --week 2000000 --slots 1` to change an individual friend's defaults. Use `--providers none` with the same limits command (or `relay circle pause` / `resume`) to stop new spending. Run `relay circle revoke <id>` to disconnect a friend, `relay circle clear-invites` to invalidate unused invites, `relay circle stop` to stop a running circle, or `relay circle leave` to remove the circle and switch back to a Team Gateway. Use only one sharing device and app home per provider account.
+Use both flags to share both ways. Repeating `approve` replaces the permissions. Add `--label "Friend"` to give a friend a local display name, and `--5h 500000 --week 2000000 --slots 1` to change an individual friend's defaults. Use `--providers none` with the same limits command (or `relay circle pause` / `resume`) to stop new spending. Run `relay circle list` to see saved circles, `relay circle create "Name" --new` to add another circle, `relay use gateway | circle [ID] | pause` to switch active workspaces without deleting memberships, `relay circle revoke <id>` to disconnect a friend, `relay circle clear-invites` to invalidate unused invites, `relay circle stop` to stop a running circle, or `relay circle leave` to remove a circle. Use only one sharing device and app home per provider account.
 
 `relay serve` also starts an existing circle. Launchers reuse its loopback proxy or start it for the duration of the CLI. Bare agent commands keep using their own logins. `relay account --json` reports `"gateway": "circle"`. The client check tests local compatibility without spending quota. For an app with a custom Codex client name, set `RELAY_CODEX_CLIENTS` to the actual name on both computers before starting.
 

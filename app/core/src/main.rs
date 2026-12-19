@@ -30,9 +30,10 @@ use std::time::Duration;
 
 const HELP: &str = "relay: use or share Codex, Claude Code and Antigravity through a gateway or a private circle.
 
-  relay circle create <name> | join [invite-code]   omit the code to paste privately
-  relay circle start [--port P] [--new-key]         run the circle and local proxy (also relay serve)
-  relay circle invite | peers                       pair one friend or compare four words
+  relay circle list                                 list saved private circles
+  relay circle create <name> [--new] | join [code] [--new]  omit the code to paste privately
+  relay circle start [--circle ID] [--port P] [--new-key]   run the circle and local proxy (also relay serve)
+  relay circle invite | peers [--circle ID]         pair one friend or compare four words
                        add --json to any circle command for machine-readable output
   relay circle approve <id> --phrase 'four words here' [--label NAME] [--share] [--receive]
                        --share lets them spend quota, --receive lets them see prompts
@@ -40,9 +41,10 @@ const HELP: &str = "relay: use or share Codex, Claude Code and Antigravity throu
   relay circle limits --providers codex,claude,antigravity --5h N --week N --slots N
                        select authorized default logins and total token caps, or --providers none
   relay circle revoke <id>
-  relay circle leave | stop | pause | resume | clear-invites
+  relay circle leave | stop | pause | resume | clear-invites [--circle ID]
                        leave deletes local circle membership (active budget ledger kept)
 
+  relay use gateway [ID] | circle [ID] | pause      switch which saved workspace is active (one at a time)
   relay join <invite link> [--name NAME] [--force]
                        join the relay with the link the admin sent
   relay leave          leave the joined gateway and clear local device credentials
@@ -163,11 +165,18 @@ fn main() -> ExitCode {
             "claude" => run_agent("claude", rest, &paths).await,
             "agy" => run_agent("agy", rest, &paths).await,
             "circle" => cmd_circle(Args { rest }, &paths).await,
+            "use" => cmd_use(Args { rest }, &paths).await,
             "serve" if circle::detect_mode(&paths) == circle::Mode::Conflict => fail(
-                "Both gateway and private circle files exist in this app home. Run `relay leave` or `relay circle leave` first.",
+                "Both gateway and private circle profiles exist in this app home. Run `relay use gateway` or `relay use circle` first.",
+            ),
+            "serve" if circle::detect_mode(&paths) == circle::Mode::Paused => fail(
+                "Agent Relay is paused. Run `relay use gateway` or `relay use circle` first.",
             ),
             "serve" if circle::detect_mode(&paths) == circle::Mode::CorruptCircle => fail(
                 "Saved private circle state is unreadable. Run `relay circle leave` to reset it.",
+            ),
+            "serve" if circle::detect_mode(&paths) == circle::Mode::CorruptGateway => fail(
+                "Saved gateway credentials are incomplete. Run `relay leave` and join again.",
             ),
             "serve" if circle::detect_mode(&paths) == circle::Mode::Circle
                 && rest.iter().any(|a| a == "--share") =>
@@ -213,11 +222,100 @@ fn main() -> ExitCode {
     })
 }
 
+async fn cmd_use(mut args: Args, paths: &Paths) -> ExitCode {
+    if args.rest.is_empty() {
+        return fail("Usage: relay use gateway | circle [ID] | pause");
+    }
+    let target = args.rest.remove(0);
+    let circle_id = if !args.rest.is_empty() {
+        Some(args.rest.remove(0))
+    } else {
+        None
+    };
+    if let Err(e) = args.done() {
+        return fail(e);
+    }
+    let Some(parsed) = relay_core::engine::ActiveConnection::parse(&target) else {
+        return fail("Usage: relay use gateway | circle [ID] | pause");
+    };
+    let mut f: relay_core::engine::AppFile =
+        config::read_json(&paths.home.join("app.json")).unwrap_or_default();
+    match parsed {
+        relay_core::engine::ActiveConnection::Gateway => {
+            let gid = match circle_id.or_else(|| config::active_gateway_id(paths)) {
+                Some(id) => id,
+                None => {
+                    return fail(
+                        "No Team Gateway is joined yet. Run `relay join <invite link>` first.",
+                    )
+                }
+            };
+            let gp = match config::gateway_paths(paths, &gid) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
+            };
+            if config::load(&gp).is_err() {
+                return fail(format!("Team Gateway `{gid}` is missing or incomplete."));
+            }
+            if let Some(cid) = circle::active_circle_id(paths) {
+                let _ = circle::stop_external_in(paths, &cid).await;
+            }
+            f.active_connection = relay_core::engine::ActiveConnection::Gateway;
+            f.active_gateway = gid.clone();
+            f.circle_started = false;
+            if let Err(e) = config::write_json(&paths.home.join("app.json"), &f) {
+                return fail(e);
+            }
+            println!("Active connection set to Team Gateway `{gid}`.");
+        }
+        relay_core::engine::ActiveConnection::Circle => {
+            let cid = match circle_id.or_else(|| circle::active_circle_id(paths)) {
+                Some(id) => id,
+                None => {
+                    return fail(
+                        "No Private Circle exists yet. Run `relay circle create <name>` first.",
+                    )
+                }
+            };
+            let cp = match circle::circle_paths(paths, &cid) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
+            };
+            if !cp.home.join("circle.json").exists() {
+                return fail(format!("Private Circle `{cid}` was not found."));
+            }
+            f.active_connection = relay_core::engine::ActiveConnection::Circle;
+            f.active_circle = cid.clone();
+            if let Err(e) = config::write_json(&paths.home.join("app.json"), &f) {
+                return fail(e);
+            }
+            println!("Active connection set to Private Circle `{cid}`.");
+        }
+        relay_core::engine::ActiveConnection::Paused => {
+            if let Some(cid) = circle::active_circle_id(paths) {
+                let _ = circle::stop_external_in(paths, &cid).await;
+            }
+            f.active_connection = relay_core::engine::ActiveConnection::Paused;
+            f.circle_started = false;
+            if let Err(e) = config::write_json(&paths.home.join("app.json"), &f) {
+                return fail(e);
+            }
+            println!(
+                "Agent Relay paused. Run `relay use gateway` or `relay use circle` to resume."
+            );
+        }
+        relay_core::engine::ActiveConnection::Auto => {
+            return fail("Usage: relay use gateway | circle [ID] | pause");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 async fn cmd_leave(args: Args, paths: &Paths) -> ExitCode {
     if let Err(e) = args.done() {
         return fail(e);
     }
-    let gateway = config::load(paths).ok().map(|(d, _)| d.gateway);
+    let gateway = config::load_active(paths).ok().map(|(d, _)| d.gateway);
     let engine = relay_core::engine::Engine::new(paths.clone());
     if let Err(e) = engine.leave_relay().await {
         return fail(e);
@@ -236,8 +334,40 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
     } else {
         args.rest.remove(0)
     };
+    if action == "list" {
+        let as_json = args.flag("--json");
+        if let Err(e) = args.done() {
+            return fail(e);
+        }
+        let list = circle::list_circles(paths);
+        let active = circle::active_circle_id(paths);
+        if as_json {
+            println!("{}", json!({"active": active, "circles": list}));
+        } else if list.is_empty() {
+            println!("No private circles saved.");
+        } else {
+            for c in &list {
+                let id = c["id"].as_str().unwrap_or("");
+                let mark = if active.as_deref() == Some(id) {
+                    "*"
+                } else {
+                    " "
+                };
+                println!(
+                    "{mark} {id} · {} ({} friends)",
+                    c["name"].as_str().unwrap_or("Private circle"),
+                    c["peers"].as_u64().unwrap_or(0)
+                );
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     if action == "start" {
         let renew = args.flag("--new-key");
+        let cid = match args.value("--circle") {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        };
         let port = match args.parsed("--port") {
             Ok(v) => v.unwrap_or(config::SERVE_PORT),
             Err(e) => return fail(e),
@@ -245,7 +375,10 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
         if let Err(e) = args.done() {
             return fail(e);
         }
-        let service = match circle::start(paths, port, renew, &json!({})).await {
+        let target_id = cid
+            .or_else(|| circle::active_circle_id(paths))
+            .unwrap_or_else(|| "default".into());
+        let service = match circle::start_circle(paths, &target_id, port, renew, &json!({})).await {
             Ok(s) => s,
             Err(e) => return fail(e),
         };
@@ -260,6 +393,12 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
     let parsed = (|| -> Result<_, String> {
         let mut a = json!({"op":action});
         let as_json = args.flag("--json");
+        if args.flag("--new") {
+            a["new"] = json!(true);
+        }
+        if let Some(cid) = args.value("--circle")? {
+            a["circle_id"] = json!(cid);
+        }
         match action.as_str() {
             "create" if args.rest.len() == 1 => a["name"] = json!(args.rest.remove(0)),
             "join" if args.rest.len() <= 1 => {
@@ -506,7 +645,7 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-    let (device, key) = match config::load(paths) {
+    let (device, key) = match config::load_active(paths) {
         Ok(d) => d,
         Err(e) => return fail(e),
     };
@@ -646,7 +785,12 @@ async fn cmd_web(mut args: Args, paths: &Paths) -> ExitCode {
         Err(e) => return fail(format!("Cannot listen on 127.0.0.1:{port}: {e}")),
     };
     let bound = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-    if auto_start && config::load(paths).is_ok() && !engine.app_file().started {
+    let auto_start_gw = auto_start
+        && config::load_active(paths).is_ok()
+        && !engine
+            .app_file()
+            .gw_started(&config::active_gateway_id(paths).unwrap_or_else(|| "default".into()));
+    if auto_start_gw {
         let _ = relay_core::skill::ensure(paths);
         if let Err(e) = engine.start(None, engine.app_file().keep_fresh).await {
             say(&format!("! auto-start failed: {e}"));
@@ -873,13 +1017,21 @@ async fn run_agent(agent: &str, extra: Vec<String>, paths: &Paths) -> ExitCode {
     let mode = circle::detect_mode(paths);
     if mode == circle::Mode::Conflict {
         return fail(
-            "Both gateway and private circle files exist in this app home. Open Agent Relay to choose one, or run `relay leave` or `relay circle leave`.",
+            "Both gateway and private circle profiles exist in this app home. Open Agent Relay to choose one, or run `relay use gateway` or `relay use circle`.",
+        );
+    }
+    if mode == circle::Mode::Paused {
+        return fail(
+            "Agent Relay is paused. Resume Team Gateway or a Private Circle in Agent Relay (or run `relay use gateway` / `relay use circle`).",
         );
     }
     if mode == circle::Mode::CorruptCircle {
         return fail(
             "Saved private circle state is unreadable. Run `relay circle leave` to reset it.",
         );
+    }
+    if mode == circle::Mode::CorruptGateway {
+        return fail("Saved gateway credentials are incomplete. Run `relay leave` and join again.");
     }
     let (local, local_key) = if mode == circle::Mode::Circle {
         let port = account::proxy_port(paths, None);
@@ -899,7 +1051,7 @@ async fn run_agent(agent: &str, extra: Vec<String>, paths: &Paths) -> ExitCode {
         }
         (url, key)
     } else {
-        let (device, key) = match config::load(paths) {
+        let (device, key) = match config::load_active(paths) {
             Ok(d) => d,
             Err(e) => return fail(e),
         };
@@ -1016,7 +1168,7 @@ async fn cmd_send_logs(args: Args, paths: &Paths) -> ExitCode {
     if let Err(e) = args.done() {
         return fail(e);
     }
-    let (device, key) = match config::load(paths) {
+    let (device, key) = match config::load_active(paths) {
         Ok(d) => d,
         Err(e) => return fail(e),
     };
@@ -1044,7 +1196,7 @@ async fn cmd_ask_donors(args: Args, paths: &Paths) -> ExitCode {
     if let Err(e) = args.done() {
         return fail(e);
     }
-    let (device, key) = match config::load(paths) {
+    let (device, key) = match config::load_active(paths) {
         Ok(d) => d,
         Err(e) => return fail(e),
     };
@@ -1078,7 +1230,7 @@ async fn cmd_pool(mut args: Args, paths: &Paths) -> ExitCode {
     if let Err(e) = args.done() {
         return fail(e);
     }
-    let (device, key) = match config::load(paths) {
+    let (device, key) = match config::load_active(paths) {
         Ok(d) => d,
         Err(e) => return fail(e),
     };
@@ -1123,7 +1275,7 @@ async fn cmd_status(mut args: Args, paths: &Paths) -> ExitCode {
     if let Err(e) = args.done() {
         return fail(e);
     }
-    let (device, key) = match config::load(paths) {
+    let (device, key) = match config::load_active(paths) {
         Ok(d) => d,
         Err(e) => return fail(e),
     };

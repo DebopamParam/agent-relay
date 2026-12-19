@@ -76,9 +76,6 @@ fn percent_decode(raw: &str) -> Option<String> {
 
 /// Joins and saves the device. `name` is what the dashboard shows.
 pub async fn join(paths: &Paths, link: &str, name: &str) -> Result<Device, String> {
-    if crate::circle::configured(paths) {
-        return Err("Use a separate app home for gateway membership".into());
-    }
     let (gateway, token) = parse_link(link)?;
     let target = Target::parse(&gateway)?;
     let key = DeviceKey::generate();

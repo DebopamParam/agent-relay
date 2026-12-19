@@ -114,19 +114,7 @@ impl Node {
 
     async fn check_logins(self: Arc<Self>) {
         loop {
-            let providers = {
-                let st = self.lock();
-                if st
-                    .record
-                    .peers
-                    .values()
-                    .any(|p| p.approved && p.may_consume)
-                {
-                    st.record.providers.clone()
-                } else {
-                    Vec::new()
-                }
-            };
+            let providers = self.lock().record.providers.clone();
             let donor = self.donor.clone();
             let logins = tokio::task::spawn_blocking(move || {
                 donor.reload_owner();

@@ -169,7 +169,10 @@ impl Node {
             .endpoint
             .connect(addr.clone(), ALPN)
             .await
-            .map_err(failed)?;
+            .map_err(|_| {
+                "Could not reach the friend who sent this invite. Make sure their Agent Relay app is open and running."
+                    .to_string()
+            })?;
         let (mut tx, mut rx) = conn.open_bi().await.map_err(failed)?;
         mesh::write(
             &mut tx,

@@ -61,6 +61,43 @@ impl UpdateSource {
     }
 }
 
+/// Which saved connection profile is currently active in this app home.
+/// Strictly one connection (Team Gateway OR one Private Circle, OR Paused) runs at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActiveConnection {
+    /// Legacy single-profile automatic selection (Gateway if only device.json, Circle if only circle.json).
+    #[default]
+    Auto,
+    /// Team Gateway is active; saved Private Circles stay stopped.
+    Gateway,
+    /// A Private Circle (`active_circle`) is active; any saved Team Gateway stays stopped.
+    Circle,
+    /// All saved connections are paused without removing their saved state.
+    Paused,
+}
+
+impl ActiveConnection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gateway => "gateway",
+            Self::Circle => "circle",
+            Self::Paused => "paused",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "gateway" | "relay" => Some(Self::Gateway),
+            "circle" => Some(Self::Circle),
+            "pause" | "paused" | "none" | "off" => Some(Self::Paused),
+            _ => None,
+        }
+    }
+}
+
 /// Validates and normalizes an update server base URL (HTTPS required, except loopback HTTP for
 /// local tests). Rejects whitespace, control chars, query/fragment, and embedded credentials.
 pub fn clean_update_url(raw: &str) -> Result<String, String> {
@@ -97,6 +134,17 @@ pub fn clean_update_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Per-gateway metadata for additional saved Team Gateway profiles (`id != "default"`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GatewayProfileMeta {
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub hosted: std::collections::BTreeMap<String, crate::hosted::Consent>,
+}
+
 /// `app.json` in the app home: what the app itself remembers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppFile {
@@ -128,10 +176,99 @@ pub struct AppFile {
     /// Private Circle was running when the app last closed or updated, so resume it at boot.
     #[serde(default)]
     pub circle_started: bool,
+    /// Which saved connection profile is currently active (strictly one at a time, or paused).
+    #[serde(default)]
+    pub active_connection: ActiveConnection,
+    /// Which saved Private Circle profile is active (`"default"` for `<home>/circle.json`,
+    /// or a profile id under `<home>/circles/<id>/`).
+    #[serde(default)]
+    pub active_circle: String,
+    /// Which saved Team Gateway profile is active (`"default"` for `<home>/device.json`,
+    /// or a profile id under `<home>/gateways/<id>/`).
+    #[serde(default)]
+    pub active_gateway: String,
+    /// Per-gateway metadata (`started`, `name`, `hosted`) for additional saved gateways.
+    #[serde(default)]
+    pub gateway_profiles: std::collections::BTreeMap<String, GatewayProfileMeta>,
     /// Saved remote owner-control links for Gateway-direct grants that were not confirmed wiped
     /// before this computer left the gateway offline.
     #[serde(default)]
     pub pending_revocations: Vec<crate::hosted::PendingRevocation>,
+}
+
+impl AppFile {
+    pub fn gw_started(&self, id: &str) -> bool {
+        if id.is_empty() || id == "default" {
+            self.started
+        } else {
+            self.gateway_profiles.get(id).is_some_and(|m| m.started)
+        }
+    }
+
+    pub fn set_gw_started(&mut self, id: &str, started: bool) {
+        if id.is_empty() || id == "default" {
+            self.started = started;
+        } else {
+            self.gateway_profiles.entry(id.into()).or_default().started = started;
+        }
+    }
+
+    pub fn gw_name(&self, id: &str) -> &str {
+        if id.is_empty() || id == "default" {
+            &self.name
+        } else {
+            self.gateway_profiles
+                .get(id)
+                .map(|m| m.name.as_str())
+                .unwrap_or("")
+        }
+    }
+
+    pub fn set_gw_name(&mut self, id: &str, name: String) {
+        if id.is_empty() || id == "default" {
+            self.name = name;
+        } else {
+            self.gateway_profiles.entry(id.into()).or_default().name = name;
+        }
+    }
+
+    pub fn gw_hosted(
+        &self,
+        id: &str,
+    ) -> &std::collections::BTreeMap<String, crate::hosted::Consent> {
+        static EMPTY: std::sync::OnceLock<
+            std::collections::BTreeMap<String, crate::hosted::Consent>,
+        > = std::sync::OnceLock::new();
+        if id.is_empty() || id == "default" {
+            &self.hosted
+        } else {
+            self.gateway_profiles
+                .get(id)
+                .map(|m| &m.hosted)
+                .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+        }
+    }
+
+    pub fn gw_hosted_mut(
+        &mut self,
+        id: &str,
+    ) -> &mut std::collections::BTreeMap<String, crate::hosted::Consent> {
+        if id.is_empty() || id == "default" {
+            &mut self.hosted
+        } else {
+            &mut self.gateway_profiles.entry(id.into()).or_default().hosted
+        }
+    }
+
+    pub fn clear_gw_meta(&mut self, id: &str) {
+        if id.is_empty() || id == "default" {
+            self.started = false;
+            self.name.clear();
+            self.hosted.clear();
+        } else {
+            self.gateway_profiles.remove(id);
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -152,6 +289,10 @@ impl Default for AppFile {
             update_source: UpdateSource::Official,
             update_url: String::new(),
             circle_started: false,
+            active_connection: ActiveConnection::Auto,
+            active_circle: String::new(),
+            active_gateway: String::new(),
+            gateway_profiles: Default::default(),
             pending_revocations: Vec::new(),
         }
     }
@@ -221,8 +362,16 @@ impl Engine {
         self.paths.logs().join("app.log")
     }
 
+    fn active_gw_id(&self) -> String {
+        config::active_gateway_id(&self.paths).unwrap_or_else(|| "default".into())
+    }
+
+    fn active_gw_paths(&self) -> Paths {
+        config::active_gateway_paths(&self.paths)
+    }
+
     fn joined(&self) -> Option<(Device, protocol::DeviceKey)> {
-        config::load(&self.paths).ok()
+        config::load_active(&self.paths).ok()
     }
 
     /// The gateway this computer joined.
@@ -314,6 +463,161 @@ impl Engine {
         self.lock().external_circle = ext;
     }
 
+    pub(crate) fn external_circle_id(&self) -> Option<String> {
+        self.lock()
+            .external_circle
+            .as_ref()
+            .and_then(|(_, v)| v["circle_id"].as_str().map(String::from))
+    }
+
+    pub(crate) fn clear_circle_boot_error(&self) {
+        self.lock().circle_boot_error = None;
+    }
+
+    /// Stops only the gateway session/preview while keeping saved `device.json` / `owner.json`
+    /// intact so the person can pause or switch back later without re-enrolling.
+    async fn stop_gateway_only(&self) {
+        let (session, preview) = {
+            let mut st = self.lock();
+            st.start_error = None;
+            st.proxy_error = None;
+            (st.session.take(), st.preview.take())
+        };
+        if let Some(p) = preview {
+            p.shutdown();
+        }
+        if let Some(s) = session {
+            s.stop().await;
+        }
+    }
+
+    /// Transitions the home to activate `circle_id`: stops any running gateway session first
+    /// (preserving saved gateway files) and records the active circle in `app.json`.
+    pub(crate) async fn prepare_circle_active(&self, circle_id: &str) -> Result<(), String> {
+        self.stop_gateway_only().await;
+        if let Some(ext_id) = self.external_circle_id() {
+            if ext_id != circle_id {
+                let _ = crate::circle::stop_external_in(&self.paths, &ext_id).await;
+                self.set_external_circle(None);
+            }
+        }
+        let mut f = self.app_file();
+        f.active_connection = ActiveConnection::Circle;
+        f.active_circle = circle_id.to_string();
+        self.save_app_file(&f)
+    }
+
+    /// Updates `app.json` cleanly after a circle profile is left or fails initial creation.
+    pub(crate) fn after_circle_left(&self, circle_id: &str) -> Result<(), String> {
+        self.clear_circle_boot_error();
+        if self.external_circle_id().as_deref() == Some(circle_id) {
+            self.set_external_circle(None);
+        }
+        let mut f = self.app_file();
+        f.circle_started = false;
+        let next_circle = crate::circle::list_circles(&self.paths)
+            .into_iter()
+            .find_map(|c| c["id"].as_str().map(String::from))
+            .filter(|id| id != circle_id);
+        if f.active_circle == circle_id {
+            f.active_circle = next_circle.clone().unwrap_or_default();
+        }
+        if f.active_connection == ActiveConnection::Circle && f.active_circle.is_empty() {
+            f.active_connection = if self.joined().is_some() {
+                ActiveConnection::Paused
+            } else {
+                ActiveConnection::Auto
+            };
+        }
+        self.save_app_file(&f)
+    }
+
+    /// Switches which saved connection profile is active (strictly one at a time, or paused),
+    /// without deleting any saved gateway membership or circle peers.
+    pub async fn switch_connection(
+        self: &Arc<Self>,
+        target: &str,
+        circle_id: Option<String>,
+    ) -> Result<(), String> {
+        let parsed = ActiveConnection::parse(target).ok_or("Choose gateway, circle, or pause.")?;
+        match parsed {
+            ActiveConnection::Paused => {
+                self.stop_gateway_only().await;
+                let prev = self.circle_service.lock().await.take();
+                if let Some(prev) = prev {
+                    prev.stop().await;
+                }
+                if let Some(ext_id) = self
+                    .external_circle_id()
+                    .or_else(|| crate::circle::active_circle_id(&self.paths))
+                {
+                    let _ = crate::circle::stop_external_in(&self.paths, &ext_id).await;
+                }
+                self.set_external_circle(None);
+                self.clear_circle_boot_error();
+                let mut f = self.app_file();
+                f.circle_started = false;
+                f.active_connection = ActiveConnection::Paused;
+                self.save_app_file(&f)?;
+                crate::say("■ connection paused");
+                self.changed.notify_one();
+                Ok(())
+            }
+            ActiveConnection::Gateway => {
+                let gid = circle_id
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| config::active_gateway_id(&self.paths))
+                    .ok_or("Join a Team Gateway first.")?;
+                let gp = config::gateway_paths(&self.paths, &gid)?;
+                if config::load(&gp).is_err() {
+                    return Err("That Team Gateway profile is missing or incomplete.".into());
+                }
+                self.stop_gateway_only().await;
+                let prev = self.circle_service.lock().await.take();
+                if let Some(prev) = prev {
+                    prev.stop().await;
+                }
+                if let Some(ext_id) = self
+                    .external_circle_id()
+                    .or_else(|| crate::circle::active_circle_id(&self.paths))
+                {
+                    let _ = crate::circle::stop_external_in(&self.paths, &ext_id).await;
+                }
+                self.set_external_circle(None);
+                self.clear_circle_boot_error();
+                let mut f = self.app_file();
+                f.circle_started = false;
+                f.active_gateway = gid.clone();
+                f.active_connection = ActiveConnection::Gateway;
+                self.save_app_file(&f)?;
+                if f.gw_started(&gid) {
+                    self.start_session().await?;
+                } else {
+                    self.start_preview();
+                }
+                crate::say(&format!("● switched to Team Gateway ({gid})"));
+                self.changed.notify_one();
+                Ok(())
+            }
+            ActiveConnection::Circle => {
+                let cid = circle_id
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| crate::circle::active_circle_id(&self.paths))
+                    .ok_or("Create or join a Private Circle first.")?;
+                let cp = crate::circle::circle_paths(&self.paths, &cid)?;
+                if !cp.home.join("circle.json").exists() {
+                    return Err("That Private Circle was not found.".into());
+                }
+                self.circle(json!({"op": "start", "circle_id": cid}))
+                    .await?;
+                crate::say(&format!("● switched to Private Circle ({cid})"));
+                self.changed.notify_one();
+                Ok(())
+            }
+            ActiveConnection::Auto => Err("Choose gateway, circle, or pause.".into()),
+        }
+    }
+
     pub(crate) fn is_joining(&self) -> bool {
         self.lock().joining
     }
@@ -359,27 +663,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Resolves an ambiguous home containing both `device.json` and `circle.json` by keeping one
-    /// mode and cleanly removing the other (never touching local provider logins).
+    /// Resolves an ambiguous home containing both `device.json` and `circle.json` by activating
+    /// the chosen connection while keeping the other saved and paused (never deleting either).
     pub async fn resolve_conflict(self: &Arc<Self>, keep: &str) -> Result<(), String> {
         match keep {
-            "gateway" => {
-                {
-                    let mut service = self.circle_service.lock().await;
-                    service.take();
-                }
-                crate::circle::leave(&self.paths).await?;
-                self.set_circle_started(false)?;
-                self.set_external_circle(None);
-                self.boot().await;
-                self.changed.notify_one();
-                Ok(())
-            }
-            "circle" => {
-                self.leave_relay().await?;
-                self.changed.notify_one();
-                Ok(())
-            }
+            "gateway" | "circle" => self.switch_connection(keep, None).await,
             _ => Err("Choose either gateway or circle.".into()),
         }
     }
@@ -393,15 +681,22 @@ impl Engine {
             restore_windows_cli();
         }
         match crate::circle::detect_mode(&self.paths) {
-            crate::circle::Mode::Conflict | crate::circle::Mode::CorruptCircle => return,
+            crate::circle::Mode::Conflict
+            | crate::circle::Mode::CorruptCircle
+            | crate::circle::Mode::CorruptGateway
+            | crate::circle::Mode::Paused
+            | crate::circle::Mode::None => return,
             crate::circle::Mode::Circle => {
-                if let Some(ext) = crate::circle::probe_external(&self.paths).await {
+                let Some(cid) = crate::circle::active_circle_id(&self.paths) else {
+                    return;
+                };
+                if let Some(ext) = crate::circle::probe_external_in(&self.paths, &cid).await {
                     self.set_external_circle(Some(ext));
                     self.changed.notify_one();
                     return;
                 }
                 if self.app_file().circle_started {
-                    match self.circle(json!({"op": "start"})).await {
+                    match self.circle(json!({"op": "start", "circle_id": cid})).await {
                         Ok(_) => self.lock().circle_boot_error = None,
                         Err(e) => self.lock().circle_boot_error = Some(e),
                     }
@@ -409,13 +704,13 @@ impl Engine {
                 }
                 return;
             }
-            crate::circle::Mode::None => return,
             crate::circle::Mode::Gateway => {}
         }
         if self.joined().is_none() {
             return;
         }
-        if self.app_file().started {
+        let gid = self.active_gw_id();
+        if self.app_file().gw_started(&gid) {
             if let Err(e) = self.start_session().await {
                 self.lock().start_error = Some(e);
             }
@@ -438,15 +733,15 @@ impl Engine {
         }
         if self.joined().is_some() {
             self.lock().notice = Some(
-                "This computer already joined a relay, so the new invite was not used. Open Connections to switch."
+                "This computer already joined a Team Gateway, so the new invite was not used. Leave it in Team Gateway Settings to join a different one."
                     .into(),
             );
             self.changed.notify_one();
             return;
         }
-        if crate::circle::configured(&self.paths) {
+        if self.circle_live_snapshot().is_some() {
             self.lock().notice = Some(
-                "This computer is configured for a Private Circle, so the gateway invite was not used. Open Connections to switch."
+                "A Private Circle is running, so the gateway invite was not used automatically. Open Team Gateway in the sidebar to pause and join."
                     .into(),
             );
             self.changed.notify_one();
@@ -469,29 +764,35 @@ impl Engine {
         } else {
             name.chars().take(40).collect()
         };
-        if crate::circle::configured(&self.paths) {
-            return Err(
-                "Leave your Private Circle in Connections first before joining a gateway.".into(),
-            );
-        }
         let my_gen = {
             let mut st = self.lock();
             if st.joining {
                 return Err("Already joining.".into());
-            }
-            if self.joined().is_some() {
-                return Err("This computer already joined a relay.".into());
             }
             st.joining = true;
             st.join_gen = st.join_gen.saturating_add(1);
             st.join_error = None;
             st.join_gen
         };
-        let paths = self.paths.clone();
+        let gid = config::new_gateway_id(&self.paths);
+        let gp = match config::gateway_paths(&self.paths, &gid) {
+            Ok(p) => p,
+            Err(e) => {
+                let mut st = self.lock();
+                if st.join_gen == my_gen {
+                    st.joining = false;
+                    st.join_error = Some(e.clone());
+                }
+                return Err(e);
+            }
+        };
         let link_for_task = link.clone();
         let name_for_task = name.clone();
+        let gp_for_task = gp.clone();
         let handle =
-            tokio::spawn(async move { join::join(&paths, &link_for_task, &name_for_task).await });
+            tokio::spawn(
+                async move { join::join(&gp_for_task, &link_for_task, &name_for_task).await },
+            );
         self.lock().join_abort = Some(handle.abort_handle());
         self.changed.notify_one();
         let joined = match handle.await {
@@ -507,16 +808,29 @@ impl Engine {
         }
         let out = match joined {
             Ok(device) => {
+                // Stop any previously active gateway or circle (keeping saved profiles intact).
+                self.stop_gateway_only().await;
+                let prev = self.circle_service.lock().await.take();
+                if let Some(prev) = prev {
+                    prev.stop().await;
+                }
+                if let Some(ext_id) = self.external_circle_id() {
+                    let _ = crate::circle::stop_external_in(&self.paths, &ext_id).await;
+                    self.set_external_circle(None);
+                }
                 if device.uses() {
                     let _ = launch::ensure_profiles(&self.paths, config::DEFAULT_MODEL);
                 }
                 let mut f = self.app_file();
-                f.name = name.clone();
-                f.started = false;
+                f.active_gateway = gid.clone();
+                f.set_gw_name(&gid, name.clone());
+                f.set_gw_started(&gid, false);
+                f.circle_started = false;
+                f.active_connection = ActiveConnection::Gateway;
                 let _ = self.save_app_file(&f);
                 crate::say(&format!(
-                    "joined {} as {} (device {})",
-                    device.gateway, name, device.device_id
+                    "joined {} as {} (device {}, profile {})",
+                    device.gateway, name, device.device_id, gid
                 ));
                 self.start_preview();
                 Ok(())
@@ -574,7 +888,7 @@ impl Engine {
         if let Some(d) = self.lock().session.as_ref().and_then(|s| s.donor.clone()) {
             return d.owner();
         }
-        let data: Value = config::read_json(&self.paths.owner()).unwrap_or(Value::Null);
+        let data: Value = config::read_json(&self.active_gw_paths().owner()).unwrap_or(Value::Null);
         policy::clean_owner(&data)
     }
 
@@ -585,12 +899,13 @@ impl Engine {
             d.set_owner(&owner.to_json());
             return Ok(());
         }
-        let old: Value = config::read_json(&self.paths.owner()).unwrap_or(Value::Null);
+        let path = self.active_gw_paths().owner();
+        let old: Value = config::read_json(&path).unwrap_or(Value::Null);
         let mut saved = owner.to_json();
         if let Some(k) = old.get("key") {
             saved["key"] = k.clone();
         }
-        config::write_json(&self.paths.owner(), &saved).map_err(|e| e.to_string())
+        config::write_json(&path, &saved).map_err(|e| e.to_string())
     }
 
     /// Start on first run: save the person's chosen shares, then start sharing
@@ -608,8 +923,9 @@ impl Engine {
             owner.shares = wanted.shares;
             self.save_owner(&logic::clamp_owner(&owner, &admin))?;
         }
+        let gid = self.active_gw_id();
         let mut f = self.app_file();
-        f.started = true;
+        f.set_gw_started(&gid, true);
         f.keep_fresh = keep_fresh;
         self.save_app_file(&f)?;
         let preview = self.lock().preview.take();
@@ -700,52 +1016,64 @@ impl Engine {
         if let Some(s) = session {
             s.stop().await;
         }
-        let mut circle = self.circle_service.lock().await;
-        circle.take();
+        let prev = self.circle_service.lock().await.take();
+        if let Some(prev) = prev {
+            prev.stop().await;
+        }
     }
 
-    /// Leaves the currently joined gateway: attempts to revoke any active Gateway-direct grants
-    /// while connected, saves a remote owner-control recovery record for any grant not confirmed
-    /// wiped, stops the session, clears `device.json` / device key / `owner.json`, and resets
-    /// gateway state in `app.json` so the app returns cleanly to the Connections screen. Local
-    /// provider logins are never touched.
-    pub async fn leave_relay(&self) -> Result<(), String> {
+    /// Leaves a specific saved gateway profile (or the active one when `gateway_id` is `None`).
+    /// Attempts to revoke any active Gateway-direct grants while connected, saves a remote
+    /// owner-control recovery record for any grant not confirmed wiped, stops the session if this
+    /// gateway was running, and deletes only that gateway profile's credentials. Local provider
+    /// logins, other saved gateways, and Private Circles are never touched.
+    pub async fn leave_gateway(&self, gateway_id: Option<&str>) -> Result<(), String> {
         let _change = self.settings_change.lock().await;
         let mut f = self.app_file();
-        let joined = self.joined();
+        let active_id = self.active_gw_id();
+        let gid = gateway_id
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| active_id.clone());
+        let is_active_gw = gid == active_id;
+        let gp = config::gateway_paths(&self.paths, &gid)?;
+        let joined = config::load(&gp).ok();
+        let hosted_map = f.gw_hosted(&gid).clone();
         let mut confirmed_revoked = std::collections::BTreeSet::new();
         let mut remote_until: std::collections::BTreeMap<String, u64> = Default::default();
-        if !f.hosted.is_empty() {
-            let link = self.lock().session.as_ref().map(|s| s.link.clone());
-            if let Some(link) = link {
-                let ids: Vec<String> = f.hosted.keys().cloned().collect();
-                for id in &ids {
-                    if let Some(st) = link.hosted.state(id) {
-                        if let Some(u) = st.until {
-                            remote_until.insert(id.clone(), u as u64);
+        if !hosted_map.is_empty() {
+            if is_active_gw {
+                let link = self.lock().session.as_ref().map(|s| s.link.clone());
+                if let Some(link) = link {
+                    let ids: Vec<String> = hosted_map.keys().cloned().collect();
+                    for id in &ids {
+                        if let Some(st) = link.hosted.state(id) {
+                            if let Some(u) = st.until {
+                                remote_until.insert(id.clone(), u as u64);
+                            }
                         }
+                        link.hosted.stop(id);
                     }
-                    link.hosted.stop(id);
-                }
-                link.changed.notify_one();
-                for _ in 0..20 {
-                    if !link.connected()
-                        || ids
-                            .iter()
-                            .all(|id| link.hosted.state(id).is_some_and(|s| s.state == "revoked"))
-                    {
-                        break;
+                    link.changed.notify_one();
+                    for _ in 0..20 {
+                        if !link.connected()
+                            || ids.iter().all(|id| {
+                                link.hosted.state(id).is_some_and(|s| s.state == "revoked")
+                            })
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                for id in &ids {
-                    if link.hosted.state(id).is_some_and(|s| s.state == "revoked") {
-                        confirmed_revoked.insert(id.clone());
+                    for id in &ids {
+                        if link.hosted.state(id).is_some_and(|s| s.state == "revoked") {
+                            confirmed_revoked.insert(id.clone());
+                        }
                     }
                 }
             }
             if let Some((device, key)) = &joined {
-                for (id, consent) in &f.hosted {
+                for (id, consent) in &hosted_map {
                     if confirmed_revoked.contains(id) {
                         continue;
                     }
@@ -758,33 +1086,49 @@ impl Engine {
                 }
             }
         }
-        // Only stop the gateway session/preview; never touch a separate circle service if resolving
-        // a conflict.
-        let (session, preview) = {
-            let mut st = self.lock();
-            (st.session.take(), st.preview.take())
-        };
-        if let Some(p) = preview {
-            p.shutdown();
+        if is_active_gw {
+            let (session, preview) = {
+                let mut st = self.lock();
+                (st.session.take(), st.preview.take())
+            };
+            if let Some(p) = preview {
+                p.shutdown();
+            }
+            if let Some(s) = session {
+                s.stop().await;
+            }
         }
-        if let Some(s) = session {
-            s.stop().await;
+        config::delete_gateway_profile(&self.paths, &gid)?;
+        f.clear_gw_meta(&gid);
+        let remaining_gws = config::list_gateway_ids(&self.paths);
+        if remaining_gws.is_empty() {
+            f.disabled_defaults.clear();
+            f.shared_folders.clear();
         }
-        config::clear_device(&self.paths)?;
-        f.started = false;
-        f.hosted.clear();
-        f.name.clear();
-        f.disabled_defaults.clear();
-        f.shared_folders.clear();
+        if is_active_gw {
+            f.active_gateway = remaining_gws.first().cloned().unwrap_or_default();
+            if !remaining_gws.is_empty() || crate::circle::configured(&self.paths) {
+                if f.active_connection != ActiveConnection::Circle {
+                    f.active_connection = ActiveConnection::Paused;
+                }
+            } else {
+                f.active_connection = ActiveConnection::Auto;
+            }
+        }
         self.save_app_file(&f)?;
-        let ext = self.lock().external_circle.clone();
-        let mut st = self.lock();
-        *st = St::default();
-        st.external_circle = ext;
-        drop(st);
-        crate::say("■ left relay");
+        if is_active_gw {
+            let ext = self.lock().external_circle.clone();
+            let mut st = self.lock();
+            *st = St::default();
+            st.external_circle = ext;
+        }
+        crate::say(&format!("■ left relay ({gid})"));
         self.changed.notify_one();
         Ok(())
+    }
+
+    pub async fn leave_relay(&self) -> Result<(), String> {
+        self.leave_gateway(None).await
     }
 
     /// The agents this device shares (from the invite).
@@ -915,8 +1259,9 @@ impl Engine {
 
     pub fn owner_link(&self, id: &str) -> Result<String, String> {
         let (device, key) = self.joined().ok_or("No joined device.")?;
+        let gid = self.active_gw_id();
         self.app_file()
-            .hosted
+            .gw_hosted(&gid)
             .get(id)
             .and_then(|c| c.owner_link(&device, &key))
             .ok_or("No hosted login.".into())
@@ -924,6 +1269,7 @@ impl Engine {
 
     pub async fn set_hosted(self: &Arc<Self>, id: &str, enabled: bool) -> Result<(), String> {
         let _change = self.settings_change.lock().await;
+        let gid = self.active_gw_id();
         let mut f = self.app_file();
         let link = self
             .lock()
@@ -932,7 +1278,7 @@ impl Engine {
             .map(|s| s.link.clone())
             .ok_or("Start sharing first.")?;
         if enabled {
-            if f.hosted.contains_key(id) {
+            if f.gw_hosted(&gid).contains_key(id) {
                 return Err("Stop the previous grant first.".into());
             }
             let candidate = self
@@ -963,12 +1309,10 @@ impl Engine {
                 .get(p.as_str())
                 .and(welcome.hosted_access)
                 .ok_or("Hosting unavailable.")?;
-            f.hosted.insert(
-                id.into(),
-                crate::hosted::Consent::new(&link.device, donor, p, account, &access)?,
-            );
+            let consent = crate::hosted::Consent::new(&link.device, donor, p, account, &access)?;
+            f.gw_hosted_mut(&gid).insert(id.into(), consent);
         } else {
-            let Some(c) = f.hosted.get_mut(id) else {
+            let Some(c) = f.gw_hosted_mut(&gid).get_mut(id) else {
                 return Ok(());
             };
             c.pending = true;
@@ -985,7 +1329,7 @@ impl Engine {
             if !link.hosted.state(id).is_some_and(|s| s.state == "revoked") {
                 return Err("Removal pending. The gateway has not confirmed the wipe. Use remote controls or revoke access with the provider.".into());
             }
-            let c = f.hosted.remove(id).expect("marked pending");
+            let c = f.gw_hosted_mut(&gid).remove(id).expect("marked pending");
             if c.account.is_none() {
                 f.disabled_defaults.push(c.provider);
             } else {
@@ -993,11 +1337,12 @@ impl Engine {
             }
         }
         self.save_app_file(&f)?;
-        self.restart_if_started(f.started).await
+        self.restart_if_started(f.gw_started(&gid)).await
     }
 
     pub async fn set_login(self: &Arc<Self>, id: &str, enabled: bool) -> Result<(), String> {
-        if self.app_file().hosted.contains_key(id) {
+        let gid = self.active_gw_id();
+        if self.app_file().gw_hosted(&gid).contains_key(id) {
             if enabled {
                 return Err("Stop the hosted grant before switching modes.".into());
             }
@@ -1029,7 +1374,7 @@ impl Engine {
             }
         }
         self.save_app_file(&f)?;
-        self.restart_if_started(f.started).await
+        self.restart_if_started(f.gw_started(&gid)).await
     }
 
     pub async fn set_login_share(&self, id: &str, window: &str, value: f64) -> Result<(), String> {
@@ -1088,15 +1433,24 @@ impl Engine {
         }
         f.keep_fresh = on;
         self.save_app_file(&f)?;
-        if crate::circle::detect_mode(&self.paths) == crate::circle::Mode::Circle {
-            let mut svc = self.circle_service.lock().await;
-            if svc.take().is_some() {
-                drop(svc);
-                let _ = self.circle(json!({"op": "start"})).await?;
+        match crate::circle::detect_mode(&self.paths) {
+            crate::circle::Mode::Circle => {
+                let prev = self.circle_service.lock().await.take();
+                if let Some(prev) = prev {
+                    let cid = prev.circle_id.clone();
+                    prev.stop().await;
+                    let _ = self
+                        .circle(json!({"op": "start", "circle_id": cid}))
+                        .await?;
+                }
+                Ok(())
             }
-            return Ok(());
+            crate::circle::Mode::Gateway => {
+                let gid = self.active_gw_id();
+                self.restart_if_started(f.gw_started(&gid)).await
+            }
+            _ => Ok(()),
         }
-        self.restart_if_started(f.started).await
     }
 
     fn circle_live_snapshot(&self) -> Option<Value> {
@@ -1112,10 +1466,19 @@ impl Engine {
     pub fn status(&self) -> logic::Status {
         let mode = crate::circle::detect_mode(&self.paths);
         match mode {
-            crate::circle::Mode::Conflict | crate::circle::Mode::CorruptCircle => {
+            crate::circle::Mode::Conflict
+            | crate::circle::Mode::CorruptCircle
+            | crate::circle::Mode::CorruptGateway => {
                 return logic::Status {
                     running: false,
                     fatal: true,
+                    ..logic::Status::default()
+                };
+            }
+            crate::circle::Mode::Paused => {
+                return logic::Status {
+                    running: false,
+                    paused_by_owner: true,
                     ..logic::Status::default()
                 };
             }
@@ -1142,6 +1505,7 @@ impl Engine {
         }
         let joined = self.joined();
         let f = self.app_file();
+        let gid = self.active_gw_id();
         let st = self.lock();
         let session = st.session.as_ref();
         let link = session.map(|s| s.link.clone());
@@ -1155,7 +1519,7 @@ impl Engine {
         let owner = self.owner();
         let agents = self.shared_agents();
         logic::Status {
-            running: joined.is_some() && f.started && link.is_some() && !start_error,
+            running: joined.is_some() && f.gw_started(&gid) && link.is_some() && !start_error,
             fatal: link.as_ref().is_some_and(|l| l.fatal().is_some()),
             offline_for: link.as_ref().map_or(Duration::ZERO, |l| l.offline_for()),
             renew_failed: view["renew_failed"]
@@ -1184,10 +1548,16 @@ impl Engine {
         let mode = crate::circle::detect_mode(&self.paths);
         match mode {
             crate::circle::Mode::Conflict => {
-                return "Both gateway and circle files exist · choose one".into();
+                return "Both gateway and circle profiles exist · choose one".into();
             }
             crate::circle::Mode::CorruptCircle => {
                 return "Saved circle state is unreadable · reset in Connections".into();
+            }
+            crate::circle::Mode::CorruptGateway => {
+                return "Saved gateway credentials are incomplete · reset in Team Gateway".into();
+            }
+            crate::circle::Mode::Paused => {
+                return "Paused · pick a workspace to resume".into();
             }
             crate::circle::Mode::Circle => {
                 if let Some(snap) = self.circle_live_snapshot() {
@@ -1231,7 +1601,9 @@ impl Engine {
             .map(|(d, _)| host_of(&d.gateway))
             .unwrap_or_default();
         let name = {
-            let saved = self.app_file().name;
+            let f = self.app_file();
+            let gid = self.active_gw_id();
+            let saved = f.gw_name(&gid).to_string();
             if !saved.is_empty() {
                 saved
             } else {
@@ -1291,16 +1663,53 @@ impl Engine {
     /// seconds), so "today" is their day.
     pub fn view(&self, midnight: f64) -> Value {
         let mode = crate::circle::detect_mode(&self.paths);
+        let active_gateway = config::active_gateway_id(&self.paths);
+        let active_gw = active_gateway.clone().unwrap_or_else(|| "default".into());
         let joined = self.joined();
+        let corrupt_gateway = self.active_gw_paths().device().exists() && joined.is_none();
         let f = self.app_file();
         let status = self.status();
         let tray = logic::tray_state(&status);
         let circle_live = self.circle_live_snapshot();
+        let active_circle = crate::circle::active_circle_id(&self.paths);
+        let live_circle_id = circle_live
+            .as_ref()
+            .and_then(|s| s["circle_id"].as_str())
+            .map(String::from);
+        let mut circles = crate::circle::list_circles(&self.paths);
+        for c in &mut circles {
+            let cid = c["id"].as_str().unwrap_or("");
+            let is_live = live_circle_id.as_deref() == Some(cid);
+            if let Some(obj) = c.as_object_mut() {
+                obj.insert("running".into(), json!(is_live));
+                obj.insert(
+                    "external".into(),
+                    json!(
+                        is_live
+                            && circle_live
+                                .as_ref()
+                                .and_then(|s| s["external"].as_bool())
+                                .unwrap_or(false)
+                    ),
+                );
+                if is_live {
+                    if let Some(p) = circle_live.as_ref().and_then(|s| s["port"].as_u64()) {
+                        obj.insert("port".into(), json!(p));
+                    }
+                    if let Some(p) = circle_live.as_ref().and_then(|s| s["paused"].as_bool()) {
+                        obj.insert("paused".into(), json!(p));
+                    }
+                    if let Some(peers) = circle_live.as_ref().and_then(|s| s["peers"].as_array()) {
+                        obj.insert("peers".into(), json!(peers.len()));
+                    }
+                }
+            }
+        }
         let circle_summary = circle_live
             .clone()
             .or_else(|| crate::circle::summary(&self.paths));
         let st = self.lock();
-        let phase = match (&joined, f.started) {
+        let phase = match (&joined, f.gw_started(&active_gw)) {
             (None, _) => "join",
             (Some(_), false) => "welcome",
             (Some(_), true) => "main",
@@ -1317,11 +1726,106 @@ impl Engine {
             .or(st.preview.clone());
         let donor = st.session.as_ref().and_then(|s| s.donor.clone());
         let served = st.session.as_ref().and_then(|s| s.served.clone());
+        let session_active = st.session.is_some();
         let circle_boot_error = st.circle_boot_error.clone();
+        let connected = link.as_ref().is_some_and(|l| l.connected());
+        let active_hosted = f.gw_hosted(&active_gw);
+        let unresolved_hosted = active_hosted.keys().any(|id| {
+            !link
+                .as_ref()
+                .and_then(|l| l.hosted.state(id))
+                .is_some_and(|s| s.state == "revoked")
+        });
+        let gateways: Vec<Value> = config::list_gateway_ids(&self.paths)
+            .into_iter()
+            .map(|gid| {
+                let is_active_gw = active_gateway.as_deref() == Some(gid.as_str())
+                    && mode == crate::circle::Mode::Gateway;
+                let gp = config::gateway_paths(&self.paths, &gid)
+                    .unwrap_or_else(|_| self.paths.clone());
+                let saved_name = f.gw_name(&gid);
+                let host_name = if saved_name.is_empty() {
+                    config::host_name()
+                } else {
+                    saved_name.to_string()
+                };
+                match config::load(&gp) {
+                    Ok((device, _)) => {
+                        let gw_hosted = f.gw_hosted(&gid);
+                        let gw_unresolved = if is_active_gw {
+                            unresolved_hosted
+                        } else {
+                            !gw_hosted.is_empty()
+                        };
+                        json!({
+                            "id": gid,
+                            "gateway": device.gateway,
+                            "gateway_host": host_of(&device.gateway),
+                            "device_id": device.device_id,
+                            "person": device.person,
+                            "name": host_name,
+                            "shares": device.shares(),
+                            "uses": device.uses(),
+                            "started": f.gw_started(&gid),
+                            "active": is_active_gw,
+                            "running": is_active_gw && session_active,
+                            "connected": is_active_gw && connected,
+                            "corrupt": false,
+                            "unresolved_hosted": gw_unresolved,
+                        })
+                    }
+                    Err(_) => {
+                        let partial: Option<Device> = config::read_json(&gp.device());
+                        let gw_url = partial.as_ref().map(|d| d.gateway.clone()).unwrap_or_default();
+                        json!({
+                            "id": gid,
+                            "gateway": gw_url,
+                            "gateway_host": if gw_url.is_empty() { "Gateway".into() } else { host_of(&gw_url) },
+                            "device_id": partial.as_ref().map(|d| d.device_id.clone()).unwrap_or_default(),
+                            "person": partial.as_ref().map(|d| d.person.clone()).unwrap_or_default(),
+                            "name": host_name,
+                            "shares": false,
+                            "uses": false,
+                            "started": false,
+                            "active": is_active_gw,
+                            "running": false,
+                            "connected": false,
+                            "corrupt": true,
+                            "unresolved_hosted": false,
+                        })
+                    }
+                }
+            })
+            .collect();
+        let gateway_summary = joined.as_ref().map(|(device, _)| {
+            let saved_name = f.gw_name(&active_gw);
+            json!({
+                "id": active_gw,
+                "gateway": device.gateway,
+                "gateway_host": host_of(&device.gateway),
+                "device_id": device.device_id,
+                "person": device.person,
+                "name": if saved_name.is_empty() { config::host_name() } else { saved_name.to_string() },
+                "shares": device.shares(),
+                "uses": device.uses(),
+                "started": f.gw_started(&active_gw),
+                "running": session_active,
+                "connected": connected,
+            })
+        });
         let base = json!({
             "version": config::version(),
             "phase": phase,
             "mode": mode.as_str(),
+            "active_connection": f.active_connection.as_str(),
+            "active_gateway": active_gateway,
+            "gateways": gateways,
+            "active_circle": active_circle,
+            "circles": circles,
+            "has_gateway": joined.is_some(),
+            "corrupt_gateway": corrupt_gateway,
+            "gateway_summary": gateway_summary,
+            "unresolved_hosted": unresolved_hosted,
             "circle_configured": crate::circle::configured(&self.paths),
             "circle_started": f.circle_started,
             "circle_summary": circle_summary,
@@ -1441,15 +1945,27 @@ impl Engine {
             });
             return v;
         }
-        if mode == crate::circle::Mode::Conflict || mode == crate::circle::Mode::CorruptCircle {
-            v["ui_status"] = json!("attention");
+        if matches!(
+            mode,
+            crate::circle::Mode::Conflict
+                | crate::circle::Mode::CorruptCircle
+                | crate::circle::Mode::CorruptGateway
+                | crate::circle::Mode::Paused
+        ) {
+            v["ui_status"] = json!(if mode == crate::circle::Mode::Paused {
+                "paused"
+            } else {
+                "attention"
+            });
             if let Some((device, _)) = &joined {
+                let saved_name = f.gw_name(&active_gw);
                 v["device"] = json!({
+                    "id": active_gw,
                     "gateway": device.gateway,
                     "gateway_host": host_of(&device.gateway),
                     "device_id": device.device_id,
                     "person": device.person,
-                    "name": if f.name.is_empty() { config::host_name() } else { f.name.clone() },
+                    "name": if saved_name.is_empty() { config::host_name() } else { saved_name.to_string() },
                     "shares": device.shares(),
                     "uses": device.uses(),
                 });
@@ -1514,7 +2030,7 @@ impl Engine {
                 let hosted=link.as_ref().and_then(|l|l.hosted.state(&id));
                 let shares=hosted.as_ref().map_or(Value::Object(shares),|h|json!({"5h":h.owner.five_hour,"week":h.owner.week}));
                 json!({
-                    "direct":f.hosted.contains_key(&id), "hosted":hosted, "wipe_pending":f.hosted.get(&id).is_some_and(|c|c.pending),
+                    "direct": active_hosted.contains_key(&id), "hosted":hosted, "wipe_pending": active_hosted.get(&id).is_some_and(|c|c.pending),
                     "id": id, "primary": c.primary, "provider": p, "name": p.name(),
                     "folder": c.folder.label(), "duplicates": c.duplicates,
                     "found": c.found, "email": identity.email, "plan": identity.plan,
@@ -1544,22 +2060,17 @@ impl Engine {
             .as_array()
             .and_then(|h| h.first())
             .map(|e| e["at"].clone());
+        let saved_name = f.gw_name(&active_gw);
         v["device"] = json!({
+            "id": active_gw,
             "gateway": device.gateway, "gateway_host": host_of(&device.gateway),
             "device_id": device.device_id,
             "person": welcome.as_ref().map(|w| w.person.clone()).unwrap_or(device.person.clone()),
-            "name": if f.name.is_empty() { config::host_name() } else { f.name.clone() },
+            "name": if saved_name.is_empty() { config::host_name() } else { saved_name.to_string() },
             "shares": device.shares(), "uses": device.uses(),
         });
-        let connected = link.as_ref().is_some_and(|l| l.connected());
         let any_ready_login = login_list.iter().any(|l| {
             l["found"].as_bool().unwrap_or(false) && l["enabled"].as_bool().unwrap_or(false)
-        });
-        let unresolved_hosted = f.hosted.keys().any(|id| {
-            !link
-                .as_ref()
-                .and_then(|l| l.hosted.state(id))
-                .is_some_and(|s| s.state == "revoked")
         });
         v["connected"] = json!(connected);
         v["unresolved_hosted"] = json!(unresolved_hosted);
@@ -1605,15 +2116,22 @@ impl Engine {
         v["used_today"] = json!(store.used_since(midnight));
         v["used_total"] = json!(store.totals);
         v["last_served"] = json!(last_served);
+        let local: Option<config::Local> = config::read_json(&self.paths.local());
+        let recorded_port = local.as_ref().and_then(|l| l.port);
         v["proxy"] = match &served {
-            Some(s) => json!({"url": s.url, "running": true}),
+            Some(s) => json!({"url": s.url, "running": true, "external": false}),
             None => {
-                json!({"url": format!("http://127.0.0.1:{}", config::SERVE_PORT), "running": false})
+                let port = recorded_port.unwrap_or(config::SERVE_PORT);
+                let external = recorded_port.is_some_and(|p| p != config::SERVE_PORT);
+                json!({
+                    "url": format!("http://127.0.0.1:{port}"),
+                    "running": false,
+                    "external": external,
+                })
             }
         };
         // The relay account for other apps, as `relay account` gives it: from this app's
         // proxy, or the key and port another proxy of this home (`relay serve`) recorded.
-        let local: Option<config::Local> = config::read_json(&self.paths.local());
         let proxy = served
             .as_ref()
             .map(|s| (s.url.clone(), s.key.clone()))
@@ -1970,6 +2488,8 @@ fn install_mac_cli(from: &std::path::Path, to: &std::path::Path) -> Result<(), S
 mod tests {
     use super::*;
 
+    static CIRCLE_PORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// The paths seen on macOS 26: run from the mounted dmg, and from a translocated copy.
     #[test]
     fn a_disk_image_or_translocated_copy_is_misplaced() {
@@ -2209,11 +2729,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conflict_detection_and_resolution_keep_chosen_mode() {
+    async fn conflict_detection_and_resolution_preserves_both_profiles() {
+        let _port = CIRCLE_PORT_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             home: dir.path().to_path_buf(),
         };
+        let e = Engine::new(paths.clone());
+        // Create a valid circle first, then reset app.json active_connection to Auto and write a
+        // valid gateway device to simulate an ambiguous home with both profiles.
+        let created = e
+            .circle(json!({"op": "create", "name": "Studio"}))
+            .await
+            .unwrap();
+        assert_eq!(created["name"], "Studio");
+        e.circle(json!({"op": "stop"})).await.unwrap();
         let key = protocol::DeviceKey::generate();
         let device = Device {
             gateway: "https://relay.example.com".into(),
@@ -2224,7 +2754,9 @@ mod tests {
         };
         config::write_json(&paths.device(), &device).unwrap();
         config::save_key(&paths.key(), &key).unwrap();
-        config::write_json(&paths.home.join("circle.json"), &json!({"broken": true})).unwrap();
+        let mut f = e.app_file();
+        f.active_connection = ActiveConnection::Auto;
+        e.save_app_file(&f).unwrap();
 
         assert_eq!(
             crate::circle::detect_mode(&paths),
@@ -2232,22 +2764,166 @@ mod tests {
         );
         assert!(crate::circle::device(&paths).is_err());
 
-        let e = Engine::new(paths.clone());
         let v = e.view(0.0);
         assert_eq!(v["mode"], "conflict");
         assert_eq!(v["ui_status"], "attention");
 
+        // Resolving chooses Gateway as active while preserving the saved Circle profile.
         e.resolve_conflict("gateway").await.unwrap();
         assert_eq!(
             crate::circle::detect_mode(&paths),
             crate::circle::Mode::Gateway
         );
-        assert!(!paths.home.join("circle.json").exists());
+        assert!(paths.home.join("circle.json").exists());
         assert!(paths.device().exists());
+        e.stop().await;
+    }
+
+    #[tokio::test]
+    async fn multi_circle_and_gateway_switching_is_mutually_exclusive_and_preserves_profiles() {
+        let _port = CIRCLE_PORT_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        let key = protocol::DeviceKey::generate();
+        let device = Device {
+            gateway: "https://team.example.com".into(),
+            device_id: "dev_gw".into(),
+            person: "Alice".into(),
+            roles: vec![protocol::messages::Role::Uses],
+            own_donor: None,
+        };
+        config::write_json(&paths.device(), &device).unwrap();
+        config::save_key(&paths.key(), &key).unwrap();
+
+        let e = Engine::new(paths.clone());
+        // Create Circle 1 while Gateway is saved -> Gateway stops & stays saved, Circle 1 activates.
+        let c1 = e
+            .circle(json!({"op": "create", "name": "Circle One", "new": true}))
+            .await
+            .unwrap();
+        let c1_id = c1["circle_id"].as_str().unwrap().to_string();
+        assert_eq!(c1["name"], "Circle One");
+        assert_eq!(e.view(0.0)["mode"], "circle");
+        assert_eq!(e.view(0.0)["has_gateway"], true);
+        assert!(paths.device().exists());
+
+        // Create Circle 2 -> Circle 1 stops & stays saved, Circle 2 activates.
+        let c2 = e
+            .circle(json!({"op": "create", "name": "Circle Two", "new": true}))
+            .await
+            .unwrap();
+        let c2_id = c2["circle_id"].as_str().unwrap().to_string();
+        assert_ne!(c1_id, c2_id);
+        let v = e.view(0.0);
+        let list = v["circles"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list.iter().filter(|c| c["running"] == true).count(),
+            1,
+            "strictly one circle may run at a time"
+        );
+        assert_eq!(v["active_circle"], c2_id);
+
+        // Pause active workspace -> neither Gateway nor any Circle runs, all stay saved.
+        e.switch_connection("paused", None).await.unwrap();
+        let paused_v = e.view(0.0);
+        assert_eq!(paused_v["mode"], "paused");
+        assert_eq!(paused_v["tray"], "paused");
+        assert_eq!(paused_v["has_gateway"], true);
+        assert_eq!(paused_v["circles"].as_array().unwrap().len(), 2);
+        assert!(paused_v["circles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["running"] == false));
+
+        // Switch back to Circle 1 -> Circle 1 runs, Circle 2 stays stopped.
+        e.switch_connection("circle", Some(c1_id.clone()))
+            .await
+            .unwrap();
+        let v1 = e.view(0.0);
+        assert_eq!(v1["mode"], "circle");
+        assert_eq!(v1["active_circle"], c1_id);
+
+        // Leave Circle 1 -> Circle 2 remains saved, Gateway remains saved.
+        e.circle(json!({"op": "leave", "circle_id": c1_id}))
+            .await
+            .unwrap();
+        let after_leave = e.view(0.0);
+        assert_eq!(after_leave["circles"].as_array().unwrap().len(), 1);
+        assert_eq!(after_leave["circles"][0]["id"], c2_id);
+        assert_eq!(after_leave["has_gateway"], true);
+
+        // Add a second saved Team Gateway profile and verify switching between gateways works and
+        // leaving one preserves the other.
+        let g2_id = config::new_gateway_id(&paths);
+        assert_ne!(g2_id, "default");
+        let g2_paths = config::gateway_paths(&paths, &g2_id).unwrap();
+        let g2_key = protocol::DeviceKey::generate();
+        let g2_device = Device {
+            gateway: "https://work.example.com".into(),
+            device_id: "dev_work".into(),
+            person: "Alice".into(),
+            roles: vec![protocol::messages::Role::Uses],
+            own_donor: None,
+        };
+        config::write_json(&g2_paths.device(), &g2_device).unwrap();
+        config::save_key(&g2_paths.key(), &g2_key).unwrap();
+        assert_eq!(e.view(0.0)["gateways"].as_array().unwrap().len(), 2);
+
+        e.switch_connection("gateway", Some(g2_id.clone()))
+            .await
+            .unwrap();
+        let vg2 = e.view(0.0);
+        assert_eq!(vg2["mode"], "gateway");
+        assert_eq!(vg2["active_gateway"], g2_id);
+        assert_eq!(vg2["device"]["gateway_host"], "work.example.com");
+
+        e.leave_gateway(Some(&g2_id)).await.unwrap();
+        let after_gw_leave = e.view(0.0);
+        assert_eq!(after_gw_leave["gateways"].as_array().unwrap().len(), 1);
+        assert_eq!(after_gw_leave["gateways"][0]["id"], "default");
+        assert_eq!(after_gw_leave["circles"].as_array().unwrap().len(), 1);
+        e.stop().await;
+    }
+
+    #[tokio::test]
+    async fn corrupt_gateway_without_key_is_detected_and_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        let device = Device {
+            gateway: "https://broken.example.com".into(),
+            device_id: "dev_missing_key".into(),
+            person: "Alice".into(),
+            roles: vec![protocol::messages::Role::Uses],
+            own_donor: None,
+        };
+        config::write_json(&paths.device(), &device).unwrap();
+        // Deliberately omit device.key.
+        assert_eq!(
+            crate::circle::detect_mode(&paths),
+            crate::circle::Mode::CorruptGateway
+        );
+        let e = Engine::new(paths.clone());
+        let v = e.view(0.0);
+        assert_eq!(v["mode"], "corrupt_gateway");
+        assert_eq!(v["corrupt_gateway"], true);
+        assert_eq!(v["ui_status"], "attention");
+
+        e.leave_relay().await.unwrap();
+        assert_eq!(
+            crate::circle::detect_mode(&paths),
+            crate::circle::Mode::None
+        );
     }
 
     #[tokio::test]
     async fn circle_leave_clears_circle_and_returns_to_none_mode() {
+        let _port = CIRCLE_PORT_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             home: dir.path().to_path_buf(),
@@ -2315,7 +2991,7 @@ mod tests {
         assert!(e.view(0.0)["notice"]
             .as_str()
             .unwrap()
-            .contains("Connections"));
+            .contains("Team Gateway"));
         e.clear_notice();
         assert!(e.view(0.0)["notice"].is_null());
     }

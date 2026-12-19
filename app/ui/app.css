@@ -620,10 +620,7 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .quota-group-desc { font-size: 11.5px; color: var(--faint); }
 .quota-empty { margin-block-start: 4px; }
 .login-options .win, .login-options .note { margin-block: 8px; }
-@media (max-width: 479px) {
-  .navigation .tabs { grid-auto-columns: minmax(0, 1fr); }
-  .navigation .tabs button { padding: 4px 2px; white-space: normal; height: auto; min-height: 36px; }
-}
+/* Narrow-screen nav/workspace wrapping lives at the end of the file after .ws-list. */
 
 .join-tabs { max-width: 568px; margin: 0; width: 100%; }
 .join-update { max-width: 568px; margin: 12px auto 0; width: calc(100% - 32px); }
@@ -649,3 +646,40 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .join-shell { max-width: 568px; width: 100%; display: flex; flex-direction: column; gap: 12px; }
 .welcome-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .pool-board-empty { padding: 10px 12px; border-radius: 10px; background: var(--inset); }
+
+/* Sidebar workspace switcher (Team Gateway + independent Private Circles) */
+.ws-section { display: flex; flex-direction: column; gap: 6px; }
+.ws-label { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); padding: 0 6px; }
+.ws-list { display: flex; flex-direction: column; gap: 4px; }
+.ws-item {
+  width: 100%; height: auto; min-height: 38px; padding: 7px 10px; border-radius: 10px;
+  display: flex; align-items: center; gap: 8px; justify-content: flex-start; text-align: left;
+  background: transparent; border: 1px solid transparent; color: var(--muted); white-space: normal;
+}
+.ws-item:hover { background: var(--inset); border-color: var(--line); color: var(--text); }
+.ws-item.on { background: var(--raise); border-color: var(--line-2); color: var(--text); box-shadow: inset 3px 0 var(--live); }
+.ws-item .ws-meta { display: flex; flex-direction: column; min-width: 0; flex: 1; line-height: 1.25; }
+.ws-item .ws-name { font-size: 12.5px; font-weight: 500; color: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ws-item .ws-sub { font-size: 11px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ws-item.ws-new { border-style: dashed; border-color: var(--line-2); min-height: 32px; padding: 5px 10px; font-size: 12px; }
+.ws-item.ws-new:hover { border-color: var(--muted); }
+.ws-pause-btn { width: 100%; height: 30px; font-size: 12px; justify-content: center; background: var(--inset); border-color: var(--line-2); color: var(--muted); }
+.ws-pause-btn:hover { color: var(--text); }
+.ws-divider { height: 1px; background: var(--line); margin: 4px 2px; }
+.ws-banner {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 11px 14px; border-radius: 12px; background: var(--inset); border: 1px solid var(--line-2);
+}
+.ws-banner .ws-banner-text { flex: 1; min-width: 180px; display: flex; flex-direction: column; gap: 2px; }
+.ws-banner .ws-banner-text b { font-size: 13px; color: var(--text); }
+.ws-banner .ws-banner-text span { font-size: 12px; color: var(--muted); }
+@media (min-width: 800px) {
+  .navigation { gap: 16px; padding: 22px 14px; }
+}
+@media (max-width: 799px) {
+  .navigation .tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+  .navigation .tabs button { flex: 1 1 auto; padding: 6px 10px; white-space: nowrap; height: auto; min-height: 32px; font-size: 12px; }
+  .ws-list { flex-direction: row; flex-wrap: wrap; gap: 6px; }
+  .ws-item { width: auto; flex: 1 1 135px; min-height: 36px; }
+  .ws-item.ws-new { flex: 0 1 auto; }
+}

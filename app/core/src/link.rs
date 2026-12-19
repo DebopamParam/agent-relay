@@ -146,6 +146,7 @@ struct State {
     since: Option<Instant>,
     /// [`Link::send_logs`] waiting for the upload's outcome.
     logs_waiter: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
+    last_logs_sent: Option<Instant>,
     /// An upload is running.
     uploading: bool,
     /// [`Link::ask_donors`] waiting for `ask_donors_result`.
@@ -229,6 +230,18 @@ impl Link {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let out = {
             let mut s = self.lock();
+            if let Some(at) = s.last_logs_sent {
+                let elapsed = at.elapsed();
+                if elapsed < Duration::from_secs(30) {
+                    let left = (Duration::from_secs(30) - elapsed).as_secs().max(1);
+                    return Err(format!(
+                        "Logs were just sent. Wait {left} seconds before sending again."
+                    ));
+                }
+            }
+            if s.logs_waiter.is_some() {
+                return Err("Logs are already being sent.".into());
+            }
             s.logs_waiter = Some(tx);
             s.out.clone()
         };
@@ -240,11 +253,18 @@ impl Link {
             self.lock().logs_waiter = None;
             return Err("Not connected to the relay gateway. Try again once connected.".into());
         }
-        match tokio::time::timeout(Duration::from_secs(300), rx).await {
-            Ok(Ok(r)) => r,
+        match tokio::time::timeout(Duration::from_secs(20), rx).await {
+            Ok(Ok(Ok(id))) => {
+                self.lock().last_logs_sent = Some(Instant::now());
+                Ok(id)
+            }
+            Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) | Err(_) => {
                 self.lock().logs_waiter = None;
-                Err("The gateway did not ask for the logs. Try again in a minute.".into())
+                Err(
+                    "The gateway did not accept a log upload right now (cooldown is 30 seconds). Try again shortly."
+                        .into(),
+                )
             }
         }
     }
