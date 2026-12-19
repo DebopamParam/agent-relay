@@ -112,26 +112,196 @@ impl Node {
         }
     }
 
+    fn synthetic_candidates(&self) -> Vec<crate::login_finder::Candidate> {
+        let mut out: Vec<_> = Provider::ALL
+            .into_iter()
+            .map(|p| {
+                let folder = crate::login_finder::primary_folder(&self.donor.logins, p);
+                let found = self.donor.logins.has_credential_source(p);
+                let identity = self.donor.logins.finder_identity(p);
+                crate::login_finder::Candidate::synthetic(folder, identity, found)
+            })
+            .collect();
+        let extras = self.extra_donors.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in extras.values() {
+            let p = entry.folder.provider;
+            let found = entry.donor.logins.has_credential_source(p);
+            let identity = entry.donor.logins.finder_identity(p);
+            let mut c =
+                crate::login_finder::Candidate::synthetic(entry.folder.clone(), identity, found);
+            c.primary = false;
+            out.push(c);
+        }
+        out
+    }
+
     async fn check_logins(self: Arc<Self>) {
+        let mut last_scan: Option<Instant> = None;
+        let mut last_rev: Option<u64> = None;
         loop {
-            let providers = self.lock().record.providers.clone();
-            let donor = self.donor.clone();
-            let logins = tokio::task::spawn_blocking(move || {
-                donor.reload_owner();
-                let enabled = providers.contains(&Provider::Antigravity);
-                donor.set_view(if enabled {
+            let (record_snapshot, rev, cached_candidates) = {
+                let st = self.lock();
+                (
+                    st.record.clone(),
+                    st.record.revision,
+                    st.runtime.candidates.clone(),
+                )
+            };
+
+            let rescan = last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(6))
+                || last_rev != Some(rev)
+                || cached_candidates.is_empty();
+            let candidates = if rescan {
+                last_scan = Some(Instant::now());
+                last_rev = Some(rev);
+                if self.loopback {
+                    self.synthetic_candidates()
+                } else {
+                    let base = self.base.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let f: crate::engine::AppFile =
+                            config::read_json(&base.home.join("app.json")).unwrap_or_default();
+                        let manual: Vec<_> = f
+                            .shared_folders
+                            .iter()
+                            .chain(&f.added_folders)
+                            .cloned()
+                            .collect();
+                        crate::login_finder::discover(&manual)
+                    })
+                    .await
+                    .unwrap_or(cached_candidates)
+                }
+            } else {
+                cached_candidates
+            };
+
+            // Reconcile extra non-primary donors (only spawn watchers for explicitly enabled accounts).
+            if !self.loopback {
+                let keep_fresh =
+                    config::read_json::<crate::engine::AppFile>(&self.base.home.join("app.json"))
+                        .map(|f| f.keep_fresh)
+                        .unwrap_or(true);
+                let mut desired_extra: HashMap<String, crate::login_finder::Folder> =
+                    HashMap::new();
+                for c in &candidates {
+                    if c.primary {
+                        continue;
+                    }
+                    let id = c.id();
+                    let cfg = record_snapshot.account_cfg(&id, c.folder.provider, false);
+                    if cfg.enabled {
+                        desired_extra.insert(id, c.folder.clone());
+                    }
+                }
+                let mut extras = self.extra_donors.lock().unwrap_or_else(|e| e.into_inner());
+                extras.retain(|id, entry| {
+                    desired_extra
+                        .get(id)
+                        .is_some_and(|folder| folder == &entry.folder)
+                });
+                for (id, folder) in desired_extra {
+                    if extras.contains_key(&id) {
+                        continue;
+                    }
+                    if let Ok(donor) = Donor::new_account(
+                        self.base.clone(),
+                        String::new(),
+                        folder.clone(),
+                        Settings {
+                            slots: 10,
+                            stop_at: 85.0,
+                        },
+                    ) {
+                        let donor = Arc::new(donor);
+                        let mut tasks = JoinSet::new();
+                        match folder.provider {
+                            Provider::Codex => {
+                                if let Some(target) = donor.codex_usage_target.clone() {
+                                    tasks.spawn(crate::codex_usage::watch(donor.clone(), target));
+                                }
+                            }
+                            Provider::Antigravity => {
+                                tasks.spawn(crate::antigravity::watch(donor.clone()));
+                            }
+                            Provider::Claude => {}
+                        }
+                        if keep_fresh {
+                            tasks.spawn(crate::refresh::watch(donor.clone()));
+                        }
+                        extras.insert(
+                            id,
+                            ExtraAccount {
+                                donor,
+                                folder,
+                                _tasks: tasks,
+                            },
+                        );
+                    }
+                }
+            }
+
+            // Build the check list: (account_id, provider, donor, stop_at_5h, stop_at_week)
+            let mut to_check: Vec<(String, Provider, Arc<Donor>, f64, f64)> = Vec::new();
+            let mut primary_agy_enabled = false;
+            for p in Provider::ALL {
+                let id = p.as_str().to_string();
+                let cfg = record_snapshot.account_cfg(&id, p, true);
+                if cfg.enabled {
+                    if p == Provider::Antigravity {
+                        primary_agy_enabled = true;
+                    }
+                    to_check.push((id, p, self.donor.clone(), cfg.stop_at_5h, cfg.stop_at_week));
+                }
+            }
+            {
+                let extras = self.extra_donors.lock().unwrap_or_else(|e| e.into_inner());
+                for (id, entry) in extras.iter() {
+                    let p = entry.folder.provider;
+                    let cfg = record_snapshot.account_cfg(id, p, false);
+                    if cfg.enabled {
+                        to_check.push((
+                            id.clone(),
+                            p,
+                            entry.donor.clone(),
+                            cfg.stop_at_5h,
+                            cfg.stop_at_week,
+                        ));
+                    }
+                }
+            }
+
+            let primary_donor = self.donor.clone();
+            let (ready_accounts, ready_providers) = tokio::task::spawn_blocking(move || {
+                primary_donor.set_view(if primary_agy_enabled {
                     json!({"providers":{"antigravity":{}}})
                 } else {
                     Value::Null
                 });
-                providers
-                    .into_iter()
-                    .filter(|&p| donor.circle_ready(p))
-                    .collect()
+                let mut accts = Vec::new();
+                let mut provs = Vec::new();
+                for (id, p, donor, s5, sw) in to_check {
+                    if p == Provider::Antigravity && !Arc::ptr_eq(&donor, &primary_donor) {
+                        donor.set_view(json!({"providers":{"antigravity":{}}}));
+                    }
+                    if donor.circle_ready_at(p, s5, sw) {
+                        accts.push(id);
+                        if !provs.contains(&p) {
+                            provs.push(p);
+                        }
+                    }
+                }
+                (accts, provs)
             })
             .await
             .unwrap_or_default();
-            self.lock().runtime.logins = logins;
+
+            {
+                let mut st = self.lock();
+                st.runtime.candidates = candidates;
+                st.runtime.ready_accounts = ready_accounts;
+                st.runtime.logins = ready_providers;
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }

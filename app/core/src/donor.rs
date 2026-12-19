@@ -764,6 +764,7 @@ struct State {
     panel_key: String,
     owner_stamp: Option<std::time::SystemTime>,
     weekly_usage: HashMap<Provider, (f64, Option<f64>, f64)>,
+    primary_usage: HashMap<Provider, (f64, Option<f64>, f64)>,
     codex_usage: Option<CodexUsageReading>,
     antigravity: Option<crate::antigravity::Profile>,
     logins: (Option<Instant>, HashMap<Provider, String>),
@@ -876,6 +877,7 @@ impl Donor {
                 panel_key,
                 owner_stamp: stamp,
                 weekly_usage: HashMap::new(),
+                primary_usage: HashMap::new(),
                 codex_usage: None,
                 antigravity: None,
                 logins: (None, HashMap::new()),
@@ -1004,6 +1006,20 @@ impl Donor {
                 }
             }
         }
+        if st
+            .primary_usage
+            .get(&p)
+            .is_none_or(|usage| usage.2 <= read_at)
+        {
+            match weekly.and_then(|q| q.primary_pct.map(|pct| (pct, q.primary_reset_at))) {
+                Some((pct, reset)) => {
+                    st.primary_usage.insert(p, (pct, reset, read_at));
+                }
+                None => {
+                    st.primary_usage.remove(&p);
+                }
+            }
+        }
         drop(st);
         self.changed.notify_one();
     }
@@ -1070,6 +1086,21 @@ impl Donor {
                 }
             }
         }
+        if st
+            .primary_usage
+            .get(&p)
+            .is_none_or(|usage| usage.2 <= reading.read_at)
+        {
+            match reading.quota.primary_pct {
+                Some(pct) => {
+                    st.primary_usage
+                        .insert(p, (pct, reading.quota.primary_reset_at, reading.read_at));
+                }
+                None => {
+                    st.primary_usage.remove(&p);
+                }
+            }
+        }
         drop(st);
         self.changed.notify_one();
     }
@@ -1118,6 +1149,7 @@ impl Donor {
                         if !still_same {
                             st.antigravity = None;
                             st.weekly_usage.remove(&Provider::Antigravity);
+                            st.primary_usage.remove(&Provider::Antigravity);
                         }
                     }
                 }
@@ -1151,9 +1183,14 @@ impl Donor {
             .collect()
     }
 
-    /// Read only an explicitly selected login. Do not probe the other keychain
-    /// items while a circle is active.
-    pub(crate) fn circle_ready(&self, provider: Provider) -> bool {
+    /// Checks whether an explicitly selected login is readable and not rejected by the provider.
+    /// For Antigravity, also requires a fresh catalog reading under the configured caps.
+    pub(crate) fn circle_ready_at(
+        &self,
+        provider: Provider,
+        stop_at_5h: f64,
+        stop_at_week: f64,
+    ) -> bool {
         let Ok(login) = self.logins.read(provider) else {
             return false;
         };
@@ -1169,10 +1206,125 @@ impl Donor {
             || st.antigravity.as_ref().is_some_and(|profile| {
                 config::now() - profile.reading.read_at < provider::antigravity::FRESH_SECONDS
                     && profile.reading.quota.gemini().is_some_and(|q| {
-                        q.primary_pct.is_some_and(|v| v < 85.)
-                            && q.secondary_pct.is_some_and(|v| v < 85.)
+                        q.primary_pct.is_some_and(|v| v < stop_at_5h)
+                            && q.secondary_pct.is_some_and(|v| v < stop_at_week)
                     })
             })
+    }
+
+    pub(crate) fn is_rejected(&self, provider: Provider) -> bool {
+        let Ok(login) = self.logins.read(provider) else {
+            return false;
+        };
+        let mark = fingerprint(&login.headers);
+        self.lock()
+            .rejected
+            .get(&provider)
+            .is_some_and(|m| *m == mark)
+    }
+
+    pub(crate) fn renew_failed(&self, provider: Provider) -> bool {
+        self.lock().renew_failed.contains(&provider)
+    }
+
+    fn fresh_reading(
+        &self,
+        provider: Provider,
+        entry: Option<&(f64, Option<f64>, f64)>,
+        now: f64,
+    ) -> Option<(f64, Option<f64>, f64)> {
+        let &(pct, reset, read) = entry?;
+        let fresh = match provider {
+            Provider::Codex => {
+                self.codex_usage_target.is_none() || now - read <= CODEX_USAGE_FRESH_SECONDS
+            }
+            Provider::Antigravity => now - read <= provider::antigravity::FRESH_SECONDS,
+            Provider::Claude => true,
+        };
+        (fresh && reset.is_none_or(|at| now < at)).then_some((pct, reset, read))
+    }
+
+    /// Checks whether this donor has hit either its 5-hour or weekly stop-at ceiling.
+    pub(crate) fn limited_at(
+        &self,
+        provider: Provider,
+        stop_at_5h: f64,
+        stop_at_week: f64,
+    ) -> Option<(&'static str, f64, f64)> {
+        let now = config::now();
+        let st = self.lock();
+        if let Some((pct, _, _)) =
+            self.fresh_reading(provider, st.primary_usage.get(&provider), now)
+        {
+            if donor_side::limited_locally(stop_at_5h, Some(pct)) {
+                return Some(("5h", pct, stop_at_5h));
+            }
+        }
+        if let Some((pct, _, _)) = self.fresh_reading(provider, st.weekly_usage.get(&provider), now)
+        {
+            if donor_side::limited_locally(stop_at_week, Some(pct)) {
+                return Some(("week", pct, stop_at_week));
+            }
+        }
+        None
+    }
+
+    /// Non-secret live quota snapshot for Circle account monitoring.
+    pub(crate) fn quota_snapshot(&self, provider: Provider) -> Value {
+        let now = config::now();
+        if provider == Provider::Antigravity {
+            if let Some(reading) = self.antigravity_usage() {
+                let stale = now - reading.read_at >= provider::antigravity::FRESH_SECONDS;
+                let gem = reading.quota.gemini();
+                return json!({
+                    "primary_pct": gem.and_then(|g| g.primary_pct),
+                    "primary_reset_at": gem.and_then(|g| g.primary_reset_at),
+                    "secondary_pct": gem.and_then(|g| g.secondary_pct),
+                    "secondary_reset_at": gem.and_then(|g| g.secondary_reset_at),
+                    "groups": reading.quota.groups,
+                    "buckets": reading.quota.buckets,
+                    "read_at": reading.read_at,
+                    "stale": stale,
+                });
+            }
+        }
+        let st = self.lock();
+        let p_raw = st.primary_usage.get(&provider).copied();
+        let w_raw = st.weekly_usage.get(&provider).copied();
+        let read_at = match (p_raw, w_raw) {
+            (Some(a), Some(b)) => Some(a.2.max(b.2)),
+            (Some(a), None) => Some(a.2),
+            (None, Some(b)) => Some(b.2),
+            (None, None) => None,
+        };
+        let Some(read_at) = read_at else {
+            return Value::Null;
+        };
+        let fresh_limit = match provider {
+            Provider::Codex => CODEX_USAGE_FRESH_SECONDS,
+            Provider::Antigravity => provider::antigravity::FRESH_SECONDS,
+            Provider::Claude => 3600.0,
+        };
+        let stale = provider != Provider::Claude
+            && (provider != Provider::Codex || self.codex_usage_target.is_some())
+            && now - read_at > fresh_limit;
+        let active = |entry: Option<(f64, Option<f64>, f64)>| {
+            entry
+                .and_then(|(pct, reset, _)| reset.is_none_or(|at| now < at).then_some((pct, reset)))
+        };
+        let primary = active(p_raw);
+        let secondary = active(w_raw);
+        if primary.is_none() && secondary.is_none() {
+            return Value::Null;
+        }
+        json!({
+            "primary_pct": primary.map(|(pct, _)| pct),
+            "primary_reset_at": primary.and_then(|(_, r)| r),
+            "secondary_pct": secondary.map(|(pct, _)| pct),
+            "secondary_reset_at": secondary.and_then(|(_, r)| r),
+            "read_at": read_at,
+            "stale": stale,
+        })
     }
 
     /// The provider refused this device's login: stop offering it until it changes.
@@ -1586,9 +1738,13 @@ impl JobRun {
         let d = &self.donor;
         let name = provider.name();
         let id = self.label.clone();
-        if let Err(decline) =
-            donor_side::check_job(provider, path, d.paused(provider), d.limited(provider))
-        {
+        let circle_job = matches!(self.out, Output::Circle(_));
+        if let Err(decline) = donor_side::check_job(
+            provider,
+            path,
+            !circle_job && d.paused(provider),
+            !circle_job && d.limited(provider),
+        ) {
             crate::say(&match decline {
                 Decline::Paused => format!("■ {id}  {name} is paused on this device. Declining."),
                 Decline::StopAt => format!(
@@ -1725,14 +1881,32 @@ impl JobRun {
         if policy::routing::provider_failure(resp.status, &meta) {
             // An outage says nothing about this login, even if it carries stale quota headers.
             meta.insert("relay-reason".into(), "upstream_error".into());
-        } else if let Some(pct) = provider::weekly_pct(provider, &meta) {
-            let reset = provider::quota_from_meta(provider, &meta)
-                .and_then(|quota| quota.secondary_reset_at)
+        } else {
+            let quota = provider::quota_from_meta(provider, &meta);
+            let primary_pct = quota.as_ref().and_then(|q| q.primary_pct);
+            let primary_reset = quota
+                .as_ref()
+                .and_then(|q| q.primary_reset_at)
                 .filter(|at| *at > 0.0);
-            let mut st = d.lock();
-            let usage = st.weekly_usage.entry(provider).or_default();
-            let previous_reset = usage.1.filter(|at| *at > config::now());
-            *usage = (pct, reset.or(previous_reset), config::now());
+            let weekly_pct = provider::weekly_pct(provider, &meta);
+            let weekly_reset = quota
+                .as_ref()
+                .and_then(|q| q.secondary_reset_at)
+                .filter(|at| *at > 0.0);
+            if primary_pct.is_some() || weekly_pct.is_some() {
+                let now = config::now();
+                let mut st = d.lock();
+                if let Some(pct) = primary_pct {
+                    let usage = st.primary_usage.entry(provider).or_default();
+                    let previous_reset = usage.1.filter(|at| *at > now);
+                    *usage = (pct, primary_reset.or(previous_reset), now);
+                }
+                if let Some(pct) = weekly_pct {
+                    let usage = st.weekly_usage.entry(provider).or_default();
+                    let previous_reset = usage.1.filter(|at| *at > now);
+                    *usage = (pct, weekly_reset.or(previous_reset), now);
+                }
+            }
         }
         if resp.status != 200 {
             let raw = if antigravity {

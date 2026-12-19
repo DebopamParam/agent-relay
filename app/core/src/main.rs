@@ -39,7 +39,7 @@ const HELP: &str = "relay: use or share Codex, Claude Code and Antigravity throu
                        --share lets them spend quota, --receive lets them see prompts
                        optional per-friend token caps: all of --5h N --week N --slots N
   relay circle limits --providers codex,claude,antigravity --5h N --week N --slots N
-                       select authorized default logins and total token caps, or --providers none
+                       select authorized providers and total token caps, or --providers none
   relay circle revoke <id>
   relay circle leave | stop | pause | resume | clear-invites [--circle ID]
                        leave deletes local circle membership (active budget ledger kept)

@@ -79,6 +79,17 @@ impl Candidate {
             self.folder.key()
         }
     }
+
+    pub(crate) fn synthetic(folder: Folder, identity: Identity, found: bool) -> Self {
+        Self {
+            folder,
+            identity,
+            primary: true,
+            found,
+            duplicates: 0,
+            has_credentials: found,
+        }
+    }
 }
 
 fn env_name(p: Provider) -> &'static str {

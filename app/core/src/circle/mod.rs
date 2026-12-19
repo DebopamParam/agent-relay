@@ -21,7 +21,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use provider::Provider;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -69,6 +69,23 @@ impl Default for Limits {
     }
 }
 
+fn default_stop_at() -> f64 {
+    85.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct AccountShare {
+    pub provider: Provider,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default = "default_stop_at")]
+    pub stop_at_5h: f64,
+    #[serde(default = "default_stop_at")]
+    pub stop_at_week: f64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
     name: String,
@@ -77,11 +94,102 @@ struct Record {
     peers: BTreeMap<EndpointId, Peer>,
     limits: Limits,
     providers: Vec<Provider>,
+    #[serde(default)]
+    accounts: BTreeMap<String, AccountShare>,
     ledger: admission::Ledger,
     #[serde(default)]
     paused: bool,
     #[serde(default)]
     revision: u64,
+}
+
+impl Record {
+    pub(super) fn account_cfg(&self, id: &str, p: Provider, primary: bool) -> AccountShare {
+        if let Some(cfg) = self.accounts.get(id) {
+            return cfg.clone();
+        }
+        AccountShare {
+            provider: p,
+            enabled: primary && self.providers.contains(&p),
+            paused: false,
+            stop_at_5h: default_stop_at(),
+            stop_at_week: default_stop_at(),
+        }
+    }
+
+    pub(super) fn sync_providers_from_accounts(&mut self) {
+        let mut enabled = Vec::new();
+        for p in Provider::ALL {
+            let has_explicit = self.accounts.values().any(|a| a.provider == p && a.enabled);
+            let implicit_primary =
+                !self.accounts.contains_key(p.as_str()) && self.providers.contains(&p);
+            if has_explicit || implicit_primary {
+                enabled.push(p);
+            }
+        }
+        self.providers = enabled;
+    }
+
+    pub(super) fn sync_primary_accounts_from_providers(&mut self) {
+        for p in Provider::ALL {
+            let enabled = self.providers.contains(&p);
+            let id = p.as_str();
+            if let Some(cfg) = self.accounts.get_mut(id) {
+                cfg.enabled = enabled;
+            } else if enabled {
+                self.accounts.insert(
+                    id.into(),
+                    AccountShare {
+                        provider: p,
+                        enabled: true,
+                        paused: false,
+                        stop_at_5h: default_stop_at(),
+                        stop_at_week: default_stop_at(),
+                    },
+                );
+            }
+            if !enabled {
+                for cfg in self.accounts.values_mut() {
+                    if cfg.provider == p {
+                        cfg.enabled = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct ActiveRequest {
+    pub id: String,
+    pub peer: EndpointId,
+    pub peer_label: String,
+    pub provider: Provider,
+    pub account_id: String,
+    pub account_label: String,
+    pub started_at: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct ActivityEvent {
+    pub id: String,
+    pub peer: EndpointId,
+    pub peer_label: String,
+    pub provider: Provider,
+    pub account_id: String,
+    pub account_label: String,
+    pub at: u64,
+    pub duration_ms: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub tokens: u64,
+    pub status: String,
+}
+
+pub(super) struct ExtraAccount {
+    pub donor: Arc<Donor>,
+    pub folder: crate::login_finder::Folder,
+    pub _tasks: tokio::task::JoinSet<()>,
 }
 
 struct Live {
@@ -95,8 +203,13 @@ struct Live {
 struct Runtime {
     live: HashMap<EndpointId, Live>,
     logins: Vec<Provider>,
+    ready_accounts: Vec<String>,
+    candidates: Vec<crate::login_finder::Candidate>,
     invitations: HashMap<String, u64>,
     active: HashMap<EndpointId, u32>,
+    active_by_account: HashMap<String, u32>,
+    in_flight: Vec<ActiveRequest>,
+    recent_activity: VecDeque<ActivityEvent>,
     routes: request::Routes,
 }
 
@@ -107,7 +220,9 @@ struct State {
 
 pub(crate) struct Node {
     endpoint: Endpoint,
+    base: Paths,
     donor: Arc<Donor>,
+    extra_donors: Mutex<HashMap<String, ExtraAccount>>,
     circle_dir: std::path::PathBuf,
     state: Mutex<State>,
     uploads: Semaphore,
@@ -119,6 +234,37 @@ pub(crate) struct Node {
 impl Node {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("circle state")
+    }
+
+    pub(super) fn donor_for(&self, account_id: &str) -> Option<Arc<Donor>> {
+        if Provider::parse(account_id).is_some() {
+            return Some(self.donor.clone());
+        }
+        self.extra_donors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account_id)
+            .map(|e| e.donor.clone())
+    }
+
+    pub(super) fn stop_extra(&self) {
+        self.extra_donors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn account_label(&self, st: &State, account_id: &str, p: Provider) -> String {
+        if let Some(c) = st.runtime.candidates.iter().find(|c| c.id() == account_id) {
+            if let Some(email) = c.identity.email.as_deref().filter(|s| !s.is_empty()) {
+                return email.to_string();
+            }
+            let folder = c.folder.label();
+            if !folder.is_empty() {
+                return format!("{} ({folder})", p.name());
+            }
+        }
+        p.name().to_string()
     }
 
     // Commit to disk before granting permission, spending budget or acknowledging a change.
@@ -215,6 +361,7 @@ impl Node {
                 id: secret.public(),
                 peers: BTreeMap::new(),
                 providers: vec![],
+                accounts: BTreeMap::new(),
                 limits: Limits {
                     slots: 2,
                     five_hours: 1_000_000,
@@ -258,7 +405,9 @@ impl Node {
         )?;
         Ok(Arc::new(Self {
             endpoint: builder.bind().await.map_err(failed)?,
+            base: base.clone(),
             donor: Arc::new(donor),
+            extra_donors: Mutex::new(HashMap::new()),
             circle_dir: circle_paths.home.clone(),
             state: Mutex::new(State {
                 record,

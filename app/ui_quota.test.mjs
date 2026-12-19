@@ -12,6 +12,8 @@ import {
   Logins,
   MODES,
   CircleFriend,
+  CircleSharing,
+  CircleLiveActivity,
   UpdateNotice,
   usedText,
   validateCircleLimits,
@@ -549,4 +551,95 @@ test('Workspace sidebar renders independent workspaces, Pause, and Settings acro
   assert.match(settingsRoot.textContent, /Copy remote wipe link/);
   assert.match(settingsRoot.textContent, /https:\/\/team\.test\/get\/app/);
   assert.doesNotMatch(settingsRoot.textContent, /on by default/);
+});
+
+test('Circle multi-account sharing, stop-at sliders, diagnostics, and realtime live activity render cleanly', () => {
+  const nowSec = 1800000000;
+  const view = {
+    configured: true,
+    running: true,
+    name: 'Weekend',
+    revision: 4,
+    paused: false,
+    providers: ['codex'],
+    offering_providers: ['codex'],
+    limits: { five_hours: 1_000_000, week: 4_000_000, slots: 5 },
+    usage: { active_slots: 1, five_hours: 42_000, week: 185_000, requests_5h: 3, requests_week: 12 },
+    in_flight: [
+      { id: 'r1', peer: 'p1', peer_label: 'om', provider: 'codex', account_id: 'codex-b', account_label: 'backup@example.com', started_at: nowSec - 4 },
+    ],
+    recent_activity: [
+      { id: 'r0', peer: 'p1', peer_label: 'om', provider: 'codex', account_id: 'codex', account_label: 'main@example.com', at: nowSec - 15, duration_ms: 820, input_tokens: 0, output_tokens: 0, tokens: 0, status: '429' },
+      { id: 'r2', peer: 'p1', peer_label: 'om', provider: 'codex', account_id: 'codex-b', account_label: 'backup@example.com', at: nowSec - 12, duration_ms: 2150, input_tokens: 1200, output_tokens: 800, tokens: 2000, status: 'ok' },
+    ],
+    peers: [
+      {
+        id: '6ff880eb52999b1e76ca3a0882e7fd50',
+        label: 'om',
+        phrase: 'mango rock white camel',
+        approved: true,
+        may_consume: true,
+        may_receive_prompts: false,
+        status: 'Online · No free slots',
+        offers: [],
+        my_offers: ['codex'],
+        my_offer_reason: null,
+        active: 1,
+        served: 185_000,
+        served_5h: 42_000,
+        served_week: 185_000,
+        served_requests_week: 12,
+        limits: { five_hours: 500_000, week: 2_000_000, slots: 2 },
+        by_provider: { codex: { five_hours: 42_000, week: 185_000, requests: 12 } },
+        last_active_at: nowSec - 12,
+      },
+    ],
+    accounts: [
+      {
+        id: 'codex', provider: 'codex', name: 'Codex', primary: true, folder: '.codex',
+        email: 'main@example.com', plan: 'Pro', found: true, enabled: true, paused: false,
+        stop_at_5h: 85, stop_at_week: 85, state: 'benched',
+        reason: 'Codex rate-limited (429) — retrying in 45s', bench_until: nowSec + 45,
+        active: 0, served_5h: 12_000, served_week: 80_000, requests_week: 5,
+        quota: { primary_pct: 64, primary_reset_at: nowSec + 3600, secondary_pct: 88, secondary_reset_at: nowSec + 86400 },
+      },
+      {
+        id: 'codex-b', provider: 'codex', name: 'Codex', primary: false, folder: '.codex-backup',
+        email: 'backup@example.com', plan: 'Plus', found: true, enabled: true, paused: false,
+        stop_at_5h: 90, stop_at_week: 90, state: 'sharing', reason: null, bench_until: null,
+        active: 1, served_5h: 30_000, served_week: 105_000, requests_week: 7,
+        quota: { primary_pct: 12, primary_reset_at: nowSec + 3600, secondary_pct: 22, secondary_reset_at: nowSec + 86400 },
+      },
+      {
+        id: 'claude', provider: 'claude', name: 'Claude Code', primary: true, folder: '.claude',
+        email: null, plan: null, found: false, enabled: false, paused: false,
+        stop_at_5h: 85, stop_at_week: 85, state: 'off', reason: null, bench_until: null,
+        active: 0, served_5h: 0, served_week: 0, requests_week: 0, quota: null,
+      },
+    ],
+  };
+
+  const sharingRoot = renderToDom(html`<${CircleSharing} view=${view} v=${{ skill: '/tmp/SKILL.md' }} act=${() => {}} run=${() => {}} busy=${false} nowSec=${nowSec} />`);
+  assert.match(sharingRoot.textContent, /Shared accounts & limits/);
+  assert.match(sharingRoot.textContent, /429 · 45s/);
+  assert.match(sharingRoot.textContent, /Codex rate-limited \(429\) — retrying in 45s/);
+  assert.match(sharingRoot.textContent, /stop at 85%/);
+  assert.match(sharingRoot.textContent, /stop at 90%/);
+  assert.match(sharingRoot.textContent, /1 account not shared/);
+  assert.match(sharingRoot.textContent, /Add a folder…/);
+
+  const activityRoot = renderToDom(html`<${CircleLiveActivity} view=${view} nowSec=${nowSec} />`);
+  assert.match(activityRoot.textContent, /Live usage & activity/);
+  assert.match(activityRoot.textContent, /1 active/);
+  assert.match(activityRoot.textContent, /In progress right now/);
+  assert.match(activityRoot.textContent, /Usage by friend/);
+  assert.match(activityRoot.textContent, /om/);
+  assert.match(activityRoot.textContent, /Recent requests/);
+  assert.match(activityRoot.textContent, /429/);
+
+  const blockedFriend = renderToDom(html`<${CircleFriend} peer=${{ ...view.peers[0], my_offers: [], my_offer_reason: 'Codex rate-limited (429) — retrying in 45s' }} revision=${4} run=${() => {}} busy=${false} nowSec=${nowSec} />`);
+  assert.match(blockedFriend.textContent, /Not offering yet/);
+  assert.match(blockedFriend.textContent, /Codex rate-limited \(429\) — retrying in 45s/);
+  assert.match(blockedFriend.textContent, /5-hour used/);
+  assert.match(blockedFriend.textContent, /Weekly used/);
 });

@@ -198,6 +198,7 @@ impl Node {
         st.runtime.invitations.retain(|_, exp| *exp > t);
         let pending_invites = st.runtime.invitations.len();
         let next_invite_expires_at = st.runtime.invitations.values().copied().min();
+        let offering_providers = self.offering_providers(&st);
         let peers: Vec<_> = st
             .record
             .peers
@@ -223,25 +224,138 @@ impl Node {
                     }
                     Some(_) => "Ready · Encrypted relay",
                 };
-                json!({"id":id,"phrase":p.phrase,"label":p.label,"approved":p.approved,"may_consume":p.may_consume,
-                "may_receive_prompts":p.may_receive_prompts,"limits":p.limits,"status":status,
-                "offers":live.map(|l| &l.offers), "served":st.record.ledger.served(*id)})
+                let stats = st.record.ledger.peer_stats(*id);
+                let active = st.runtime.active.get(id).copied().unwrap_or(0);
+                let my_offers = self.offers(&st, *id);
+                let my_offer_reason = self.offer_reason(&st, *id);
+                json!({
+                    "id": id,
+                    "phrase": p.phrase,
+                    "label": p.label,
+                    "approved": p.approved,
+                    "may_consume": p.may_consume,
+                    "may_receive_prompts": p.may_receive_prompts,
+                    "limits": p.limits,
+                    "status": status,
+                    "offers": live.map(|l| &l.offers),
+                    "active": active,
+                    "served": st.record.ledger.served(*id),
+                    "served_5h": stats["five_hours"],
+                    "served_week": stats["week"],
+                    "served_requests_5h": stats["requests_5h"],
+                    "served_requests_week": stats["requests_week"],
+                    "last_active_at": stats["last_active_at"],
+                    "by_provider": stats["by_provider"],
+                    "my_offers": my_offers,
+                    "my_offer_reason": my_offer_reason,
+                })
             })
             .collect();
+
+        // Build per-account live monitoring & controls list.
+        let candidates = if st.runtime.candidates.is_empty() {
+            Provider::ALL
+                .into_iter()
+                .map(|p| {
+                    let folder = crate::login_finder::primary_folder(&self.donor.logins, p);
+                    let found = self.donor.logins.has_credential_source(p);
+                    let identity = self.donor.logins.finder_identity(p);
+                    crate::login_finder::Candidate::synthetic(folder, identity, found)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            st.runtime.candidates.clone()
+        };
+
+        let accounts: Vec<Value> = candidates
+            .iter()
+            .map(|c| {
+                let p = c.folder.provider;
+                let id = c.id();
+                let cfg = st.record.account_cfg(&id, p, c.primary);
+                let donor = self.donor_for(&id);
+                let block = self.account_block(&st, &id, p, c.primary, donor.as_deref());
+                let (state_str, reason) = if !cfg.enabled {
+                    ("off", None)
+                } else if st.record.paused {
+                    ("paused", Some("Circle sharing is paused".to_string()))
+                } else if let Some(b) = &block {
+                    (b.state(), Some(b.describe(p, t)))
+                } else {
+                    ("sharing", None)
+                };
+                let bench_until = st.record.ledger.bench_until(&id, p);
+                let active = st.runtime.active_by_account.get(&id).copied().unwrap_or(0);
+                let (served_5h, served_week, requests_week) =
+                    st.record.ledger.account_stats(&id, p);
+                let quota = donor
+                    .as_ref()
+                    .map(|d| d.quota_snapshot(p))
+                    .unwrap_or(Value::Null);
+                let identity = donor
+                    .as_ref()
+                    .map(|d| d.logins.identity(p))
+                    .unwrap_or_else(|| c.identity.clone());
+                let expires = donor.as_ref().and_then(|d| d.logins.expiry(p));
+                let renew_failed = donor.as_ref().is_some_and(|d| d.renew_failed(p));
+                json!({
+                    "id": id,
+                    "provider": p,
+                    "name": p.name(),
+                    "primary": c.primary,
+                    "folder": c.folder.label(),
+                    "email": identity.email,
+                    "plan": identity.plan,
+                    "found": c.found || st.runtime.ready_accounts.iter().any(|r| r == &id),
+                    "duplicates": c.duplicates,
+                    "enabled": cfg.enabled,
+                    "paused": cfg.paused,
+                    "stop_at_5h": cfg.stop_at_5h,
+                    "stop_at_week": cfg.stop_at_week,
+                    "state": state_str,
+                    "reason": reason,
+                    "bench_until": bench_until,
+                    "active": active,
+                    "served_5h": served_5h,
+                    "served_week": served_week,
+                    "requests_week": requests_week,
+                    "quota": quota,
+                    "expires": expires,
+                    "renew_failed": renew_failed,
+                })
+            })
+            .collect();
+
+        let mut usage = st.record.ledger.circle_stats();
+        usage["active_slots"] = json!(st.runtime.active.values().sum::<u32>());
+        let in_flight = st.runtime.in_flight.clone();
+        let recent_activity: Vec<_> = st
+            .runtime
+            .recent_activity
+            .iter()
+            .take(30)
+            .cloned()
+            .collect();
+
         json!({
             "configured": true,
             "running": true,
             "name": st.record.name,
             "id": st.record.id,
             "peers": peers,
+            "accounts": accounts,
             "limits": st.record.limits,
             "providers": st.record.providers,
+            "offering_providers": offering_providers,
             "paused": st.record.paused,
             "revision": st.record.revision,
             "pending_invites": pending_invites,
             "next_invite_expires_at": next_invite_expires_at,
             "max_friends": FRIENDS,
             "ready_logins": st.runtime.logins,
+            "usage": usage,
+            "in_flight": in_flight,
+            "recent_activity": recent_activity,
         })
     }
 
@@ -271,6 +385,46 @@ impl Node {
             "join" => timeout(IO * 2, self.join(args["code"].as_str().ok_or(BAD)?))
                 .await
                 .map_err(failed)??,
+            "account" => {
+                let id = args["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 64)
+                    .ok_or("Select an account")?;
+                let provider = args["provider"]
+                    .as_str()
+                    .and_then(Provider::parse)
+                    .ok_or("Select a valid agent")?;
+                let primary = id == provider.as_str();
+                let parse_stop = |field: &str, fallback: f64| -> Result<f64> {
+                    match args.get(field) {
+                        None | Some(Value::Null) => Ok(fallback),
+                        Some(v) => {
+                            let n = v
+                                .as_f64()
+                                .filter(|x| x.is_finite() && (5.0..=100.0).contains(x))
+                                .ok_or("Stop-at percentage must be between 5% and 100%")?;
+                            Ok(n.round())
+                        }
+                    }
+                };
+                let mut st = self.lock();
+                if expected_rev.is_some_and(|rev| rev != st.record.revision) {
+                    return Err("Account sharing settings changed elsewhere while you were editing. Reload and try again.".into());
+                }
+                let prev = st.record.account_cfg(id, provider, primary);
+                let next_cfg = AccountShare {
+                    provider,
+                    enabled: args["enabled"].as_bool().unwrap_or(prev.enabled),
+                    paused: args["paused"].as_bool().unwrap_or(prev.paused),
+                    stop_at_5h: parse_stop("stop_at_5h", prev.stop_at_5h)?,
+                    stop_at_week: parse_stop("stop_at_week", prev.stop_at_week)?,
+                };
+                self.update(&mut st, |r| {
+                    r.accounts.insert(id.to_string(), next_cfg);
+                    r.sync_providers_from_accounts();
+                    Ok(())
+                })?;
+            }
             "limits" => {
                 let providers: Vec<Provider> = serde_json::from_value(args["providers"].clone())
                     .map_err(|_| "Select providers")?;
@@ -282,6 +436,7 @@ impl Node {
                 self.update(&mut st, |r| {
                     r.limits = limits;
                     r.providers = providers;
+                    r.sync_primary_accounts_from_providers();
                     Ok(())
                 })?;
             }

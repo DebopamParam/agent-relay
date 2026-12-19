@@ -113,6 +113,8 @@ const STATUS_PILL = {
   sharing: ['ok', 'Sharing'],
   ready: ['ok', 'Ready'],
   connected_no_logins: ['warn', 'No logins ready'],
+  benched: ['warn', 'Rate-limited (429)'],
+  limited: ['warn', 'At quota cap'],
   connecting: ['live', 'Connecting'],
   paused: ['warn', 'Paused'],
   stopped: ['mute', 'Stopped'],
@@ -179,7 +181,35 @@ function CircleLimits({ idPrefix, value, set, errors = {} }) {
   </div>`;
 }
 
-export function CircleFriend({ peer, revision, run, busy }) {
+function formatRelativeAge(ts, nowSec) {
+  if (!ts) return '';
+  const diff = Math.max(0, Math.floor(nowSec - ts));
+  if (diff < 5) return 'just now';
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function formatDurationMs(ms) {
+  if (ms == null) return '';
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function UsageBar({ used = 0, limit = 0, label }) {
+  const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
+  const tone = pct >= 95 ? 'bad' : pct >= 80 ? 'warn' : 'ok';
+  return html`<div class="circle-meter">
+    <div class="circle-meter-top">
+      <span>${label}</span>
+      <b>${tokens(used)}${limit > 0 ? ` / ${tokens(limit)}` : ''}</b>
+    </div>
+    ${limit > 0 && html`<div class="meter-track"><span class=${`meter-fill ${tone}`} style=${`width:${pct.toFixed(1)}%`}></span></div>`}
+  </div>`;
+}
+
+export function CircleFriend({ peer, revision, run, busy, nowSec = Math.floor(Date.now() / 1000) }) {
   const [share, setShare] = useState(!!peer.may_consume);
   const [receive, setReceive] = useState(!!peer.may_receive_prompts);
   const [limits, setLimits] = useState(() => limitsToDraft(peer.limits));
@@ -238,8 +268,15 @@ export function CircleFriend({ peer, revision, run, busy }) {
     }
   };
 
+  const served5h = peer.served_5h ?? 0;
+  const servedWeek = peer.served_week ?? peer.served ?? 0;
+  const activeSlots = peer.active ?? 0;
+  const byProv = Object.entries(peer.by_provider || {}).filter(([, st]) => (st?.week || 0) > 0);
+  const myOffers = peer.my_offers || [];
+
   return html`<section class="card">
     <header><h2 class="grow">${displayName}</h2>
+      ${activeSlots > 0 && html`<${Pill} tone="live">${activeSlots} active<//>`}
       <span class=${'pill ' + (peer.status?.startsWith('Ready') ? 'ok' : '')}>${peer.status}</span>
       ${!confirmRevoke && html`<button type="button" class="small revoke" disabled=${busy} onClick=${() => setConfirmRevoke(true)}>Revoke</button>`}</header>
     ${confirmRevoke && html`<div class="confirm-box" role="alert">
@@ -249,7 +286,23 @@ export function CircleFriend({ peer, revision, run, busy }) {
         <button type="button" class="small" disabled=${busy} onClick=${() => setConfirmRevoke(false)}>Cancel</button>
       </div>
     </div>`}
-    <p class="note">${peer.offers?.length ? peer.offers.map((p) => NAMES[p]).join(' · ') : 'No active offers'} · ${tokens(peer.served)} tokens charged this week</p>
+    <p class="note">
+      ${peer.offers?.length ? `Offering you: ${peer.offers.map((p) => NAMES[p]).join(' · ')}` : 'No active offers from friend'}
+      ${peer.may_consume ? ` · ${myOffers.length ? `You offer: ${myOffers.map((p) => NAMES[p]).join(' · ')}` : 'Not offering yet'}` : ''}
+      ${peer.last_active_at ? ` · last used ${formatRelativeAge(peer.last_active_at, nowSec)}` : ''}
+    </p>
+    ${peer.approved && peer.may_consume && !myOffers.length && peer.my_offer_reason && html`
+      <p class="note t-warn" role="status">${peer.my_offer_reason}</p>
+    `}
+    ${(peer.may_consume || servedWeek > 0) && html`<div class="circle-friend-usage">
+      <${UsageBar} label="5-hour used" used=${served5h} limit=${peer.limits?.five_hours ?? 0} />
+      <${UsageBar} label="Weekly used" used=${servedWeek} limit=${peer.limits?.week ?? 0} />
+      <div class="circle-friend-meta">
+        <span>Slots: <b>${activeSlots} / ${peer.limits?.slots ?? 0}</b></span>
+        <span>${tokens(servedWeek)} tokens charged this week${peer.served_requests_week ? ` (${peer.served_requests_week} req)` : ''}</span>
+        ${byProv.length > 0 && html`<span class="circle-prov-split">${byProv.map(([p, st]) => `${NAMES[p] || p}: ${tokens(st.week)}`).join(' · ')}</span>`}
+      </div>
+    </div>`}
     ${!peer.approved && html`<div class="circle-verify">
       <p>Compare these words on a call or in person. If they differ, revoke this friend.</p>
       <strong>${peer.phrase}</strong>
@@ -277,28 +330,200 @@ export function CircleFriend({ peer, revision, run, busy }) {
   </section>`;
 }
 
-export function CircleSharing({ view, localLogins = [], run, busy }) {
-  const [providers, setProviders] = useState(view.providers || []);
+const CIRCLE_ACCOUNT_PILL = {
+  sharing: ['ok', 'Sharing'],
+  paused: ['warn', 'Paused'],
+  benched: ['warn', 'Rate-limited (429)'],
+  limited: ['warn', 'At quota cap'],
+  login_needed: ['warn', 'Login needed'],
+  stopped: ['mute', 'Stopped'],
+  off: ['mute', 'Off'],
+};
+
+function CircleAccountSlider({ label, usedPct, resetAt, stopAt, disabled, onCommit, nowSec }) {
+  const [val, setVal] = useState(Math.round(stopAt ?? 85));
+  const [dragging, setDragging] = useState(false);
+  useEffect(() => {
+    if (!dragging) setVal(Math.round(stopAt ?? 85));
+  }, [stopAt, dragging]);
+  const pct = usedPct != null ? Math.max(0, Math.min(100, usedPct)) : null;
+  const resetText = resetAt ? formatResetTime(resetAt, nowSec) : '';
+  const atLimit = pct != null && pct >= val;
+  return html`<div class="circle-stop-row">
+    <div class="circle-stop-head">
+      <span class="circle-stop-label">${label}${resetText ? html` <em>resets ${resetText}</em>` : ''}</span>
+      <span class=${atLimit ? 't-warn' : ''}>
+        ${pct != null ? `${Math.round(pct)}% used · ` : ''}stop at <b>${val}%</b>
+      </span>
+    </div>
+    ${pct != null && html`<div class="meter-track circle-quota-track">
+      <span class=${`meter-fill ${atLimit ? 'bad' : pct >= val - 10 ? 'warn' : 'ok'}`} style=${`width:${pct.toFixed(1)}%`}></span>
+      <i class="meter-cap" style=${`left:${val}%`} title=${`Stop sharing at ${val}%`}></i>
+    </div>`}
+    <input type="range" min="5" max="100" step="5" value=${val} disabled=${disabled}
+      aria-label=${`${label} stop-at percentage`}
+      style=${fill(val, 100)}
+      onInput=${(e) => { setDragging(true); setVal(Number(e.target.value)); }}
+      onChange=${(e) => { const n = Number(e.target.value); setDragging(false); setVal(n); onCommit(n); }} />
+  </div>`;
+}
+
+function CircleAccountRow({ account: a, busy, run, nowSec, onTouched }) {
+  const pill = CIRCLE_ACCOUNT_PILL[a.state] || ['mute', a.state || 'Off'];
+  const benchLeft = a.bench_until ? Math.max(0, Math.floor(a.bench_until - nowSec)) : 0;
+  const pillText = a.state === 'benched' && benchLeft > 0 ? `429 · ${benchLeft}s` : pill[1];
+  const q = a.quota || null;
+  const usesNativeQuota = a.provider === 'antigravity' && q && (q.groups?.length || q.buckets?.length);
+  const expired = a.expires != null && a.expires <= nowSec;
+
+  const updateAccount = async (patch) => {
+    onTouched(a.id);
+    await run({ op: 'account', id: a.id, provider: a.provider, ...patch });
+  };
+
+  return html`<li key=${a.id}><div class="what">
+    <div class="row">
+      <span class="grow"><${Agent} p=${a.provider} /></span>
+      ${a.active > 0 && html`<${Pill} tone="live">${a.active} active<//>`}
+      <${Pill} tone=${pill[0]}>${pillText}<//>
+      <button type="button" class="share-switch" role="switch"
+        aria-checked=${String(!!a.enabled)} aria-label=${`Share ${a.name} account`} disabled=${busy}
+        onClick=${() => updateAccount({ enabled: !a.enabled })}>
+        <span aria-hidden="true">Share</span><span class="switch-track" aria-hidden="true"></span>
+        <span class="switch-state" aria-hidden="true">${a.enabled ? 'On' : 'Off'}</span>
+      </button>
+    </div>
+    ${(a.email || a.plan) && html`<span class="acct">
+      ${a.email && html`<${Email} key=${a.email} text=${a.email} />`}${a.email && a.plan ? ' · ' : ''}${a.plan || ''}
+    </span>`}
+    ${!a.email && !a.plan && a.folder && html`<span class="acct">${a.folder}</span>`}
+    ${a.enabled && a.reason && html`<p class=${`note ${a.state === 'benched' || a.state === 'limited' || a.state === 'login_needed' ? 't-warn' : ''}`}>${a.reason}</p>`}
+    ${a.renew_failed && html`<p class="t-bad">Login could not be renewed — sign in again in this folder.</p>`}
+    ${a.enabled && html`
+      <div class="row circle-acct-actions">
+        <button type="button" class="small" disabled=${busy} onClick=${() => updateAccount({ paused: !a.paused })}>
+          ${a.paused ? 'Resume account' : 'Pause account'}
+        </button>
+        <span class="sub">
+          Served: <b>${tokens(a.served_5h || 0)}</b> (5h) · <b>${tokens(a.served_week || 0)}</b> (week)${a.requests_week ? ` · ${a.requests_week} req` : ''}
+        </span>
+      </div>
+      ${usesNativeQuota && html`<${QuotaSummary} quota=${q} nowSec=${nowSec} />`}
+      <div class="circle-stop-sliders">
+        <${CircleAccountSlider} label="5-hour limit" usedPct=${q?.primary_pct} resetAt=${q?.primary_reset_at}
+          stopAt=${a.stop_at_5h} disabled=${busy} nowSec=${nowSec}
+          onCommit=${(n) => updateAccount({ stop_at_5h: n })} />
+        <${CircleAccountSlider} label="Weekly limit" usedPct=${q?.secondary_pct} resetAt=${q?.secondary_reset_at}
+          stopAt=${a.stop_at_week} disabled=${busy} nowSec=${nowSec}
+          onCommit=${(n) => updateAccount({ stop_at_week: n })} />
+      </div>
+    `}
+    <details class="login-options"><summary>Account details</summary>
+      <span class="sub">${a.primary ? 'Default login folder' : 'Extra login folder'}: ${a.folder || a.id}${a.duplicates ? ' · duplicate folder' : ''}</span>
+      ${a.found && a.expires && html`<p class="note">${expired ? `Expired at ${clock(a.expires)}` : `Fresh until ${clock(a.expires)}`}</p>`}
+      ${!a.found && html`<p class="note t-warn">Not signed in on this computer.</p>`}
+    </details>
+  </div></li>`;
+}
+
+export function CircleLiveActivity({ view, nowSec = Math.floor(Date.now() / 1000) }) {
+  const usage = view?.usage || {};
+  const inFlight = view?.in_flight || [];
+  const activity = view?.recent_activity || [];
+  const peers = (view?.peers || []).filter((p) => p.approved && (p.may_consume || (p.served_week ?? p.served ?? 0) > 0 || (p.active ?? 0) > 0));
+  const activeSlots = usage.active_slots ?? inFlight.length;
+  const maxSlots = view?.limits?.slots ?? 0;
+
+  return html`<section class="card" id="circle-live-activity">
+    <header class="card-head">
+      <h2 class="grow">Live usage & activity</h2>
+      <${Pill} tone=${activeSlots > 0 ? 'live' : 'mute'}>${activeSlots > 0 ? `${activeSlots} active` : 'Idle'}<//>
+    </header>
+    <div class="circle-summary-grid">
+      <div class="circle-kpi">
+        <span>Active slots</span>
+        <b>${activeSlots}${maxSlots > 0 ? ` / ${maxSlots}` : ''}</b>
+      </div>
+      <div class="circle-kpi">
+        <span>5-hour served</span>
+        <b>${tokens(usage.five_hours || 0)}</b>
+        <em>${usage.requests_5h || 0} req${view?.limits?.five_hours ? ` · cap ${tokens(view.limits.five_hours)}` : ''}</em>
+      </div>
+      <div class="circle-kpi">
+        <span>Weekly served</span>
+        <b>${tokens(usage.week || 0)}</b>
+        <em>${usage.requests_week || 0} req${view?.limits?.week ? ` · cap ${tokens(view.limits.week)}` : ''}</em>
+      </div>
+    </div>
+
+    ${inFlight.length > 0 && html`<div class="circle-inflight">
+      <h3>In progress right now</h3>
+      <ul class="circle-activity-list">${inFlight.map((req) => html`<li key=${req.id} class="inflight-row">
+        <span class="dot live"></span>
+        <b class="who">${req.peer_label}</b>
+        <span class="what">${NAMES[req.provider] || req.provider} · ${req.account_label}</span>
+        <span class="meta">${Math.max(0, Math.floor(nowSec - req.started_at))}s</span>
+      </li>`)}</ul>
+    </div>`}
+
+    ${peers.length > 0 && html`<div class="circle-peer-totals">
+      <h3>Usage by friend</h3>
+      <ul class="circle-peer-list">${peers.map((p) => {
+        const name = p.label || (p.id || '').slice(0, 12);
+        const byProv = Object.entries(p.by_provider || {}).filter(([, st]) => (st?.week || 0) > 0);
+        return html`<li key=${p.id} class="circle-peer-row">
+          <div class="row">
+            <b class="grow">${name}</b>
+            ${(p.active || 0) > 0 && html`<${Pill} tone="live">${p.active} active<//>`}
+            <span class="sub">5h: <b>${tokens(p.served_5h || 0)}</b> / ${tokens(p.limits?.five_hours || 0)} · week: <b>${tokens(p.served_week ?? p.served ?? 0)}</b> / ${tokens(p.limits?.week || 0)}</span>
+          </div>
+          ${byProv.length > 0 && html`<span class="sub">${byProv.map(([pr, st]) => `${NAMES[pr] || pr}: ${tokens(st.week)} (${st.requests} req)`).join(' · ')}</span>`}
+        </li>`;
+      })}</ul>
+    </div>`}
+
+    ${activity.length > 0 ? html`<div class="circle-recent">
+      <h3>Recent requests</h3>
+      <ul class="circle-activity-list">${activity.slice(0, 15).map((ev) => {
+        const badgeTone = ev.status === 'ok' ? 'ok' : ev.status === '429' ? 'warn' : 'bad';
+        const badgeLabel = ev.status === 'ok' ? 'OK' : ev.status === '429' ? '429' : ev.status;
+        return html`<li key=${ev.id}>
+          <span class="when">${formatRelativeAge(ev.at, nowSec)}</span>
+          <b class="who">${ev.peer_label}</b>
+          <span class="what">${NAMES[ev.provider] || ev.provider} · ${ev.account_label}</span>
+          <span class="tok">${ev.tokens > 0 ? `${tokens(ev.tokens)} tok` : '—'}</span>
+          <span class="dur">${formatDurationMs(ev.duration_ms)}</span>
+          <span class=${`pill mini ${badgeTone}`}>${badgeLabel}</span>
+        </li>`;
+      })}</ul>
+    </div>` : html`<p class="note">No requests served to friends yet in this session.</p>`}
+  </section>`;
+}
+
+export function CircleSharing({ view, localLogins = [], v, act, run, busy, nowSec = Math.floor(Date.now() / 1000) }) {
   const [limits, setLimits] = useState(() => limitsToDraft(view.limits));
   const [dirty, setDirty] = useState(false);
   const [conflict, setConflict] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [addProvider, setAddProvider] = useState('codex');
+  const [addPath, setAddPath] = useState('');
+  const [addMsg, setAddMsg] = useState('');
+  const [idleOpen, setIdleOpen] = useState(false);
+  const [recentIds, setRecentIds] = useState([]);
   const lastRev = useRef(view.revision);
 
-  const savedProvKey = (view.providers || []).slice().sort().join(',');
   useEffect(() => {
     const revChanged = view.revision != null && lastRev.current != null && view.revision !== lastRev.current;
     if (!dirty) {
-      setProviders(view.providers || []);
       setLimits(limitsToDraft(view.limits));
       setConflict(false);
       lastRev.current = view.revision;
     } else if (revChanged) {
       setConflict(true);
     }
-  }, [view.revision, savedProvKey, view.limits?.five_hours, view.limits?.week, view.limits?.slots, dirty]);
+  }, [view.revision, view.limits?.five_hours, view.limits?.week, view.limits?.slots, dirty]);
 
   const reloadLatest = () => {
-    setProviders(view.providers || []);
     setLimits(limitsToDraft(view.limits));
     setDirty(false);
     setConflict(false);
@@ -306,12 +531,52 @@ export function CircleSharing({ view, localLogins = [], run, busy }) {
   };
 
   const check = validateCircleLimits(limits);
-  const readySet = new Set(view.ready_logins || []);
-  const loginMap = new Map(localLogins.map((l) => [l.provider, l]));
+  const accounts = (view.accounts && view.accounts.length)
+    ? view.accounts
+    : Object.entries(NAMES).map(([p, name]) => {
+      const local = localLogins.find((l) => l.provider === p);
+      const enabled = (view.providers || []).includes(p);
+      return {
+        id: p,
+        provider: p,
+        name,
+        primary: true,
+        folder: local?.folder || p,
+        email: local?.email || null,
+        plan: local?.plan || null,
+        found: (view.ready_logins || []).includes(p) || !!local?.found,
+        enabled,
+        paused: false,
+        stop_at_5h: 85,
+        stop_at_week: 85,
+        state: enabled ? (view.paused ? 'paused' : 'sharing') : 'off',
+        reason: null,
+        active: 0,
+        served_5h: 0,
+        served_week: 0,
+        requests_week: 0,
+        quota: null,
+      };
+    });
 
-  const save = async (force = false) => {
+  const enabledCount = accounts.filter((a) => a.enabled).length;
+  const offeringProviders = view.offering_providers || [];
+  const pillState = !enabledCount
+    ? ['', 'Off']
+    : view.paused
+      ? ['warn', 'Paused']
+      : offeringProviders.length
+        ? ['ok', `${enabledCount} shared · ${offeringProviders.map((p) => NAMES[p]).join(' · ')}`]
+        : ['warn', 'No accounts offering'];
+
+  const isShown = (a) => a.enabled || a.renew_failed || recentIds.includes(a.id);
+  const shown = accounts.filter(isShown);
+  const folded = accounts.filter((a) => !isShown(a));
+  const markTouched = (id) => setRecentIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+
+  const saveCaps = async (force = false) => {
     if (!check.ok) return;
-    const action = { op: 'limits', providers, limits: check.limits };
+    const action = { op: 'limits', providers: view.providers || [], limits: check.limits };
     if (!force && lastRev.current != null) action.expected_revision = lastRev.current;
     const ok = await run(action);
     if (ok) {
@@ -321,33 +586,63 @@ export function CircleSharing({ view, localLogins = [], run, busy }) {
     }
   };
 
-  return html`<section class="card">
-    <header><h2 class="grow">Sharing across all friends</h2>
-      <span class=${`pill ${(view.providers || []).length ? (view.paused ? 'warn' : 'ok') : ''}`}>${(view.providers || []).length ? (view.paused ? 'Paused' : view.providers.map((p) => NAMES[p]).join(' · ')) : 'Off'}</span></header>
-    <p class="note">Select only default logins you are allowed to share. Use one sharing device per account. Limits include active reservations.</p>
-    ${conflict && html`<div class="notice" role="alert">
-      <span class="grow">Sharing limits were updated elsewhere while you were editing.</span>
-      <button type="button" class="small" onClick=${reloadLatest}>Reload latest</button>
+  const submitAddFolder = async (e) => {
+    e.preventDefault();
+    if (!act) return;
+    const answer = await act('add_login', { provider: addProvider, path: addPath });
+    if (answer) {
+      setAddMsg(answer);
+      setAddPath('');
+      setAdding(false);
+      setIdleOpen(true);
+      window.dispatchEvent(new Event('relay-refresh'));
+    }
+  };
+
+  return html`<section class="card" id="circle-shared-accounts">
+    <header><h2 class="grow">Shared accounts & limits</h2>
+      <span class=${`pill ${pillState[0]}`}>${pillState[1]}</span></header>
+    <p class="note">Share one or more accounts per agent. When an account hits 429 or its stop-at ceiling, requests automatically fail over to your other shared accounts for that agent. Credentials never leave this computer.</p>
+
+    ${shown.length > 0 && html`<ul class="list login-list circle-account-list">
+      ${shown.map((a) => html`<${CircleAccountRow} key=${a.id} account=${a} busy=${busy} run=${run} nowSec=${nowSec} onTouched=${markTouched} />`)}
+    </ul>`}
+    ${folded.length > 0 && (shown.length > 0
+      ? html`<details class="idle-logins" open=${idleOpen} onToggle=${(e) => setIdleOpen(e.currentTarget.open)}>
+          <summary>${folded.length} ${folded.length === 1 ? 'account' : 'accounts'} not shared</summary>
+          <ul class="list login-list circle-account-list">
+            ${folded.map((a) => html`<${CircleAccountRow} key=${a.id} account=${a} busy=${busy} run=${run} nowSec=${nowSec} onTouched=${markTouched} />`)}
+          </ul>
+        </details>`
+      : html`<ul class="list login-list circle-account-list">
+          ${folded.map((a) => html`<${CircleAccountRow} key=${a.id} account=${a} busy=${busy} run=${run} nowSec=${nowSec} onTouched=${markTouched} />`)}
+        </ul>`)}
+
+    ${act && html`<div class="row">
+      <button type="button" class="small" onClick=${() => { setAdding(!adding); setAddMsg(''); }} aria-expanded=${adding}>Add a folder…</button>
+      ${v?.skill && html`<${Copy} label="Copy prompt" text=${`Read the Find login folders section of the Agent Relay skill at "${v.skill}". Find the folders where my Claude Code, Codex and Antigravity logins live, including custom homes in environment variables, shell setup and CLI wrappers. Report the agent and absolute path for each folder so I can add it in Agent Relay. Do not open, print, copy or refresh any credentials.`} />`}
     </div>`}
-    <div class="provider-checks">${Object.entries(NAMES).map(([p, name]) => {
-      const checked = providers.includes(p);
-      const local = loginMap.get(p);
-      const ready = readySet.has(p) || local?.found;
-      const hint = ready ? (local?.email ? `signed in` : 'login found') : 'not signed in';
-      return html`<div class="provider-check">
-        <label><input type="checkbox" checked=${checked}
-          onChange=${(e) => {
-            setProviders(e.target.checked ? [...providers, p] : providers.filter((x) => x !== p));
-            setDirty(true);
-          }} /> ${name}</label>
-        <span class=${`sub ${checked && !ready ? 't-warn' : ''}`}>${checked && !ready ? 'not signed in on this computer' : hint}</span>
-      </div>`;
-    })}</div>
-    <${CircleLimits} idPrefix="circle-global" value=${limits} set=${(next) => { setLimits(next); setDirty(true); }} errors=${check.errors} />
-    <div class="row">
-      <button type="button" class="main" disabled=${busy || !check.ok} onClick=${() => save(conflict)}>
-        ${conflict ? 'Overwrite saved limits' : 'Save sharing limits'}</button>
-      ${dirty && html`<button type="button" class="small" disabled=${busy} onClick=${reloadLatest}>Discard edits</button>`}
+    ${adding && html`<form class="login-folder" onSubmit=${submitAddFolder}>
+      <label>Agent <select value=${addProvider} onChange=${(e) => setAddProvider(e.target.value)}>
+        ${Object.entries(NAMES).map(([id, label]) => html`<option value=${id}>${label}</option>`)}
+      </select></label>
+      <label>Login folder <input type="text" value=${addPath} required placeholder="/path/to/login-home" onInput=${(e) => setAddPath(e.target.value)} /></label>
+      <button type="submit">Add</button>
+    </form>`}
+    ${addMsg && html`<p class="note" role="status">${addMsg}</p>`}
+
+    <div class="circle-caps-divider">
+      <h3>Circle-wide caps across all friends</h3>
+      ${conflict && html`<div class="notice" role="alert">
+        <span class="grow">Sharing limits were updated elsewhere while you were editing.</span>
+        <button type="button" class="small" onClick=${reloadLatest}>Reload latest</button>
+      </div>`}
+      <${CircleLimits} idPrefix="circle-global" value=${limits} set=${(next) => { setLimits(next); setDirty(true); }} errors=${check.errors} />
+      <div class="row">
+        <button type="button" class="main" disabled=${busy || !check.ok} onClick=${() => saveCaps(conflict)}>
+          ${conflict ? 'Overwrite saved limits' : 'Save sharing limits'}</button>
+        ${dirty && html`<button type="button" class="small" disabled=${busy} onClick=${reloadLatest}>Discard edits</button>`}
+      </div>
     </div>
   </section>`;
 }
@@ -382,7 +677,7 @@ function activeWorkspaceLabel(v) {
   return '';
 }
 
-function CircleView({ v, circleId, isNew = false, onCreated, onLeft, setTab }) {
+function CircleView({ v, act, circleId, isNew = false, onCreated, onLeft, setTab }) {
   const initialSummary = isNew
     ? null
     : (v.circle_summary?.circle_id === circleId ? v.circle_summary : null);
@@ -412,10 +707,9 @@ function CircleView({ v, circleId, isNew = false, onCreated, onLeft, setTab }) {
   }, [circleId, isNew]);
 
   useEffect(() => {
-    if (!invite) return;
     const t = setInterval(() => setTickNow(Math.floor(Date.now() / 1000)), 1000);
     return () => clearInterval(t);
-  }, [!!invite]);
+  }, []);
 
   // Auto-clear an active invite once a peer uses it (peer count grows or pending count drops to 0).
   useEffect(() => {
@@ -492,7 +786,7 @@ function CircleView({ v, circleId, isNew = false, onCreated, onLeft, setTab }) {
     };
     if (busy) return;
     refresh();
-    const timer = setInterval(refresh, 2000);
+    const timer = setInterval(refresh, 1000);
     return () => { live = false; clearInterval(timer); };
   }, [busy, circleId, isNew]);
 
@@ -563,7 +857,19 @@ function CircleView({ v, circleId, isNew = false, onCreated, onLeft, setTab }) {
       <section class="card">
         <header class="card-head">
           <h2 class="grow">${view?.name || (v.circles || []).find((c) => c.id === circleId)?.name || 'Private circle'}</h2>
-          <${Pill} tone=${running ? (view?.paused && hasProviders ? 'warn' : 'ok') : 'mute'}>${running ? (external ? `Running via CLI (:${view.port})` : view?.paused && hasProviders ? 'Sharing paused' : 'Running') : 'Stopped'}<//>
+          ${(() => {
+            const offering = (view?.offering_providers || []).length > 0;
+            const anyBenched = (view?.accounts || []).some((a) => a.enabled && a.state === 'benched');
+            const anyLimited = (view?.accounts || []).some((a) => a.enabled && a.state === 'limited');
+            const tone = !running ? 'mute' : view?.paused && hasProviders ? 'warn' : hasProviders && !offering && (anyBenched || anyLimited) ? 'warn' : 'ok';
+            const label = !running ? 'Stopped'
+              : external ? `Running via CLI (:${view.port})`
+              : view?.paused && hasProviders ? 'Sharing paused'
+              : hasProviders && !offering && anyBenched ? 'Rate-limited (429)'
+              : hasProviders && !offering && anyLimited ? 'At quota cap'
+              : 'Running';
+            return html`<${Pill} tone=${tone}>${label}<//>`;
+          })()}
         </header>
         <p class="note">${peers.length} of ${maxFriends} friends${pendingInvites ? ` · ${pendingInvites} pending invite${pendingInvites === 1 ? '' : 's'}` : ''}${slotsLeft === 0 ? ' · Circle capacity full' : ''}.${external ? html` Managed by a terminal <code>relay circle start</code> process; changes here sync directly with it.` : ''}</p>
         <div class="row">
@@ -585,14 +891,18 @@ function CircleView({ v, circleId, isNew = false, onCreated, onLeft, setTab }) {
         </div>`}
       </section>
 
+      ${running && (hasProviders || peers.length > 0 || (view?.recent_activity || []).length > 0) && html`
+        <${CircleLiveActivity} view=${view} nowSec=${tickNow} />
+      `}
+
       ${running && html`<form class="card" onSubmit=${(e) => { e.preventDefault(); if (!busy && code.trim()) run({ op: 'join', code: code.trim() }); }}>
         <label class="field">Pair with another friend<input type="text" autoComplete="off" spellcheck="false" placeholder="Paste a circle1_… invite code" value=${code} onInput=${(e) => setCode(e.target.value)} /></label>
         <button type="submit" disabled=${busy || !code.trim()}>Pair with a friend</button>
       </form>`}
 
-      ${peers.map((peer) => html`<${CircleFriend} key=${peer.id + peer.phrase} peer=${peer} revision=${view?.revision} run=${run} busy=${busy} />`)}
+      ${peers.map((peer) => html`<${CircleFriend} key=${peer.id + peer.phrase} peer=${peer} revision=${view?.revision} run=${run} busy=${busy} nowSec=${tickNow} />`)}
 
-      ${view?.limits && html`<${CircleSharing} view=${view} localLogins=${v.local_logins || []} run=${run} busy=${busy} />`}
+      ${view?.limits && html`<${CircleSharing} view=${view} localLogins=${v.local_logins || []} v=${v} act=${act} run=${run} busy=${busy} nowSec=${tickNow} />`}
 
       ${running && html`<section class="card">
         <header><h2>Use this circle</h2></header>
@@ -714,7 +1024,7 @@ function NewConnectionScreen({ v, act, onCircleCreated, setTab }) {
       <button type="button" id="tab-circles" class=${choice === 'circle' ? 'on' : ''} aria-current=${choice === 'circle' ? 'page' : null} onClick=${() => setChoice('circle')}>Private Circle</button>
     </nav>
     ${choice === 'circle'
-      ? html`<${CircleView} v=${v} isNew=${true} onCreated=${onCircleCreated} setTab=${setTab} />`
+      ? html`<${CircleView} v=${v} act=${act} isNew=${true} onCreated=${onCircleCreated} setTab=${setTab} />`
       : html`<${GatewayJoin} v=${v} act=${act} />`}
     <${PendingRevocationsCard} v=${v} act=${act} />
   </div>`;
@@ -1086,32 +1396,35 @@ export function Logins({ v, act, preview }) {
 }
 
 function LocalLoginsCard({ v, act }) {
-  const list = v.local_logins || [];
   const cs = v.circle_summary;
+  const inCircle = v.mode === 'circle';
+  const list = inCircle && cs?.accounts?.length ? cs.accounts : (v.local_logins || []);
   const shared = new Set(cs?.providers || []);
   const ready = new Set(cs?.ready_logins || []);
-  const inCircle = v.mode === 'circle';
   return html`
     <section class="card accounts"><header class="card-head"><h2>Logins on this computer</h2>
-      <span class="sub">${inCircle ? 'default logins used by Circle sharing' : 'discovered locally'}</span></header>
+      <span class="sub">${inCircle ? 'available to share in your Private Circle' : 'discovered locally'}</span></header>
       ${list.length ? html`<ul class="list login-list">${list.map((l) => {
-        const isShared = inCircle && shared.has(l.provider);
+        const isShared = inCircle ? (l.enabled ?? shared.has(l.provider)) : false;
         const isReady = ready.has(l.provider) || l.found;
-        const pill = !l.found
-          ? ['mute', 'Not signed in']
-          : isShared
-            ? (cs?.paused ? ['warn', 'Paused'] : isReady ? ['ok', 'Shared in circle'] : ['warn', 'Login needed'])
-            : ['ok', 'Signed in'];
+        const pill = inCircle && l.state
+          ? (CIRCLE_ACCOUNT_PILL[l.state] || ['mute', l.state])
+          : !l.found
+            ? ['mute', 'Not signed in']
+            : isShared
+              ? (cs?.paused ? ['warn', 'Paused'] : isReady ? ['ok', 'Shared in circle'] : ['warn', 'Login needed'])
+              : ['ok', 'Signed in'];
         return html`<li key=${l.id}><div class="what">
           <div class="row"><span class="grow"><${Agent} p=${l.provider} /></span>
             <${Pill} tone=${pill[0]}>${pill[1]}<//></div>
           ${(l.email || l.plan) && html`<span class="acct">${l.email && html`<${Email} key=${l.email} text=${l.email} />`}${l.email && l.plan ? ' · ' : ''}${l.plan || ''}</span>`}
           <span class="sub">${l.folder}</span>
+          ${inCircle && l.enabled && l.reason && html`<p class="note t-warn">${l.reason}</p>`}
         </div></li>`;
       })}</ul>` : html`<p class="note">No local Claude Code, Codex, or Antigravity logins detected yet.</p>`}
       ${inCircle && html`<label class="check ruled"><span><b>Keep logins fresh</b><span class="sub">renews shared logins shortly before they expire</span></span>
         <input type="checkbox" checked=${v.settings.keep_fresh} onChange=${(e) => act('set_keep_fresh', { on: e.target.checked })} /></label>`}
-      <p class="note">Private Circles share default login folders only. Your credentials never leave this computer.</p>
+      <p class="note">Add extra folders or adjust per-account stop-at limits in the Circle tab. Your credentials never leave this computer.</p>
     </section>`;
 }
 
@@ -1994,7 +2307,7 @@ export function Workspace({ v, pollErr, lastOkAt, onRetryPoll }) {
       ${tab === 'welcome' && v.phase === 'welcome' && v.device && html`<${Welcome} v=${v} act=${act} />`}
       ${tab === 'new_connection' && html`<${NewConnectionScreen} v=${v} act=${act} onCircleCreated=${(id) => selectWorkspace({ kind: 'circle', id })} setTab=${setTab} />`}
       ${tab === 'gateway' && html`<${GatewayScreen} v=${v} act=${act} gateway=${viewedGateway} />`}
-      ${tab === 'circle' && html`<${CircleView} v=${v} circleId=${ws.kind === 'circle' ? ws.id : null} isNew=${false}
+      ${tab === 'circle' && html`<${CircleView} v=${v} act=${act} circleId=${ws.kind === 'circle' ? ws.id : null} isNew=${false}
         onLeft=${() => selectWorkspace(defaultWorkspaceFor(v))}
         setTab=${setTab} />`}
       ${tab === 'computer' && html`<${ThisComputer} v=${v} act=${act} />`}

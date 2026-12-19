@@ -223,6 +223,7 @@ pub fn summary_in(base: &Paths, id: &str) -> Option<Value> {
         .peers
         .iter()
         .map(|(pid, p)| {
+            let stats = r.ledger.peer_stats(*pid);
             json!({
                 "id": pid,
                 "phrase": p.phrase,
@@ -233,10 +234,64 @@ pub fn summary_in(base: &Paths, id: &str) -> Option<Value> {
                 "limits": p.limits,
                 "status": if p.approved { "Stopped" } else { "Verify phrase" },
                 "offers": Value::Null,
+                "active": 0,
                 "served": r.ledger.served(*pid),
+                "served_5h": stats["five_hours"],
+                "served_week": stats["week"],
+                "served_requests_5h": stats["requests_5h"],
+                "served_requests_week": stats["requests_week"],
+                "last_active_at": stats["last_active_at"],
+                "by_provider": stats["by_provider"],
+                "my_offers": [],
+                "my_offer_reason": Value::Null,
             })
         })
         .collect();
+    let app_file: AppFile = config::read_json(&base.home.join("app.json")).unwrap_or_default();
+    let manual: Vec<_> = app_file
+        .shared_folders
+        .iter()
+        .chain(&app_file.added_folders)
+        .cloned()
+        .collect();
+    let candidates = crate::login_finder::discover(&manual);
+    let accounts: Vec<Value> = candidates
+        .iter()
+        .map(|c| {
+            let p = c.folder.provider;
+            let aid = c.id();
+            let cfg = r.account_cfg(&aid, p, c.primary);
+            let (served_5h, served_week, requests_week) = r.ledger.account_stats(&aid, p);
+            let bench_until = r.ledger.bench_until(&aid, p);
+            json!({
+                "id": aid,
+                "provider": p,
+                "name": p.name(),
+                "primary": c.primary,
+                "folder": c.folder.label(),
+                "email": c.identity.email,
+                "plan": c.identity.plan,
+                "found": c.found,
+                "duplicates": c.duplicates,
+                "enabled": cfg.enabled,
+                "paused": cfg.paused,
+                "stop_at_5h": cfg.stop_at_5h,
+                "stop_at_week": cfg.stop_at_week,
+                "state": if !cfg.enabled { "off" } else if cfg.paused || r.paused { "paused" } else { "stopped" },
+                "reason": Value::Null,
+                "bench_until": bench_until,
+                "active": 0,
+                "served_5h": served_5h,
+                "served_week": served_week,
+                "requests_week": requests_week,
+                "quota": Value::Null,
+                "expires": Value::Null,
+                "renew_failed": false,
+            })
+        })
+        .collect();
+    let mut usage = r.ledger.circle_stats();
+    usage["active_slots"] = json!(0);
     Some(json!({
         "circle_id": id,
         "configured": true,
@@ -245,14 +300,19 @@ pub fn summary_in(base: &Paths, id: &str) -> Option<Value> {
         "name": r.name,
         "id": r.id,
         "peers": peers,
+        "accounts": accounts,
         "limits": r.limits,
         "providers": r.providers,
+        "offering_providers": [],
         "paused": r.paused,
         "revision": r.revision,
         "pending_invites": 0,
         "next_invite_expires_at": Value::Null,
         "max_friends": FRIENDS,
         "ready_logins": [],
+        "usage": usage,
+        "in_flight": [],
+        "recent_activity": [],
     }))
 }
 
@@ -365,6 +425,7 @@ impl Service {
     /// Aborts all background tasks (including the loopback proxy listener) and awaits their
     /// completion so the TCP port and circle lock are released immediately before returning.
     pub async fn stop(mut self) {
+        self.node.stop_extra();
         self.tasks.abort_all();
         while self.tasks.join_next().await.is_some() {}
         for live in self.node.lock().runtime.live.values() {
@@ -375,6 +436,7 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
+        self.node.stop_extra();
         self.tasks.abort_all();
         for live in self.node.lock().runtime.live.values() {
             live.conn.close(0u32.into(), b"offline");
@@ -454,6 +516,9 @@ pub async fn start_circle(
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(node.clone().run());
     tasks.spawn(crate::antigravity::watch(node.donor.clone()));
+    if let Some(target) = node.donor.codex_usage_target.clone() {
+        tasks.spawn(crate::codex_usage::watch(node.donor.clone(), target));
+    }
     let keep_fresh = config::read_json::<AppFile>(&base.home.join("app.json"))
         .map(|f| f.keep_fresh)
         .unwrap_or(true);
@@ -691,7 +756,7 @@ pub async fn command(paths: &Paths, args: &Value) -> Result<Value> {
     }
     if matches!(
         args["op"].as_str(),
-        Some("peers" | "limits" | "pause" | "revoke")
+        Some("peers" | "limits" | "account" | "pause" | "revoke")
     ) && cp.home.join("circle.json").exists()
     {
         let node = open_in(paths, &cp, &json!({})).await?;
@@ -780,7 +845,10 @@ impl crate::engine::Engine {
                 res["external"] = json!(false);
                 res["port"] = json!(port);
             }
-            if matches!(op, "limits" | "approve" | "revoke" | "pause" | "join") {
+            if matches!(
+                op,
+                "limits" | "account" | "approve" | "revoke" | "pause" | "join"
+            ) {
                 self.changed.notify_one();
             }
             return Ok(res);
@@ -822,7 +890,9 @@ impl crate::engine::Engine {
             return Ok(json!({"circle_id": target_id, "configured": false, "running": false}));
         }
 
-        if matches!(op, "limits" | "pause" | "revoke") && cp.home.join("circle.json").exists() {
+        if matches!(op, "limits" | "account" | "pause" | "revoke")
+            && cp.home.join("circle.json").exists()
+        {
             drop(service);
             let mut forwarded = args.clone();
             forwarded["circle_id"] = json!(target_id);

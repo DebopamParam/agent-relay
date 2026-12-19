@@ -514,3 +514,211 @@ async fn codex_early_close_after_completed_settles_exact_usage() {
     donor_state.release.notify_one();
     tasks.shutdown().await;
 }
+
+#[tokio::test]
+async fn multi_account_failover_and_realtime_activity_and_gateway_pause_isolation() {
+    let mut tasks = JoinSet::new();
+    let donor_dir = tempfile::tempdir().unwrap();
+    let consumer_dir = tempfile::tempdir().unwrap();
+    let primary_state = Arc::new(ProviderState::default());
+    let backup_state = Arc::new(ProviderState::default());
+    let consumer_state = Arc::new(ProviderState::default());
+
+    let donor = node(
+        Paths {
+            home: donor_dir.path().into(),
+        },
+        0,
+        &mut tasks,
+        primary_state.clone(),
+    )
+    .await;
+    let consumer = node(
+        Paths {
+            home: consumer_dir.path().into(),
+        },
+        1,
+        &mut tasks,
+        consumer_state,
+    )
+    .await;
+
+    // Even if Gateway's owner.json pauses Codex, Circle must NOT block Codex offers!
+    config::write_json(
+        &donor_dir.path().join("owner.json"),
+        &json!({"key":"test","paused":["codex"],"shares":{}}),
+    )
+    .unwrap();
+    donor.donor.reload_owner();
+
+    // Stand up a second Codex upstream & extra account folder on donor.
+    let l2 = proxy::bind(0).await.unwrap();
+    let target2 = net::Target::parse(&format!("http://{}", l2.local_addr().unwrap())).unwrap();
+    let backup_clone = backup_state.clone();
+    tasks.spawn(async move {
+        axum::serve(
+            l2,
+            axum::Router::new().fallback(move |req| upstream(backup_clone.clone(), req)),
+        )
+        .await
+        .unwrap();
+    });
+    let extra_dir = donor_dir.path().join("codex-backup");
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    let extra_folder = crate::login_finder::Folder {
+        provider: Provider::Codex,
+        path: extra_dir.clone(),
+        implicit_claude: false,
+    };
+    let extra_id = extra_folder.key();
+    config::write_json(
+        &extra_dir.join("auth.json"),
+        &json!({"tokens":{"access_token":"standin-2"}}),
+    )
+    .unwrap();
+    let mut extra_donor = Donor::new_account(
+        Paths {
+            home: donor_dir.path().into(),
+        },
+        String::new(),
+        extra_folder.clone(),
+        Settings {
+            slots: 10,
+            stop_at: 85.0,
+        },
+    )
+    .unwrap();
+    extra_donor.use_standin(target2);
+    let extra_donor = Arc::new(extra_donor);
+    {
+        donor.extra_donors.lock().unwrap().insert(
+            extra_id.clone(),
+            ExtraAccount {
+                donor: extra_donor.clone(),
+                folder: extra_folder.clone(),
+                _tasks: JoinSet::new(),
+            },
+        );
+    }
+
+    pair(&consumer, &donor).await;
+    // Start with only Codex enabled, then enable primary + backup Codex via op="account".
+    donor
+        .action(&json!({"op":"limits","providers":[Provider::Codex],"limits":{"slots":4,"five_hours":2_000_000,"week":4_000_000}}))
+        .await
+        .unwrap();
+    donor
+        .action(&json!({
+            "op": "account",
+            "id": "codex",
+            "provider": "codex",
+            "enabled": true,
+            "paused": false,
+            "stop_at_5h": 90,
+            "stop_at_week": 95,
+        }))
+        .await
+        .unwrap();
+    donor
+        .action(&json!({
+            "op": "account",
+            "id": extra_id,
+            "provider": "codex",
+            "enabled": true,
+            "paused": false,
+            "stop_at_5h": 80,
+            "stop_at_week": 85,
+        }))
+        .await
+        .unwrap();
+    wait(|| {
+        let st = donor.lock();
+        st.runtime.ready_accounts.iter().any(|id| id == "codex")
+            && st.runtime.ready_accounts.iter().any(|id| id == &extra_id)
+    })
+    .await;
+    wait(|| {
+        consumer
+            .lock()
+            .runtime
+            .live
+            .get(&donor.endpoint.id())
+            .is_some_and(|l| l.offers.contains(&Provider::Codex))
+    })
+    .await;
+
+    // Force 429 on primary account -> Circle must automatically fail over to backup account (donor=2)!
+    primary_state.bench.store(true, SeqCst);
+    let res = proxy::circle("local", &consumer, request(Provider::Codex, "failover-ok")).await;
+    assert_eq!(res.status(), 200);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("\"donor\":2"),
+        "expected failover to backup account: {text}"
+    );
+
+    // Verify realtime view reports:
+    // - primary account benched after 429, backup account still sharing,
+    // - per-friend 5h & weekly tokens + by_provider + my_offers,
+    // - recent_activity with both the 429 on primary and ok on backup.
+    let view = donor.view();
+    let accounts = view["accounts"].as_array().unwrap();
+    let primary_acct = accounts.iter().find(|a| a["id"] == "codex").unwrap();
+    assert_eq!(primary_acct["state"], "benched");
+    assert_eq!(primary_acct["stop_at_5h"], 90.0);
+    assert_eq!(primary_acct["stop_at_week"], 95.0);
+    assert!(primary_acct["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("429"));
+    assert!(view["offering_providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == "codex"));
+
+    let peer_view = &view["peers"].as_array().unwrap()[0];
+    assert_eq!(peer_view["served_5h"], 17);
+    assert_eq!(peer_view["served_week"], 17);
+    assert_eq!(peer_view["served_requests_week"], 1);
+    assert_eq!(peer_view["by_provider"]["codex"]["week"], 17);
+
+    let activity = view["recent_activity"].as_array().unwrap();
+    assert!(activity.len() >= 2);
+    assert!(activity.iter().any(|e| e["status"] == "429"));
+    assert!(activity
+        .iter()
+        .any(|e| e["status"] == "ok" && e["tokens"] == 17 && e["account_id"] == extra_id));
+
+    // Pause backup account -> now no Codex accounts are offering, and my_offer_reason explains why!
+    donor
+        .action(&json!({
+            "op": "account",
+            "id": extra_id,
+            "provider": "codex",
+            "paused": true,
+        }))
+        .await
+        .unwrap();
+    let after_pause = donor.view();
+    assert!(after_pause["offering_providers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let reason = after_pause["peers"][0]["my_offer_reason"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reason.contains("429") || reason.contains("Paused"),
+        "expected diagnostic offer reason, got: {reason:?}"
+    );
+
+    // Reject invalid stop_at percentages.
+    assert!(donor
+        .action(&json!({"op":"account","id":"codex","provider":"codex","stop_at_week":120}))
+        .await
+        .is_err());
+
+    tasks.shutdown().await;
+}

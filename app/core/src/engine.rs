@@ -1932,10 +1932,35 @@ impl Engine {
                 .as_ref()
                 .and_then(|s| s["ready_logins"].as_array())
                 .is_some_and(|a| !a.is_empty());
+            let offering = circle_live
+                .as_ref()
+                .and_then(|s| s["offering_providers"].as_array())
+                .is_some_and(|a| !a.is_empty());
+            let all_accounts_paused = circle_live
+                .as_ref()
+                .and_then(|s| s["accounts"].as_array())
+                .is_some_and(|accts| {
+                    let enabled: Vec<_> = accts
+                        .iter()
+                        .filter(|a| a["enabled"].as_bool().unwrap_or(false))
+                        .collect();
+                    !enabled.is_empty()
+                        && enabled
+                            .iter()
+                            .all(|a| a["paused"].as_bool().unwrap_or(false))
+                });
+            let any_benched = circle_live
+                .as_ref()
+                .and_then(|s| s["accounts"].as_array())
+                .is_some_and(|accts| accts.iter().any(|a| a["state"] == "benched"));
             v["ui_status"] = json!(if !circle_running {
                 "stopped"
-            } else if shares && paused {
+            } else if shares && (paused || all_accounts_paused) {
                 "paused"
+            } else if shares && !offering && any_benched {
+                "benched"
+            } else if shares && !offering && ready_logins {
+                "limited"
             } else if shares && !ready_logins {
                 "connected_no_logins"
             } else if shares {
