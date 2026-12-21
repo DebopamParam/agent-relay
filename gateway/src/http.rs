@@ -9,6 +9,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
+use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -238,19 +239,63 @@ pub async fn read_body(req: &mut Req, limit: usize) -> Option<Bytes> {
     axum::body::to_bytes(body, limit).await.ok()
 }
 
-/// `json_body`: JSON content type required (415), at most 64 KiB (more reads as `{}`, as in
-/// server.py), and an object (400). The error is the response to send as it is.
+/// A single JSON media type with an optional UTF-8 charset.
+pub(crate) fn json_type(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(value) = values.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let mut parts = value.split(';').map(str::trim);
+    values.next().is_none()
+        && parts
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("application/json"))
+        && parts.next().is_none_or(|param| {
+            param.split_once('=').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("charset")
+                    && (v.trim().eq_ignore_ascii_case("utf-8")
+                        || v.trim().eq_ignore_ascii_case("\"utf-8\""))
+            })
+        })
+        && parts.next().is_none()
+}
+
+/// Check the declared size and count streamed bytes too (including chunked requests).
 #[allow(clippy::result_large_err)] // returned once per request, straight to the client
 pub async fn json_body(req: &mut Req) -> Result<Map<String, Value>, Response> {
-    if !req.header("content-type").starts_with("application/json") {
+    const LIMIT: usize = 64 * 1024;
+    if !json_type(&req.headers) {
         return Err(api_error(415, "JSON required", "relay_error"));
     }
-    let raw = read_body(req, 64 * 1024).await.unwrap_or_default();
-    let raw: &[u8] = if raw.is_empty() { b"{}" } else { &raw };
-    match serde_json::from_slice::<Value>(raw) {
-        Ok(Value::Object(m)) => Ok(m),
-        _ => Err(api_error(400, "Body must be a JSON object", "relay_error")),
+    let too_large = || api_error(413, "JSON body too large", "relay_error");
+    let unreadable = || api_error(400, "Cannot read JSON body", "relay_error");
+    let length = req
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .ok_or_else(unreadable)
+        })
+        .transpose()?;
+    if length.is_some_and(|n| n > LIMIT as u64) {
+        return Err(too_large());
     }
+    let mut stream = std::mem::replace(&mut req.body, Body::empty()).into_data_stream();
+    let mut raw = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| unreadable())?;
+        if chunk.len() > LIMIT - raw.len() {
+            return Err(too_large());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    if length.is_some_and(|n| n != raw.len() as u64) {
+        return Err(unreadable());
+    }
+    serde_json::from_slice(&raw)
+        .map_err(|_| api_error(400, "Body must be a JSON object", "relay_error"))
 }
 
 /// Python's `str(value)` of a parsed JSON value (`None`, `True`, `1.5`, `['a']`).
@@ -308,7 +353,7 @@ pub async fn dispatch(
     let mut resp = match req.method {
         Method::GET => get(relay, req).await,
         Method::POST => post(relay, req).await,
-        Method::DELETE => admin::delete(relay, req).await,
+        Method::DELETE => admin_mutation(relay, req).await,
         _ => send_json(
             501,
             Some(
@@ -410,8 +455,8 @@ fn gone() -> Response {
 }
 
 async fn post(relay: Arc<Relay>, req: Req) -> Response {
-    let path = req.path.clone();
-    if retired(&path) {
+    let path = req.path.as_str();
+    if retired(path) {
         return gone();
     }
     if path == "/v2/hosted/owner" {
@@ -426,67 +471,119 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     if path == "/v2/logs" {
         return crate::logs::upload(relay, req).await;
     }
-    if path == "/api/login" {
-        return admin::login(relay, req).await;
+    admin_mutation(relay, req).await
+}
+
+/// Native API clients may omit both browser headers. If supplied, each must agree
+/// with the request origin. Only a local or configured proxy can report TLS.
+fn same_origin(req: &Req, public_url: &str) -> bool {
+    let mut sites = req.headers.get_all("sec-fetch-site").iter();
+    if sites.next().is_some_and(|s| s != "same-origin") || sites.next().is_some() {
+        return false;
     }
+    let mut origins = req.headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return true;
+    };
+    let mut hosts = req.headers.get_all(header::HOST).iter();
+    let Some(host) = hosts.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if origins.next().is_some() || hosts.next().is_some() || host.is_empty() {
+        return false;
+    }
+    let peer = req.peer.ip().to_canonical();
+    let tls = public_url.starts_with("https://")
+        || ((peer.is_loopback() || trusted_proxies().contains(&peer))
+            && req.header("x-forwarded-proto") == "https");
+    let (scheme, default_port) = if tls {
+        ("https", ":443")
+    } else {
+        ("http", ":80")
+    };
+    let host = host.strip_suffix(default_port).unwrap_or(host);
+    origin
+        .as_bytes()
+        .eq_ignore_ascii_case(format!("{scheme}://{host}").as_bytes())
+}
+
+/// All dashboard writes pass through here, including actions with no parameters.
+async fn admin_mutation(relay: Arc<Relay>, mut req: Req) -> Response {
+    let login = req.method == Method::POST && req.path == "/api/login";
+    if !login && !is_admin(&relay, &req) {
+        return api_error(401, "Login required", "relay_error");
+    }
+    if !same_origin(&req, &relay.public_url) {
+        return api_error(403, "Same origin required", "relay_error");
+    }
+    let data = match json_body(&mut req).await {
+        Ok(data) => data,
+        Err(r) => return r,
+    };
+    let path = req.path.as_str();
+    if login {
+        return admin::login(relay, req, data).await;
+    }
+    // A slow upload may have outlived its session or a concurrent logout.
     if !is_admin(&relay, &req) {
         return api_error(401, "Login required", "relay_error");
+    }
+    if req.method == Method::DELETE {
+        return admin::delete(relay, path);
     }
     if path == "/api/logout" {
         return admin::logout(&relay, &req);
     }
     if path.starts_with("/api/donors/") && (path.ends_with("/pause") || path.ends_with("/resume")) {
-        return admin::toggle_donor(relay, req).await;
+        return admin::toggle_donor(relay, path);
     }
     if path.starts_with("/api/consumers/") && path.ends_with("/flags/dismiss") {
-        return admin::dismiss_flags(relay, req).await;
+        return admin::dismiss_flags(relay, path);
     }
     if path.starts_with("/api/consumers/") && path.ends_with("/limits") {
-        return admin::consumer_limits(relay, req).await;
+        return admin::consumer_limits(relay, path, data);
     }
     if path == "/api/invites" {
-        return crate::devices::create_invite(relay, req).await;
+        return crate::devices::create_invite(relay, data);
     }
     if path == "/api/min-version" {
-        return crate::devices::set_min_version(relay, req).await;
+        return crate::devices::set_min_version(relay, data);
     }
     if path == "/api/pool-view" {
-        return crate::devices::set_pool_view(relay, req).await;
+        return crate::devices::set_pool_view(relay, data);
     }
     if path == "/api/relay/pause" {
-        return crate::devices::set_relay_paused(relay, req).await;
+        return crate::devices::set_relay_paused(relay, data);
     }
     if path == "/api/models" {
-        return crate::people::set_models(relay, req).await;
+        return crate::people::set_models(relay, data);
     }
     if path == "/api/slack/ask" {
-        return crate::slack::admin_ask(relay, req).await;
+        return crate::slack::admin_ask(relay).await;
     }
     if path == "/api/slack/update" {
-        return crate::slack::admin_update(relay, req).await;
+        return crate::slack::admin_update(relay, data).await;
     }
     if path == "/api/slack/mute" {
-        return crate::slack::set_mute(relay, req).await;
+        return crate::slack::set_mute(relay, data);
     }
     if path == "/api/slack/user" {
-        return crate::slack::set_user(relay, req).await;
+        return crate::slack::set_user(relay, data).await;
     }
     if path == "/api/test-error" {
-        return test_error(&req);
+        return test_error();
     }
     if let Some(id) = path
         .strip_prefix("/api/devices/")
         .and_then(|r| r.strip_suffix("/logs"))
     {
-        let id = id.to_string();
-        return crate::logs::ask(relay, &id).await;
+        return crate::logs::ask(relay, id).await;
     }
     if let Some(id) = path
         .strip_prefix("/api/devices/")
         .and_then(|r| r.strip_suffix("/shares"))
     {
-        let id = id.to_string();
-        return crate::people::set_shares(relay, req, &id).await;
+        return crate::people::set_shares(relay, data, id);
     }
     not_found()
 }
@@ -494,10 +591,7 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
 /// `POST /api/test-error`: the admin checks error reporting. The gateway reports an error
 /// with a fresh request id (also in a log line), so it can be found in Bugsink and
 /// VictoriaLogs alike.
-fn test_error(req: &Req) -> Response {
-    if !req.header("content-type").starts_with("application/json") {
-        return api_error(415, "JSON required", "relay_error");
-    }
+fn test_error() -> Response {
     let rid = protocol::new_request_id();
     tracing::info!(event = "test_error", rid = rid.as_str());
     let event_id = crate::obs::capture(
@@ -515,6 +609,72 @@ fn test_error(req: &Req) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(body: Body) -> Req {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        Req {
+            method: Method::POST,
+            target: "/api/logout".into(),
+            path: "/api/logout".into(),
+            headers,
+            peer: "192.0.2.1:5000".parse().unwrap(),
+            body,
+        }
+    }
+
+    #[test]
+    fn browser_metadata_matches_scheme_host_and_port() {
+        let mut req = request(Body::empty());
+        let url = "https://relay.test";
+        req.headers
+            .insert(header::HOST, "relay.test:443".parse().unwrap());
+        req.headers.insert(header::ORIGIN, url.parse().unwrap());
+        assert!(same_origin(&req, url));
+        req.headers
+            .insert(header::HOST, "relay.test:8443".parse().unwrap());
+        assert!(!same_origin(&req, url));
+        req.headers
+            .insert(header::ORIGIN, "https://relay.test:8443".parse().unwrap());
+        req.headers
+            .insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(!same_origin(&req, "http://relay.test:8443"));
+        req.peer = "127.0.0.1:5000".parse().unwrap();
+        assert!(same_origin(&req, "http://relay.test:8443"));
+        req.headers.append(header::ORIGIN, url.parse().unwrap());
+        assert!(!same_origin(&req, url));
+    }
+
+    #[tokio::test]
+    async fn json_body_checks_streamed_size_and_read_errors() {
+        let mut bytes = vec![b' '; 65536];
+        bytes[..2].copy_from_slice(b"{}");
+        assert!(json_body(&mut request(Body::from(bytes.clone())))
+            .await
+            .is_ok());
+        let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(bytes), Ok(vec![b' '])]);
+        assert_eq!(
+            json_body(&mut request(Body::from_stream(stream)))
+                .await
+                .unwrap_err()
+                .status(),
+            413
+        );
+        let stream = futures_util::stream::iter([
+            Ok(Bytes::from_static(b"{}")),
+            Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        ]);
+        assert_eq!(
+            json_body(&mut request(Body::from_stream(stream)))
+                .await
+                .unwrap_err()
+                .status(),
+            400
+        );
+    }
 
     #[test]
     fn proxies() {

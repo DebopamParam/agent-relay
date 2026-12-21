@@ -22,7 +22,7 @@
 //! to Slack, and the error tracker drops them by value (`obs::init`). A Slack failure is logged with its error
 //! code only and never holds up a request.
 
-use crate::http::{api_error, json_body, json_ok, Req};
+use crate::http::{api_error, json_ok};
 use crate::relay::{Inner, Relay};
 use crate::ws::{Out, Outbox};
 use axum::response::Response;
@@ -1270,10 +1270,7 @@ fn person_view(inner: &Inner, name: &str) -> Value {
 }
 
 /// `POST /api/slack/ask`: the admin's "Ask donors to come online".
-pub async fn admin_ask(relay: Arc<Relay>, mut req: Req) -> Response {
-    if let Err(r) = json_body(&mut req).await {
-        return r;
-    }
+pub async fn admin_ask(relay: Arc<Relay>) -> Response {
     let reply = ask(&relay, Asker::Admin).await;
     let code = match reply.outcome {
         AskOutcome::Sent => 200,
@@ -1482,11 +1479,7 @@ pub async fn release_watcher(relay: Arc<Relay>) {
 /// the latest uploaded release, else `min_version`, else the newest version seen on any device)
 /// on Slack with mentions, and sends an in-app `update_available` notice to connected outdated
 /// devices.
-pub async fn admin_update(relay: Arc<Relay>, mut req: Req) -> Response {
-    let data = match json_body(&mut req).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
+pub async fn admin_update(relay: Arc<Relay>, data: Map<String, Value>) -> Response {
     let explicit = match data.get("version") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.trim().is_empty() => None,
@@ -1589,11 +1582,7 @@ pub async fn admin_update(relay: Arc<Relay>, mut req: Req) -> Response {
 }
 
 /// `POST /api/slack/mute`: `{"person": "Ana", "mute": "24h" | "7d" | "on" | "off"}`.
-pub async fn set_mute(relay: Arc<Relay>, mut req: Req) -> Response {
-    let data = match json_body(&mut req).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
+pub fn set_mute(relay: Arc<Relay>, data: Map<String, Value>) -> Response {
     let name = person_of(&data);
     let Some(mute) = data
         .get("mute")
@@ -1619,11 +1608,7 @@ pub async fn set_mute(relay: Arc<Relay>, mut req: Req) -> Response {
 
 /// `POST /api/slack/user`: `{"person": "Ana", "user": "ana"}` sets the person's Slack user
 /// (a name Slack knows, or a member id); `""` or null clears it.
-pub async fn set_user(relay: Arc<Relay>, mut req: Req) -> Response {
-    let data = match json_body(&mut req).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
+pub async fn set_user(relay: Arc<Relay>, data: Map<String, Value>) -> Response {
     let name = person_of(&data);
     let wanted = data
         .get("user")

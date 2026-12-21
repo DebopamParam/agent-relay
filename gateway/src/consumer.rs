@@ -328,6 +328,7 @@ impl Flow {
         sub: bool,
         vetted: Vetted,
     ) -> Option<Flow> {
+        let chain = prefix_chain(provider, Some(&vetted.parsed));
         let (live, wrx) = Live::new(vetted.headers, Bytes::from(vetted.body));
         let started = live.started.clone();
         {
@@ -343,7 +344,7 @@ impl Flow {
                 sub,
                 crate::now(),
             );
-            job.chain = prefix_chain(provider, Some(&vetted.parsed));
+            job.chain = chain;
             job.adjusted = vetted.adjusted;
             if let Some(device) = inner.v2.device_of_consumer(&slot.consumer_id) {
                 job.own_donors = crate::people::own_donors(&inner, device);
@@ -807,15 +808,7 @@ impl Flow {
     /// Frees what the consumer side took from the donor's window.
     async fn ack_donor(&mut self) {
         let bytes = std::mem::take(&mut self.unacked);
-        let wid = self
-            .relay
-            .lock()
-            .live
-            .get(&self.job_id)
-            .and_then(|l| l.donor_wire);
-        if let Some(wid) = wid {
-            crate::ws::ack_donor(&self.relay, wid, bytes).await;
-        }
+        crate::ws::ack_donor(&self.relay, &self.job_id, bytes).await;
     }
 
     /// `stream_back`: the donor's answer, as it arrives, to the consumer.

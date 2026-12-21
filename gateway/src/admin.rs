@@ -2,7 +2,7 @@
 //! (`Handler.login`, `consumer_limits`, `toggle_donor` and `do_DELETE`). Devices are added
 //! with invites (`devices::create_invite`).
 
-use crate::http::{api_error, json_body, json_ok, py_str, send_json, Req};
+use crate::http::{api_error, json_ok, py_str, send_json, Req};
 use crate::relay::Relay;
 use axum::response::Response;
 use policy::Budget;
@@ -26,11 +26,7 @@ fn secure_cookie(relay: &Relay, req: &Req) -> &'static str {
     }
 }
 
-pub async fn login(relay: Arc<Relay>, mut req: Req) -> axum::response::Response {
-    let data = match json_body(&mut req).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
+pub async fn login(relay: Arc<Relay>, req: Req, data: Map<String, Value>) -> Response {
     let ip = req.client_ip();
     let t = crate::now();
     if relay.lock().attempts.blocked(&ip, t) {
@@ -144,11 +140,8 @@ fn item<'a>(path: &'a str, prefix: &str, suffix: &str) -> &'a str {
 }
 
 /// The admin's Dismiss: forgets a consumer's flags.
-pub async fn dismiss_flags(relay: Arc<Relay>, mut req: Req) -> axum::response::Response {
-    if let Err(r) = json_body(&mut req).await {
-        return r;
-    }
-    let id = item(&req.path, "/api/consumers/", "/flags/dismiss").to_string();
+pub fn dismiss_flags(relay: Arc<Relay>, path: &str) -> Response {
+    let id = item(path, "/api/consumers/", "/flags/dismiss").to_string();
     let public = {
         let mut inner = relay.lock();
         let t = crate::now();
@@ -171,12 +164,8 @@ pub async fn dismiss_flags(relay: Arc<Relay>, mut req: Req) -> axum::response::R
     }
 }
 
-pub async fn consumer_limits(relay: Arc<Relay>, mut req: Req) -> axum::response::Response {
-    let data = match json_body(&mut req).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
-    let id = item(&req.path, "/api/consumers/", "/limits").to_string();
+pub fn consumer_limits(relay: Arc<Relay>, path: &str, data: Map<String, Value>) -> Response {
+    let id = item(path, "/api/consumers/", "/limits").to_string();
     enum Outcome {
         Missing,
         UnknownDonor,
@@ -231,11 +220,8 @@ pub async fn consumer_limits(relay: Arc<Relay>, mut req: Req) -> axum::response:
     }
 }
 
-pub async fn toggle_donor(relay: Arc<Relay>, mut req: Req) -> axum::response::Response {
-    if let Err(r) = json_body(&mut req).await {
-        return r;
-    }
-    let rest = req.path.strip_prefix("/api/donors/").unwrap_or(&req.path);
+pub fn toggle_donor(relay: Arc<Relay>, path: &str) -> Response {
+    let rest = path.strip_prefix("/api/donors/").unwrap_or(path);
     let (donor_id, action) = rest.split_once('/').unwrap_or((rest, ""));
     let public = {
         let mut inner = relay.lock();
@@ -268,14 +254,8 @@ pub async fn toggle_donor(relay: Arc<Relay>, mut req: Req) -> axum::response::Re
 }
 
 /// `do_DELETE`: removes a donor or a consumer, its sessions, and links to it.
-pub async fn delete(relay: Arc<Relay>, req: Req) -> axum::response::Response {
-    if !crate::http::is_admin(&relay, &req) {
-        return api_error(401, "Login required", "relay_error");
-    }
-    if !req.header("content-type").starts_with("application/json") {
-        return api_error(415, "JSON required", "relay_error");
-    }
-    let rest = req.path.strip_prefix("/api/").unwrap_or(&req.path);
+pub fn delete(relay: Arc<Relay>, path: &str) -> Response {
+    let rest = path.strip_prefix("/api/").unwrap_or(path);
     let (kind, item) = rest.split_once('/').unwrap_or((rest, ""));
     let removed = {
         let mut inner = relay.lock();

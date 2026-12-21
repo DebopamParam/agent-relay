@@ -288,7 +288,7 @@ impl Json {
     /// Python's `json.dumps(v, allow_nan=False, separators=(",", ":"))`.
     pub fn dumps(&self) -> String {
         let mut out = String::new();
-        dump(self, &mut out);
+        dump(self, &mut out, None);
         out
     }
 
@@ -568,7 +568,7 @@ impl Parser<'_> {
     }
 }
 
-fn dump(v: &Json, out: &mut String) {
+pub(crate) fn dump(v: &Json, out: &mut String, omit: Option<&str>) {
     match v {
         Json::Null => out.push_str("null"),
         Json::Bool(true) => out.push_str("true"),
@@ -582,19 +582,19 @@ fn dump(v: &Json, out: &mut String) {
                 if n > 0 {
                     out.push(',');
                 }
-                dump(item, out);
+                dump(item, out, omit);
             }
             out.push(']');
         }
         Json::Object(o) => {
             out.push('{');
-            for (n, (k, item)) in o.0.iter().enumerate() {
+            for (n, (k, item)) in o.iter().filter(|(k, _)| Some(*k) != omit).enumerate() {
                 if n > 0 {
                     out.push(',');
                 }
                 dump_str(k, out);
                 out.push(':');
-                dump(item, out);
+                dump(item, out, omit);
             }
             out.push('}');
         }
@@ -602,7 +602,7 @@ fn dump(v: &Json, out: &mut String) {
 }
 
 /// A JSON string as Python writes it with `ensure_ascii=True`.
-fn dump_str(s: &str, out: &mut String) {
+pub(crate) fn dump_str(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {

@@ -7,6 +7,12 @@
   const slides = [...document.querySelectorAll('.slide')];
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   let cur = -1;
+  function element(tag, cls, ...children) {
+    const el = document.createElement(tag);
+    el.className = cls;
+    el.append(...children);
+    return el;
+  }
 
   /* ---------- flows ---------- */
   const topo = {
@@ -39,9 +45,16 @@
     root.append(svg);
     const sessions = ['A', 'B', 'C'].map((k) => ({ k }));
     const donors = [{ k: 1 }, { k: 2 }];
-    const el = (cls, html) => { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; root.append(d); return d; };
-    sessions.forEach((s) => { s.el = el('sn', `<div class="nm">Session ${s.k}</div><div class="sb"></div>`); });
-    donors.forEach((d) => { d.el = el('dn', `<div class="nm">Donor ${d.k}</div><div class="sb"></div><div class="track"><i></i></div>`); });
+    function card(cls, ...children) {
+      const el = element('div', cls, ...children);
+      root.append(el);
+      return el;
+    }
+    sessions.forEach((s) => { s.el = card('sn', element('div', 'nm', 'Session ' + s.k), element('div', 'sb')); });
+    donors.forEach((d) => {
+      d.el = card('dn', element('div', 'nm', 'Donor ' + d.k), element('div', 'sb'),
+        element('div', 'track', document.createElement('i')));
+    });
     const links = new Map();
     for (const s of sessions) for (const d of donors) {
       const p = document.createElementNS(SVGNS, 'path');
@@ -49,7 +62,7 @@
       svg.append(p);
       links.set(s.k + d.k, p);
     }
-    const flags = sessions.map(() => el('flag', '<span class="pill switched">Switched</span>'));
+    const flags = sessions.map(() => card('flag', element('span', 'pill switched', 'Switched')));
     let st, timer = 0, raf = 0, packets = [];
 
     function reset() {
@@ -80,14 +93,17 @@
     function render() {
       for (const s of sessions) {
         const hit = st.hit[s.k];
-        s.el.querySelector('.sb').innerHTML = `Turn <span class="num">${st.turns[s.k]}</span> · <span class="num ${hit >= 50 ? 'hit' : ''}">${hit}% cached</span>`;
+        s.el.querySelector('.sb').replaceChildren('Turn ', element('span', 'num', st.turns[s.k]),
+          ' · ', element('span', hit >= 50 ? 'num hit' : 'num', hit + '% cached'));
         s.el.classList.toggle('moved', !!st.moved[s.k]);
         for (const d of donors) links.get(s.k + d.k).classList.toggle('off', st.pin[s.k] !== d.k);
       }
       for (const d of donors) {
         const u = Math.min(1, st.used[d.k]);
         d.el.classList.toggle('full', !!st.full[d.k]);
-        d.el.querySelector('.sb').innerHTML = st.full[d.k] ? '<span class="lim">Limit reached</span>' : `<span class="num">${Math.round(u * 100)}%</span> of donation limit`;
+        const sub = d.el.querySelector('.sb');
+        if (st.full[d.k]) sub.replaceChildren(element('span', 'lim', 'Limit reached'));
+        else sub.replaceChildren(element('span', 'num', Math.round(u * 100) + '%'), ' of donation limit');
         d.el.querySelector('.track > i').style.width = `${(u * 100).toFixed(1)}%`;
       }
     }
@@ -159,7 +175,13 @@
 
   /* ---------- live KPIs ---------- */
   let liveTimer = 0;
-  const set = (id, html, sub) => { $('#' + id).innerHTML = html; $('#' + id + '-sub').textContent = sub; };
+  function set(id, value, sub, unit) {
+    const el = $('#' + id);
+    if (value == null) el.replaceChildren(element('span', 'dash', '—'));
+    else el.textContent = value;
+    if (unit) el.append(element('span', 'unit', unit));
+    $('#' + id + '-sub').textContent = sub;
+  }
   async function refreshLive() {
     const status = $('#live-status');
     try {
@@ -170,13 +192,15 @@
       const t = s.totals;
       const tok = (t.input_tokens || 0) + (t.output_tokens || 0);
       set('l-req', Fmt.int(t.requests), `${Fmt.int(t.failed)} failed`);
-      set('l-tok', tok >= 1e6 ? `${(tok / 1e6).toFixed(2)}<span class="unit">M</span>` : Fmt.int(tok), `${Fmt.compact(t.input_tokens)} in · ${Fmt.compact(t.output_tokens)} out`);
-      if (t.input_tokens > 0) set('l-hit', `${((t.cached_tokens / t.input_tokens) * 100).toFixed(1)}<span class="unit">%</span>`, `${Fmt.compact(t.cached_tokens)} of ${Fmt.compact(t.input_tokens)} input`);
-      else set('l-hit', '<span class="dash">—</span>', 'No input tokens yet');
+      set('l-tok', tok >= 1e6 ? (tok / 1e6).toFixed(2) : Fmt.int(tok),
+        `${Fmt.compact(t.input_tokens)} in · ${Fmt.compact(t.output_tokens)} out`, tok >= 1e6 ? 'M' : '');
+      if (t.input_tokens > 0) set('l-hit', ((t.cached_tokens / t.input_tokens) * 100).toFixed(1),
+        `${Fmt.compact(t.cached_tokens)} of ${Fmt.compact(t.input_tokens)} input`, '%');
+      else set('l-hit', null, 'No input tokens yet');
       if (t.first_byte_ms_p50 != null) {
         const v = t.first_byte_ms_p50;
-        set('l-fb', v < 1000 ? `${Fmt.int(v)}<span class="unit">ms</span>` : `${(v / 1000).toFixed(2)}<span class="unit">s</span>`, 'Median time to first byte');
-      } else set('l-fb', '<span class="dash">—</span>', 'No completed requests yet');
+        set('l-fb', v < 1000 ? Fmt.int(v) : (v / 1000).toFixed(2), 'Median time to first byte', v < 1000 ? 'ms' : 's');
+      } else set('l-fb', null, 'No completed requests yet');
       const donors = s.donors.length, consumers = s.consumers.length;
       status.className = 'status';
       status.lastElementChild.textContent = `Gateway live at ${Fmt.host(s.gateway.public_url)} · ${donors} ${donors === 1 ? 'donor' : 'donors'} · ${consumers} ${consumers === 1 ? 'consumer' : 'consumers'}`;

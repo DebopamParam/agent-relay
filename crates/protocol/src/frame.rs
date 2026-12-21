@@ -118,9 +118,13 @@ pub fn decode(frame: &[u8]) -> Result<(RequestId, &[u8]), FrameError> {
 
 /// A body as frames, in order. An empty body is no frames (its `body_len` is 0).
 pub fn split(id: RequestId, body: &[u8]) -> Vec<Vec<u8>> {
+    frames(id, body).collect()
+}
+
+/// Encode one chunk at a time, so a backpressured socket need not buffer the entire body twice.
+pub fn frames(id: RequestId, body: &[u8]) -> impl ExactSizeIterator<Item = Vec<u8>> + '_ {
     body.chunks(MAX_CHUNK)
-        .map(|c| encode(id, c).expect("chunk within limits"))
-        .collect()
+        .map(move |c| encode(id, c).expect("chunk within limits"))
 }
 
 /// Collects one request's body from its frames, up to the length its control message gave.

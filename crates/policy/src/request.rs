@@ -513,18 +513,6 @@ pub fn session_key(
 /// One mark along a prompt: a hash of everything up to here, and the tokens so far.
 pub type Mark = [u8; 8];
 
-fn plain(node: &Json) -> Json {
-    match node {
-        Json::Object(o) => Json::Object(Object::from_pairs(
-            o.iter()
-                .filter(|(k, _)| *k != "cache_control")
-                .map(|(k, v)| (k.to_string(), plain(v))),
-        )),
-        Json::Array(a) => Json::Array(a.iter().map(plain).collect()),
-        other => other.clone(),
-    }
-}
-
 /// Marks along a prompt, in the order the provider caches it: [(hash of everything so far,
 /// tokens so far)]. Two prompts share a cached start exactly as far as their marks agree.
 ///
@@ -533,43 +521,29 @@ fn plain(node: &Json) -> Json {
 /// (a quarter of the compact JSON length of each part).
 pub fn prefix_chain(provider: Provider, body: Option<&Object>) -> Vec<(Mark, f64)> {
     let Some(body) = body else { return Vec::new() };
-    let mut parts: Vec<Json> = Vec::new();
-    let items = |key: &str| -> Vec<Json> {
-        match body.get(key) {
-            Some(Json::Array(a)) => a.clone(),
-            Some(Json::Str(s)) => s.chars().map(|c| Json::Str(c.to_string())).collect(),
-            Some(Json::Object(o)) => o.keys().map(|k| Json::Str(k.to_string())).collect(),
-            _ => Vec::new(),
-        }
+    let (first, second, items) = match provider {
+        Provider::Codex => ("instructions", "tools", "input"),
+        Provider::Antigravity => ("systemInstruction", "tools", "contents"),
+        Provider::Claude => ("tools", "system", "messages"),
     };
-    let get = |key: &str| body.get(key).cloned().unwrap_or(Json::Null);
-    match provider {
-        Provider::Codex => {
-            parts.push(get("instructions"));
-            parts.push(get("tools"));
-            parts.extend(items("input"));
-        }
-        Provider::Antigravity => {
-            parts.push(get("systemInstruction"));
-            parts.push(get("tools"));
-            parts.extend(items("contents"));
-        }
-        Provider::Claude => {
-            parts.push(get("tools"));
-            parts.push(get("system"));
-            parts.extend(items("messages"));
-        }
-    }
     let model = body
         .get("model")
         .map(Json::py_str)
         .unwrap_or_else(|| "None".into());
     let mut running = Sha256::new();
     running.update(format!("{provider}\n{model}\n").as_bytes());
-    let mut chain = Vec::with_capacity(parts.len());
+    let items = body.get(items);
+    let mut chain = Vec::with_capacity(
+        2 + match items {
+            Some(Json::Array(a)) => a.len(),
+            Some(Json::Object(o)) => o.len(),
+            Some(Json::Str(s)) => s.chars().count(),
+            _ => 0,
+        },
+    );
     let mut size = 0usize;
-    for part in &parts {
-        let piece = plain(part).dumps();
+    let mut piece = String::new();
+    let mut mark_piece = |piece: &mut String| {
         running.update(piece.as_bytes());
         running.update(b"\n");
         size += piece.len();
@@ -577,6 +551,37 @@ pub fn prefix_chain(provider: Provider, body: Option<&Object>) -> Vec<(Mark, f64
         let mut mark = [0u8; 8];
         mark.copy_from_slice(&full[..8]);
         chain.push((mark, size as f64 / 4.0));
+        piece.clear();
+    };
+    for key in [first, second] {
+        json::dump(
+            body.get(key).unwrap_or(&Json::Null),
+            &mut piece,
+            Some("cache_control"),
+        );
+        mark_piece(&mut piece);
+    }
+    // Python list() iterates string characters and object keys as individual strings.
+    match items {
+        Some(Json::Array(a)) => {
+            for item in a {
+                json::dump(item, &mut piece, Some("cache_control"));
+                mark_piece(&mut piece);
+            }
+        }
+        Some(Json::Str(s)) => {
+            for c in s.chars() {
+                json::dump_str(c.encode_utf8(&mut [0; 4]), &mut piece);
+                mark_piece(&mut piece);
+            }
+        }
+        Some(Json::Object(o)) => {
+            for key in o.keys() {
+                json::dump_str(key, &mut piece);
+                mark_piece(&mut piece);
+            }
+        }
+        _ => {}
     }
     chain
 }
@@ -723,6 +728,31 @@ mod tests {
             max_output_tokens,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn canonical_prefix_marks_skip_nested_cache_controls() {
+        let raw = r#"{"model":"m","tools":[{"cache_control":{},"x":1.5}],"input":[{"z":[{"cache_control":1}],"a":"😀"}]}"#;
+        let (body, _) = canonical_body(raw.as_bytes()).unwrap();
+        let mut bytes = String::from("codex\nm\n");
+        let mut size = 0;
+        let mut expected = Vec::new();
+        for part in ["null", r#"[{"x":1.5}]"#, r#"{"z":[{}],"a":"\ud83d\ude00"}"#] {
+            bytes.push_str(part);
+            bytes.push('\n');
+            size += part.len();
+            let hash = Sha256::digest(bytes.as_bytes());
+            let mark: Mark = hash[..8].try_into().unwrap();
+            expected.push((mark, size as f64 / 4.0));
+        }
+        assert_eq!(prefix_chain(Provider::Codex, Some(&body)), expected);
+        let marks = |raw: &str| {
+            let (body, _) = canonical_body(raw.as_bytes()).unwrap();
+            prefix_chain(Provider::Codex, Some(&body))
+        };
+        let array = marks(r#"{"input":["a","😀"]}"#);
+        assert_eq!(marks(r#"{"input":"a😀"}"#), array);
+        assert_eq!(marks(r#"{"input":{"a":0,"😀":1}}"#), array);
     }
 
     #[test]

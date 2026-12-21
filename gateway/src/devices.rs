@@ -8,7 +8,7 @@
 //! `Consumer`, so every member shares one pool and one routing policy. Their key digests are
 //! `v2:<device id>`; there are no other keys.
 
-use crate::http::{api_error, json_body, json_ok, py_str, send_json, Req};
+use crate::http::{api_error, json_ok, py_str, send_json, Req};
 use crate::relay::{new_id, Inner, Relay};
 use axum::response::Response;
 use base64::Engine as _;
@@ -437,11 +437,7 @@ pub fn join_link(public_url: &str, token: &str) -> String {
 /// Body: `{"name": "Ana's laptop", "person": "Ana", "uses": true,
 /// "shares": {"claude": {"5h": 50, "week": 30}}, "budget": {...}}`. At least one of `uses`
 /// and `shares` is required.
-pub async fn create_invite(relay: Arc<Relay>, mut req: Req) -> Response {
-    let data = match json_body(&mut req).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
+pub fn create_invite(relay: Arc<Relay>, data: Map<String, Value>) -> Response {
     let name = text_of(&data, "name", 40);
     let person = {
         let p = text_of(&data, "person", 40);
@@ -519,11 +515,7 @@ pub async fn create_invite(relay: Arc<Relay>, mut req: Req) -> Response {
 
 /// `POST /api/min-version`: `{"version": "2.1.0", "enforce": "now" | "24h" | "never"}`, or
 /// `{"version": null}` to clear it. Sockets of older apps close with 4426 when it applies.
-pub async fn set_min_version(relay: Arc<Relay>, mut req: Req) -> Response {
-    let data = match json_body(&mut req).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
+pub fn set_min_version(relay: Arc<Relay>, data: Map<String, Value>) -> Response {
     let min = match data.get("version") {
         None | Some(Value::Null) => None,
         Some(Value::String(v)) => {
@@ -562,11 +554,7 @@ pub async fn set_min_version(relay: Arc<Relay>, mut req: Req) -> Response {
 
 /// `POST /api/pool-view`: `{"on": true}` shows the pool in every app, `{"on": false}` hides
 /// it. Apps learn it at once.
-pub async fn set_pool_view(relay: Arc<Relay>, mut req: Req) -> Response {
-    let data = match json_body(&mut req).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
+pub fn set_pool_view(relay: Arc<Relay>, data: Map<String, Value>) -> Response {
     let Some(on) = data.get("on").and_then(Value::as_bool) else {
         return api_error(400, "on is true or false", "relay_error");
     };
@@ -574,8 +562,8 @@ pub async fn set_pool_view(relay: Arc<Relay>, mut req: Req) -> Response {
         let mut inner = relay.lock();
         inner.v2.pool_view = on;
         relay.save(&inner);
-        crate::ws::push_pool(&mut inner);
     }
+    relay.pool_changed.notify_one();
     relay.mark_dirty();
     tracing::info!(event = "pool_view", on = on);
     json_ok(200, json!({"pool_view": on}))
@@ -583,11 +571,7 @@ pub async fn set_pool_view(relay: Arc<Relay>, mut req: Req) -> Response {
 
 /// `POST /api/relay/pause`: `{"paused": true}` stops routing new consumer requests across the
 /// whole relay while keeping the admin dashboard reachable; `{"paused": false}` resumes routing.
-pub async fn set_relay_paused(relay: Arc<Relay>, mut req: Req) -> Response {
-    let data = match json_body(&mut req).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
+pub fn set_relay_paused(relay: Arc<Relay>, data: Map<String, Value>) -> Response {
     let Some(paused) = data.get("paused").and_then(Value::as_bool) else {
         return api_error(400, "paused is true or false", "relay_error");
     };
@@ -706,48 +690,14 @@ pub fn pool_donors(inner: &Inner, t: f64) -> Vec<(Provider, Vec<PoolEntry>)> {
         .collect()
 }
 
-/// The `pool` summary for one device: the donors, the person's own marked and left out of the
-/// sums, and the device's budget if it uses the pool.
-pub fn pool_view(
-    donors: &[(Provider, Vec<PoolEntry>)],
-    inner: &Inner,
-    device: &AppDevice,
-    t: f64,
-) -> PoolView {
+/// Only these parts of the pool snapshot depend on the recipient.
+pub struct PoolRecipient {
+    own: Vec<String>,
+    budget: Option<PoolBudget>,
+}
+
+pub fn pool_recipient(inner: &Inner, device: &AppDevice, t: f64) -> PoolRecipient {
     let own = crate::people::own_donors(inner, device);
-    let agents = donors
-        .iter()
-        .map(|(p, list)| {
-            let mut sum = PoolWindows::default();
-            let mut donors: Vec<PoolDonor> = list
-                .iter()
-                .map(|e| {
-                    let mut d = e.donor.clone();
-                    d.mine = own.contains(&e.base_donor_id);
-                    if !d.mine && matches!(d.state.as_str(), "ready" | "busy") {
-                        for (s, w) in [
-                            (&mut sum.five_hour, &d.windows.five_hour),
-                            (&mut sum.week, &d.windows.week),
-                        ] {
-                            s.share += w.share;
-                            s.left += w.left;
-                        }
-                    }
-                    d
-                })
-                .collect();
-            donors.truncate(protocol::messages::MAX_POOL_DONORS);
-            for w in [&mut sum.five_hour, &mut sum.week] {
-                w.share = provider::py_round(w.share, 1);
-                w.left = provider::py_round(w.left, 1);
-            }
-            PoolAgent {
-                agent: p.as_str().into(),
-                pool: sum,
-                donors,
-            }
-        })
-        .collect();
     let budget = device
         .consumer_id
         .as_deref()
@@ -766,6 +716,45 @@ pub fn pool_view(
                 used: c.active,
             },
         });
+    PoolRecipient { own, budget }
+}
+
+/// Personalize the shared donors outside the relay lock. Own donors do not count in the sums.
+pub fn pool_view(donors: &[(Provider, Vec<PoolEntry>)], recipient: PoolRecipient) -> PoolView {
+    let PoolRecipient { own, budget } = recipient;
+    let agents = donors
+        .iter()
+        .map(|(p, list)| {
+            let mut sum = PoolWindows::default();
+            let mut donors =
+                Vec::with_capacity(list.len().min(protocol::messages::MAX_POOL_DONORS));
+            for entry in list {
+                let d = &entry.donor;
+                let mine = own.contains(&entry.base_donor_id);
+                if !mine && matches!(d.state.as_str(), "ready" | "busy") {
+                    for (s, w) in [
+                        (&mut sum.five_hour, &d.windows.five_hour),
+                        (&mut sum.week, &d.windows.week),
+                    ] {
+                        s.share += w.share;
+                        s.left += w.left;
+                    }
+                }
+                if donors.len() < protocol::messages::MAX_POOL_DONORS {
+                    donors.push(PoolDonor { mine, ..d.clone() });
+                }
+            }
+            for w in [&mut sum.five_hour, &mut sum.week] {
+                w.share = provider::py_round(w.share, 1);
+                w.left = provider::py_round(w.left, 1);
+            }
+            PoolAgent {
+                agent: p.as_str().into(),
+                pool: sum,
+                donors,
+            }
+        })
+        .collect();
     PoolView {
         agents,
         budget,
@@ -1098,7 +1087,7 @@ pub fn delete_device(relay: &Relay, device_id: &str) -> Response {
 /// `POST /v2/join`: an app trades a one-time invite for a device id, proving it holds the
 /// key it enrolls. Wrong invites count toward the same per-address lockout as setup keys.
 pub async fn join(relay: Arc<Relay>, mut req: Req) -> Response {
-    if !req.header("content-type").starts_with("application/json") {
+    if !crate::http::json_type(&req.headers) {
         return api_error(415, "JSON required", "relay_error");
     }
     let ip = req.client_ip();

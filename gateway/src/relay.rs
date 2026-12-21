@@ -113,6 +113,8 @@ pub struct Relay {
     pub changed: Notify,
     /// `state_dirty`: push a state snapshot to the dashboards soon.
     pub dirty: Notify,
+    /// New app subscription or a change to the admin pool setting.
+    pub pool_changed: Notify,
     pub bus: broadcast::Sender<BusMessage>,
     pub state_path: PathBuf,
     pub public_url: String,
@@ -184,6 +186,7 @@ impl Relay {
             }),
             changed: Notify::new(),
             dirty: Notify::new(),
+            pool_changed: Notify::new(),
             bus,
             state_path,
             public_url,

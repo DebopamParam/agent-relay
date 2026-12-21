@@ -3,6 +3,7 @@
 
 use crate::Provider;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 /// Finds the usage blocks in a provider's SSE stream without keeping the stream.
 #[derive(Debug)]
@@ -52,38 +53,51 @@ impl UsageScanner {
     /// the new bytes and the one before them, which is the same for any stream that does not
     /// contain `\r\r\n` split across feeds.
     pub fn feed(&mut self, chunk: &[u8]) {
-        let start = self.buffer.len().saturating_sub(1);
-        self.buffer.extend_from_slice(chunk);
-        normalize_crlf(&mut self.buffer, start);
+        // Keep the buffer local so parse can borrow each block while updating the scanner.
+        let mut buf = std::mem::take(&mut self.buffer);
+        let start = buf.len().saturating_sub(1);
+        buf.extend_from_slice(chunk);
+        normalize_crlf(&mut buf, start);
+        let mut cursor = 0;
         let mut from = start.saturating_sub(1);
-        while let Some(pos) = find(&self.buffer[from..], b"\n\n").map(|p| p + from) {
-            let rest = self.buffer.split_off(pos + 2);
-            let mut block = std::mem::replace(&mut self.buffer, rest);
-            block.truncate(pos);
-            if self.markers().iter().any(|m| find(&block, m).is_some()) {
-                self.parse(&block);
+        while let Some(pos) = find(&buf[from..], b"\n\n").map(|p| p + from) {
+            let block = &buf[cursor..pos];
+            if self.markers().iter().any(|m| find(block, m).is_some()) {
+                self.parse(block);
             }
-            from = 0;
+            cursor = pos + 2;
+            from = cursor;
         }
-        if self.buffer.len() > Self::LIMIT {
-            self.buffer.clear();
+        if buf.len() - cursor > Self::LIMIT {
+            buf.clear();
+        } else if cursor != 0 {
+            buf.drain(..cursor);
         }
+        if buf.capacity() > Self::LIMIT {
+            buf.shrink_to_fit();
+        }
+        self.buffer = buf;
     }
 
     fn parse(&mut self, block: &[u8]) {
-        if block.split(|b| *b == b'\n').any(|line| {
-            line.strip_prefix(b"event:")
-                .is_some_and(|name| strip(name) == b"error")
-        }) {
-            self.failed = true;
+        let mut data: Option<Cow<'_, [u8]>> = None;
+        for line in block.split(|b| *b == b'\n') {
+            if let Some(name) = line.strip_prefix(b"event:") {
+                self.failed |= strip(name) == b"error";
+            } else if let Some(value) = line.strip_prefix(b"data:") {
+                let value = strip(value);
+                if let Some(joined) = &mut data {
+                    let bytes = joined.to_mut();
+                    bytes.push(b'\n');
+                    bytes.extend_from_slice(value);
+                } else {
+                    data = Some(Cow::Borrowed(value));
+                }
+            }
         }
-        let data: Vec<&[u8]> = block
-            .split(|b| *b == b'\n')
-            .filter(|line| line.starts_with(b"data:"))
-            .map(|line| strip(&line[5..]))
-            .collect();
-        let data = data.join(&b'\n');
-        self.parse_json(&data);
+        if let Some(data) = data {
+            self.parse_json(&data);
+        }
     }
 
     /// Records quota usage in a non-streaming Gemini reply.
@@ -242,32 +256,81 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    haystack
+        .windows(needle.len())
+        .position(|w| w[0] == needle[0] && w == needle)
 }
 
 /// Replaces `\r\n` with `\n` in `buf[start..]`, left to right, without overlap.
 fn normalize_crlf(buf: &mut Vec<u8>, start: usize) {
-    if find(&buf[start..], b"\r\n").is_none() {
+    let Some(first) = find(&buf[start..], b"\r\n") else {
         return;
-    }
-    let mut out = Vec::with_capacity(buf.len());
-    out.extend_from_slice(&buf[..start]);
-    let mut i = start;
-    while i < buf.len() {
-        if buf[i] == b'\r' && buf.get(i + 1) == Some(&b'\n') {
-            out.push(b'\n');
-            i += 2;
-        } else {
-            out.push(buf[i]);
-            i += 1;
+    };
+    let mut write = start + first;
+    let mut read = write;
+    while read < buf.len() {
+        if buf[read] == b'\r' && buf.get(read + 1) == Some(&b'\n') {
+            read += 1;
         }
+        buf[write] = buf[read];
+        write += 1;
+        read += 1;
     }
-    *buf = out;
+    buf.truncate(write);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_split_matches_whole_events_and_partial_tail() {
+        for (provider, events, tokens) in [
+            (
+                Provider::Codex,
+                r#"data: {"type":"response.output_text.delta","delta":"error"}
+
+data: {"type":"response.completed",
+data: "response":{"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":4},"output_tokens":3}}}"#,
+                (12, 4, 3),
+            ),
+            (
+                Provider::Claude,
+                r#"data: {"type":"message_start","message":{"usage":{"input_tokens":7,"cache_read_input_tokens":2,"cache_creation_input_tokens":1}}}
+
+data: {"type":"message_delta","usage":{"output_tokens":5}}
+
+data: {"type":"message_stop"}"#,
+                (10, 2, 5),
+            ),
+            (
+                Provider::Antigravity,
+                r#"data: {"candidates":[{"finishReason":"STOP"}],
+data: "usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":3,"candidatesTokenCount":4,"thoughtsTokenCount":6}}"#,
+                (10, 3, 10),
+            ),
+        ] {
+            for error in ["", "event: error\ndata: {}\n\n"] {
+                let stream = format!("{error}{events}\n\ndata: partial").replace('\n', "\r\n");
+                let bytes = stream.as_bytes();
+                let mut whole = UsageScanner::new(provider);
+                whole.feed(bytes);
+                assert_eq!(whole.tokens(), tokens);
+                assert_eq!(whole.finished(), error.is_empty());
+                assert_eq!(whole.failed(), !error.is_empty());
+                assert_eq!(whole.buffer, b"data: partial");
+                for split in 0..=bytes.len() {
+                    let mut s = UsageScanner::new(provider);
+                    s.feed(&bytes[..split]);
+                    s.feed(&bytes[split..]);
+                    assert_eq!(s.usage, whole.usage);
+                    assert_eq!(s.finished(), whole.finished());
+                    assert_eq!(s.failed(), whole.failed());
+                    assert_eq!(s.buffer, whole.buffer);
+                }
+            }
+        }
+    }
 
     #[test]
     fn codex_usage_from_the_completed_event() {

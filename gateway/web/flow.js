@@ -8,7 +8,12 @@
   const SVGNS = 'http://www.w3.org/2000/svg';
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  function element(tag, cls, ...children) {
+    const el = document.createElement(tag);
+    el.className = cls;
+    el.append(...children);
+    return el;
+  }
   const DASH = '—';
 
   /* ---------------- formats ---------------- */
@@ -79,7 +84,7 @@
       const caption = document.createElement('div');
       caption.className = 'caption';
       caption.setAttribute('aria-live', 'polite');
-      caption.innerHTML = '<span class="txt"></span><span class="count num"></span>';
+      caption.append(element('span', 'txt'), element('span', 'count num'));
       root.append(svg, layer, dotsSvg, caption);
 
       let topo = { consumers: [], donors: [], providers: PROVIDERS, gatewaySub: '' };
@@ -99,16 +104,22 @@
         const el = document.createElement(kind === 'slot' ? 'button' : 'div');
         el.className = 'node ' + kind;
         if (kind === 'slot') el.type = 'button';
-        el.innerHTML = '<div class="n-name"></div><div class="n-sub"></div><div class="n-flash" aria-hidden="true"></div>';
-        if (key.startsWith('d:')) el.insertAdjacentHTML('beforeend', '<div class="swap" aria-hidden="true"><span class="k-relay">Relay key</span><span class="k-login">Login</span></div>');
+        const flash = element('div', 'n-flash');
+        flash.setAttribute('aria-hidden', 'true');
+        el.append(element('div', 'n-name'), element('div', 'n-sub'), flash);
+        if (key.startsWith('d:')) {
+          const swap = element('div', 'swap', element('span', 'k-relay', 'Relay key'), element('span', 'k-login', 'Login'));
+          swap.setAttribute('aria-hidden', 'true');
+          el.append(swap);
+        }
         layer.append(el);
         n = { key, kind, el, x: 0, y: 0, name: '', sub: '' };
         nodes.set(key, n);
         return n;
       }
-      function fill(n, name, subHtml, cls) {
+      function fill(n, name, sub, cls) {
         if (n.name !== name) { n.el.querySelector('.n-name').textContent = name; n.name = name; }
-        if (n.sub !== subHtml) { n.el.querySelector('.n-sub').innerHTML = subHtml; n.sub = subHtml; }
+        if (n.sub !== sub) { n.el.querySelector('.n-sub').textContent = sub; n.sub = sub; }
         const base = 'node ' + n.kind + (cls ? ' ' + cls : '');
         n.base = base;
       }
@@ -122,7 +133,7 @@
             if (o.slots || slotName) {
               const k = prefix + '_slot';
               const n = nodeEl(k, o.slots ? 'slot' : kind);
-              fill(n, slotName, esc(slotSub));
+              fill(n, slotName, slotSub);
               if (o.slots && !n.bound) { n.bound = true; n.el.addEventListener('click', () => o.onSlot && o.onSlot(prefix === 'c:' ? 'consumer' : 'donor')); }
               keys.push(k);
             }
@@ -138,7 +149,7 @@
           if (list.length > 4) {
             const k = prefix + '_more';
             const n = nodeEl(k, 'more');
-            fill(n, `+${list.length - 3} more`, esc(kind === 'consumer' ? 'consumers' : 'donors'));
+            fill(n, `+${list.length - 3} more`, kind === 'consumer' ? 'consumers' : 'donors');
             keys.push(k);
           }
           return keys;
@@ -147,10 +158,10 @@
         const dKeys = col(topo.donors, 'd:', 'donor', 'Add donor', 'No donor yet');
         cKeys.forEach((k) => keep.add(k));
         dKeys.forEach((k) => keep.add(k));
-        fill(nodeEl('g', 'gateway'), 'Gateway', esc(topo.gatewaySub || 'Routing'));
+        fill(nodeEl('g', 'gateway'), 'Gateway', topo.gatewaySub || 'Routing');
         const pKeys = topo.providers.map((p) => {
           const k = 'o:' + p.id;
-          fill(nodeEl(k, 'provider'), p.name, esc(p.sub));
+          fill(nodeEl(k, 'provider'), p.name, p.sub || '');
           keep.add(k);
           return k;
         });
@@ -236,10 +247,8 @@
       const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 
       /* overlays */
-      function overlay(cls, html, explain) {
-        const el = document.createElement('div');
-        el.className = cls + (explain ? ' explain' : '');
-        el.innerHTML = html;
+      function overlay(cls, content, explain) {
+        const el = element('div', cls + (explain ? ' explain' : ''), content);
         el.style.opacity = '0';
         layer.append(el);
         return el;
@@ -257,14 +266,14 @@
         el._kill = () => { clearTimeout(t); a.cancel(); el.remove(); };
       }
       const nodeNotes = new Map();
-      function noteAbove(key, html, cls, holdMs) {
+      function noteAbove(key, parts, cls, holdMs) {
         const n = nodes.get(key);
         if (!n) return;
         const f = n.el.querySelector('.n-flash');
         if (!f) return;
         clearTimeout(n.flashT);
         f.className = 'n-flash on' + (cls.includes('fail') ? ' fail' : '');
-        f.innerHTML = html;
+        f.replaceChildren(...parts);
         n.el.classList.add('noting');
         n.noting = true;
         f.animate([{ opacity: 0, transform: 'translateY(5px)' }, { opacity: 1, transform: 'none' }], { duration: 280, easing: 'cubic-bezier(0.22,1,0.36,1)' });
@@ -354,7 +363,7 @@
           showAt(r.tag, n.x - NW / 2 - 10, n.y);
           r.tag.style.opacity = '1';
           flash.set(key, { cls: 'hot-fail', until: now + 4200 });
-          if (o.notes) noteAbove(key, `<b>${esc(r.ev.status || '')}</b> ${esc(r.ev.reason || 'Request failed')}`, 'fail', 3800);
+          if (o.notes) noteAbove(key, [element('b', '', r.ev.status || ''), ' ', r.ev.reason || 'Request failed'], 'fail', 3800);
         }
         const tag = r.tag;
         setTimeout(() => {
@@ -418,9 +427,10 @@
               if (!r.dKey) { endReq(r); return; }
               const route = r.route || 'pinned';
               const label = ROUTE_TEXT[route] || route;
-              const key = r.ev.session ? ` <span class="mono">${esc(String(r.ev.session).slice(0, 4))}</span>` : '';
+              const pill = element('span', 'pill ' + route, label);
+              if (r.ev.session) pill.append(' ', element('span', 'mono', String(r.ev.session).slice(0, 4)));
               const n = nodes.get(g);
-              const b = overlay('badge', `<span class="pill ${esc(route)}">${esc(label)}${key}</span>`, r.explain);
+              const b = overlay('badge', pill, r.explain);
               showAt(b, n.x, n.y - NH / 2 - 10, 'above');
               const prev = nodeNotes.get('gbadge');
               if (prev && prev._kill) prev._kill();
@@ -500,12 +510,14 @@
         if (r.cKey) flash.set(r.cKey, { cls: 'hot-res', until: now + 900 });
         if (o.notes && r.cKey) {
           if (r.explain || r.auto) {
-            if (r.explain) noteAbove(r.cKey, '<b>Answer delivered</b>', 'ok', 2200);
+            if (r.explain) noteAbove(r.cKey, [element('b', '', 'Answer delivered')], 'ok', 2200);
           } else {
             const e = r.ev;
             const tok = (e.input_tokens || 0) + (e.output_tokens || 0);
             const hit = e.input_tokens > 0 ? Math.round((e.cached_tokens / e.input_tokens) * 100) : null;
-            noteAbove(r.cKey, `<b class="num">${Fmt.int(tok)}</b> tokens${hit == null ? '' : ` · <span class="hit num">${hit}% cached</span>`}`, 'ok', 3400);
+            const parts = [element('b', 'num', Fmt.int(tok)), ' tokens'];
+            if (hit != null) parts.push(' · ', element('span', 'hit num', hit + '% cached'));
+            noteAbove(r.cKey, parts, 'ok', 3400);
           }
         }
         endReq(r);

@@ -385,3 +385,57 @@ fn the_app_window_shares_the_dashboards_scripts_byte_for_byte() {
         );
     }
 }
+
+#[test]
+fn rejected_admin_mutations_preserve_state_and_session() {
+    let dir = scratch("mutations");
+    let gw = Gateway::start(&dir);
+    let cookie = gw.login();
+    invite(&gw, &cookie, json!({"name": "Test", "uses": true}));
+    let invites = gw.state(&cookie)["v2"]["invites"].clone();
+    let delete = format!("/api/invites/{}", invites[0]["id"].as_str().unwrap());
+    let oversized = " ".repeat(65537);
+    for (method, path, body) in [
+        ("POST", "/api/pool-view", r#"{"on":true}"#),
+        ("DELETE", delete.as_str(), "{}"),
+        ("POST", "/api/logout", "{}"),
+        ("POST", "/api/devices/missing/logs", "{}"),
+        ("POST", "/api/test-error", "{}"),
+    ] {
+        let json = "application/json";
+        for (media, header, value, payload, expected) in [
+            (json, "Origin", "http://foreign.test", body, 403),
+            (json, "Origin", "null", body, 403),
+            (json, "Sec-Fetch-Site", "same-site", body, 403),
+            (json, "Sec-Fetch-Site", "cross-site", body, 403),
+            ("application/jsonp", "Origin", "http://127.0.0.1", body, 415),
+            ("text/plain", "Origin", "http://127.0.0.1", body, 415),
+            (json, "Origin", "http://127.0.0.1", oversized.as_str(), 413),
+            (json, "Origin", "http://127.0.0.1", "{", 400),
+            (json, "Origin", "http://127.0.0.1", "[]", 400),
+        ] {
+            let headers = [
+                ("Cookie", cookie.clone()),
+                ("Content-Type", media.into()),
+                (header, value.into()),
+            ];
+            assert_eq!(
+                gw.call(method, path, Some(payload.as_bytes()), &headers).0,
+                expected,
+                "{method} {path} {media} {value}"
+            );
+            let state = gw.state(&cookie);
+            assert_eq!(state["v2"]["pool_view"], false);
+            assert_eq!(state["v2"]["invites"], invites);
+        }
+    }
+    let valid = [
+        ("Cookie", cookie.clone()),
+        ("Content-Type", "Application/JSON; charset=utf-8".into()),
+        ("Origin", "http://127.0.0.1".into()),
+        ("Sec-Fetch-Site", "same-origin".into()),
+    ];
+    assert_eq!(gw.call("DELETE", &delete, Some(b"{}"), &valid).0, 204);
+    assert_eq!(gw.call("POST", "/api/logout", Some(b"{}"), &valid).0, 204);
+    assert_eq!(gw.call("GET", "/api/state", None, &valid).0, 401);
+}

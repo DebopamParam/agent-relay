@@ -696,7 +696,7 @@ impl Session {
                         new
                     });
                     if new {
-                        push_pool(&mut inner);
+                        self.relay.pool_changed.notify_one();
                     }
                 }
                 Ok(())
@@ -1448,7 +1448,7 @@ async fn dispatch(relay: Arc<Relay>, conn: u64, donor_id: String, registration: 
             if out.send(Out::Text(msg.encode())).await.is_err() {
                 return;
             }
-            for f in frame::split(wid, &body) {
+            for f in frame::frames(wid, &body) {
                 if out.send(Out::Binary(Bytes::from(f))).await.is_err() {
                     return;
                 }
@@ -1459,14 +1459,23 @@ async fn dispatch(relay: Arc<Relay>, conn: u64, donor_id: String, registration: 
 }
 
 /// The consumer side passed `bytes` of a v2 donor's answer on: free them on the donor.
-pub async fn ack_donor(relay: &Relay, id: RequestId, bytes: u64) {
-    let out = {
+pub async fn ack_donor(relay: &Relay, job_id: &str, bytes: u64) {
+    let (id, out) = {
         let mut inner = relay.lock();
+        let inner = &mut *inner;
+        let Some(live) = inner.live.get(job_id) else {
+            return;
+        };
+        let Some(id) = live.donor_wire else { return };
         let Some(w) = inner.wire.get_mut(&id) else {
             return;
         };
+        // Failover replaces the queue. Only credit the wire for this live attempt.
+        if w.job_id != job_id || !w.data.same_channel(&live.wire) {
+            return;
+        }
         w.inflight = w.inflight.saturating_sub(bytes);
-        w.out.clone()
+        (id, w.out.clone())
     };
     let msg = Control::Ack {
         id,
@@ -1506,80 +1515,136 @@ pub fn close_device(inner: &mut Inner, device_id: &str, code: u16, reason: &str)
 /// How often the `pool` summary is rebuilt; apps get it only when it changed.
 const POOL_EVERY: Duration = Duration::from_secs(5);
 
-/// Sends the `pool` summary to every app that takes it, where it changed since the last one
-/// (with the lock held). With the admin's setting off, apps get one `pool` without a view.
-pub fn push_pool(inner: &mut Inner) {
-    let t = crate::now();
-    let shared = inner.v2.pool_view.then(|| {
-        (
-            crate::devices::pool_donors(inner, t),
-            crate::devices::pool_board(inner, t),
-        )
-    });
-    let mut sends = Vec::new();
-    for (id, c) in inner.conns.iter().filter(|(_, c)| c.pool) {
-        let view = shared.as_ref().and_then(|(donors, board)| {
-            let device = inner.v2.device(&c.device_id)?;
-            let mut view = crate::devices::pool_view(donors, inner, device, t);
-            view.board = board.clone();
-            Some(view)
-        });
-        let mut msg = Control::Pool { view };
-        let mut text = msg.encode();
-        // An app closes on a message over the cap: first fewer board rows, then no board,
-        // then fewer donor names; the sums stay whole.
-        while text.len() > protocol::messages::MAX_CONTROL {
-            let Control::Pool { view: Some(v) } = &mut msg else {
-                break;
-            };
-            const ROWS: [&str; 6] = [
-                "sessions",
-                "recent",
-                "inflight",
-                "people",
-                "consumers",
-                "donors",
-            ];
-            let rows: usize = ROWS
-                .iter()
-                .filter_map(|k| v.board[*k].as_array().map(Vec::len))
-                .sum();
-            if rows > 0 {
-                for key in ROWS {
-                    if let Some(list) = v.board[key].as_array_mut() {
-                        list.truncate(list.len() / 2);
-                    }
-                }
-            } else if !v.board.is_null() {
-                v.board = serde_json::Value::Null;
-            } else if v.agents.iter().any(|a| !a.donors.is_empty()) {
-                for a in &mut v.agents {
-                    a.donors.truncate(a.donors.len() / 2);
-                }
-            } else {
-                break;
-            }
-            text = msg.encode();
-        }
-        if c.pool_sent.as_deref() != Some(text.as_str()) {
-            sends.push((*id, text));
+/// Halve all board lists together. When even the empty board is too large,
+/// omit it. The next pass then trims donor names, preserving the totals.
+fn reduce_board(board: &mut serde_json::Value) {
+    let mut reduced = false;
+    for key in [
+        "sessions",
+        "recent",
+        "inflight",
+        "people",
+        "consumers",
+        "donors",
+    ] {
+        if let Some(rows) = board.get_mut(key).and_then(serde_json::Value::as_array_mut) {
+            reduced |= !rows.is_empty();
+            rows.truncate(rows.len() / 2);
         }
     }
-    for (id, text) in sends {
-        if let Some(c) = inner.conns.get_mut(&id) {
-            if c.out.try_send(Out::Text(text.clone())).is_ok() {
-                c.pool_sent = Some(text);
+    if !reduced {
+        *board = serde_json::Value::Null;
+    }
+}
+
+/// Each pass shares one board across all remaining recipients. Move it into
+/// the wire type just for serialization so even a large board is never cloned.
+fn encode_pool(
+    mut board: serde_json::Value,
+    mut pending: Vec<(u64, Control)>,
+) -> Vec<(u64, String)> {
+    let mut sends = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        pending.retain_mut(|(id, msg)| {
+            if let Control::Pool { view: Some(v) } = msg {
+                v.board = board.take();
             }
+            let text = msg.encode();
+            if let Control::Pool { view: Some(v) } = msg {
+                board = v.board.take();
+                if text.len() > protocol::messages::MAX_CONTROL {
+                    if board.is_null() {
+                        if v.agents.iter().all(|a| a.donors.is_empty()) {
+                            return false; // Nothing else can be removed. Never send over the cap.
+                        }
+                        for a in &mut v.agents {
+                            a.donors.truncate(a.donors.len() / 2);
+                        }
+                    }
+                    return true;
+                }
+            }
+            sends.push((*id, text));
+            false
+        });
+        if !pending.is_empty() && !board.is_null() {
+            reduce_board(&mut board);
+        }
+    }
+    sends
+}
+
+fn push_pool(relay: &Relay) {
+    let (enabled, donors, board, recipients) = {
+        let inner = relay.lock();
+        let enabled = inner.v2.pool_view;
+        let t = crate::now();
+        let recipients: Vec<_> = inner
+            .conns
+            .iter()
+            .filter(|(_, c)| c.pool && !c.replaced)
+            .filter_map(|(&id, c)| {
+                let device = inner.v2.device(&c.device_id)?;
+                Some((
+                    id,
+                    enabled.then(|| crate::devices::pool_recipient(&inner, device, t)),
+                ))
+            })
+            .collect();
+        if recipients.is_empty() {
+            return;
+        }
+        let (donors, board) = if enabled {
+            (
+                crate::devices::pool_donors(&inner, t),
+                crate::devices::pool_board(&inner, t),
+            )
+        } else {
+            Default::default()
+        };
+        (enabled, donors, board, recipients)
+    };
+    let pending = recipients
+        .into_iter()
+        .map(|(id, recipient)| {
+            let view = recipient.map(|r| crate::devices::pool_view(&donors, r));
+            (id, Control::Pool { view })
+        })
+        .collect();
+    let sends = encode_pool(board, pending);
+    let mut inner = relay.lock();
+    if enabled != inner.v2.pool_view {
+        return;
+    }
+    let inner = &mut *inner;
+    for (id, text) in sends {
+        // Connection numbers are never reused. Recheck subscription and permission
+        // after encoding, before queuing anything on a potentially replaced socket.
+        let Some(c) = inner.conns.get_mut(&id) else {
+            continue;
+        };
+        if !c.pool
+            || c.replaced
+            || inner.v2.device(&c.device_id).is_none()
+            || c.pool_sent.as_deref() == Some(text.as_str())
+        {
+            continue;
+        }
+        if c.out.try_send(Out::Text(text.clone())).is_ok() {
+            c.pool_sent = Some(text);
         }
     }
 }
 
-/// Keeps the apps' pool summaries current.
+/// A single producer keeps snapshots ordered even when subscriptions and the timer coincide.
 pub async fn pool_pusher(relay: Arc<Relay>) {
     let mut tick = tokio::time::interval(POOL_EVERY);
     loop {
-        tick.tick().await;
-        push_pool(&mut relay.lock());
+        tokio::select! {
+            _ = tick.tick() => {},
+            _ = relay.pool_changed.notified() => {},
+        }
+        push_pool(&relay);
     }
 }
 
@@ -1654,6 +1719,54 @@ pub fn refresh_roles(inner: &mut Inner, device_id: &str) {
         {
             c.share = false;
             c.donors.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::messages::{PoolAgent, PoolDonor, PoolView, MAX_CONTROL};
+
+    #[test]
+    fn shared_board_reductions_keep_each_recipients_largest_fitting_view() {
+        let board = json!({"recent": vec!["x".repeat(1000); 100]});
+        let small = Control::Pool {
+            view: Some(PoolView::default()),
+        };
+        let mut agent = PoolAgent {
+            agent: "codex".into(),
+            donors: vec![
+                PoolDonor {
+                    name: "x".repeat(100),
+                    state: "ready".into(),
+                    ..Default::default()
+                };
+                100
+            ],
+            ..Default::default()
+        };
+        agent.pool.week.left = 42.0;
+        let large = Control::Pool {
+            view: Some(PoolView {
+                agents: vec![agent],
+                ..Default::default()
+            }),
+        };
+        let sends = encode_pool(board, vec![(1, large), (2, small)]);
+        assert_eq!(sends.len(), 2);
+        for (id, text) in sends {
+            assert!(text.len() <= MAX_CONTROL);
+            let Control::Pool { view: Some(v) } = Control::decode(&text).unwrap() else {
+                panic!()
+            };
+            let rows = v.board["recent"].as_array().unwrap().len();
+            if id == 1 {
+                assert_eq!(rows, 25);
+                assert_eq!(v.agents[0].pool.week.left, 42.0);
+            } else {
+                assert_eq!(rows, 50);
+            }
         }
     }
 }

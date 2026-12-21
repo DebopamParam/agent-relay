@@ -12,7 +12,7 @@ use axum::response::Response;
 use policy::config::ModelAllowlist;
 use policy::request::digest;
 use provider::Provider;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,11 +64,7 @@ pub fn revoke_invite(relay: &Relay, id: &str) -> Response {
 /// `POST /api/devices/<id>/shares`: `{"shares": {"claude": {"5h": 20, "week": 10}}}`, the
 /// admin's share cap for a computer that shares. Takes effect on the next request; the app hears
 /// it in a new `welcome`, so its sliders stop at the new mark.
-pub async fn set_shares(relay: Arc<Relay>, mut req: Req, device_id: &str) -> Response {
-    let data = match json_body(&mut req).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
+pub fn set_shares(relay: Arc<Relay>, data: Map<String, Value>, device_id: &str) -> Response {
     let Some(shares) = crate::admin::validated_shares(data.get("shares")) else {
         return crate::admin::invalid_shares();
     };
@@ -137,11 +133,7 @@ pub async fn set_shares(relay: Arc<Relay>, mut req: Req, device_id: &str) -> Res
 /// `POST /api/models`: `{"provider": "claude", "models": ["claude-opus-*"]}`. Exact names
 /// or a prefix with a trailing `*`; an empty list allows the provider's whole family again.
 /// Saved, and used over `RELAY_*_MODELS` from then on.
-pub async fn set_models(relay: Arc<Relay>, mut req: Req) -> Response {
-    let data = match json_body(&mut req).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
+pub fn set_models(relay: Arc<Relay>, data: Map<String, Value>) -> Response {
     let Some(provider) = data
         .get("provider")
         .and_then(Value::as_str)
