@@ -99,11 +99,18 @@ pub fn codex_serve_profile(paths: &Paths, local: &str) -> std::io::Result<()> {
     let dir = paths.codex_serve();
     config::make_dir(&dir)?;
     let target = dir.join("config.toml");
-    let text = std::fs::read_to_string(&target)
-        .or_else(|_| std::fs::read_to_string(paths.codex().join("config.toml")))
-        .unwrap_or_else(|_| config_toml(config::DEFAULT_MODEL));
-    let text = text.replace(BASE_URL_NOTE, SERVE_NOTE);
-    std::fs::write(&target, set_base_url(&text, local))
+    let now = std::fs::read_to_string(&target);
+    let text = match &now {
+        Ok(text) => text.clone(),
+        Err(_) => std::fs::read_to_string(paths.codex().join("config.toml"))
+            .unwrap_or_else(|_| config_toml(config::DEFAULT_MODEL)),
+    };
+    let text = set_base_url(&text.replace(BASE_URL_NOTE, SERVE_NOTE), local);
+    // Nearly every start finds it as it should be. An agent may be reading it.
+    if now.is_ok_and(|now| now == text) {
+        return Ok(());
+    }
+    std::fs::write(&target, text)
 }
 
 /// Marks the PATH line in the login shell's output, which a profile may add its own lines to.
@@ -837,5 +844,28 @@ mod tests {
             got,
             r"C:\Users\alice\AppData\Roaming\npm;C:\Users\alice\.bun\bin;%MISSING%\x"
         );
+    }
+
+    #[test]
+    fn the_serve_profile_is_written_only_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        let target = paths.codex_serve().join("config.toml");
+        let read = || std::fs::read_to_string(&target).unwrap();
+        codex_serve_profile(&paths, "http://127.0.0.1:1111").unwrap();
+        let first = read();
+        assert!(first.contains("http://127.0.0.1:1111"), "{first}");
+        // A time no write would leave.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let file = std::fs::File::options().write(true).open(&target).unwrap();
+        file.set_modified(old).unwrap();
+        let modified = || std::fs::metadata(&target).unwrap().modified().unwrap();
+        codex_serve_profile(&paths, "http://127.0.0.1:1111").unwrap();
+        assert_eq!((read(), modified()), (first, old), "left alone");
+        codex_serve_profile(&paths, "http://127.0.0.1:2222").unwrap();
+        assert!(read().contains("http://127.0.0.1:2222"));
+        assert_ne!(modified(), old);
     }
 }

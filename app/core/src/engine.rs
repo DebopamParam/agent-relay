@@ -3,19 +3,22 @@
 //! only read [`Engine::view`] and call the methods here; nothing in this file knows about
 //! Tauri.
 
+use crate::circle::{self, Glance, Mode};
 use crate::config::{self, Device, Paths};
 use crate::donor::{Donor, Logins};
+use crate::home::Home;
 use crate::link::{Fatal, Link};
 use crate::logic::{self, Shares};
 use crate::login_finder::{self, Candidate, Folder};
 use crate::session::{Options, Session, StartError};
+use crate::stamp::Cache;
 use crate::{account, join, launch, usage};
 use policy::{Owner, Provider, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Notify;
 
 /// Default update server for official builds. Forks can override this at compile time via
@@ -260,6 +263,15 @@ impl AppFile {
         }
     }
 
+    /// The login folders the person chose, shared or only listed.
+    pub(crate) fn folders(&self) -> Vec<Folder> {
+        self.shared_folders
+            .iter()
+            .chain(&self.added_folders)
+            .cloned()
+            .collect()
+    }
+
     pub fn clear_gw_meta(&mut self, id: &str) {
         if id.is_empty() || id == "default" {
             self.started = false;
@@ -328,7 +340,6 @@ pub struct Engine {
     pub(crate) circle_service: tokio::sync::Mutex<Option<crate::circle::Service>>,
     pub paths: Paths,
     st: Mutex<St>,
-    login_candidates: Mutex<Option<(Instant, Vec<Candidate>)>>,
     settings_change: tokio::sync::Mutex<()>,
     /// Something the tray should look at now.
     pub changed: Notify,
@@ -371,7 +382,6 @@ impl Engine {
             circle_service: Default::default(),
             paths,
             st: Mutex::new(St::default()),
-            login_candidates: Mutex::new(None),
             settings_change: tokio::sync::Mutex::new(()),
             changed: Notify::new(),
         })
@@ -443,29 +453,7 @@ impl Engine {
     }
 
     fn update_target_with_env(&self, env_override: Option<&str>) -> Option<String> {
-        if let Some(raw) = env_override {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("off")
-                || trimmed.eq_ignore_ascii_case("none")
-            {
-                return None;
-            }
-            if trimmed.eq_ignore_ascii_case("gateway") {
-                return self.gateway();
-            }
-            if trimmed.eq_ignore_ascii_case("official") {
-                return Some(DEFAULT_UPDATE_URL.trim_end_matches('/').to_string());
-            }
-            return clean_update_url(trimmed).ok();
-        }
-        let f = self.app_file();
-        match f.update_source {
-            UpdateSource::Official => Some(DEFAULT_UPDATE_URL.trim_end_matches('/').to_string()),
-            UpdateSource::Gateway => self.gateway(),
-            UpdateSource::Custom => clean_update_url(&f.update_url).ok(),
-            UpdateSource::Off => None,
-        }
+        update_target_of(&self.app_file(), env_override, || self.gateway())
     }
 
     /// Saves the person's chosen update source (`official`, `gateway`, `custom`, `off`).
@@ -933,6 +921,25 @@ impl Engine {
         crate::donor::read_owner(&self.active_gw_paths().owner()).0
     }
 
+    /// What the admin allows and what the person here chose, to show it.
+    fn shares_of(&self, home: &Home) -> (Shares, Owner) {
+        static OWNERS: Cache<Owner> = Cache::new();
+        let donor = self.lock().session.as_ref().and_then(|s| s.donor.clone());
+        let owner = match donor {
+            Some(d) => d.owner(),
+            None => {
+                let path = home.gateway.owner();
+                // A file that is missing or damaged is `read_owner`'s to deal with.
+                let saved = OWNERS.get(&path, |raw| {
+                    let data: Value = serde_json::from_slice(raw).ok()?;
+                    data.is_object().then(|| policy::clean_owner(&data))
+                });
+                saved.map_or_else(|| crate::donor::read_owner(&path).0, |o| (*o).clone())
+            }
+        };
+        (self.admin(), owner)
+    }
+
     /// Saves the owner's settings: through the donor when sharing (the gateway hears at once),
     /// else into `owner.json` for the session to read when it starts.
     fn save_owner(&self, owner: &Owner) -> Result<(), String> {
@@ -1184,11 +1191,7 @@ impl Engine {
 
     /// The agents this device shares (from the invite).
     fn shared_agents(&self) -> Vec<Provider> {
-        let admin = self.admin();
-        if admin.is_empty() {
-            return Provider::ALL.to_vec();
-        }
-        admin.keys().copied().collect()
+        agents_of(&self.admin())
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), String> {
@@ -1217,22 +1220,14 @@ impl Engine {
     }
 
     pub fn paused(&self) -> bool {
-        if crate::circle::detect_mode(&self.paths) == crate::circle::Mode::Circle {
-            if let Ok(guard) = self.circle_service.try_lock() {
-                if let Some(svc) = guard.as_ref() {
-                    return svc.paused();
-                }
-            }
-            if let Some((_, v)) = &self.lock().external_circle {
-                return v["paused"].as_bool().unwrap_or(false);
-            }
-            return crate::circle::summary(&self.paths)
-                .and_then(|v| v["paused"].as_bool())
-                .unwrap_or(false);
+        let home = Home::read(&self.paths);
+        if home.mode == Mode::Circle {
+            return match self.circle_glance() {
+                Some(live) => live.paused,
+                None => home.circle.is_some_and(|c| c.paused()),
+            };
         }
-        let owner = self.owner();
-        let agents = self.shared_agents();
-        !agents.is_empty() && agents.iter().all(|p| owner.paused.contains(p))
+        all_paused(&self.shares_of(&home))
     }
 
     /// Sets a share within the admin's cap.
@@ -1256,25 +1251,9 @@ impl Engine {
         Ok(())
     }
 
-    fn candidates(&self, f: &AppFile) -> Vec<Candidate> {
-        let mut cache = self
-            .login_candidates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((at, candidates)) = cache.as_ref() {
-            if at.elapsed() < Duration::from_secs(15) {
-                return candidates.clone();
-            }
-        }
-        let folders: Vec<_> = f
-            .shared_folders
-            .iter()
-            .chain(&f.added_folders)
-            .cloned()
-            .collect();
-        let found = login_finder::discover(&folders);
-        *cache = Some((Instant::now(), found.clone()));
-        found
+    /// The logins on this computer, looked for at most every 15 s.
+    fn candidates(&self, f: &AppFile) -> Arc<[Candidate]> {
+        login_finder::recent(&self.paths, &f.folders())
     }
 
     pub async fn add_login(&self, provider: &str, path: &str) -> Result<String, String> {
@@ -1288,12 +1267,7 @@ impl Engine {
         if f.added_folders.contains(&folder) {
             return Ok("This folder is already listed.".into());
         }
-        let mut all: Vec<_> = f
-            .shared_folders
-            .iter()
-            .chain(&f.added_folders)
-            .cloned()
-            .collect();
+        let mut all = f.folders();
         all.push(folder.clone());
         let found = login_finder::discover(&all);
         if !found.iter().any(|c| c.folder == folder && !c.primary) {
@@ -1305,10 +1279,7 @@ impl Engine {
             }
             Ok(())
         })?;
-        *self
-            .login_candidates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), found));
+        login_finder::remember(&self.paths, &all, found);
         Ok("Folder added.".into())
     }
 
@@ -1338,8 +1309,9 @@ impl Engine {
             }
             let candidate = self
                 .candidates(&f)
-                .into_iter()
+                .iter()
                 .find(|c| c.id() == id)
+                .cloned()
                 .ok_or("Unknown login.")?;
             let p = candidate.folder.provider;
             let account = (!candidate.primary).then(|| candidate.folder.key());
@@ -1415,8 +1387,9 @@ impl Engine {
         let f = self.app_file();
         let candidate = self
             .candidates(&f)
-            .into_iter()
+            .iter()
             .find(|c| c.id() == id)
+            .cloned()
             .ok_or("That login folder is no longer listed.")?;
         let p = candidate.folder.provider;
         if enabled && !self.admin().contains_key(&p) {
@@ -1446,8 +1419,9 @@ impl Engine {
         let _change = self.settings_change.lock().await;
         let candidate = self
             .candidates(&self.app_file())
-            .into_iter()
+            .iter()
             .find(|c| c.id() == id)
+            .cloned()
             .ok_or("That login folder is no longer listed.")?;
         let p = candidate.folder.provider;
         if candidate.primary {
@@ -1515,6 +1489,7 @@ impl Engine {
         }
     }
 
+    /// The page of the running circle, from this process or as another one last answered.
     fn circle_live_snapshot(&self) -> Option<Value> {
         if let Ok(guard) = self.circle_service.try_lock() {
             if let Some(svc) = guard.as_ref() {
@@ -1524,165 +1499,87 @@ impl Engine {
         self.lock().external_circle.as_ref().map(|(_, v)| v.clone())
     }
 
+    /// The little the tray needs of [`Engine::circle_live_snapshot`].
+    fn circle_glance(&self) -> Option<Glance> {
+        if let Ok(guard) = self.circle_service.try_lock() {
+            if let Some(svc) = guard.as_ref() {
+                return Some(svc.glance());
+            }
+        }
+        let st = self.lock();
+        st.external_circle.as_ref().map(|(_, v)| Glance::of(v))
+    }
+
     /// The inputs of the tray state.
     pub fn status(&self) -> logic::Status {
-        let mode = crate::circle::detect_mode(&self.paths);
-        match mode {
-            crate::circle::Mode::Conflict
-            | crate::circle::Mode::CorruptCircle
-            | crate::circle::Mode::CorruptGateway => {
-                return logic::Status {
-                    running: false,
-                    fatal: true,
-                    ..logic::Status::default()
-                };
-            }
-            crate::circle::Mode::Paused => {
-                return logic::Status {
-                    running: false,
-                    paused_by_owner: true,
-                    ..logic::Status::default()
-                };
-            }
-            crate::circle::Mode::Circle => {
-                if let Some(snap) = self.circle_live_snapshot() {
-                    let shares = snap["providers"].as_array().is_some_and(|a| !a.is_empty());
-                    let paused = snap["paused"].as_bool().unwrap_or(false);
-                    return logic::Status {
-                        running: true,
-                        shares,
-                        paused_by_owner: shares && paused,
-                        ..logic::Status::default()
-                    };
-                }
-                return logic::Status {
-                    running: false,
-                    ..logic::Status::default()
-                };
-            }
-            crate::circle::Mode::None => {
-                return logic::Status::default();
-            }
-            crate::circle::Mode::Gateway => {}
+        let home = Home::read(&self.paths);
+        match home.mode {
+            Mode::Gateway => self.gateway_status(&home, &self.shares_of(&home)),
+            Mode::Circle => local_status(Mode::Circle, self.circle_glance().as_ref()),
+            mode => local_status(mode, None),
         }
-        let joined = self.joined();
-        let f = self.app_file();
-        let gid = self.active_gw_id();
+    }
+
+    /// [`Engine::status`] with a gateway.
+    fn gateway_status(&self, home: &Home, shares: &(Shares, Owner)) -> logic::Status {
         let st = self.lock();
-        let session = st.session.as_ref();
-        let link = session.map(|s| s.link.clone());
-        let donor = session.and_then(|s| s.donor.clone());
+        let link = st.session.as_ref().map(|s| s.link.clone());
+        let donor = st.session.as_ref().and_then(|s| s.donor.clone());
         let start_error = st.start_error.is_some();
         drop(st);
-        let view = donor
-            .as_ref()
-            .map(|d| d.page_state())
-            .unwrap_or(Value::Null);
-        let owner = self.owner();
-        let agents = self.shared_agents();
+        let link = link.as_ref();
+        let (renew_failed, paused_by_admin) = donor.map_or((false, false), |d| d.alarms());
+        let mut accounts = link.into_iter().flat_map(|l| l.accounts.values());
         logic::Status {
-            running: joined.is_some() && f.gw_started(&gid) && link.is_some() && !start_error,
-            fatal: link.as_ref().is_some_and(|l| l.fatal().is_some()),
-            offline_for: link.as_ref().map_or(Duration::ZERO, |l| l.offline_for()),
-            renew_failed: view["renew_failed"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty())
-                || link.as_ref().is_some_and(|l| {
-                    l.accounts.values().any(|d| {
-                        d.page_state()["renew_failed"]
-                            .as_array()
-                            .is_some_and(|a| !a.is_empty())
-                    })
-                }),
-            shares: joined.as_ref().is_some_and(|(d, _)| d.shares()),
-            paused_by_owner: !agents.is_empty() && agents.iter().all(|p| owner.paused.contains(p)),
-            paused_by_admin: view["view"]["paused_by"] == "admin"
-                && link.as_ref().is_none_or(|l| {
-                    l.accounts
-                        .values()
-                        .all(|d| d.page_state()["view"]["paused_by"] == "admin")
-                }),
+            running: home.device.is_some()
+                && home.app.gw_started(home.gateway_id())
+                && link.is_some()
+                && !start_error,
+            fatal: link.is_some_and(|l| l.fatal().is_some()),
+            offline_for: link.map_or(Duration::ZERO, |l| l.offline_for()),
+            renew_failed: renew_failed || accounts.clone().any(|d| d.alarms().0),
+            shares: home.device.as_ref().is_some_and(|d| d.shares()),
+            paused_by_owner: all_paused(shares),
+            paused_by_admin: paused_by_admin && accounts.all(|d| d.alarms().1),
         }
     }
 
     /// The tray's first menu line.
     pub fn headline(&self) -> String {
-        let mode = crate::circle::detect_mode(&self.paths);
-        match mode {
-            crate::circle::Mode::Conflict => {
-                return "Both gateway and circle profiles exist · choose one".into();
+        let home = Home::read(&self.paths);
+        match home.mode {
+            Mode::Gateway => {
+                self.gateway_headline(&home, &self.gateway_status(&home, &self.shares_of(&home)))
             }
-            crate::circle::Mode::CorruptCircle => {
-                return "Saved circle state is unreadable · reset in Connections".into();
-            }
-            crate::circle::Mode::CorruptGateway => {
-                return "Saved gateway credentials are incomplete · reset in Team Gateway".into();
-            }
-            crate::circle::Mode::Paused => {
-                return "Paused · pick a workspace to resume".into();
-            }
-            crate::circle::Mode::Circle => {
-                if let Some(snap) = self.circle_live_snapshot() {
-                    let name = snap["name"].as_str().unwrap_or("Private circle");
-                    let shares = snap["providers"].as_array().is_some_and(|a| !a.is_empty());
-                    let paused = snap["paused"].as_bool().unwrap_or(false);
-                    let ready_logins = snap["ready_logins"]
-                        .as_array()
-                        .is_some_and(|a| !a.is_empty());
-                    let ext = snap["external"].as_bool().unwrap_or(false);
-                    let suffix = if ext { " (CLI)" } else { "" };
-                    if shares && paused {
-                        return format!("{name} · Paused{suffix}");
-                    }
-                    if shares && !ready_logins {
-                        return format!("{name} · No logins ready{suffix}");
-                    }
-                    if shares {
-                        return format!("{name} · Sharing{suffix}");
-                    }
-                    return format!("{name} · Ready{suffix}");
-                }
-                let name = crate::circle::summary(&self.paths)
-                    .and_then(|s| s["name"].as_str().map(String::from))
-                    .unwrap_or_else(|| "Private circle".into());
-                return format!("{name} · Stopped");
-            }
-            crate::circle::Mode::None => {
-                return "Choose a Gateway or Private Circle to get started".into();
-            }
-            crate::circle::Mode::Gateway => {}
+            Mode::Circle => local_headline(&home, self.circle_glance().as_ref()),
+            _ => local_headline(&home, None),
         }
-        let status = self.status();
+    }
+
+    /// [`Engine::headline`] with a gateway.
+    fn gateway_headline(&self, home: &Home, status: &logic::Status) -> String {
         let connected = self
             .lock()
             .session
             .as_ref()
             .is_some_and(|s| s.link.connected());
-        let gateway = self
-            .joined()
-            .map(|(d, _)| host_of(&d.gateway))
-            .unwrap_or_default();
-        let name = {
-            let f = self.app_file();
-            let gid = self.active_gw_id();
-            let saved = f.gw_name(&gid).to_string();
-            if !saved.is_empty() {
-                saved
-            } else {
-                self.joined().map(|(d, _)| d.person).unwrap_or_default()
-            }
+        let device = home.device.as_deref();
+        let gateway = device.map(|d| host_of(&d.gateway)).unwrap_or_default();
+        let name = match home.app.gw_name(home.gateway_id()) {
+            "" => device.map(|d| d.person.as_str()).unwrap_or_default(),
+            saved => saved,
         };
         let suffix = if name.is_empty() {
             String::new()
         } else {
             format!(" · {name}")
         };
-        match logic::tray_state(&status) {
+        match logic::tray_state(status) {
             logic::Tray::Offline => format!("Can't reach {gateway} · retrying"),
             logic::Tray::Paused if status.paused_by_admin => "Paused by the admin".into(),
             logic::Tray::Paused => "Paused by you".into(),
             logic::Tray::Attention if !status.running => {
-                if self.joined().is_none() {
+                if device.is_none() {
                     "Choose a Gateway or Private Circle to get started".into()
                 } else {
                     "Press Start to finish setting up".into()
@@ -1692,8 +1589,8 @@ impl Engine {
             logic::Tray::Attention => "A login could not be renewed · sign in again".into(),
             logic::Tray::Sharing if !connected => format!("Connecting to {gateway}…"),
             logic::Tray::Sharing if status.shares => {
-                let f = self.app_file();
-                let any_ready = self.candidates(&f).iter().any(|c| {
+                let f = &home.app;
+                let any_ready = self.candidates(f).iter().any(|c| {
                     c.found
                         && if c.primary {
                             !f.disabled_defaults.contains(&c.folder.provider)
@@ -1724,63 +1621,61 @@ impl Engine {
     /// Everything the window shows. `midnight` is the person's local midnight (Unix
     /// seconds), so "today" is their day.
     pub fn view(&self, midnight: f64) -> Value {
-        let mode = crate::circle::detect_mode(&self.paths);
-        let active_gateway = config::active_gateway_id(&self.paths);
-        let active_gw = active_gateway.clone().unwrap_or_else(|| "default".into());
-        let joined = self.joined();
-        let corrupt_gateway = self.active_gw_paths().device().exists() && joined.is_none();
-        let f = self.app_file();
-        let status = self.status();
-        let tray = logic::tray_state(&status);
+        // Every part of the page is made from this one look at the app home, and none of it
+        // under the engine's lock: only what is in memory is taken there.
+        let home = Home::read(&self.paths);
+        let mode = home.mode;
+        let f = &*home.app;
+        let active_gw = home.gateway_id();
+        let joined = home.device.as_deref();
+        let host_name = config::host_name();
+        let named = |gid: &str| match f.gw_name(gid) {
+            "" => host_name.clone(),
+            saved => saved.to_string(),
+        };
         let circle_live = self.circle_live_snapshot();
-        let active_circle = crate::circle::active_circle_id(&self.paths);
-        let live_circle_id = circle_live
-            .as_ref()
-            .and_then(|s| s["circle_id"].as_str())
-            .map(String::from);
-        let mut circles = crate::circle::list_circles(&self.paths);
+        let glance = circle_live.as_ref().map(Glance::of);
+        let gateway_shares = (mode == Mode::Gateway).then(|| self.shares_of(&home));
+        let status = match &gateway_shares {
+            Some(shares) => self.gateway_status(&home, shares),
+            None => local_status(mode, glance.as_ref()),
+        };
+        let headline = match mode {
+            Mode::Gateway => self.gateway_headline(&home, &status),
+            _ => local_headline(&home, glance.as_ref()),
+        };
+        let tray = logic::tray_state(&status);
+        let candidates = self.candidates(f);
+
+        let mut circles = circle::list_saved(&self.paths, &home.circles);
         for c in &mut circles {
-            let cid = c["id"].as_str().unwrap_or("");
-            let is_live = live_circle_id.as_deref() == Some(cid);
-            if let Some(obj) = c.as_object_mut() {
-                obj.insert("running".into(), json!(is_live));
-                obj.insert(
-                    "external".into(),
-                    json!(
-                        is_live
-                            && circle_live
-                                .as_ref()
-                                .and_then(|s| s["external"].as_bool())
-                                .unwrap_or(false)
-                    ),
-                );
-                if is_live {
-                    if let Some(p) = circle_live.as_ref().and_then(|s| s["port"].as_u64()) {
-                        obj.insert("port".into(), json!(p));
-                    }
-                    if let Some(p) = circle_live.as_ref().and_then(|s| s["paused"].as_bool()) {
-                        obj.insert("paused".into(), json!(p));
-                    }
-                    if let Some(peers) = circle_live.as_ref().and_then(|s| s["peers"].as_array()) {
-                        obj.insert("peers".into(), json!(peers.len()));
-                    }
+            let live = circle_live.as_ref();
+            let live = live.filter(|l| l["circle_id"].is_string() && l["circle_id"] == c["id"]);
+            c["running"] = json!(live.is_some());
+            c["external"] = json!(live.is_some_and(|l| l["external"] == true));
+            if let Some(live) = live {
+                if live["port"].is_u64() {
+                    c["port"] = live["port"].clone();
+                }
+                if live["paused"].is_boolean() {
+                    c["paused"] = live["paused"].clone();
+                }
+                if let Some(peers) = live["peers"].as_array() {
+                    c["peers"] = json!(peers.len());
                 }
             }
         }
-        let circle_summary = circle_live
-            .clone()
-            .or_else(|| crate::circle::summary(&self.paths));
+        let circle_ui = circle_ui_status(circle_live.as_ref(), glance.as_ref());
+        let circle_port = circle_live
+            .as_ref()
+            .and_then(|s| s["port"].as_u64())
+            .map(|p| p as u16);
+        let circle_summary = circle_live.or_else(|| {
+            let (id, saved) = (home.active_circle.as_deref()?, home.circle.as_deref()?);
+            Some(circle::summary_of(id, saved, &candidates))
+        });
+
         let st = self.lock();
-        let phase = match (&joined, f.gw_started(&active_gw)) {
-            (None, _) => "join",
-            (Some(_), false) => "welcome",
-            (Some(_), true) => "main",
-        };
-        let hint_gateway = st
-            .hint
-            .as_deref()
-            .and_then(|l| join::parse_link(l).ok())
-            .map(|(g, _)| g);
         let link = st
             .session
             .as_ref()
@@ -1789,35 +1684,54 @@ impl Engine {
         let donor = st.session.as_ref().and_then(|s| s.donor.clone());
         let served = st.session.as_ref().and_then(|s| s.served.clone());
         let session_active = st.session.is_some();
-        let circle_boot_error = st.circle_boot_error.clone();
+        let hint = st.hint.clone();
+        let mut v = json!({
+            "circle_boot_error": st.circle_boot_error,
+            "joining": st.joining,
+            "join_error": st.join_error,
+            "notice": st.notice,
+            "starting": st.starting,
+            "start_error": st.start_error,
+            "proxy_error": st.proxy_error,
+        });
+        drop(st);
+
+        let phase = match (joined, f.gw_started(active_gw)) {
+            (None, _) => "join",
+            (Some(_), false) => "welcome",
+            (Some(_), true) => "main",
+        };
+        let hint_gateway = hint
+            .as_deref()
+            .and_then(|l| join::parse_link(l).ok())
+            .map(|(g, _)| g);
         let connected = link.as_ref().is_some_and(|l| l.connected());
-        let active_hosted = f.gw_hosted(&active_gw);
+        let active_hosted = f.gw_hosted(active_gw);
         let unresolved_hosted = active_hosted.keys().any(|id| {
             !link
                 .as_ref()
                 .and_then(|l| l.hosted.state(id))
                 .is_some_and(|s| s.state == "revoked")
         });
-        let gateways: Vec<Value> = config::list_gateway_ids(&self.paths)
-            .into_iter()
+        let gateways: Vec<Value> = home
+            .gateways
+            .iter()
             .map(|gid| {
-                let is_active_gw = active_gateway.as_deref() == Some(gid.as_str())
-                    && mode == crate::circle::Mode::Gateway;
-                let gp = config::gateway_paths(&self.paths, &gid)
+                let is_active = home.active_gateway.as_ref() == Some(gid);
+                let is_active_gw = is_active && mode == Mode::Gateway;
+                let gp = config::gateway_paths(&self.paths, gid)
                     .unwrap_or_else(|_| self.paths.clone());
-                let saved_name = f.gw_name(&gid);
-                let host_name = if saved_name.is_empty() {
-                    config::host_name()
+                let loaded = if is_active {
+                    home.device.clone()
                 } else {
-                    saved_name.to_string()
+                    config::joined(&gp)
                 };
-                match config::load(&gp) {
-                    Ok((device, _)) => {
-                        let gw_hosted = f.gw_hosted(&gid);
+                match loaded {
+                    Some(device) => {
                         let gw_unresolved = if is_active_gw {
                             unresolved_hosted
                         } else {
-                            !gw_hosted.is_empty()
+                            !f.gw_hosted(gid).is_empty()
                         };
                         json!({
                             "id": gid,
@@ -1825,10 +1739,10 @@ impl Engine {
                             "gateway_host": host_of(&device.gateway),
                             "device_id": device.device_id,
                             "person": device.person,
-                            "name": host_name,
+                            "name": named(gid),
                             "shares": device.shares(),
                             "uses": device.uses(),
-                            "started": f.gw_started(&gid),
+                            "started": f.gw_started(gid),
                             "active": is_active_gw,
                             "running": is_active_gw && session_active,
                             "connected": is_active_gw && connected,
@@ -1836,7 +1750,7 @@ impl Engine {
                             "unresolved_hosted": gw_unresolved,
                         })
                     }
-                    Err(_) => {
+                    None => {
                         let partial: Option<Device> = config::read_json(&gp.device());
                         let gw_url = partial.as_ref().map(|d| d.gateway.clone()).unwrap_or_default();
                         json!({
@@ -1845,7 +1759,7 @@ impl Engine {
                             "gateway_host": if gw_url.is_empty() { "Gateway".into() } else { host_of(&gw_url) },
                             "device_id": partial.as_ref().map(|d| d.device_id.clone()).unwrap_or_default(),
                             "person": partial.as_ref().map(|d| d.person.clone()).unwrap_or_default(),
-                            "name": host_name,
+                            "name": named(gid),
                             "shares": false,
                             "uses": false,
                             "started": false,
@@ -1859,56 +1773,52 @@ impl Engine {
                 }
             })
             .collect();
-        let gateway_summary = joined.as_ref().map(|(device, _)| {
-            let saved_name = f.gw_name(&active_gw);
+        let gateway_summary = joined.map(|device| {
             json!({
                 "id": active_gw,
                 "gateway": device.gateway,
                 "gateway_host": host_of(&device.gateway),
                 "device_id": device.device_id,
                 "person": device.person,
-                "name": if saved_name.is_empty() { config::host_name() } else { saved_name.to_string() },
+                "name": named(active_gw),
                 "shares": device.shares(),
                 "uses": device.uses(),
-                "started": f.gw_started(&active_gw),
+                "started": f.gw_started(active_gw),
                 "running": session_active,
                 "connected": connected,
             })
         });
-        let base = json!({
-            "version": config::version(),
-            "phase": phase,
-            "mode": mode.as_str(),
-            "active_connection": f.active_connection.as_str(),
-            "active_gateway": active_gateway,
-            "gateways": gateways,
-            "active_circle": active_circle,
-            "circles": circles,
-            "has_gateway": joined.is_some(),
-            "corrupt_gateway": corrupt_gateway,
-            "gateway_summary": gateway_summary,
-            "unresolved_hosted": unresolved_hosted,
-            "circle_configured": crate::circle::configured(&self.paths),
-            "circle_started": f.circle_started,
-            "circle_summary": circle_summary,
-            "circle_boot_error": circle_boot_error,
-            "tray": tray.as_str(),
-            "joining": st.joining,
-            "hint_gateway": hint_gateway,
-            "join_error": st.join_error,
-            "notice": st.notice,
-            "starting": st.starting,
-            "start_error": st.start_error,
-            "proxy_error": st.proxy_error,
-            "host_name": config::host_name(),
-            "misplaced": misplaced(),
-        });
-        drop(st);
-        let mut v = base;
+        circle::extend(
+            &mut v,
+            json!({
+                "version": config::version(),
+                "phase": phase,
+                "mode": mode.as_str(),
+                "active_connection": f.active_connection.as_str(),
+                "active_gateway": home.active_gateway,
+                "active_circle": home.active_circle,
+                "has_gateway": joined.is_some(),
+                "corrupt_gateway": home.has_device && joined.is_none(),
+                "unresolved_hosted": unresolved_hosted,
+                "circle_configured": home.active_circle.is_some(),
+                "circle_started": f.circle_started,
+                "tray": tray.as_str(),
+                "headline": headline,
+                "hint_gateway": hint_gateway,
+                "host_name": host_name,
+                "misplaced": misplaced(),
+            }),
+        );
+        v["gateways"] = gateways.into();
+        v["gateway_summary"] = gateway_summary.into();
+        v["circles"] = circles.into();
+        v["circle_summary"] = circle_summary.into();
         let now_s = config::now() as u64;
-        let update_target = self.update_target();
+        let env_override = std::env::var("RELAY_UPDATE_URL").ok();
+        let update_target = update_target_of(f, env_override.as_deref(), || {
+            joined.map(|d| d.gateway.clone())
+        });
         let update_overridden = std::env::var_os("RELAY_UPDATE_URL").is_some();
-        v["headline"] = json!(self.headline());
         v["settings"] = json!({
             "keep_fresh": f.keep_fresh,
             "update_source": f.update_source.as_str(),
@@ -1936,10 +1846,10 @@ impl Engine {
             .collect::<Vec<_>>());
         v["log_path"] = json!(self.log_path());
         // Mode-independent local discovery & app tooling so Circle and unjoined views have full
-        // visibility into local logins, CLI installation, and the account skill.
+        // visibility into local logins, CLI installation, and the account skill (kept current
+        // by boot()).
         v["skill"] = json!(crate::skill::dir(&self.paths).join("SKILL.md"));
         v["cli"] = cli_state();
-        let candidates = self.candidates(&f);
         v["local_logins"] = json!(candidates
             .iter()
             .filter(|c| c.primary)
@@ -1954,16 +1864,13 @@ impl Engine {
                 "plan": c.identity.plan,
             }))
             .collect::<Vec<_>>());
-        if mode == crate::circle::Mode::Circle {
-            let circle_running = circle_live.is_some();
-            let circle_port = circle_live
-                .as_ref()
-                .and_then(|s| s["port"].as_u64())
-                .map(|p| p as u16)
-                .unwrap_or_else(|| account::proxy_port(&self.paths, None));
-            let circle_url = format!("http://127.0.0.1:{circle_port}");
-            v["proxy"] = json!({"url": circle_url, "running": circle_running});
+        if mode == Mode::Circle {
             let local: Option<config::Local> = config::read_json(&self.paths.local());
+            let port = circle_port
+                .or(local.as_ref().and_then(|l| l.port))
+                .unwrap_or(config::SERVE_PORT);
+            let circle_url = format!("http://127.0.0.1:{port}");
+            v["proxy"] = json!({"url": circle_url, "running": glance.is_some()});
             if let Some(key) = local
                 .map(|l| l.local_key)
                 .filter(|k| k.starts_with("relay-local-"))
@@ -1982,118 +1889,37 @@ impl Engine {
                 });
                 v["local_key"] = json!(key);
             }
-            let shares = circle_live
-                .as_ref()
-                .and_then(|s| s["providers"].as_array())
-                .is_some_and(|a| !a.is_empty());
-            let paused = circle_live
-                .as_ref()
-                .and_then(|s| s["paused"].as_bool())
-                .unwrap_or(false);
-            let ready_logins = circle_live
-                .as_ref()
-                .and_then(|s| s["ready_logins"].as_array())
-                .is_some_and(|a| !a.is_empty());
-            let offering = circle_live
-                .as_ref()
-                .and_then(|s| s["offering_providers"].as_array())
-                .is_some_and(|a| !a.is_empty());
-            let all_accounts_paused = circle_live
-                .as_ref()
-                .and_then(|s| s["accounts"].as_array())
-                .is_some_and(|accts| {
-                    let enabled: Vec<_> = accts
-                        .iter()
-                        .filter(|a| a["enabled"].as_bool().unwrap_or(false))
-                        .collect();
-                    !enabled.is_empty()
-                        && enabled
-                            .iter()
-                            .all(|a| a["paused"].as_bool().unwrap_or(false))
-                });
-            let any_benched = circle_live
-                .as_ref()
-                .and_then(|s| s["accounts"].as_array())
-                .is_some_and(|accts| accts.iter().any(|a| a["state"] == "benched"));
-            let any_duplicate = circle_live
-                .as_ref()
-                .and_then(|s| s["accounts"].as_array())
-                .is_some_and(|accts| accts.iter().any(|a| a["state"] == "duplicate"));
-            let any_limited = circle_live
-                .as_ref()
-                .and_then(|s| s["accounts"].as_array())
-                .is_some_and(|accts| {
-                    accts
-                        .iter()
-                        .any(|a| a["enabled"] == true && a["state"] == "limited")
-                });
-            // Nobody may use what is shared yet, so nothing is offered to anyone, whatever the
-            // logins could take: not a limit, only friends to approve.
-            let no_approved_consumers = !circle_live
-                .as_ref()
-                .and_then(|s| s["peers"].as_array())
-                .is_some_and(|peers| {
-                    peers
-                        .iter()
-                        .any(|p| p["approved"] == true && p["may_consume"] == true)
-                });
-            v["ui_status"] = json!(if !circle_running {
-                "stopped"
-            } else if shares && (paused || all_accounts_paused) {
-                "paused"
-            } else if shares && !offering && any_benched {
-                "benched"
-            } else if shares && !offering && any_limited {
-                "limited"
-            } else if shares && !offering && any_duplicate {
-                "duplicate"
-            } else if shares && ready_logins && no_approved_consumers {
-                "awaiting_friends"
-            } else if shares && !offering && ready_logins {
-                "limited"
-            } else if shares && !ready_logins {
-                "connected_no_logins"
-            } else if shares {
-                "sharing"
-            } else {
-                "ready"
-            });
+            v["ui_status"] = json!(circle_ui);
             return v;
         }
         if matches!(
             mode,
-            crate::circle::Mode::Conflict
-                | crate::circle::Mode::CorruptCircle
-                | crate::circle::Mode::CorruptGateway
-                | crate::circle::Mode::Paused
+            Mode::Conflict | Mode::CorruptCircle | Mode::CorruptGateway | Mode::Paused
         ) {
-            v["ui_status"] = json!(if mode == crate::circle::Mode::Paused {
+            v["ui_status"] = json!(if mode == Mode::Paused {
                 "paused"
             } else {
                 "attention"
             });
-            if let Some((device, _)) = &joined {
-                let saved_name = f.gw_name(&active_gw);
+            if let Some(device) = joined {
                 v["device"] = json!({
                     "id": active_gw,
                     "gateway": device.gateway,
                     "gateway_host": host_of(&device.gateway),
                     "device_id": device.device_id,
                     "person": device.person,
-                    "name": if saved_name.is_empty() { config::host_name() } else { saved_name.to_string() },
+                    "name": named(active_gw),
                     "shares": device.shares(),
                     "uses": device.uses(),
                 });
             }
             return v;
         }
-        let Some((device, _)) = joined else {
+        let (Some(device), Some((admin, owner))) = (joined, gateway_shares) else {
             v["ui_status"] = json!("setup");
             return v;
         };
         let welcome = link.as_ref().and_then(|l| l.welcome());
-        let admin = self.admin();
-        let owner = self.owner();
         let mut effective = serde_json::Map::new();
         for (p, ws) in &admin {
             let m: serde_json::Map<String, Value> = ws
@@ -2107,6 +1933,11 @@ impl Engine {
                 .collect();
             effective.insert(p.as_str().into(), Value::Object(m));
         }
+        // The primary logins share one donor, so its page is made once.
+        let page = donor
+            .as_ref()
+            .map(|d| d.page_state())
+            .unwrap_or(Value::Null);
         let login_list: Vec<Value> = if device.shares() {
             candidates.iter().map(|c| {
                 let p = c.folder.provider;
@@ -2125,7 +1956,12 @@ impl Engine {
                         policy::clean_owner(&data)
                     }, |d| d.owner())
                 };
-                let state = active.map(|d| d.page_state()).unwrap_or(Value::Null);
+                let extra = active.filter(|_| !c.primary).map(|d| d.page_state());
+                let none = Value::Null;
+                let state = match active {
+                    Some(_) => extra.as_ref().unwrap_or(&page),
+                    None => &none,
+                };
                 let mut account_view = state["view"]["providers"][p.as_str()].clone();
                 if account_view.is_object() && state["view"]["paused_by"] == "admin" {
                     account_view["state"] = json!("paused");
@@ -2166,22 +2002,17 @@ impl Engine {
         } else {
             Vec::new()
         };
-        let store = usage::load(&self.paths);
-        let page = donor
-            .as_ref()
-            .map(|d| d.page_state())
-            .unwrap_or(Value::Null);
+        let store = usage::seen(&self.paths);
         let last_served = page["history"]
             .as_array()
             .and_then(|h| h.first())
             .map(|e| e["at"].clone());
-        let saved_name = f.gw_name(&active_gw);
         v["device"] = json!({
             "id": active_gw,
             "gateway": device.gateway, "gateway_host": host_of(&device.gateway),
             "device_id": device.device_id,
             "person": welcome.as_ref().map(|w| w.person.clone()).unwrap_or(device.person.clone()),
-            "name": if saved_name.is_empty() { config::host_name() } else { saved_name.to_string() },
+            "name": named(active_gw),
             "shares": device.shares(), "uses": device.uses(),
         });
         let any_ready_login = login_list.iter().any(|l| {
@@ -2252,7 +2083,7 @@ impl Engine {
             .map(|s| (s.url.clone(), s.key.clone()))
             .or_else(|| {
                 let l = local.filter(|l| l.local_key.starts_with("relay-local-"))?;
-                let port = account::proxy_port(&self.paths, None);
+                let port = recorded_port.unwrap_or(config::SERVE_PORT);
                 Some((format!("http://127.0.0.1:{port}"), l.local_key))
             });
         if let (true, Some((url, key))) = (device.uses(), proxy) {
@@ -2270,9 +2101,6 @@ impl Engine {
             });
             v["local_key"] = json!(key);
         }
-        // The skill the person's coding agent reads, kept current by boot().
-        v["skill"] = json!(crate::skill::dir(&self.paths).join("SKILL.md"));
-        v["cli"] = cli_state();
         v
     }
 
@@ -2380,6 +2208,135 @@ fn shares_json(s: &Shares) -> Value {
     Value::Object(m)
 }
 
+/// The agents the admin shares; all of them while that is not known.
+fn agents_of(admin: &Shares) -> Vec<Provider> {
+    if admin.is_empty() {
+        return Provider::ALL.to_vec();
+    }
+    admin.keys().copied().collect()
+}
+
+/// The tray state's inputs without a gateway. `live`: the circle that runs, if any.
+fn local_status(mode: Mode, live: Option<&Glance>) -> logic::Status {
+    let mut status = logic::Status::default();
+    match (mode, live) {
+        (Mode::Conflict | Mode::CorruptCircle | Mode::CorruptGateway, _) => status.fatal = true,
+        (Mode::Paused, _) => status.paused_by_owner = true,
+        (Mode::Circle, Some(live)) => {
+            status.running = true;
+            status.shares = live.shares;
+            status.paused_by_owner = live.shares && live.paused;
+        }
+        _ => {}
+    }
+    status
+}
+
+/// The tray's first line without a gateway. `live`: the circle that runs, if any.
+fn local_headline(home: &Home, live: Option<&Glance>) -> String {
+    match (home.mode, live) {
+        (Mode::Conflict, _) => "Both gateway and circle profiles exist · choose one".into(),
+        (Mode::CorruptCircle, _) => {
+            "Saved circle state is unreadable · reset in Connections".into()
+        }
+        (Mode::CorruptGateway, _) => {
+            "Saved gateway credentials are incomplete · reset in Team Gateway".into()
+        }
+        (Mode::Paused, _) => "Paused · pick a workspace to resume".into(),
+        (Mode::Circle, Some(live)) => {
+            let state = match live {
+                Glance { shares: false, .. } => "Ready",
+                Glance { paused: true, .. } => "Paused",
+                Glance { ready: false, .. } => "No logins ready",
+                _ => "Sharing",
+            };
+            let suffix = if live.external { " (CLI)" } else { "" };
+            format!("{} · {state}{suffix}", live.name)
+        }
+        (Mode::Circle, None) => {
+            let name = home.circle.as_ref().map(|c| c.name());
+            format!("{} · Stopped", name.unwrap_or("Private circle"))
+        }
+        (Mode::None | Mode::Gateway, _) => {
+            "Choose a Gateway or Private Circle to get started".into()
+        }
+    }
+}
+
+/// The `ui_status` of a circle, from its page while it runs.
+fn circle_ui_status(page: Option<&Value>, live: Option<&Glance>) -> &'static str {
+    let (Some(page), Some(live)) = (page, live) else {
+        return "stopped";
+    };
+    if !live.shares {
+        return "ready";
+    }
+    let list = |key: &str| page[key].as_array().map(Vec::as_slice).unwrap_or_default();
+    let accounts = list("accounts");
+    let mut enabled = accounts.iter().filter(|a| a["enabled"] == true).peekable();
+    let all_accounts_paused = enabled.peek().is_some() && enabled.all(|a| a["paused"] == true);
+    if live.paused || all_accounts_paused {
+        return "paused";
+    }
+    let offering = !list("offering_providers").is_empty();
+    let any = |state: &str| accounts.iter().any(|a| a["state"] == state);
+    let limited = |a: &Value| a["enabled"] == true && a["state"] == "limited";
+    // Nobody may use what is shared yet, so nothing is offered to anyone, whatever the logins
+    // could take: not a limit, only friends to approve.
+    let consumer = |p: &Value| p["approved"] == true && p["may_consume"] == true;
+    if !offering && any("benched") {
+        "benched"
+    } else if !offering && accounts.iter().any(limited) {
+        "limited"
+    } else if !offering && any("duplicate") {
+        "duplicate"
+    } else if live.ready && !list("peers").iter().any(consumer) {
+        "awaiting_friends"
+    } else if !offering && live.ready {
+        "limited"
+    } else if !live.ready {
+        "connected_no_logins"
+    } else {
+        "sharing"
+    }
+}
+
+/// Whether the person here paused every agent there is to share.
+fn all_paused((admin, owner): &(Shares, Owner)) -> bool {
+    let agents = agents_of(admin);
+    !agents.is_empty() && agents.iter().all(|p| owner.paused.contains(p))
+}
+
+/// Where updates come from: `RELAY_UPDATE_URL` (`env_override`) first, then the saved choice.
+fn update_target_of(
+    f: &AppFile,
+    env_override: Option<&str>,
+    gateway: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("none")
+        {
+            return None;
+        }
+        if trimmed.eq_ignore_ascii_case("gateway") {
+            return gateway();
+        }
+        if trimmed.eq_ignore_ascii_case("official") {
+            return Some(DEFAULT_UPDATE_URL.trim_end_matches('/').to_string());
+        }
+        return clean_update_url(trimmed).ok();
+    }
+    match f.update_source {
+        UpdateSource::Official => Some(DEFAULT_UPDATE_URL.trim_end_matches('/').to_string()),
+        UpdateSource::Gateway => gateway(),
+        UpdateSource::Custom => clean_update_url(&f.update_url).ok(),
+        UpdateSource::Off => None,
+    }
+}
+
 /// `relay.example.com` from `https://relay.example.com/base`.
 pub fn host_of(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
@@ -2472,9 +2429,14 @@ fn windows_cli_state() -> Option<Value> {
     let mut seen = ON_PATH.lock().unwrap_or_else(|e| e.into_inner());
     let on = match *seen {
         Some((at, on)) if at.elapsed() < Duration::from_secs(10) => on,
-        _ => crate::windows::on_user_path(dir),
+        _ => {
+            // Only a real look starts the 10 s again. A window that asks every second would
+            // otherwise never see a change.
+            let on = crate::windows::on_user_path(dir);
+            *seen = Some((Instant::now(), on));
+            on
+        }
     };
-    *seen = Some((Instant::now(), on));
     Some(if on {
         json!({"installed": true, "path": from,
             "note": "Terminals and apps opened before it was installed need a restart to find it."})
@@ -2832,6 +2794,65 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    /// The page and the tray keep what they parsed, and still show every edit at the next look.
+    #[tokio::test]
+    async fn a_file_edited_by_someone_else_shows_at_once() {
+        let _port = CIRCLE_PORT_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        let e = Engine::new(paths.clone());
+        e.circle(json!({"op": "create", "name": "Studio"}))
+            .await
+            .unwrap();
+        e.circle(json!({"op": "stop"})).await.unwrap();
+        crate::stamp::settle();
+
+        let shown = || {
+            let v = e.view(0.0);
+            assert_eq!(v["headline"], e.headline(), "the window and the tray agree");
+            assert_eq!(v["circles"][0]["name"], v["circle_summary"]["name"]);
+            assert_eq!(v["circle_summary"]["paused"], e.paused());
+            (v["headline"].as_str().unwrap().to_string(), e.paused())
+        };
+        let told = |name: &str, paused| (format!("{name} · Stopped"), paused);
+        assert_eq!(shown(), told("Studio", false));
+        let kept = || circle::saved(&paths, "default").unwrap();
+        let before = kept();
+        assert_eq!(shown(), told("Studio", false));
+        assert!(Arc::ptr_eq(&before, &kept()), "unchanged: not parsed again");
+
+        // Edited in place, to the same size, by another program.
+        let file = paths.home.join("circle.json");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("Studio", "Office")).unwrap();
+        assert_eq!(shown(), told("Office", false));
+        assert!(text.contains("\"paused\": false"));
+        let text = text.replace("\"paused\": false", "\"paused\": true");
+        std::fs::write(&file, &text).unwrap();
+        assert_eq!(shown(), told("Studio", true));
+
+        // Damaged, repaired and removed, and the mode follows.
+        crate::stamp::settle();
+        assert_eq!(shown(), told("Studio", true));
+        std::fs::write(&file, "{").unwrap();
+        assert_eq!(e.view(0.0)["mode"], "corrupt_circle");
+        assert!(e.status().fatal);
+        config::private_write(&file, text.as_bytes()).unwrap();
+        assert_eq!(shown(), told("Studio", true));
+        e.update_app(|f| {
+            f.active_connection = ActiveConnection::Paused;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(e.view(0.0)["mode"], "paused");
+        assert!(e.status().paused_by_owner);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(e.view(0.0)["mode"], "none");
+        assert_eq!(e.view(0.0)["circles"], json!([]));
     }
 
     #[tokio::test]

@@ -9,11 +9,15 @@ mod service;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use request::{BODY, TOO_LARGE};
 pub use service::{
     active_circle_id, circle_paths, command, configured, detect_mode, device, leave, leave_circle,
     list_circles, new_circle_id, probe_external, probe_external_in, start, start_circle,
     stop_all_external, stop_external_in, summary, summary_in, valid_circle, External, Mode,
     Service, Shutdown,
+};
+pub(crate) use service::{
+    circle_ids, extend, list_saved, mode_of, pick_circle, saved, summary_of, Glance, Saved,
 };
 
 use crate::config::{self, Paths};

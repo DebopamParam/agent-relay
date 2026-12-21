@@ -1,14 +1,17 @@
 //! This device's own use of the pool, kept in `usage.json`: totals per agent, the last 30
 //! requests, and per-hour sums of its own use and of what it served for the pool (the last
 //! 48 hours, so the app can show "today" in the person's own time zone). Counts and timings
-//! only, never content. Processes of the same device each add
-//! their requests; a write goes through a temporary file, so a reader never sees half of one.
+//! only, never content. Processes of the same device each add their requests, one at a time
+//! under `usage.lock`; a write goes through a temporary file, so a reader never sees half of
+//! one.
 
 use crate::config::{self, Paths};
+use crate::stamp::Cache;
 use protocol::messages::Usage;
 use provider::Provider;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 const HISTORY: usize = 30;
 /// Hour buckets kept, for "today" in any time zone.
@@ -88,9 +91,32 @@ pub fn load(paths: &Paths) -> Store {
     config::read_json(&paths.usage()).unwrap_or_default()
 }
 
+/// [`load`], for showing it: a file that did not change is not read again.
+pub(crate) fn seen(paths: &Paths) -> Arc<Store> {
+    static SEEN: Cache<Store> = Cache::new();
+    SEEN.get(&paths.usage(), |raw| serde_json::from_slice(raw).ok())
+        .unwrap_or_default()
+}
+
+/// Reads the file, applies `change` and writes it back, with nobody else in between: neither
+/// another request of this process nor another process of this device. When the lock file
+/// cannot be used, only this process is kept in line, which beats losing the request.
+fn update(paths: &Paths, change: impl FnOnce(&mut Store)) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = config::lock_file(&paths.home.join("usage.lock"));
+    let _others = lock.and_then(|f| f.lock().map(|_| f));
+    let mut store = load(paths);
+    change(&mut store);
+    let _ = config::write_json(&paths.usage(), &store);
+}
+
 /// Adds one finished request.
 pub fn record(paths: &Paths, provider: Provider, status: u16, usage: Usage, seconds: f64) {
-    let mut store = load(paths);
+    update(paths, |store| add(store, provider, status, usage, seconds));
+}
+
+fn add(store: &mut Store, provider: Provider, status: u16, usage: Usage, seconds: f64) {
     add_hour(&mut store.hours, config::now(), usage);
     let t = store
         .totals
@@ -112,14 +138,13 @@ pub fn record(paths: &Paths, provider: Provider, status: u16, usage: Usage, seco
     while store.history.len() > HISTORY {
         store.history.pop_front();
     }
-    let _ = config::write_json(&paths.usage(), &store);
 }
 
 /// Adds one request this device served for the pool.
 pub fn record_served(paths: &Paths, usage: Usage) {
-    let mut store = load(paths);
-    add_hour(&mut store.served, config::now(), usage);
-    let _ = config::write_json(&paths.usage(), &store);
+    update(paths, |store| {
+        add_hour(&mut store.served, config::now(), usage)
+    });
 }
 
 #[cfg(test)]
@@ -160,6 +185,72 @@ mod tests {
             },
         );
         assert_eq!(load(&paths).served_since(0.0).input, 7);
+    }
+
+    /// Requests end at the same moment on many threads, and each counts once.
+    #[test]
+    fn no_request_is_lost_when_many_end_at_once() {
+        const THREADS: u64 = 8;
+        const EACH: u64 = 25;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        let u = Usage {
+            input: 10,
+            cached: 2,
+            output: 3,
+        };
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..EACH {
+                        record(&paths, Provider::Codex, 200, u, 0.1);
+                        record_served(&paths, u);
+                    }
+                });
+            }
+        });
+        let n = THREADS * EACH;
+        let all = Totals {
+            requests: n,
+            input: 10 * n,
+            cached: 2 * n,
+            output: 3 * n,
+        };
+        for store in [load(&paths), (*seen(&paths)).clone()] {
+            assert_eq!(store.totals["codex"], all);
+            assert_eq!(store.used_since(0.0), all);
+            assert_eq!(store.served_since(0.0), all);
+            assert_eq!(store.history.len(), HISTORY);
+        }
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// Another process of this device (`relay serve` next to the app) holds the lock.
+    #[test]
+    fn a_request_waits_for_the_other_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        let other = config::lock_file(&dir.path().join("usage.lock")).unwrap();
+        other.lock().unwrap();
+        let mut theirs = load(&paths);
+        std::thread::scope(|s| {
+            let ours = s.spawn(|| record(&paths, Provider::Claude, 200, Usage::default(), 0.1));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!ours.is_finished());
+            add(&mut theirs, Provider::Claude, 200, Usage::default(), 0.1);
+            config::write_json(&paths.usage(), &theirs).unwrap();
+            other.unlock().unwrap();
+        });
+        assert_eq!(load(&paths).totals["claude"].requests, 2);
     }
 
     #[test]

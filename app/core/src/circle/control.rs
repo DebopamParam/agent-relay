@@ -271,25 +271,145 @@ impl Node {
     }
 
     pub(super) fn view(&self) -> Value {
-        let mut st = self.lock();
+        /// What the page needs of a friend.
+        struct Friend {
+            id: EndpointId,
+            peer: Peer,
+            live: Option<(Connection, bool, Vec<Provider>)>,
+            active: u32,
+            spent: admission::Spent,
+            offers: Vec<Provider>,
+            reason: Option<String>,
+        }
+        /// What the page needs of an account.
+        struct Account {
+            id: String,
+            provider: Provider,
+            primary: bool,
+            cfg: AccountShare,
+            donor: Option<Arc<Donor>>,
+            state: &'static str,
+            reason: Option<String>,
+            ready: bool,
+            bench_until: Option<u64>,
+            active: u32,
+            spent: admission::Spent,
+        }
+
+        // Requests, heartbeats and settings wait for this lock, so under it the page only
+        // takes what it needs. Logins are read and the answer is built after it.
+        let mut guard = self.lock();
         let t = now();
-        st.runtime.invitations.retain(|_, exp| *exp > t);
-        let pending_invites = st.runtime.invitations.len();
-        let next_invite_expires_at = st.runtime.invitations.values().copied().min();
-        let offering_providers = self.offering_providers(&st);
-        let peers: Vec<_> = st
+        guard.runtime.invitations.retain(|_, exp| *exp > t);
+        let st = &*guard;
+        let spent = st.record.ledger.totals();
+        let mut checked = admission::Accounts::new(self, st);
+        let ready = if st.record.paused {
+            Vec::new()
+        } else {
+            checked.ready()
+        };
+        let friends: Vec<Friend> = st
             .record
             .peers
             .iter()
-            .map(|(id, p)| {
+            .map(|(id, peer)| {
+                let offers = admission::offers_of(&st.record, *id, &ready, &spent);
+                let reason = self.offer_reason(st, *id, &offers, &mut checked, &spent);
                 let live = st.runtime.live.get(id).filter(|l| l.fresh());
-                let status = match live {
+                Friend {
+                    id: *id,
+                    peer: peer.clone(),
+                    live: live.map(|l| (l.conn.clone(), l.remote_approved, l.offers.clone())),
+                    active: st.runtime.active.get(id).copied().unwrap_or(0),
+                    spent: spent.peer(id),
+                    offers,
+                    reason,
+                }
+            })
+            .collect();
+        let found = st.runtime.candidates.clone();
+        let ids: Vec<(String, Provider, bool)> = if found.is_empty() {
+            Provider::ALL
+                .into_iter()
+                .map(|p| (p.as_str().to_string(), p, true))
+                .collect()
+        } else {
+            found
+                .iter()
+                .map(|c| (c.id(), c.folder.provider, c.primary))
+                .collect()
+        };
+        let accounts: Vec<Account> = ids
+            .into_iter()
+            .map(|(id, p, primary)| {
+                let cfg = st.record.account_cfg(&id, p, primary);
+                let (donor, block) = checked.check(&id, p, primary);
+                let (state, reason) = if !cfg.enabled {
+                    ("off", None)
+                } else if st.record.paused {
+                    ("paused", Some("Circle sharing is paused".to_string()))
+                } else if let Some(b) = block {
+                    (b.state(), Some(b.describe(p, t)))
+                } else {
+                    ("sharing", None)
+                };
+                Account {
+                    donor: donor.clone(),
+                    state,
+                    reason,
+                    ready: st.runtime.ready_accounts.contains(&id),
+                    bench_until: st.record.ledger.bench_until(&id, p),
+                    active: st.runtime.active_by_account.get(&id).copied().unwrap_or(0),
+                    spent: spent.account(&id),
+                    id,
+                    provider: p,
+                    primary,
+                    cfg,
+                }
+            })
+            .collect();
+        let mut usage = spent.circle.to_json();
+        usage["active_slots"] = json!(st.runtime.active.values().sum::<u32>());
+        let standing = st.standing.clone();
+        let admin_fields = self.admin_fields(st);
+        let in_flight = st.runtime.in_flight.clone();
+        let recent: Vec<_> = st
+            .runtime
+            .recent_activity
+            .iter()
+            .take(30)
+            .cloned()
+            .collect();
+        let mut out = json!({
+            "configured": true,
+            "running": true,
+            "name": st.record.name,
+            "id": st.record.id,
+            "limits": st.record.limits,
+            "providers": st.record.providers,
+            "offering_providers": ready,
+            "paused": st.record.paused,
+            "revision": st.record.settings_revision,
+            "pending_invites": st.runtime.invitations.len(),
+            "next_invite_expires_at": st.runtime.invitations.values().min(),
+            "max_friends": FRIENDS,
+            "ready_logins": st.runtime.logins,
+        });
+        drop(spent);
+        drop(guard);
+
+        let peers: Vec<Value> = friends
+            .iter()
+            .map(|f| {
+                let p = &f.peer;
+                let status = match &f.live {
                     _ if !p.approved => "Verify phrase",
                     None => "Offline",
-                    Some(l) if !l.remote_approved => "Awaiting friend",
-                    Some(l) if l.offers.is_empty() => "Online · Not sharing",
-                    Some(l)
-                        if l.conn
+                    Some((_, false, _)) => "Awaiting friend",
+                    Some((_, _, offers)) if offers.is_empty() => "Online · Not sharing",
+                    Some((conn, _, _))
+                        if conn
                             .paths()
                             .iter()
                             .any(|path| path.is_selected() && path.is_ip()) =>
@@ -298,12 +418,8 @@ impl Node {
                     }
                     Some(_) => "Ready · Encrypted relay",
                 };
-                let stats = st.record.ledger.peer_stats(*id);
-                let active = st.runtime.active.get(id).copied().unwrap_or(0);
-                let my_offers = self.offers(&st, *id);
-                let my_offer_reason = self.offer_reason(&st, *id);
                 let mut out = json!({
-                    "id": id,
+                    "id": f.id,
                     "phrase": p.phrase,
                     "label": p.label,
                     "approved": p.approved,
@@ -312,129 +428,79 @@ impl Node {
                     "limits": p.limits,
                     "custom_limits": p.custom_limits,
                     "status": status,
-                    "offers": live.map(|l| &l.offers),
-                    "active": active,
-                    "served": st.record.ledger.served(*id),
-                    "served_5h": stats["five_hours"],
-                    "served_week": stats["week"],
-                    "served_requests_5h": stats["requests_5h"],
-                    "served_requests_week": stats["requests_week"],
-                    "last_active_at": stats["last_active_at"],
-                    "by_provider": stats["by_provider"],
-                    "my_offers": my_offers,
-                    "my_offer_reason": my_offer_reason,
+                    "offers": f.live.as_ref().map(|(_, _, offers)| offers),
+                    "active": f.active,
+                    "served": f.spent.week,
+                    "served_5h": f.spent.five_hours,
+                    "served_week": f.spent.week,
+                    "served_requests_5h": f.spent.requests_5h,
+                    "served_requests_week": f.spent.requests_week,
+                    "last_active_at": f.spent.last_at,
+                    "by_provider": f.spent.by_provider(),
+                    "my_offers": f.offers,
+                    "my_offer_reason": f.reason,
                 });
-                admin::peer_fields(&st.standing, id, p, &mut out);
+                admin::peer_fields(&standing, &f.id, p, &mut out);
                 out
             })
             .collect();
 
-        // Build per-account live monitoring & controls list.
-        let candidates = if st.runtime.candidates.is_empty() {
-            Provider::ALL
-                .into_iter()
-                .map(|p| {
-                    let folder = crate::login_finder::primary_folder(&self.donor.logins, p);
-                    let found = self.donor.logins.has_credential_source(p);
-                    let identity = self.donor.logins.finder_identity(p);
-                    crate::login_finder::Candidate::synthetic(folder, identity, found)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            st.runtime.candidates.clone()
-        };
-
-        let accounts: Vec<Value> = candidates
-            .iter()
-            .map(|c| {
-                let p = c.folder.provider;
-                let id = c.id();
-                let cfg = st.record.account_cfg(&id, p, c.primary);
-                let donor = self.donor_for(&id);
-                let block = self.account_block(&st, &id, p, c.primary, donor.as_deref());
-                let (state_str, reason) = if !cfg.enabled {
-                    ("off", None)
-                } else if st.record.paused {
-                    ("paused", Some("Circle sharing is paused".to_string()))
-                } else if let Some(b) = &block {
-                    (b.state(), Some(b.describe(p, t)))
-                } else {
-                    ("sharing", None)
+        // Per-account live monitoring & controls list. Before the first look for logins it is
+        // the primary login of each agent, read here.
+        let accounts: Vec<Value> = accounts
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let p = a.provider;
+                let first_look;
+                let c = match found.get(i) {
+                    Some(c) => c,
+                    None => {
+                        let logins = &self.donor.logins;
+                        first_look = crate::login_finder::Candidate::synthetic(
+                            crate::login_finder::primary_folder(logins, p),
+                            logins.finder_identity(p),
+                            logins.has_credential_source(p),
+                        );
+                        &first_look
+                    }
                 };
-                let bench_until = st.record.ledger.bench_until(&id, p);
-                let active = st.runtime.active_by_account.get(&id).copied().unwrap_or(0);
-                let (served_5h, served_week, requests_week) =
-                    st.record.ledger.account_stats(&id, p);
-                let quota = donor
-                    .as_ref()
-                    .map(|d| d.quota_snapshot(p))
-                    .unwrap_or(Value::Null);
-                let identity = donor
-                    .as_ref()
-                    .map(|d| d.logins.identity(p))
-                    .unwrap_or_else(|| c.identity.clone());
-                let expires = donor.as_ref().and_then(|d| d.logins.expiry(p));
-                let renew_failed = donor.as_ref().is_some_and(|d| d.renew_failed(p));
+                let donor = a.donor.as_deref();
+                let identity = donor.map_or_else(|| c.identity.clone(), |d| d.logins.identity(p));
                 json!({
-                    "id": id,
+                    "id": a.id,
                     "provider": p,
                     "name": p.name(),
-                    "primary": c.primary,
+                    "primary": a.primary,
                     "folder": c.folder.label(),
                     "email": identity.email,
                     "plan": identity.plan,
-                    "found": c.found || st.runtime.ready_accounts.iter().any(|r| r == &id),
+                    "found": c.found || a.ready,
                     "duplicates": c.duplicates,
-                    "enabled": cfg.enabled,
-                    "paused": cfg.paused,
-                    "stop_at_5h": cfg.stop_at_5h,
-                    "stop_at_week": cfg.stop_at_week,
-                    "state": state_str,
-                    "reason": reason,
-                    "bench_until": bench_until,
-                    "active": active,
-                    "served_5h": served_5h,
-                    "served_week": served_week,
-                    "requests_week": requests_week,
-                    "quota": quota,
-                    "expires": expires,
-                    "renew_failed": renew_failed,
+                    "enabled": a.cfg.enabled,
+                    "paused": a.cfg.paused,
+                    "stop_at_5h": a.cfg.stop_at_5h,
+                    "stop_at_week": a.cfg.stop_at_week,
+                    "state": a.state,
+                    "reason": a.reason,
+                    "bench_until": a.bench_until,
+                    "active": a.active,
+                    "served_5h": a.spent.five_hours,
+                    "served_week": a.spent.week,
+                    "requests_week": a.spent.requests_week,
+                    "quota": donor.map_or(Value::Null, |d| d.quota_snapshot(p)),
+                    "expires": donor.and_then(|d| d.logins.expiry(p)),
+                    "renew_failed": donor.is_some_and(|d| d.renew_failed(p)),
                 })
             })
             .collect();
 
-        let mut usage = st.record.ledger.circle_stats();
-        usage["active_slots"] = json!(st.runtime.active.values().sum::<u32>());
-        let in_flight = st.runtime.in_flight.clone();
-        let recent_activity: Vec<_> = st
-            .runtime
-            .recent_activity
-            .iter()
-            .take(30)
-            .cloned()
-            .collect();
-
-        let mut out = json!({
-            "configured": true,
-            "running": true,
-            "name": st.record.name,
-            "id": st.record.id,
-            "peers": peers,
-            "accounts": accounts,
-            "limits": st.record.limits,
-            "providers": st.record.providers,
-            "offering_providers": offering_providers,
-            "paused": st.record.paused,
-            "revision": st.record.settings_revision,
-            "pending_invites": pending_invites,
-            "next_invite_expires_at": next_invite_expires_at,
-            "max_friends": FRIENDS,
-            "ready_logins": st.runtime.logins,
-            "usage": usage,
-            "in_flight": in_flight,
-            "recent_activity": recent_activity,
-        });
-        service::extend(&mut out, self.admin_fields(&st));
+        out["peers"] = peers.into();
+        out["accounts"] = accounts.into();
+        out["usage"] = usage;
+        out["in_flight"] = json!(in_flight);
+        out["recent_activity"] = json!(recent);
+        service::extend(&mut out, admin_fields);
         out
     }
 

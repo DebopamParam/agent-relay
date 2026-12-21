@@ -1,13 +1,15 @@
 //! Locate login homes using paths and display identity. No credentials leave this module.
 
-use crate::config;
+use crate::config::{self, Paths};
 use crate::donor::{Identity, Logins};
 use protocol::messages::MAX_SHORT;
 use provider::Provider;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
@@ -118,14 +120,13 @@ pub fn primary_folder(logins: &Logins, p: Provider) -> Folder {
 pub fn discover(manual: &[Folder]) -> Vec<Candidate> {
     let vars = crate::launch::login_environment();
     let shell = &vars[1..];
-    let home = config::home_dir();
+    let scan = Scan::of(&config::home_dir());
     let logins = Logins::from_env();
     Provider::ALL
         .into_iter()
         .enumerate()
         .flat_map(|(i, p)| {
-            discover_in(
-                &home,
+            scan.discover(
                 primary_folder(&logins, p),
                 shell.get(i).and_then(Option::as_deref),
                 manual,
@@ -133,6 +134,67 @@ pub fn discover(manual: &[Folder]) -> Vec<Candidate> {
             )
         })
         .collect()
+}
+
+/// How long [`recent`] shows what it found.
+const RECENT: Duration = Duration::from_secs(15);
+/// App homes [`recent`] remembers. An app has one; more are a test run.
+const HOMES: usize = 16;
+
+struct Found {
+    at: Instant,
+    manual: Vec<Folder>,
+    logins: Arc<[Candidate]>,
+}
+
+/// One app home's last look, locked for as long as someone looks.
+type Slot = Arc<Mutex<Option<Found>>>;
+
+fn slot(base: &Paths) -> Slot {
+    static SLOTS: Mutex<BTreeMap<PathBuf, Slot>> = Mutex::new(BTreeMap::new());
+    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if slots.len() >= HOMES && !slots.contains_key(&base.home) {
+        slots.clear();
+    }
+    slots.entry(base.home.clone()).or_default().clone()
+}
+
+/// [`discover`], at most every 15 s for one app home and one choice of folders, for whoever
+/// only shows the logins: the window, the tray and the page of a stopped circle. Another
+/// choice of folders is looked at right away, and only one thread looks at a time.
+pub(crate) fn recent(base: &Paths, manual: &[Folder]) -> Arc<[Candidate]> {
+    recent_with(base, manual, || discover(manual))
+}
+
+fn recent_with(
+    base: &Paths,
+    manual: &[Folder],
+    look: impl FnOnce() -> Vec<Candidate>,
+) -> Arc<[Candidate]> {
+    let slot = slot(base);
+    let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = last.as_ref() {
+        if found.at.elapsed() < RECENT && found.manual == manual {
+            return found.logins.clone();
+        }
+    }
+    let logins: Arc<[Candidate]> = look().into();
+    *last = Some(Found {
+        at: Instant::now(),
+        manual: manual.to_vec(),
+        logins: logins.clone(),
+    });
+    logins
+}
+
+/// Gives [`recent`] what a [`discover`] of these folders just found.
+pub(crate) fn remember(base: &Paths, manual: &[Folder], logins: Vec<Candidate>) {
+    let slot = slot(base);
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Found {
+        at: Instant::now(),
+        manual: manual.to_vec(),
+        logins: logins.into(),
+    });
 }
 
 fn expand(home: &Path, text: &str) -> Option<PathBuf> {
@@ -151,17 +213,12 @@ fn expand(home: &Path, text: &str) -> Option<PathBuf> {
 
 /// Read literal assignments and aliases. Shell expressions, substitutions and wrappers
 /// need the person's help. The files are never evaluated by this parser.
-fn rc_paths(home: &Path, p: Provider) -> impl Iterator<Item = PathBuf> + '_ {
-    [
-        ".zshrc",
-        ".bashrc",
-        ".bash_profile",
-        ".profile",
-        ".config/fish/config.fish",
-    ]
-    .into_iter()
-    .filter_map(|rc| std::fs::read_to_string(home.join(rc)).ok())
-    .flat_map(move |text| {
+fn rc_paths<'a>(
+    home: &'a Path,
+    rc: &'a [String],
+    p: Provider,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    rc.iter().flat_map(move |text| {
         text.lines()
             .filter_map(|line| {
                 let line = line.trim_start();
@@ -197,97 +254,178 @@ fn rc_paths(home: &Path, p: Provider) -> impl Iterator<Item = PathBuf> + '_ {
     })
 }
 
-fn discover_in(
-    home: &Path,
-    primary: Folder,
-    shell: Option<&str>,
-    manual: &[Folder],
-    keychain: bool,
-) -> Vec<Candidate> {
-    let provider = primary.provider;
-    let implicit = match provider {
-        Provider::Codex => ".codex",
-        Provider::Antigravity => ".gemini/antigravity-cli",
-        Provider::Claude => ".claude",
-    };
-    let explicit = |path| Folder {
-        provider,
-        path,
-        implicit_claude: false,
-    };
-    let mut folders = vec![primary];
-    folders.extend(manual.iter().filter(|f| f.provider == provider).cloned());
-    folders.push(Folder {
-        path: home.join(implicit),
-        provider,
-        implicit_claude: provider == Provider::Claude,
-    });
-    folders.extend(shell.and_then(|value| expand(home, value)).map(explicit));
-    folders.extend(rc_paths(home, provider).map(explicit));
-    let mut siblings: Vec<_> = std::fs::read_dir(home)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(implicit))
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    siblings.sort();
-    folders.extend(siblings.into_iter().map(explicit));
-    if provider == Provider::Antigravity {
-        let mut t3_profiles: Vec<PathBuf> =
-            std::fs::read_dir(home.join(".t3/userdata/providers/antigravity"))
+/// What every agent's search looks through, read once for all of them.
+struct Scan {
+    home: PathBuf,
+    /// The shell start files, in the order they are looked at.
+    rc: Vec<String>,
+    /// What is in the home folder, by name.
+    entries: Vec<(String, PathBuf)>,
+}
+
+impl Scan {
+    fn of(home: &Path) -> Scan {
+        let rc = [
+            ".zshrc",
+            ".bashrc",
+            ".bash_profile",
+            ".profile",
+            ".config/fish/config.fish",
+        ];
+        Scan {
+            rc: rc
+                .iter()
+                .filter_map(|rc| std::fs::read_to_string(home.join(rc)).ok())
+                .collect(),
+            entries: std::fs::read_dir(home)
                 .into_iter()
                 .flatten()
                 .flatten()
-                .map(|entry| entry.path().join("antigravity-acp"))
-                .collect();
-        t3_profiles.sort();
-        folders.extend(t3_profiles.into_iter().map(explicit));
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                .collect(),
+            home: home.to_path_buf(),
+        }
     }
 
-    let mut seen = HashSet::new();
-    let mut candidates: Vec<Candidate> = Vec::new();
-    for (i, mut folder) in folders.into_iter().enumerate() {
-        folder.normalize();
-        let paths = Logins::for_folder(&folder, keychain);
-        let has_credentials = paths.has_credential_source(provider);
-        let found = has_credentials || paths.has_identity_marker(provider);
-        let primary = i == 0;
-        let manual = manual.contains(&folder);
-        if !found && !primary && !manual {
-            continue;
-        }
-        let canonical = folder
-            .path
-            .canonicalize()
-            .unwrap_or_else(|_| folder.path.clone());
-        if !seen.insert(canonical) {
-            continue;
-        }
-        let identity = paths.finder_identity(provider);
-        if let Some(other) = candidates
-            .iter_mut()
-            .find(|c| c.has_credentials == has_credentials && identity.same_account(&c.identity))
-        {
-            other.duplicates += 1;
-            continue;
-        }
-        candidates.push(Candidate {
-            folder,
-            identity,
-            primary,
-            found,
-            duplicates: 0,
-            has_credentials,
+    fn discover(
+        &self,
+        primary: Folder,
+        shell: Option<&str>,
+        manual: &[Folder],
+        keychain: bool,
+    ) -> Vec<Candidate> {
+        let home = self.home.as_path();
+        let provider = primary.provider;
+        let implicit = match provider {
+            Provider::Codex => ".codex",
+            Provider::Antigravity => ".gemini/antigravity-cli",
+            Provider::Claude => ".claude",
+        };
+        let explicit = |path| Folder {
+            provider,
+            path,
+            implicit_claude: false,
+        };
+        let mut folders = vec![primary];
+        folders.extend(manual.iter().filter(|f| f.provider == provider).cloned());
+        folders.push(Folder {
+            path: home.join(implicit),
+            provider,
+            implicit_claude: provider == Provider::Claude,
         });
+        folders.extend(shell.and_then(|value| expand(home, value)).map(explicit));
+        folders.extend(rc_paths(home, &self.rc, provider).map(explicit));
+        let mut siblings: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(name, path)| name.starts_with(implicit) && path.is_dir())
+            .map(|(_, path)| path.clone())
+            .collect();
+        siblings.sort();
+        folders.extend(siblings.into_iter().map(explicit));
+        if provider == Provider::Antigravity {
+            let mut t3_profiles: Vec<PathBuf> =
+                std::fs::read_dir(home.join(".t3/userdata/providers/antigravity"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path().join("antigravity-acp"))
+                    .collect();
+            t3_profiles.sort();
+            folders.extend(t3_profiles.into_iter().map(explicit));
+        }
+
+        let mut seen = HashSet::new();
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for (i, mut folder) in folders.into_iter().enumerate() {
+            folder.normalize();
+            let paths = Logins::for_folder(&folder, keychain);
+            let has_credentials = paths.has_credential_source(provider);
+            let found = has_credentials || paths.has_identity_marker(provider);
+            let primary = i == 0;
+            let manual = manual.contains(&folder);
+            if !found && !primary && !manual {
+                continue;
+            }
+            let canonical = folder
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| folder.path.clone());
+            if !seen.insert(canonical) {
+                continue;
+            }
+            let identity = paths.finder_identity(provider);
+            if let Some(other) = candidates.iter_mut().find(|c| {
+                c.has_credentials == has_credentials && identity.same_account(&c.identity)
+            }) {
+                other.duplicates += 1;
+                continue;
+            }
+            candidates.push(Candidate {
+                folder,
+                identity,
+                primary,
+                found,
+                duplicates: 0,
+                has_credentials,
+            });
+        }
+        candidates
     }
-    candidates
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn discover_in(
+        home: &Path,
+        primary: Folder,
+        shell: Option<&str>,
+        manual: &[Folder],
+        keychain: bool,
+    ) -> Vec<Candidate> {
+        Scan::of(home).discover(primary, shell, manual, keychain)
+    }
+
+    #[test]
+    fn a_recent_look_is_shared_until_the_folders_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        let folder = |name: &str| Folder {
+            provider: Provider::Codex,
+            path: dir.path().join(name),
+            implicit_claude: false,
+        };
+        let login = |name: &str| Candidate::synthetic(folder(name), Identity::default(), true);
+        let looks = std::cell::Cell::new(0);
+        let see = |manual: &[Folder]| {
+            let found = recent_with(&base, manual, || {
+                looks.set(looks.get() + 1);
+                vec![login(&format!("look-{}", looks.get()))]
+            });
+            found[0].folder.label()
+        };
+        assert_eq!(see(&[]), "look-1");
+        assert_eq!(
+            see(&[]),
+            "look-1",
+            "the window, the tray and the circle share it"
+        );
+        assert_eq!(
+            see(&[folder("added")]),
+            "look-2",
+            "another choice of folders"
+        );
+        remember(&base, &[], vec![login("just-added")]);
+        assert_eq!(see(&[]), "just-added");
+        // After 15 s it looks again.
+        let slot = slot(&base);
+        slot.lock().unwrap().as_mut().unwrap().at -= RECENT;
+        assert_eq!(see(&[]), "look-3");
+    }
     use serde_json::json;
 
     fn claude_marker(dir: &Path, email: &str) {

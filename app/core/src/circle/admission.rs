@@ -190,123 +190,32 @@ impl Ledger {
         }
     }
 
+    #[cfg(test)]
     pub fn served(&self, id: EndpointId) -> u64 {
-        let t = now();
-        self.charges
-            .iter()
-            .filter(|c| c.peer == id && c.at + WEEK > t)
-            .map(|c| c.tokens)
-            .fold(0, u64::saturating_add)
+        self.totals().peer(&id).week
     }
 
-    pub(super) fn peer_stats(&self, id: EndpointId) -> Value {
-        let t = now();
-        let (mut tok_5h, mut tok_week, mut req_5h, mut req_week) = (0u64, 0u64, 0u64, 0u64);
-        let mut last_at: Option<u64> = None;
-        let mut by_p: BTreeMap<&'static str, (u64, u64, u64)> = BTreeMap::new();
-        for c in &self.charges {
-            if c.peer != id || c.at + WEEK <= t {
-                continue;
-            }
-            tok_week = tok_week.saturating_add(c.tokens);
-            req_week = req_week.saturating_add(1);
-            last_at = Some(last_at.map_or(c.at, |prev| prev.max(c.at)));
-            let in_5h = c.at + FIVE_HOURS > t;
-            if in_5h {
-                tok_5h = tok_5h.saturating_add(c.tokens);
-                req_5h = req_5h.saturating_add(1);
-            }
-            if let Some(p) = c.provider {
-                let e = by_p.entry(p.as_str()).or_default();
-                if in_5h {
-                    e.0 = e.0.saturating_add(c.tokens);
-                }
-                e.1 = e.1.saturating_add(c.tokens);
-                e.2 = e.2.saturating_add(1);
-            }
-        }
-        let by_provider: serde_json::Map<String, Value> = by_p
-            .into_iter()
-            .map(|(k, (h5, wk, rq))| {
-                (
-                    k.into(),
-                    json!({"five_hours": h5, "week": wk, "requests": rq}),
-                )
-            })
-            .collect();
-        json!({
-            "five_hours": tok_5h,
-            "week": tok_week,
-            "requests_5h": req_5h,
-            "requests_week": req_week,
-            "last_active_at": last_at,
-            "by_provider": by_provider,
-        })
+    /// Everything a page shows of the rolling windows, in one pass over the charges.
+    pub(super) fn totals(&self) -> Totals<'_> {
+        self.totals_at(now())
     }
 
-    pub(super) fn account_stats(&self, account_id: &str, p: Provider) -> (u64, u64, u64) {
-        let t = now();
-        let (mut tok_5h, mut tok_week, mut req_week) = (0u64, 0u64, 0u64);
+    fn totals_at(&self, t: u64) -> Totals<'_> {
+        let mut all = Totals::default();
         for c in &self.charges {
             if c.at + WEEK <= t {
                 continue;
             }
-            let matches = match c.account_id.as_deref() {
-                Some(id) => id == account_id,
-                None => account_id == p.as_str() && c.provider == Some(p),
-            };
-            if !matches {
-                continue;
-            }
-            tok_week = tok_week.saturating_add(c.tokens);
-            req_week = req_week.saturating_add(1);
-            if c.at + FIVE_HOURS > t {
-                tok_5h = tok_5h.saturating_add(c.tokens);
+            let short = c.at + FIVE_HOURS > t;
+            all.circle.add(c, short);
+            all.peers.entry(c.peer).or_default().add(c, short);
+            // A charge from before accounts had IDs was the primary login's.
+            let account = c.account_id.as_deref();
+            if let Some(id) = account.or_else(|| c.provider.map(Provider::as_str)) {
+                all.accounts.entry(id).or_default().add(c, short);
             }
         }
-        (tok_5h, tok_week, req_week)
-    }
-
-    pub(super) fn circle_stats(&self) -> Value {
-        let t = now();
-        let (mut tok_5h, mut tok_week, mut req_5h, mut req_week) = (0u64, 0u64, 0u64, 0u64);
-        let mut by_p: BTreeMap<&'static str, (u64, u64, u64)> = BTreeMap::new();
-        for c in &self.charges {
-            if c.at + WEEK <= t {
-                continue;
-            }
-            tok_week = tok_week.saturating_add(c.tokens);
-            req_week = req_week.saturating_add(1);
-            let in_5h = c.at + FIVE_HOURS > t;
-            if in_5h {
-                tok_5h = tok_5h.saturating_add(c.tokens);
-                req_5h = req_5h.saturating_add(1);
-            }
-            if let Some(p) = c.provider {
-                let e = by_p.entry(p.as_str()).or_default();
-                if in_5h {
-                    e.0 = e.0.saturating_add(c.tokens);
-                }
-                e.1 = e.1.saturating_add(c.tokens);
-                e.2 = e.2.saturating_add(1);
-            }
-        }
-        let by_provider: serde_json::Map<String, Value> = by_p
-            .into_iter()
-            .map(|(k, (h5, wk, rq))| {
-                (
-                    k.into(),
-                    json!({"five_hours": h5, "week": wk, "requests": rq}),
-                )
-            })
-            .collect();
-        json!({
-            "five_hours": tok_5h,
-            "week": tok_week,
-            "requests_5h": req_5h,
-            "requests_week": req_week,
-            "by_provider": by_provider,
-        })
+        all
     }
 
     fn fits(&self, peer: Option<EndpointId>, limits: Limits, cost: u64) -> bool {
@@ -324,6 +233,84 @@ impl Ledger {
             }
         }
         short <= limits.five_hours && week <= limits.week
+    }
+}
+
+/// What was spent within the rolling windows. No sum overflows: each stops at its largest.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Spent {
+    pub five_hours: u64,
+    pub week: u64,
+    pub requests_5h: u64,
+    pub requests_week: u64,
+    /// When the last request started.
+    pub last_at: Option<u64>,
+    /// Tokens in five hours, tokens in the week, and requests in the week.
+    providers: BTreeMap<&'static str, (u64, u64, u64)>,
+}
+
+impl Spent {
+    /// A charge within the week, and within the last five hours too when `short`.
+    fn add(&mut self, c: &Charge, short: bool) {
+        let (tokens, request) = if short { (c.tokens, 1) } else { (0, 0) };
+        self.week = self.week.saturating_add(c.tokens);
+        self.five_hours = self.five_hours.saturating_add(tokens);
+        self.requests_week += 1;
+        self.requests_5h += request;
+        self.last_at = self.last_at.max(Some(c.at));
+        if let Some(p) = c.provider {
+            let e = self.providers.entry(p.as_str()).or_default();
+            e.0 = e.0.saturating_add(tokens);
+            e.1 = e.1.saturating_add(c.tokens);
+            e.2 += 1;
+        }
+    }
+
+    /// Whether `cost` more stays within `limits`, as [`Ledger::fits`].
+    fn fits(&self, limits: Limits, cost: u64) -> bool {
+        self.five_hours.saturating_add(cost) <= limits.five_hours
+            && self.week.saturating_add(cost) <= limits.week
+    }
+
+    pub fn by_provider(&self) -> Value {
+        self.providers
+            .iter()
+            .map(|(p, (short, week, requests))| {
+                (
+                    p.to_string(),
+                    json!({"five_hours": short, "week": week, "requests": requests}),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "five_hours": self.five_hours,
+            "week": self.week,
+            "requests_5h": self.requests_5h,
+            "requests_week": self.requests_week,
+            "by_provider": self.by_provider(),
+        })
+    }
+}
+
+/// [`Spent`] of the whole circle, of each friend and of each account.
+#[derive(Default)]
+pub(super) struct Totals<'a> {
+    pub circle: Spent,
+    peers: HashMap<EndpointId, Spent>,
+    accounts: HashMap<&'a str, Spent>,
+}
+
+impl Totals<'_> {
+    pub fn peer(&self, id: &EndpointId) -> Spent {
+        self.peers.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn account(&self, id: &str) -> Spent {
+        self.accounts.get(id).cloned().unwrap_or_default()
     }
 }
 
@@ -458,6 +445,98 @@ pub(super) fn cost(provider: Provider, path: &str, bytes: usize) -> u64 {
         }
 }
 
+/// The accounts that may serve `p`, the primary login first; the bool says which that is.
+fn account_ids(st: &State, p: Provider) -> Vec<(bool, String)> {
+    let mut ids = vec![(true, p.as_str().to_string())];
+    let found = st
+        .runtime
+        .candidates
+        .iter()
+        .filter(|c| c.folder.provider == p && !c.primary)
+        .map(|c| (false, c.id()));
+    let saved = st
+        .record
+        .accounts
+        .iter()
+        .filter(|(_, cfg)| cfg.provider == p && cfg.enabled)
+        .map(|(id, _)| (id == p.as_str(), id.clone()));
+    for entry in found.chain(saved) {
+        if !ids.iter().any(|(_, id)| *id == entry.1) {
+            ids.push(entry);
+        }
+    }
+    ids
+}
+
+/// The accounts as they are at one moment, each checked once however often it is asked for.
+/// Holds on to the state, so it lives no longer than the lock.
+pub(super) struct Accounts<'a> {
+    node: &'a Node,
+    st: &'a State,
+    seen: HashMap<String, (Option<Arc<Donor>>, Option<AccountBlock>)>,
+}
+
+impl<'a> Accounts<'a> {
+    pub fn new(node: &'a Node, st: &'a State) -> Self {
+        Accounts {
+            node,
+            st,
+            seen: HashMap::new(),
+        }
+    }
+
+    /// Who serves this account, and why it cannot right now (None: it can).
+    pub fn check(
+        &mut self,
+        id: &str,
+        p: Provider,
+        primary: bool,
+    ) -> &(Option<Arc<Donor>>, Option<AccountBlock>) {
+        let (node, st) = (self.node, self.st);
+        self.seen.entry(id.to_string()).or_insert_with(|| {
+            let donor = node.donor_for(id);
+            let block = node.account_block(st, id, p, primary, donor.as_deref());
+            (donor, block)
+        })
+    }
+
+    /// The agents with at least one account that can serve, as [`Node::eligible_accounts`].
+    pub fn ready(&mut self) -> Vec<Provider> {
+        Provider::ALL
+            .into_iter()
+            .filter(|&p| {
+                account_ids(self.st, p)
+                    .iter()
+                    .any(|(primary, id)| matches!(self.check(id, p, *primary), (Some(_), None)))
+            })
+            .collect()
+    }
+}
+
+/// The agents among `ready` that a friend may use now, within their own limits and the
+/// circle's.
+pub(super) fn offers_of(
+    r: &Record,
+    id: EndpointId,
+    ready: &[Provider],
+    spent: &Totals,
+) -> Vec<Provider> {
+    let friend = r.peers.get(&id).filter(|p| p.approved && p.may_consume);
+    let Some(friend) = friend.filter(|_| !r.paused) else {
+        return Vec::new();
+    };
+    let own = friend.custom_limits.then(|| spent.peer(&id));
+    ready
+        .iter()
+        .copied()
+        .filter(|&p| {
+            let cost = cost(p, "", 1);
+            own.as_ref().is_none_or(|s| s.fits(friend.limits, cost))
+                && spent.circle.fits(r.limits, cost)
+        })
+        .collect()
+}
+
 impl Node {
     fn local_account_block(
         &self,
@@ -509,6 +588,21 @@ impl Node {
         if !cfg.enabled || cfg.paused {
             return None;
         }
+        // Only a friend's claim can win, and most of the time nobody claims anything: look for
+        // one before reading the login, since the caller holds the state lock.
+        let claims: Vec<_> = st
+            .record
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.approved)
+            .filter_map(|(id, peer)| Some((id, peer, st.runtime.live.get(id)?)))
+            .filter(|(_, _, l)| l.remote_approved && l.fresh())
+            .flat_map(|(id, peer, l)| l.claims.iter().map(move |c| (id, peer, c)))
+            .filter(|(_, _, c)| c.provider == p && c.healthy)
+            .collect();
+        if claims.is_empty() {
+            return None;
+        }
         let identity = donor
             .map(|d| d.logins.identity(p))
             .or_else(|| {
@@ -520,6 +614,12 @@ impl Node {
             })
             .unwrap_or_default();
         let tag = account_tag(&st.record.circle, p, &identity)?;
+        let (since, id, peer) = claims
+            .into_iter()
+            .filter(|(_, _, c)| c.tag == tag)
+            .map(|(id, peer, c)| (c.since, id.to_string(), peer))
+            .min_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)))?;
+        // This device competes only while the login works here. The earlier start wins.
         let local_healthy = self
             .local_account_block(st, account_id, p, primary, donor)
             .is_none();
@@ -529,39 +629,14 @@ impl Node {
             .get(account_id)
             .copied()
             .unwrap_or_else(now);
-
-        let mut contenders: Vec<(bool, u64, String, Option<String>)> = Vec::new();
-        if local_healthy {
-            contenders.push((false, local_since, self.endpoint.id().to_string(), None));
-        }
-        for (peer_id, peer) in &st.record.peers {
-            if !peer.approved {
-                continue;
-            }
-            let Some(live) = st.runtime.live.get(peer_id).filter(|l| {
-                l.remote_approved && l.at.elapsed() < IO && l.conn.close_reason().is_none()
-            }) else {
-                continue;
-            };
-            for claim in &live.claims {
-                if claim.provider == p && claim.tag == tag && claim.healthy {
-                    let label = if peer.label.is_empty() {
-                        peer_id.to_string().chars().take(12).collect()
-                    } else {
-                        peer.label.clone()
-                    };
-                    contenders.push((false, claim.since, peer_id.to_string(), Some(label)));
-                }
-            }
-        }
-        if contenders.is_empty() {
+        if local_healthy && (local_since, self.endpoint.id().to_string()) < (since, id.clone()) {
             return None;
         }
-        contenders.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-        contenders
-            .into_iter()
-            .next()
-            .and_then(|(_, _, _, winner)| winner)
+        Some(if peer.label.is_empty() {
+            id.chars().take(12).collect()
+        } else {
+            peer.label.clone()
+        })
     }
 
     /// Builds privacy-preserving account claims for the heartbeat so peers can arbitrate
@@ -656,23 +731,8 @@ impl Node {
         st: &State,
         p: Provider,
     ) -> Vec<(String, Arc<Donor>, String)> {
-        let mut entries: Vec<(bool, String)> = Vec::new();
-        entries.push((true, p.as_str().to_string()));
-        for c in &st.runtime.candidates {
-            if c.folder.provider == p && !c.primary {
-                let id = c.id();
-                if !entries.iter().any(|(_, existing)| existing == &id) {
-                    entries.push((false, id));
-                }
-            }
-        }
-        for (id, cfg) in &st.record.accounts {
-            if cfg.provider == p && cfg.enabled && !entries.iter().any(|(_, e)| e == id) {
-                entries.push((id == p.as_str(), id.clone()));
-            }
-        }
         let mut ready: Vec<(u32, u32, bool, String, Arc<Donor>, String)> = Vec::new();
-        for (primary, id) in entries {
+        for (primary, id) in account_ids(st, p) {
             let Some(donor) = self.donor_for(&id) else {
                 continue;
             };
@@ -699,17 +759,6 @@ impl Node {
             .collect()
     }
 
-    pub(super) fn offering_providers(&self, st: &State) -> Vec<Provider> {
-        if st.record.paused {
-            return Vec::new();
-        }
-        Provider::ALL
-            .iter()
-            .copied()
-            .filter(|&p| !self.eligible_accounts(st, p).is_empty())
-            .collect()
-    }
-
     fn peer_can_fit(&self, st: &State, id: EndpointId, cost: u64) -> bool {
         let r = &st.record;
         let Some(friend) = r.peers.get(&id) else {
@@ -727,25 +776,29 @@ impl Node {
             && r.ledger.fits(None, r.limits, cost)
     }
 
+    /// What this device offers a friend, for the friend to hear.
     pub(super) fn offers(&self, st: &State, id: EndpointId) -> Vec<Provider> {
-        Provider::ALL
-            .iter()
-            .copied()
-            .filter(|&p| {
-                self.peer_can_fit(st, id, cost(p, "", 1))
-                    && !self.eligible_accounts(st, p).is_empty()
-            })
-            .collect()
+        let r = &st.record;
+        let consumes = |p: &Peer| p.approved && p.may_consume;
+        if r.paused || !r.peers.get(&id).is_some_and(consumes) {
+            return Vec::new();
+        }
+        offers_of(r, id, &Accounts::new(self, st).ready(), &r.ledger.totals())
     }
 
     /// Explains why no providers are currently offered to an approved consuming friend.
-    pub(super) fn offer_reason(&self, st: &State, id: EndpointId) -> Option<String> {
+    /// `offers` is what [`offers_of`] gave for them.
+    pub(super) fn offer_reason(
+        &self,
+        st: &State,
+        id: EndpointId,
+        offers: &[Provider],
+        accounts: &mut Accounts,
+        spent: &Totals,
+    ) -> Option<String> {
         let r = &st.record;
         let friend = r.peers.get(&id)?;
-        if !friend.approved || !friend.may_consume {
-            return None;
-        }
-        if !self.offers(st, id).is_empty() {
+        if !friend.approved || !friend.may_consume || !offers.is_empty() {
             return None;
         }
         if r.paused {
@@ -759,14 +812,12 @@ impl Node {
             return Some("No accounts enabled for sharing".into());
         }
         let min_cost = cost(Provider::Claude, "", 1);
-        if friend.custom_limits && !r.ledger.fits(Some(id), friend.limits, min_cost) {
+        if friend.custom_limits && !spent.peer(&id).fits(friend.limits, min_cost) {
             return Some("Member's custom token cap reached".into());
         }
-        if !r.ledger.fits(None, r.limits, min_cost) {
+        if !spent.circle.fits(r.limits, min_cost) {
             return Some("Circle pool token cap reached".into());
         }
-        let now_sec = now();
-        let mut reasons = Vec::new();
         for p in Provider::ALL {
             let mut ids: Vec<(bool, String)> = vec![(true, p.as_str().to_string())];
             for c in &st.runtime.candidates {
@@ -775,20 +826,15 @@ impl Node {
                 }
             }
             for (primary, aid) in ids {
-                let cfg = r.account_cfg(&aid, p, primary);
-                if !cfg.enabled {
+                if !r.account_cfg(&aid, p, primary).enabled {
                     continue;
                 }
-                let donor = self.donor_for(&aid);
-                if let Some(block) = self.account_block(st, &aid, p, primary, donor.as_deref()) {
-                    reasons.push(block.describe(p, now_sec));
+                if let (_, Some(block)) = accounts.check(&aid, p, primary) {
+                    return Some(block.describe(p, now()));
                 }
             }
         }
-        reasons
-            .into_iter()
-            .next()
-            .or_else(|| Some("No shared logins ready".into()))
+        Some("No shared logins ready".into())
     }
 
     pub(super) fn reserve_account(
@@ -906,5 +952,113 @@ mod tests {
         assert!(ledger.fits(Some(other), limits, 60));
         assert!(!ledger.fits(Some(other), limits, 61)); // Five-hour balance is binding.
         assert!(!ledger.fits(None, limits, 1));
+    }
+
+    /// One pass gives exactly what a pass per friend, per account and per agent gives, up to
+    /// the second a charge leaves a window.
+    #[test]
+    fn one_pass_adds_up_every_window_to_the_second() {
+        let t = 10 * WEEK;
+        let peers: Vec<_> = (0..3).map(|_| SecretKey::generate().public()).collect();
+        let ages = [
+            0,
+            FIVE_HOURS - 1,
+            FIVE_HOURS,
+            FIVE_HOURS + 1,
+            WEEK - 1,
+            WEEK,
+            WEEK + 1,
+        ];
+        let accounts = [
+            (Some(Provider::Codex), Some("codex")),
+            (Some(Provider::Codex), Some("work")),
+            // Before accounts had IDs, and before charges named their agent.
+            (Some(Provider::Codex), None),
+            (Some(Provider::Claude), None),
+            (None, None),
+        ];
+        let mut ledger = Ledger::default();
+        for age in ages {
+            for (n, peer) in peers.iter().enumerate() {
+                for (m, (provider, account)) in accounts.into_iter().enumerate() {
+                    ledger.charges.push(Charge {
+                        peer: *peer,
+                        at: t - age,
+                        id: format!("{age}-{n}-{m}"),
+                        tokens: 1 + age * 7 + (n * 11 + m) as u64,
+                        provider,
+                        account_id: account.map(String::from),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                    });
+                }
+            }
+        }
+        let expect = |of: &dyn Fn(&Charge) -> bool| {
+            let within = |window: u64| {
+                let of = ledger.charges.iter().filter(|c| of(c) && t - c.at < window);
+                (of.clone().map(|c| c.tokens).sum(), of.count() as u64)
+            };
+            let ((five_hours, requests_5h), (week, requests_week)) =
+                (within(FIVE_HOURS), within(WEEK));
+            (five_hours, week, requests_5h, requests_week)
+        };
+        let got = |s: &Spent| (s.five_hours, s.week, s.requests_5h, s.requests_week);
+        let all = ledger.totals_at(t);
+        assert_eq!(got(&all.circle), expect(&|_| true));
+        assert_eq!(
+            all.circle.requests_5h,
+            2 * 15,
+            "a charge of exactly 5 h is out"
+        );
+        assert_eq!(
+            all.circle.requests_week,
+            5 * 15,
+            "and one of exactly a week"
+        );
+        assert_eq!(all.circle.last_at, Some(t));
+        for peer in &peers {
+            let spent = all.peer(peer);
+            assert_eq!(got(&spent), expect(&|c| c.peer == *peer));
+            for p in [Provider::Codex, Provider::Claude] {
+                let (five, week, _, requests) =
+                    expect(&|c| c.peer == *peer && c.provider == Some(p));
+                assert_eq!(
+                    spent.by_provider()[p.as_str()],
+                    json!({"five_hours": five, "week": week, "requests": requests})
+                );
+            }
+            assert_eq!(spent.by_provider().as_object().unwrap().len(), 2);
+        }
+        for (id, p) in [
+            ("codex", Provider::Codex),
+            ("claude", Provider::Claude),
+            ("work", Provider::Codex),
+        ] {
+            let of = |c: &Charge| match c.account_id.as_deref() {
+                Some(account) => account == id,
+                None => id == p.as_str() && c.provider == Some(p),
+            };
+            assert_eq!(got(&all.account(id)), expect(&of), "{id}");
+        }
+        let stranger = SecretKey::generate().public();
+        assert_eq!(all.peer(&stranger), Spent::default());
+        assert_eq!(all.account("other"), Spent::default());
+
+        // The page offers exactly what a reservation would be granted.
+        let left = all.circle.five_hours + 100;
+        let limits = |five_hours, week| Limits {
+            five_hours,
+            week,
+            slots: 0,
+        };
+        assert!(all.circle.fits(limits(left, u64::MAX), 100));
+        assert!(!all.circle.fits(limits(left, u64::MAX), 101));
+        assert!(!all.circle.fits(limits(u64::MAX, all.circle.week), 1));
+
+        // A sum that no longer fits its number stops there.
+        ledger.charges[0].tokens = u64::MAX;
+        assert_eq!(ledger.totals_at(t).circle.week, u64::MAX);
+        assert!(!ledger.totals_at(t).circle.fits(Limits::default(), 1));
     }
 }

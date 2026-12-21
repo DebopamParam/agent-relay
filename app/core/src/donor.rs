@@ -1431,6 +1431,12 @@ impl Donor {
         })
     }
 
+    /// For the tray: a login could not be renewed, and the admin paused sharing.
+    pub(crate) fn alarms(&self) -> (bool, bool) {
+        let st = self.lock();
+        (!st.renew_failed.is_empty(), st.view["paused_by"] == "admin")
+    }
+
     pub(crate) fn paused(&self, provider: Provider) -> bool {
         self.lock().owner.paused.contains(&provider)
             || self
@@ -1693,6 +1699,12 @@ fn load_owner(
     (owner, key, stamp(path))
 }
 
+/// Counts a served request off the async threads: it waits for its turn and for the disk.
+fn record_served(d: &Donor, usage: Usage) {
+    let paths = d.paths.clone();
+    tokio::task::spawn_blocking(move || crate::usage::record_served(&paths, usage));
+}
+
 /// Gateway frames and peer streams share one provider execution path.
 enum Output {
     Gateway(Out),
@@ -1706,7 +1718,8 @@ impl Donor {
         self: &Arc<Self>,
         provider: Provider,
         path: &str,
-        vetted: policy::request::Vetted,
+        headers: &[(String, String)],
+        body: Bytes,
         out: tokio::sync::mpsc::Sender<link::Event>,
     ) {
         let job = JobRun {
@@ -1717,8 +1730,7 @@ impl Donor {
             label: protocol::new_request_id(),
             spend: AtomicU8::new(NOT_SENT),
         };
-        job.serve(provider, path, &vetted.headers, vetted.body.into())
-            .await;
+        job.serve(provider, path, headers, body).await;
     }
 }
 
@@ -2123,7 +2135,7 @@ impl JobRun {
                     first_byte_ms: Some(started.elapsed().as_millis() as u64),
                 })
                 .await;
-                crate::usage::record_served(&d.paths, usage);
+                record_served(d, usage);
             }
             return 200;
         }
@@ -2230,7 +2242,7 @@ impl JobRun {
             first_byte_ms: first.map(|f| f.as_millis() as u64),
         })
         .await;
-        crate::usage::record_served(&d.paths, usage);
+        record_served(d, usage);
         let pct = d.lock().weekly_usage.get(&provider).map(|usage| usage.0);
         crate::say(&format!(
             "✓ {id}  {name}  first token {}  total {:.1}s  {:.0} KB{}",
