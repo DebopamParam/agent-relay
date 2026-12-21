@@ -168,17 +168,37 @@ impl Device {
 /// Creates the directory (mode 700) and writes the file through a temporary one with mode
 /// 600, so a reader never sees half a file and nobody else can read it. On Windows the file
 /// gets an access list for the person alone, unless its folder has one already.
+///
+/// The temporary name is random, so two writers never share one, and a failed write leaves
+/// the old file and no temporary behind. On Unix the folder is synced too, so the rename
+/// survives a power cut.
 pub fn private_write(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         make_dir(dir)?;
     }
-    let tmp = path.with_extension("tmp");
-    {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+        .to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", protocol::token_hex(8)));
+    let written = (|| {
         let mut f = open_private(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return written;
     }
-    fs::rename(&tmp, path)
+    // The new content is already in place. A filesystem that cannot sync a folder is no
+    // reason to report the write as failed.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -186,11 +206,10 @@ fn open_private(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let f = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)?;
-    // An older file of the same name keeps its mode through O_CREAT; set it again.
+    // The umask can only have narrowed the mode; make it exact.
     use std::os::unix::fs::PermissionsExt as _;
     f.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(f)
@@ -248,6 +267,125 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 
 pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// Why a state file could not be used. A missing file is not an error: see [`read_state`].
+#[derive(Debug)]
+pub enum BadFile {
+    /// The file is there and could not be read (permissions, too many open files, ...).
+    Io(io::Error),
+    /// The file was read and is not what this app writes.
+    Corrupt,
+}
+
+impl std::fmt::Display for BadFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BadFile::Io(e) => write!(f, "cannot be read ({})", e.kind()),
+            BadFile::Corrupt => f.write_str("is damaged"),
+        }
+    }
+}
+
+/// Reads a state file, keeping "not there" apart from "there but unusable", so nothing falls
+/// back to defaults over state that exists.
+pub fn read_state<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, BadFile> {
+    match fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map(Some)
+            .map_err(|_| BadFile::Corrupt),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(BadFile::Io(e)),
+    }
+}
+
+/// Moves a damaged file aside as `<name>.corrupt-<unix time>`, in the same folder with the
+/// same access, so its content is kept for a person to look at.
+pub fn quarantine(path: &Path) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+        .to_string_lossy();
+    let at = now() as u64;
+    let mut to = path.with_file_name(format!("{name}.corrupt-{at}"));
+    if to.exists() {
+        to = path.with_file_name(format!("{name}.corrupt-{at}-{}", protocol::token_hex(3)));
+    }
+    fs::rename(path, &to)?;
+    crate::say(&format!(
+        "! {name} was damaged and has been moved to {}",
+        to.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    Ok(to)
+}
+
+/// Opens (and makes) a lock file. The lock is the operating system's, so it ends with the
+/// process that holds it, whatever is left on disk.
+pub fn lock_file(path: &Path) -> io::Result<fs::File> {
+    if let Some(dir) = path.parent() {
+        make_dir(dir)?;
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+}
+
+/// The right to share this app home's logins: `<home>/active.lock`, held for as long as a
+/// pool runs. A circle holds it alone. Several processes sharing with one gateway hold it
+/// together, since the gateway itself keeps one of them. So no login is ever in two pools.
+#[derive(Debug)]
+pub struct ActivePool {
+    _file: fs::File,
+}
+
+impl ActivePool {
+    const BUSY: &'static str = "Another pool on this computer is still using these logins. Stop it first (`relay circle stop`, or close the other Agent Relay process) and try again.";
+
+    /// `holder` names the pool, as `circle:<id>` or `gateway:<id>`.
+    fn take(base: &Paths, holder: &str, alone: bool) -> Result<Self, String> {
+        use std::io::{Read as _, Seek as _};
+        let path = base.home.join("active.lock");
+        let mut file =
+            lock_file(&path).map_err(|e| format!("Cannot open active.lock: {}", e.kind()))?;
+        let first = file.try_lock().is_ok();
+        if first {
+            let write = |f: &mut fs::File| -> io::Result<()> {
+                f.set_len(0)?;
+                f.rewind()?;
+                f.write_all(holder.as_bytes())?;
+                f.flush()
+            };
+            write(&mut file).map_err(|e| format!("Cannot write active.lock: {}", e.kind()))?;
+            if alone {
+                return Ok(Self { _file: file });
+            }
+            file.unlock()
+                .map_err(|e| format!("Cannot use active.lock: {}", e.kind()))?;
+        }
+        if alone || file.try_lock_shared().is_err() {
+            return Err(Self::BUSY.into());
+        }
+        // Whoever wrote the name last holds the lock with us, or lost it to us.
+        let mut name = String::new();
+        file.rewind()
+            .and_then(|_| file.read_to_string(&mut name))
+            .map_err(|_| Self::BUSY.to_string())?;
+        if name != holder {
+            return Err(Self::BUSY.into());
+        }
+        Ok(Self { _file: file })
+    }
+
+    pub fn circle(base: &Paths, id: &str) -> Result<Self, String> {
+        Self::take(base, &format!("circle:{id}"), true)
+    }
+
+    pub fn gateway(base: &Paths, id: &str) -> Result<Self, String> {
+        Self::take(base, &format!("gateway:{id}"), false)
+    }
 }
 
 /// The joined device and its key, or a message saying how to join.
@@ -624,6 +762,72 @@ pub fn now() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_writers_never_share_a_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let text = |n: usize| vec![b'a' + n as u8; 20_000 + n];
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..10 {
+                        private_write(path, &text(n)).unwrap();
+                    }
+                });
+            }
+        });
+        let got = fs::read(&path).unwrap();
+        assert!((0..8).any(|n| got == text(n)), "one whole write wins");
+        // A write that fails leaves the old file and nothing else.
+        let blocked = dir.path().join("folder");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("x"), b"x").unwrap();
+        assert!(private_write(&blocked, b"no").is_err());
+        let mut left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["folder", "state.json"]);
+    }
+
+    #[test]
+    fn a_damaged_file_is_not_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.json");
+        assert!(matches!(read_state::<Local>(&path), Ok(None)));
+        fs::write(&path, b"{\"local_key\": \"rel").unwrap();
+        assert!(matches!(read_state::<Local>(&path), Err(BadFile::Corrupt)));
+        let kept = quarantine(&path).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read(&kept).unwrap(), b"{\"local_key\": \"rel");
+        assert!(kept
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("local.json.corrupt-"));
+    }
+
+    #[test]
+    fn one_pool_at_a_time_holds_the_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        let circle = ActivePool::circle(&paths, "default").unwrap();
+        assert!(ActivePool::circle(&paths, "c_1").is_err());
+        assert!(ActivePool::gateway(&paths, "default").is_err());
+        drop(circle);
+        // Processes sharing with one gateway: the gateway keeps one of them itself.
+        let a = ActivePool::gateway(&paths, "default").unwrap();
+        let b = ActivePool::gateway(&paths, "default").unwrap();
+        assert!(ActivePool::gateway(&paths, "g_2").is_err());
+        assert!(ActivePool::circle(&paths, "default").is_err());
+        drop((a, b));
+        ActivePool::circle(&paths, "c_1").unwrap();
+    }
 
     #[test]
     fn private_files_are_mode_600() {

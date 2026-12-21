@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
@@ -759,6 +760,9 @@ fn claude_config_identity(path: &std::path::Path) -> Identity {
     id
 }
 
+/// A provider that keeps refusing renewed tokens gets no renewal storm.
+const EARLY_RENEWAL_EVERY: Duration = Duration::from_secs(300);
+
 /// How this device shares, from the command line.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -789,6 +793,8 @@ struct State {
     logins: (Option<Instant>, HashMap<Provider, String>),
     rejected: HashMap<Provider, String>,
     force_refresh: Vec<Provider>,
+    /// When a refused login last asked for an early renewal.
+    asked_renewal: HashMap<Provider, Instant>,
     view: Value,
     view_at: f64,
     history: VecDeque<Value>,
@@ -879,7 +885,7 @@ impl Donor {
             let url = std::env::var(var).unwrap_or_else(|_| default.to_string());
             upstream.insert(p, Target::parse(&url)?);
         }
-        let (owner, panel_key, stamp) = load_owner(&owner_path);
+        let (owner, panel_key, stamp) = load_owner(&owner_path, None);
         Ok(Donor {
             logins,
             settings,
@@ -902,6 +908,7 @@ impl Donor {
                 logins: (None, HashMap::new()),
                 rejected: HashMap::new(),
                 force_refresh: Vec::new(),
+                asked_renewal: HashMap::new(),
                 view: Value::Null,
                 view_at: 0.0,
                 history: VecDeque::new(),
@@ -927,18 +934,33 @@ impl Donor {
     }
 
     /// The owner changed their settings (page or `relay owner`): keep and report at once.
-    pub fn set_owner(&self, data: &Value) -> policy::Owner {
+    /// If they cannot be saved, only the pauses among them take effect: a restart would
+    /// bring the saved settings back, and those must never be less strict than they look.
+    pub fn set_owner(&self, data: &Value) -> Result<policy::Owner, String> {
         let owner = policy::clean_owner(data);
-        {
+        let written = {
             let mut st = self.lock();
-            st.owner = owner.clone();
             let mut saved = owner.to_json();
             saved["key"] = json!(st.panel_key);
-            let _ = config::write_json(&self.owner_path, &saved);
-            st.owner_stamp = stamp(&self.owner_path);
-        }
+            let written = config::write_json(&self.owner_path, &saved);
+            match &written {
+                Ok(()) => {
+                    st.owner = owner.clone();
+                    st.owner_stamp = stamp(&self.owner_path);
+                }
+                Err(_) => {
+                    for p in &owner.paused {
+                        if !st.owner.paused.contains(p) {
+                            st.owner.paused.push(*p);
+                        }
+                    }
+                }
+            }
+            written
+        };
         self.changed.notify_one();
-        owner
+        written.map_err(|e| format!("The sharing settings could not be saved: {}", e.kind()))?;
+        Ok(owner)
     }
 
     /// Picks up `owner.json` written by another process (`relay owner`).
@@ -949,13 +971,16 @@ impl Donor {
             now != st.owner_stamp
         };
         if changed {
-            let (owner, key, s) = load_owner(&self.owner_path);
+            let (owner, key, s) = load_owner(&self.owner_path, Some(self.panel_key()));
             let mut st = self.lock();
+            let differs = st.owner != owner;
             st.owner = owner;
             st.panel_key = key;
             st.owner_stamp = s;
             drop(st);
-            self.changed.notify_one();
+            if differs {
+                self.changed.notify_one();
+            }
         }
     }
 
@@ -1346,19 +1371,34 @@ impl Donor {
         })
     }
 
-    /// The provider refused this device's login: stop offering it until it changes.
-    fn reject(&self, provider: Provider) {
-        let mark = self
+    /// The provider refused the login a request went out with (`mark`, its [`fingerprint`]).
+    /// Stops offering that login until it changes, and asks the renewal loop, if one runs,
+    /// for one early try. When the login was renewed while the request was on its way, the
+    /// answer says nothing about the new token: it is read again, not refused.
+    fn reject(&self, provider: Provider, mark: &str) {
+        let current = self
             .logins
             .read(provider)
             .ok()
             .map(|l| fingerprint(&l.headers));
         let mut st = self.lock();
-        if let Some(mark) = mark {
-            st.rejected.insert(provider, mark);
-        }
         st.logins.0 = None;
+        let stale = current.is_some_and(|now| now != mark);
+        let mut renew = false;
+        if !stale {
+            st.rejected.insert(provider, mark.to_string());
+            renew = st
+                .asked_renewal
+                .get(&provider)
+                .is_none_or(|at| at.elapsed() > EARLY_RENEWAL_EVERY);
+            if renew {
+                st.asked_renewal.insert(provider, Instant::now());
+            }
+        }
         drop(st);
+        if renew {
+            self.request_refresh(provider, true);
+        }
         self.changed.notify_one();
     }
 
@@ -1536,6 +1576,7 @@ impl Donor {
                 id,
                 credit,
                 label,
+                spend: AtomicU8::new(NOT_SENT),
             };
             let status = job.serve(provider, &path, &headers, body).await;
             let mut st = me.lock();
@@ -1597,26 +1638,58 @@ fn stamp(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// (settings, page key, file time). The key is made once and kept, so a bookmarked page
-/// keeps working.
-fn load_owner(path: &Path) -> (policy::Owner, String, Option<std::time::SystemTime>) {
-    let data: Value = config::read_json(path).unwrap_or(Value::Null);
-    let owner = policy::clean_owner(&data);
-    let key = data
-        .get("key")
-        .and_then(Value::as_str)
-        .filter(|k| k.len() >= 24)
-        .map(String::from);
-    let key = match key {
-        Some(k) => k,
-        None => {
-            let k = protocol::token_urlsafe(24);
-            let mut saved = owner.to_json();
-            saved["key"] = json!(k);
-            let _ = config::write_json(path, &saved);
-            k
+/// The owner's saved settings with the page key, as the file holds them. No file: the
+/// defaults. A file that is there and unusable never means the defaults, since it may have
+/// said "paused": every agent is paused until the person chooses again. A damaged file is
+/// moved aside and the pause saved in its place. The bool: whether `path` may be written.
+pub fn read_owner(path: &Path) -> (policy::Owner, Option<String>, bool) {
+    let paused = || policy::clean_owner(&json!({ "paused": Provider::ALL }));
+    match config::read_state::<Value>(path) {
+        Ok(None) => (policy::Owner::default(), None, true),
+        Ok(Some(data)) if data.is_object() => {
+            let key = data
+                .get("key")
+                .and_then(Value::as_str)
+                .filter(|k| k.len() >= 24)
+                .map(String::from);
+            (policy::clean_owner(&data), key, true)
         }
-    };
+        Err(config::BadFile::Io(e)) => {
+            crate::say(&format!(
+                "! the sharing settings cannot be read ({}). Sharing is paused.",
+                e.kind()
+            ));
+            (paused(), None, false)
+        }
+        Ok(Some(_)) | Err(config::BadFile::Corrupt) => {
+            let owner = paused();
+            let moved = config::quarantine(path).is_ok();
+            if moved {
+                let _ = config::write_json(path, &owner.to_json());
+            }
+            crate::say("! the sharing settings were damaged. Sharing is paused; choose them again and resume.");
+            (owner, None, moved)
+        }
+    }
+}
+
+/// (settings, page key, file time). The key is made once and kept, so a bookmarked page
+/// keeps working. No file time: the file could not be read, and is looked at again.
+fn load_owner(
+    path: &Path,
+    known: Option<String>,
+) -> (policy::Owner, String, Option<std::time::SystemTime>) {
+    let (owner, key, usable) = read_owner(path);
+    if let Some(key) = key {
+        return (owner, key, stamp(path));
+    }
+    let key = known.unwrap_or_else(|| protocol::token_urlsafe(24));
+    if !usable {
+        return (owner, key, None);
+    }
+    let mut saved = owner.to_json();
+    saved["key"] = json!(key);
+    let _ = config::write_json(path, &saved);
     (owner, key, stamp(path))
 }
 
@@ -1642,6 +1715,7 @@ impl Donor {
             id: RequestId::random(),
             credit: Arc::new(Semaphore::new(0)),
             label: protocol::new_request_id(),
+            spend: AtomicU8::new(NOT_SENT),
         };
         job.serve(provider, path, &vetted.headers, vetted.body.into())
             .await;
@@ -1654,6 +1728,26 @@ struct JobRun {
     id: RequestId,
     credit: Arc<Semaphore>,
     label: String,
+    /// How far the job got, as far as quota goes: [`NOT_SENT`], [`SENT`] or [`REFUSED`].
+    spend: AtomicU8,
+}
+
+/// Nothing went to the provider yet.
+const NOT_SENT: u8 = 0;
+/// The request is out, and nothing says that it cost nothing.
+const SENT: u8 = 1;
+/// The provider answered with an error that means it did not run the model.
+const REFUSED: u8 = 2;
+
+/// On an answer's head inside this process, never on the wire: the job certainly spent no
+/// quota, so a circle may take back what it reserved.
+pub(crate) const UNSPENT: &str = "relay-unspent";
+
+/// The statuses of a request the provider turned down rather than ran. A gateway timeout
+/// (504, Cloudflare's 524) is not one: the model may have been running behind it.
+fn costs_nothing(status: u16) -> bool {
+    matches!(status, 400 | 401 | 403 | 404 | 413 | 422)
+        || ((500..=599).contains(&status) && !matches!(status, 504 | 524))
 }
 
 /// Normalize a Codex 429 response: keep a valid `retry-after` header over body reset hints,
@@ -1675,7 +1769,15 @@ impl JobRun {
             Output::Gateway(out) => link::send(out, &msg).await,
             Output::Circle(out) => {
                 let event = match msg {
-                    Control::ResHead { status, meta, .. } => link::Event::Head { status, meta },
+                    Control::ResHead {
+                        status, mut meta, ..
+                    } => {
+                        meta.remove(UNSPENT);
+                        if status != 200 && self.spend.load(Relaxed) != SENT {
+                            meta.insert(UNSPENT.into(), "1".into());
+                        }
+                        link::Event::Head { status, meta }
+                    }
                     Control::ResEnd { usage, .. } => link::Event::End(usage),
                     Control::ResAbort { reason, .. } => link::Event::Abort(reason),
                     _ => return false,
@@ -1873,6 +1975,7 @@ impl JobRun {
         };
         let target = &d.upstream[&provider];
         let started = Instant::now();
+        self.spend.store(SENT, Relaxed);
         let resp = tokio::time::timeout(
             UPSTREAM_TIMEOUT,
             net::request(target, "POST", path, &send_headers, body),
@@ -1928,6 +2031,9 @@ impl JobRun {
             }
         }
         if resp.status != 200 {
+            if costs_nothing(resp.status) {
+                self.spend.store(REFUSED, Relaxed);
+            }
             let raw = if antigravity {
                 meta.insert("content-type".into(), "application/json".into());
                 let kind = match resp.status {
@@ -1964,7 +2070,7 @@ impl JobRun {
                     // The gateway sends this request to another donor; this one stops
                     // offering the login.
                     meta.insert("relay-reason".into(), "login_rejected".into());
-                    d.reject(provider);
+                    d.reject(provider, &fingerprint(&login.headers));
                     crate::say(&format!("✗ provider rejected the {name} login. Open {name} once on this device to refresh it."));
                 }
                 s => crate::say(&format!("! {name} provider answered {s}")),
@@ -2551,8 +2657,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.current_logins(), vec![Provider::Codex]);
-        d.reject(Provider::Codex);
+        let mark = |l: &Logins| fingerprint(&l.read(Provider::Codex).unwrap().headers);
+        let first = mark(&l);
+        d.reject(Provider::Codex, &first);
         assert!(d.current_logins().is_empty());
+        assert!(d.take_rejection(Provider::Codex), "one early renewal");
+        d.reject(Provider::Codex, &first);
+        assert!(!d.take_rejection(Provider::Codex), "and no storm of them");
         std::fs::write(
             l.file(Provider::Codex),
             r#"{"tokens":{"access_token":"renewed-login-123456"}}"#,
@@ -2560,6 +2671,59 @@ mod tests {
         .unwrap();
         d.lock().logins.0 = None;
         assert_eq!(d.current_logins(), vec![Provider::Codex]);
+
+        // A 401 for the old token, answered after the renewal, says nothing about the new one.
+        d.reject(Provider::Codex, &first);
+        assert_eq!(d.current_logins(), vec![Provider::Codex]);
+        assert!(!d.is_rejected(Provider::Codex));
+        d.reject(Provider::Codex, &mark(&l));
+        assert!(d.current_logins().is_empty());
+    }
+
+    #[test]
+    fn unusable_owner_settings_pause_sharing_and_failed_saves_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().join("app"),
+        };
+        let open = || {
+            Donor::new(
+                paths.clone(),
+                "http://127.0.0.1:9".into(),
+                logins(dir.path()),
+                Settings {
+                    slots: 1,
+                    stop_at: 100.0,
+                },
+            )
+            .unwrap()
+        };
+        let d = open();
+        let key = d.panel_key();
+        assert!(d.owner().paused.is_empty(), "no file: the defaults");
+        std::fs::write(paths.owner(), b"{\"paused\": [\"cla").unwrap();
+        d.lock().owner_stamp = None;
+        d.reload_owner();
+        assert_eq!(d.owner().paused.len(), Provider::ALL.len());
+        assert_eq!(d.panel_key(), key, "the page's link keeps working");
+        assert_eq!(open().owner().paused.len(), 3, "and after a restart");
+        let kept = std::fs::read_dir(&paths.home)
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().into_string().ok())
+            .filter(|n| n.starts_with("owner.json.corrupt-"))
+            .count();
+        assert_eq!(kept, 1, "the damaged file is kept aside");
+
+        d.set_owner(&json!({"paused": []})).unwrap();
+        assert!(d.owner().paused.is_empty());
+        // A folder in the file's place: the save fails, and only the pause counts.
+        std::fs::remove_file(paths.owner()).unwrap();
+        std::fs::create_dir_all(paths.owner().join("x")).unwrap();
+        assert!(d
+            .set_owner(&json!({"paused": ["claude"], "shares": {"codex": {"5h": 90}}}))
+            .is_err());
+        assert_eq!(d.owner().paused, vec![Provider::Claude]);
+        assert!(d.owner().shares.is_empty());
     }
 
     #[test]

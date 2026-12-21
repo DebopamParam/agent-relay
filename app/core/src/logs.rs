@@ -16,27 +16,35 @@ use std::sync::Arc;
 pub type Source = Arc<dyn Fn(&Device) -> Result<Vec<u8>, String> + Send + Sync>;
 
 /// The log file [`crate::log_to`] writes (its last [`crate::LOG_LIMIT`] or so), scrubbed, and
-/// `info.txt`: version, OS, gateway and device id.
-pub fn bundle(device: &Device) -> Result<Vec<u8>, String> {
+/// `info.txt`: the app's version and the OS, nothing else (D6 in `docs/SECURITY.md`). The
+/// gateway knows which device sent it from the upload's one-use token.
+pub fn bundle(_device: &Device) -> Result<Vec<u8>, String> {
     let log = crate::log_path()
         .and_then(|p| std::fs::read(p).ok())
         .unwrap_or_default();
-    let log: String = String::from_utf8_lossy(&log)
-        .lines()
-        .map(|l| provider::scrub_text(l) + "\n")
-        .collect();
-    let info = format!(
-        "Agent Relay {}\nos {}\ngateway {}\ndevice {}\n",
-        crate::config::version(),
-        crate::config::os(),
-        device.gateway,
-        device.device_id,
-    );
-    let zip = crate::zip::store(&[("app.log", log.as_bytes()), ("info.txt", info.as_bytes())]);
+    let zip = archive(&log);
     if zip.len() as u64 > MAX_LOG_UPLOAD {
         return Err("The logs are too large to send.".into());
     }
     Ok(zip)
+}
+
+/// The zip of a log and its `info.txt`, every line scrubbed. The same for a log that is sent
+/// and for one the person saves to hand over.
+pub(crate) fn archive(log: &[u8]) -> Vec<u8> {
+    let log: String = String::from_utf8_lossy(log)
+        .lines()
+        .map(|l| provider::scrub_text(l) + "\n")
+        .collect();
+    crate::zip::store(&[("app.log", log.as_bytes()), ("info.txt", info().as_bytes())])
+}
+
+fn info() -> String {
+    provider::scrub_text(&format!(
+        "version {}\nos {}\n",
+        crate::config::version(),
+        crate::config::os()
+    ))
 }
 
 /// Uploads `zip` with the token from `logs_request`, chunk by chunk. A chunk the gateway did
@@ -91,4 +99,27 @@ pub async fn upload(target: &Target, token: &str, zip: &[u8]) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// D6: what a device sends about itself is its version and OS, and the log is scrubbed.
+    #[test]
+    fn the_info_file_names_no_gateway_device_or_person() {
+        assert_eq!(
+            super::info(),
+            format!(
+                "version {}\nos {}\n",
+                crate::config::version(),
+                crate::config::os()
+            )
+        );
+        let zip = super::archive(b"kept line\ntoken sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123\n");
+        let text = String::from_utf8_lossy(&zip);
+        assert!(text.contains("kept line"));
+        assert!(!text.contains("abcdefghijklmnopqrstuvwxyz"));
+        for word in ["gateway ", "device ", "http"] {
+            assert!(!text.contains(word), "{word}");
+        }
+    }
 }

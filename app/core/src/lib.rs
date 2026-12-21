@@ -87,11 +87,17 @@ pub fn log_path() -> Option<&'static std::path::Path> {
     LOG_PATH.get().map(|p| p.as_path())
 }
 
+/// Every line [`say`] wrote in this test process, which is what a log file would hold.
+#[cfg(test)]
+pub(crate) static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// A line on the terminal, with the time (UTC), as donor.py's `say`.
 pub fn say(text: &str) {
     let t = config::now() as u64 % 86400;
     let line = format!("{:02}:{:02}:{:02} {text}", t / 3600, (t / 60) % 60, t % 60);
     println!("{line}");
+    #[cfg(test)]
+    SAID.lock().unwrap().push(line.clone());
     if let Some(log) = LOG.get() {
         if let Ok(mut f) = log.lock() {
             let _ = writeln!(f, "{line}");

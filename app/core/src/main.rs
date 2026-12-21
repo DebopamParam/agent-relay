@@ -12,6 +12,10 @@
 //! relay account check [claude|codex|antigravity] [--client-name NAME] [--json] [--port P]
 //! relay skill path | print
 //! relay owner [pause|resume <codex|claude|antigravity>]
+//! relay circle create | join | preview | start | invite | peers | approve | limits | revoke
+//! relay circle policy show | set | apply
+//! relay circle admin show | add | remove | transfer | claim | pin
+//! relay circle list | pause | resume | stop | clear-invites | leave
 //! ```
 //!
 //! One process may share and serve at once, over one socket.
@@ -35,12 +39,24 @@ const HELP: &str = "relay: use or share Codex, Claude Code and Antigravity throu
   relay circle start [--circle ID] [--port P] [--new-key]   run the circle and local proxy (also relay serve)
   relay circle invite | peers [--circle ID]         pair one friend or compare four words
                        add --json to any circle command for machine-readable output
+  relay circle preview [code]                       read an invite before joining; changes nothing
   relay circle approve <id> --phrase 'four words here' [--label NAME] [--share] [--receive]
                        --share lets them spend quota, --receive lets them see prompts
                        optional per-friend token caps: all of --5h N --week N --slots N
   relay circle limits --providers codex,claude,antigravity --5h N --week N --slots N
                        select authorized providers and total token caps, or --providers none
   relay circle revoke <id>
+  relay circle policy show | set | apply            the welcome and recommended caps of the admins
+                       set (admins): [--welcome TEXT] [--pool-5h N --pool-week N]
+                         [--member-5h N --member-week N] [--providers codex,claude | none]
+                         [--invites anyone|admins]
+                       apply: [--pool] [--member] copies the caps into your own limits; add --yes
+                         to raise one. It never turns sharing on.
+  relay circle admin show | add <id> | remove <id> | transfer <id> --confirm
+                       up to three co-admins; a transfer cannot be undone. In a circle from
+                       before 0.2.6: claim offers yourself, pin <id> trusts that person
+                       create and join take --my-name NAME, the name approved friends see; join
+                       also takes --use-pool-cap, --use-member-cap and --allow-non-admin
   relay circle leave | stop | pause | resume | clear-invites [--circle ID]
                        leave deletes local circle membership (active budget ledger kept)
 
@@ -238,8 +254,7 @@ async fn cmd_use(mut args: Args, paths: &Paths) -> ExitCode {
     let Some(parsed) = relay_core::engine::ActiveConnection::parse(&target) else {
         return fail("Usage: relay use gateway | circle [ID] | pause");
     };
-    let mut f: relay_core::engine::AppFile =
-        config::read_json(&paths.home.join("app.json")).unwrap_or_default();
+    use relay_core::engine::{update_app_file, ActiveConnection};
     match parsed {
         relay_core::engine::ActiveConnection::Gateway => {
             let gid = match circle_id.or_else(|| config::active_gateway_id(paths)) {
@@ -257,13 +272,16 @@ async fn cmd_use(mut args: Args, paths: &Paths) -> ExitCode {
             if config::load(&gp).is_err() {
                 return fail(format!("Team Gateway `{gid}` is missing or incomplete."));
             }
-            if let Some(cid) = circle::active_circle_id(paths) {
-                let _ = circle::stop_external_in(paths, &cid).await;
+            if let Err(e) = circle::stop_all_external(paths, None).await {
+                return fail(e);
             }
-            f.active_connection = relay_core::engine::ActiveConnection::Gateway;
-            f.active_gateway = gid.clone();
-            f.circle_started = false;
-            if let Err(e) = config::write_json(&paths.home.join("app.json"), &f) {
+            let saved = update_app_file(paths, |f| {
+                f.active_connection = ActiveConnection::Gateway;
+                f.active_gateway = gid.clone();
+                f.circle_started = false;
+                Ok(())
+            });
+            if let Err(e) = saved {
                 return fail(e);
             }
             println!("Active connection set to Team Gateway `{gid}`.");
@@ -284,20 +302,28 @@ async fn cmd_use(mut args: Args, paths: &Paths) -> ExitCode {
             if !cp.home.join("circle.json").exists() {
                 return fail(format!("Private Circle `{cid}` was not found."));
             }
-            f.active_connection = relay_core::engine::ActiveConnection::Circle;
-            f.active_circle = cid.clone();
-            if let Err(e) = config::write_json(&paths.home.join("app.json"), &f) {
+            if let Err(e) = circle::stop_all_external(paths, Some(&cid)).await {
+                return fail(e);
+            }
+            let saved = update_app_file(paths, |f| {
+                f.active_connection = ActiveConnection::Circle;
+                f.active_circle = cid.clone();
+                Ok(())
+            });
+            if let Err(e) = saved {
                 return fail(e);
             }
             println!("Active connection set to Private Circle `{cid}`.");
         }
         relay_core::engine::ActiveConnection::Paused => {
-            if let Some(cid) = circle::active_circle_id(paths) {
-                let _ = circle::stop_external_in(paths, &cid).await;
-            }
-            f.active_connection = relay_core::engine::ActiveConnection::Paused;
-            f.circle_started = false;
-            if let Err(e) = config::write_json(&paths.home.join("app.json"), &f) {
+            // Saved first, so that nothing starts again even if a circle will not stop.
+            let saved = update_app_file(paths, |f| {
+                f.active_connection = ActiveConnection::Paused;
+                f.circle_started = false;
+                Ok(())
+            });
+            let stopped = circle::stop_all_external(paths, None).await;
+            if let Err(e) = saved.and(stopped) {
                 return fail(e);
             }
             println!(
@@ -386,8 +412,9 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
         println!("Circle running on 127.0.0.1:{}. Keep this open. Use relay circle invite or relay circle peers in another terminal.",service.port);
         tokio::select! {
             _ = wait_for_stop() => {}
-            _ = shutdown.notified() => {}
+            _ = shutdown.requested() => {}
         }
+        service.stop().await;
         return ExitCode::SUCCESS;
     }
     let parsed = (|| -> Result<_, String> {
@@ -400,8 +427,33 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
             a["circle_id"] = json!(cid);
         }
         match action.as_str() {
-            "create" if args.rest.len() == 1 => a["name"] = json!(args.rest.remove(0)),
-            "join" if args.rest.len() <= 1 => {
+            "policy" | "admin" => return circle_admin_args(&action, &mut args, a, as_json),
+            "create" | "join" | "preview" => {
+                if let Some(name) = args.value("--my-name")? {
+                    a["my_name"] = json!(name);
+                }
+                if action == "create" {
+                    if args.rest.len() != 1 {
+                        return Err("Give the circle one name: relay circle create <name>".into());
+                    }
+                    a["name"] = json!(args.rest.remove(0));
+                    return Ok((a, as_json));
+                }
+                for (flag, field) in [
+                    ("--use-pool-cap", "apply_policy_pool"),
+                    ("--use-member-cap", "apply_policy_member"),
+                    ("--allow-non-admin", "allow_non_admin_invite"),
+                ] {
+                    if args.flag(flag) {
+                        a[field] = json!(true);
+                    }
+                }
+                if action == "preview" {
+                    a["op"] = json!("invite_preview");
+                }
+                if args.rest.len() > 1 {
+                    return Err("Invalid circle arguments. See relay help.".into());
+                }
                 let mut code = args.rest.pop().unwrap_or_default();
                 if code.is_empty() {
                     eprintln!("Paste the private invite code");
@@ -465,10 +517,15 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
         }
         Ok((a, as_json))
     })();
-    let (a, as_json) = match parsed {
+    let (mut a, as_json) = match parsed {
         Ok(a) => a,
         Err(e) => return fail(e),
     };
+    if a["op"] == "policy_apply" {
+        if let Err(e) = confirm_caps(paths, &mut a).await {
+            return fail(e);
+        }
+    }
     let view = match circle::command(paths, &a).await {
         Ok(v) => v,
         Err(e) => return fail(e),
@@ -477,8 +534,17 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
         println!("{view}");
     } else if view["left"].as_bool() == Some(true) {
         println!("Left the private circle. Local circle credentials cleared.");
-    } else if view["stopped"].as_bool() == Some(true) {
+    } else if let Some(stopped) = view["stopped"].as_bool() {
+        if !stopped {
+            return fail(
+                "The circle is still running: its process did not stop. Close it and try again.",
+            );
+        }
         println!("Circle stopped.");
+    } else if action == "preview" {
+        print_preview(&view);
+    } else if matches!(action.as_str(), "policy" | "admin") {
+        print_admins(&view);
     } else if let Some(code) = view["code"].as_str() {
         println!("{code}");
     } else {
@@ -529,6 +595,219 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+type CircleArgs = Result<(serde_json::Value, bool), String>;
+
+/// `relay circle policy ...` and `relay circle admin ...`.
+fn circle_admin_args(
+    group: &str,
+    args: &mut Args,
+    mut a: serde_json::Value,
+    as_json: bool,
+) -> CircleArgs {
+    use serde_json::json;
+    let sub = if args.rest.is_empty() {
+        "show".to_string()
+    } else {
+        args.rest.remove(0)
+    };
+    match (group, sub.as_str()) {
+        (_, "show") => a["op"] = json!("peers"),
+        ("policy", "set") => {
+            a["op"] = json!("policy_set");
+            if let Some(text) = args.value("--welcome")? {
+                a["welcome"] = json!(text);
+            }
+            for cap in ["pool", "member"] {
+                let five: Option<u64> = args.parsed(&format!("--{cap}-5h"))?;
+                let week: Option<u64> = args.parsed(&format!("--{cap}-week"))?;
+                match (five, week) {
+                    (Some(five), Some(week)) => {
+                        a[cap] = json!({"five_hours": five, "week": week});
+                    }
+                    (None, None) => {}
+                    _ => return Err(format!("Set both --{cap}-5h and --{cap}-week")),
+                }
+            }
+            if let Some(list) = args.value("--providers")? {
+                a["providers"] = if list == "none" {
+                    json!([])
+                } else {
+                    json!(list.split(',').collect::<Vec<_>>())
+                };
+            }
+            if let Some(rule) = args.value("--invites")? {
+                a["invites"] = json!(rule);
+            }
+            a["start_again"] = json!(args.flag("--start-again"));
+        }
+        ("policy", "apply") => {
+            a["op"] = json!("policy_apply");
+            a["pool"] = json!(args.flag("--pool"));
+            a["member"] = json!(args.flag("--member"));
+            a["yes"] = json!(args.flag("--yes"));
+        }
+        ("admin", "add" | "remove" | "transfer" | "pin" | "claim") => {
+            a["op"] = json!(format!("admin_{sub}"));
+            a["confirm"] = json!(args.flag("--confirm"));
+            a["start_again"] = json!(args.flag("--start-again"));
+            if sub != "claim" {
+                a["id"] = json!(args
+                    .rest
+                    .pop()
+                    .ok_or("Supply the friend ID from relay circle peers")?);
+            }
+        }
+        _ => return Err(HELP.into()),
+    }
+    if !args.rest.is_empty() {
+        return Err("Invalid circle arguments. See relay help.".into());
+    }
+    Ok((a, as_json))
+}
+
+/// Fills in the policy version for `policy apply`, and asks for `--yes` when a recommended cap
+/// is higher than the person's own.
+async fn confirm_caps(paths: &Paths, a: &mut serde_json::Value) -> Result<(), String> {
+    use serde_json::json;
+    let mut look = json!({"op": "peers"});
+    look["circle_id"] = a["circle_id"].clone();
+    let view = circle::command(paths, &look).await?;
+    let policy = &view["policy"];
+    if policy.is_null() {
+        return Err("This circle has no recommended limits.".into());
+    }
+    a["epoch"] = policy["epoch"].clone();
+    a["seq"] = policy["seq"].clone();
+    let mut raised = Vec::new();
+    let mut compare = |who: &str, own: &serde_json::Value, new: &serde_json::Value| {
+        for (window, name) in [("five_hours", "5 h"), ("week", "week")] {
+            let (own, new) = (own[window].as_u64(), new[window].as_u64());
+            if new > own {
+                raised.push(format!(
+                    "{who}: {} -> {} / {name}",
+                    own.unwrap_or_default(),
+                    new.unwrap_or_default()
+                ));
+            }
+        }
+    };
+    if a["pool"] == true {
+        compare("whole pool", &view["limits"], &policy["pool"]);
+    }
+    if a["member"] == true {
+        for p in view["peers"].as_array().into_iter().flatten() {
+            // Without a cap of their own, a friend is held by the pool's.
+            if p["custom_limits"] == true {
+                let id = p["id"].as_str().unwrap_or_default();
+                compare(&id[..id.len().min(12)], &p["limits"], &policy["member"]);
+            }
+        }
+    }
+    if !raised.is_empty() && a["yes"] != true {
+        return Err(format!(
+            "This raises your limits:\n  {}\nAdd --yes to do it.",
+            raised.join("\n  ")
+        ));
+    }
+    Ok(())
+}
+
+fn who(admin: &serde_json::Value) -> String {
+    let id = admin["id"].as_str().unwrap_or_default();
+    let short = &id[..id.len().min(12)];
+    match admin["label"].as_str().unwrap_or_default() {
+        label if label.is_empty() || label == short => short.to_string(),
+        label => format!("{label} ({short})"),
+    }
+}
+
+fn print_policy(policy: &serde_json::Value) {
+    if policy.is_null() {
+        println!("No policy.");
+        return;
+    }
+    if let Some(text) = policy["welcome"].as_str().filter(|t| !t.is_empty()) {
+        println!("Welcome: {text}");
+    }
+    for (field, name) in [("pool", "whole pool"), ("member", "each friend")] {
+        let cap = &policy[field];
+        if let (Some(five), Some(week)) = (cap["five_hours"].as_u64(), cap["week"].as_u64()) {
+            println!("Recommended cap, {name}: {five} / 5h, {week} / week");
+        }
+    }
+    let agents: Vec<_> = policy["providers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    if !agents.is_empty() {
+        println!("Recommended agents: {}", agents.join(", "));
+    }
+    println!(
+        "Who may invite: {}",
+        match policy["invites"].as_str() {
+            Some("admins") => "admins only (older apps can ignore this)",
+            Some("anyone") => "anyone",
+            _ => "a rule this version does not know",
+        }
+    );
+}
+
+fn print_admins(view: &serde_json::Value) {
+    println!(
+        "{} · your role: {}",
+        view["name"].as_str().unwrap_or_default(),
+        view["role"].as_str().unwrap_or_default().replace('_', "-")
+    );
+    match view["admin"].as_object() {
+        Some(_) => println!(
+            "Admin: {}{}",
+            who(&view["admin"]),
+            match view["admin"]["verified"].as_str() {
+                Some("anchored") => " · verified for this circle",
+                Some("pinned") => " · trusted by you",
+                _ => " · not verified: relay circle admin pin <id> if you know this is right",
+            }
+        ),
+        None => println!("No admin recorded."),
+    }
+    for a in view["admins"].as_array().into_iter().flatten() {
+        println!("Co-admin: {}", who(a));
+    }
+    if view["transfer_pending"] == true {
+        println!("Transfer pending: the new admin's app has not confirmed yet.");
+    }
+    if view["admin_conflict"] == true {
+        println!("Warning: there are two different admin records. Ask the admin which is right.");
+    }
+    print_policy(&view["policy"]);
+}
+
+fn print_preview(view: &serde_json::Value) {
+    println!("{}", view["name"].as_str().unwrap_or_default());
+    if !view["admin"].is_null() {
+        println!("Admin: {}", who(&view["admin"]));
+    }
+    println!(
+        "Invited by: {} ({})",
+        who(&view["inviter"]),
+        view["inviter"]["role"]
+            .as_str()
+            .unwrap_or_default()
+            .replace('_', "-")
+    );
+    match view["governance"].as_str() {
+        Some("verified") => print_policy(&view["policy"]),
+        Some("invalid") => println!("The admin details in this invite are not valid."),
+        _ => println!("Admin details arrive after pairing."),
+    }
+    if view["already_joined"] == true {
+        println!("You are already in this circle.");
+    }
+    println!("Nothing is shared until you turn it on.");
 }
 
 async fn cmd_join(mut args: Args, paths: &Paths) -> ExitCode {
@@ -692,10 +971,7 @@ async fn cmd_share(mut args: Args, paths: &Paths, share_first: bool) -> ExitCode
             }
         ));
         if let Some(pp) = running.panel_port {
-            say(&format!(
-                "● control this device at http://127.0.0.1:{pp}/#{}",
-                donor.panel_key()
-            ));
+            relay_core::panel::announce(pp, &donor.panel_key());
         }
     }
     if let Some(served) = &running.served {
@@ -1292,9 +1568,7 @@ async fn cmd_status(mut args: Args, paths: &Paths) -> ExitCode {
     let fatal = link.fatal();
     runner.abort();
     let store = usage::load(paths);
-    let owner: serde_json::Value =
-        config::read_json(&paths.owner()).unwrap_or(serde_json::Value::Null);
-    let owner = policy::clean_owner(&owner).to_json();
+    let owner = relay_core::donor::read_owner(&paths.owner()).0.to_json();
     // Which account each agent's login belongs to, for the person reading this. Uses
     // `finder_identity`: never touches Codex/Claude Keychain items (so macOS never prompts),
     // while still reading Antigravity's `/usr/bin/security`-owned Keychain item.
@@ -1507,9 +1781,7 @@ fn cmd_skill(args: Args, paths: &Paths) -> ExitCode {
 /// `relay owner`: the owner's settings from the command line. A running `relay share`
 /// picks them up within a second.
 fn cmd_owner(rest: Vec<String>, paths: &Paths) -> ExitCode {
-    let data: serde_json::Value =
-        config::read_json(&paths.owner()).unwrap_or(serde_json::json!({}));
-    let mut owner = policy::clean_owner(&data);
+    let (mut owner, key, _) = relay_core::donor::read_owner(&paths.owner());
     match rest
         .iter()
         .map(String::as_str)
@@ -1527,8 +1799,8 @@ fn cmd_owner(rest: Vec<String>, paths: &Paths) -> ExitCode {
                 owner.paused.sort_by_key(|p| p.as_str());
             }
             let mut saved = owner.to_json();
-            if let Some(k) = data.get("key") {
-                saved["key"] = k.clone();
+            if let Some(k) = key {
+                saved["key"] = serde_json::json!(k);
             }
             if let Err(e) = config::write_json(&paths.owner(), &saved) {
                 return fail(e);

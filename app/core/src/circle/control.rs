@@ -7,15 +7,25 @@ pub(super) struct Invite {
     pub name: String,
     pub circle: String,
     pub addr: EndpointAddr,
-    expires: u64,
+    pub expires: u64,
     nonce: String,
+    /// The circle's signed admin documents, from v0.2.6. Kept as sent: one that does not read
+    /// must not spoil the invitation. See [`admin::of_invite`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance: Option<Value>,
 }
 
+const MAX_CODE: usize = 4096;
+/// The life of an invitation, and how far two computers' clocks may be apart about it.
+const INVITE: u64 = 600;
+const SKEW: u64 = 120;
+/// The highest weekly cap, in tokens.
+pub(super) const MAX_CAP: u64 = 1_000_000_000;
 const BAD: &str = "Invalid, expired or already used circle invite";
 const DOMAIN: &[u8] = b"agent-relay/circle/1/invite\0";
 impl Invite {
     pub fn decode(code: &str) -> Result<Self> {
-        if code.len() > 4096 {
+        if code.len() > MAX_CODE {
             return Err(BAD.into());
         }
         let data = B64
@@ -32,8 +42,10 @@ impl Invite {
                 &iroh::Signature::from_bytes(sig.try_into().map_err(|_| BAD)?),
             )
             .map_err(|_| BAD)?;
-        if !(now()..=now() + 600).contains(&invite.expires)
-            || !valid_name(&invite.name)
+        // The inviter's own clock decides, when the invite is used. This one may be a little off.
+        let t = now();
+        if !(t.saturating_sub(SKEW)..=t + INVITE + SKEW).contains(&invite.expires)
+            || admin::clean_name(&invite.name).is_empty()
             || invite.circle.len() > 80
         {
             return Err(BAD.into());
@@ -94,24 +106,45 @@ impl Node {
             let _ = timeout(IO, self.endpoint.online()).await;
         }
         let mut st = self.lock();
+        if !st.standing.may_invite(&st.record.id) {
+            return Err("This circle asks only its admins to invite people.".into());
+        }
         st.runtime.invitations.retain(|_, exp| *exp > now());
         if st.record.peers.len() + st.runtime.invitations.len() >= FRIENDS {
             return Err("All ten friend or pending invite spots are taken".into());
         }
-        let expires = now() + 600;
-        let invite = Invite {
+        let expires = now() + INVITE;
+        // Only documents that prove who the admins are.
+        let mut governance =
+            Some(st.record.governance.clone()).filter(|g| !g.is_empty() && st.standing.trusted());
+        let mut invite = Invite {
             name: st.record.name.clone(),
             circle: st.record.circle.clone(),
             addr: self.address()?,
             expires,
             nonce: config::new_local_key(),
+            governance: None,
         };
-        let msg = [DOMAIN, &serde_json::to_vec(&invite).map_err(failed)?].concat();
-        let sig = self.endpoint.secret_key().sign(&msg);
-        let code = format!(
-            "circle1_{}",
-            B64.encode([sig.to_bytes().as_slice(), &msg].concat())
-        );
+        // An invite that is too long goes without the policy, then without any of it. The
+        // rest arrives once the two are paired.
+        let code = loop {
+            invite.governance = match &governance {
+                Some(g) => Some(serde_json::to_value(g).map_err(failed)?),
+                None => None,
+            };
+            let msg = [DOMAIN, &serde_json::to_vec(&invite).map_err(failed)?].concat();
+            let sig = self.endpoint.secret_key().sign(&msg);
+            let code = format!(
+                "circle1_{}",
+                B64.encode([sig.to_bytes().as_slice(), &msg].concat())
+            );
+            if code.len() <= MAX_CODE || governance.is_none() {
+                break code;
+            }
+            governance = governance
+                .filter(|g| g.policy.is_some())
+                .map(|g| admin::Governance { policy: None, ..g });
+        };
         st.runtime
             .invitations
             .insert(policy::request::digest(&code), invite.expires);
@@ -121,25 +154,40 @@ impl Node {
 
     fn add(&self, conn: &Connection, addr: EndpointAddr, code: &str, incoming: bool) -> Result<()> {
         let addr = self.checked_addr(addr)?;
+        let id = addr.id;
         let mut st = self.lock();
-        if addr.id != conn.remote_id()
-            || addr.id == self.endpoint.id()
-            || st.record.peers.contains_key(&addr.id)
-            || st.record.peers.len() >= FRIENDS
+        // Pairing may be tried again until the four words are compared, and starts over with a
+        // friend whose device removed this one.
+        let again = match st.record.peers.get(&id) {
+            Some(p) if p.approved && !p.revoked_by_remote => {
+                return Err("Already paired or circle full".into())
+            }
+            known => known.is_some(),
+        };
+        if id != conn.remote_id()
+            || id == self.endpoint.id()
+            || (!again && st.record.peers.len() >= FRIENDS)
         {
             return Err("Already paired or circle full".into());
         }
-        if incoming
-            && st
-                .runtime
-                .invitations
-                .remove(&policy::request::digest(code))
-                .is_none_or(|expires| expires <= now())
-        {
-            return Err(BAD.into());
+        if incoming {
+            let digest = policy::request::digest(code);
+            let t = now();
+            st.runtime.spent.retain(|_, (_, expires)| *expires > t);
+            // An invite is for one device. That device may use it again after an attempt that
+            // was cut off; every attempt makes new words, and nothing is approved without them.
+            let expires = match st.runtime.invitations.remove(&digest) {
+                Some(expires) => Some(expires).filter(|e| *e > t),
+                None => {
+                    let used = st.runtime.spent.get(&digest);
+                    used.filter(|(by, _)| *by == id).map(|(_, e)| *e)
+                }
+            };
+            let expires = expires.ok_or(BAD)?;
+            st.runtime.spent.insert(digest, (id, expires));
         }
         let phrase = phrase(conn, code)?;
-        self.update(&mut st, |r| {
+        self.update_settings(&mut st, |r| {
             r.peers.insert(
                 addr.id,
                 Peer {
@@ -151,14 +199,23 @@ impl Node {
                     may_receive_prompts: false,
                     limits: Limits::default(),
                     custom_limits: false,
+                    remote_name: None,
+                    revoked_by_remote: false,
                 },
             );
             Ok(())
         })
     }
 
+    #[cfg(test)]
     pub(super) async fn join(&self, code: &str) -> Result<()> {
+        self.join_with(code, &Value::Null).await
+    }
+
+    async fn join_with(&self, code: &str, args: &Value) -> Result<()> {
         let invite = Invite::decode(code)?;
+        may_join(&invite, args)?;
+        let governance = admin::of_invite(&invite).0;
         if self.lock().record.circle != invite.circle {
             return Err("This invite belongs to another circle".into());
         }
@@ -186,7 +243,27 @@ impl Node {
         if !mesh::read::<bool>(&mut rx).await? {
             return Err(BAD.into());
         }
-        self.add(&conn, addr, code, false)
+        self.add(&conn, addr, code, false)?;
+        let mut st = self.lock();
+        let _ = self.take_governance(&mut st, governance);
+        let (pool, member) = (
+            args["apply_policy_pool"].as_bool(),
+            args["apply_policy_member"].as_bool(),
+        );
+        if let Some((policy, _)) = st.standing.policy.clone() {
+            // The person who was asked about the caps has seen the policy.
+            if pool.is_some() || member.is_some() {
+                let seen = st.standing.version;
+                let pool = pool == Some(true) && policy.pool.is_some();
+                let member = member == Some(true) && policy.member.is_some();
+                self.update_settings(&mut st, |r| {
+                    r.apply(&policy, pool, member)?;
+                    r.policy_ack = seen;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn accept_pair(&self, conn: &Connection, addr: EndpointAddr, code: &str) -> bool {
@@ -205,11 +282,7 @@ impl Node {
             .peers
             .iter()
             .map(|(id, p)| {
-                let live = st
-                    .runtime
-                    .live
-                    .get(id)
-                    .filter(|l| l.at.elapsed() < IO && l.conn.close_reason().is_none());
+                let live = st.runtime.live.get(id).filter(|l| l.fresh());
                 let status = match live {
                     _ if !p.approved => "Verify phrase",
                     None => "Offline",
@@ -229,7 +302,7 @@ impl Node {
                 let active = st.runtime.active.get(id).copied().unwrap_or(0);
                 let my_offers = self.offers(&st, *id);
                 let my_offer_reason = self.offer_reason(&st, *id);
-                json!({
+                let mut out = json!({
                     "id": id,
                     "phrase": p.phrase,
                     "label": p.label,
@@ -250,7 +323,9 @@ impl Node {
                     "by_provider": stats["by_provider"],
                     "my_offers": my_offers,
                     "my_offer_reason": my_offer_reason,
-                })
+                });
+                admin::peer_fields(&st.standing, id, p, &mut out);
+                out
             })
             .collect();
 
@@ -339,7 +414,7 @@ impl Node {
             .cloned()
             .collect();
 
-        json!({
+        let mut out = json!({
             "configured": true,
             "running": true,
             "name": st.record.name,
@@ -350,7 +425,7 @@ impl Node {
             "providers": st.record.providers,
             "offering_providers": offering_providers,
             "paused": st.record.paused,
-            "revision": st.record.revision,
+            "revision": st.record.settings_revision,
             "pending_invites": pending_invites,
             "next_invite_expires_at": next_invite_expires_at,
             "max_friends": FRIENDS,
@@ -358,7 +433,9 @@ impl Node {
             "usage": usage,
             "in_flight": in_flight,
             "recent_activity": recent_activity,
-        })
+        });
+        service::extend(&mut out, self.admin_fields(&st));
+        out
     }
 
     pub(super) async fn action(&self, args: &Value) -> Result<Value> {
@@ -374,19 +451,27 @@ impl Node {
                 }));
             }
             "clear_invites" => {
-                self.lock().runtime.invitations.clear();
+                let mut st = self.lock();
+                st.runtime.invitations.clear();
+                st.runtime.spent.clear();
+            }
+            op if op.starts_with("policy_") || op.starts_with("admin_") => {
+                self.admin_action(op, args)?;
             }
             "pause" => {
                 let paused = args["paused"].as_bool().unwrap_or(true);
                 let mut st = self.lock();
-                self.update(&mut st, |r| {
+                self.update_settings(&mut st, |r| {
                     r.paused = paused;
                     Ok(())
                 })?;
             }
-            "join" => timeout(IO * 2, self.join(args["code"].as_str().ok_or(BAD)?))
-                .await
-                .map_err(failed)??,
+            "join" => {
+                let code = args["code"].as_str().ok_or(BAD)?;
+                timeout(IO * 2, self.join_with(code, args))
+                    .await
+                    .map_err(failed)??
+            }
             "account" => {
                 let id = args["id"]
                     .as_str()
@@ -410,7 +495,7 @@ impl Node {
                     }
                 };
                 let mut st = self.lock();
-                if expected_rev.is_some_and(|rev| rev != st.record.revision) {
+                if expected_rev.is_some_and(|rev| rev != st.record.settings_revision) {
                     return Err("Account sharing settings changed elsewhere while you were editing. Reload and try again.".into());
                 }
                 let prev = st.record.account_cfg(id, provider, primary);
@@ -421,7 +506,7 @@ impl Node {
                     stop_at_5h: parse_stop("stop_at_5h", prev.stop_at_5h)?,
                     stop_at_week: parse_stop("stop_at_week", prev.stop_at_week)?,
                 };
-                self.update(&mut st, |r| {
+                self.update_settings(&mut st, |r| {
                     r.accounts.insert(id.to_string(), next_cfg);
                     r.sync_providers_from_accounts();
                     Ok(())
@@ -432,10 +517,10 @@ impl Node {
                     .map_err(|_| "Select providers")?;
                 let limits = limits(args)?;
                 let mut st = self.lock();
-                if expected_rev.is_some_and(|rev| rev != st.record.revision) {
+                if expected_rev.is_some_and(|rev| rev != st.record.settings_revision) {
                     return Err("Sharing settings changed elsewhere while you were editing. Reload the latest values or save again to overwrite.".into());
                 }
-                self.update(&mut st, |r| {
+                self.update_settings(&mut st, |r| {
                     r.limits = limits;
                     r.providers = providers;
                     r.sync_primary_accounts_from_providers();
@@ -444,7 +529,9 @@ impl Node {
             }
             op @ ("approve" | "revoke") => {
                 let mut st = self.lock();
-                if op == "approve" && expected_rev.is_some_and(|rev| rev != st.record.revision) {
+                if op == "approve"
+                    && expected_rev.is_some_and(|rev| rev != st.record.settings_revision)
+                {
                     return Err("Friend settings changed elsewhere while you were editing. Reload the latest values or save again to overwrite.".into());
                 }
                 let prefix = args["id"]
@@ -461,7 +548,12 @@ impl Node {
                 let [id] = ids.as_slice() else {
                     return Err("Unknown or ambiguous friend".into());
                 };
-                self.update(&mut st, |r| {
+                let allowed = |st: &State| {
+                    let p = st.record.peers.get(id);
+                    p.map_or((false, false), |p| (p.may_consume, p.may_receive_prompts))
+                };
+                let before = allowed(&st);
+                self.update_settings(&mut st, |r| {
                     if op == "revoke" {
                         r.peers.remove(id);
                     } else {
@@ -501,9 +593,23 @@ impl Node {
                 })?;
                 if op == "revoke" {
                     st.runtime.invitations.clear();
-                }
-                if let Some(live) = st.runtime.live.remove(id) {
-                    live.conn.close(1u32.into(), b"permissions changed");
+                    st.runtime.spent.clear();
+                    st.runtime.exchange.remove(id);
+                    if let Some(live) = st.runtime.live.remove(id) {
+                        live.conn.close(code::REVOKED.into(), b"revoked");
+                    }
+                } else if let Some(live) = st.runtime.live.get(id) {
+                    // Only what the person just withdrew ends. A new name or cap, or a permission
+                    // they gave, reaches the friend with the next heartbeat and no request.
+                    let after = allowed(&st);
+                    for (was, is, gate) in [
+                        (before.0, after.0, &live.serving),
+                        (before.1, after.1, &live.using),
+                    ] {
+                        if was && !is {
+                            gate.send_modify(|n| *n += 1);
+                        }
+                    }
                 }
             }
             _ => return Err("Unknown circle action".into()),
@@ -512,10 +618,20 @@ impl Node {
     }
 }
 
-fn limits(args: &Value) -> Result<Limits> {
+/// Refuses an invitation from someone the circle's own admins ask not to invite, unless the
+/// person decided to join anyway.
+pub(super) fn may_join(invite: &Invite, args: &Value) -> Result<()> {
+    let (_, standing, _) = admin::of_invite(invite);
+    if !standing.may_invite(&invite.addr.id) && args["allow_non_admin_invite"] != true {
+        return Err("This circle asks only its admins to invite people, and the person who sent this invite is not one of them. Ask an admin for an invite, or confirm that you want to join anyway.".into());
+    }
+    Ok(())
+}
+
+pub(super) fn limits(args: &Value) -> Result<Limits> {
     let limits: Limits =
         serde_json::from_value(args["limits"].clone()).map_err(|_| "Enter token limits")?;
-    if limits.week > 1_000_000_000 || limits.five_hours > limits.week {
+    if limits.week > MAX_CAP || limits.five_hours > limits.week {
         return Err(
             "Use a five-hour cap no higher than the weekly cap (up to 1 billion tokens)".into(),
         );

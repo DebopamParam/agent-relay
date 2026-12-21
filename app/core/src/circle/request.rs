@@ -50,23 +50,38 @@ impl Node {
         rx: &mut RecvStream,
     ) -> Result<()> {
         let head: Head = timeout(IO, read(rx)).await.map_err(failed)??;
-        let authorized = {
+        // Permission and the signal that it was withdrawn, taken together.
+        let gate = {
             let st = self.lock();
-            st.current(conn)
-                && st
-                    .record
-                    .peers
-                    .get(&conn.remote_id())
-                    .is_some_and(|p| p.approved && p.may_consume)
+            let peer = st.record.peers.get(&conn.remote_id());
+            peer.filter(|p| p.approved && p.may_consume && st.current(conn))
+                .and_then(|_| st.runtime.live.get(&conn.remote_id()))
+                .map(|l| l.serving.subscribe())
         };
-        if !authorized {
+        let Some(mut gate) = gate else {
             crate::say(&format!(
                 "■ circle refused {} from peer {} (not approved to use quota)",
                 head.provider.name(),
                 &conn.remote_id().to_string()[..8]
             ));
             return write(tx, &Reply::Refused(403)).await;
-        }
+        };
+        let stopped = tokio::select! {
+            done = self.serve_allowed(conn, tx, rx, head) => return done,
+            _ = gate.changed() => "permission withdrawn",
+            _ = self.cancelled() => STOPPED,
+        };
+        let _ = tx.reset(code::REVOKED.into());
+        Err(stopped.into())
+    }
+
+    async fn serve_allowed(
+        &self,
+        conn: &Connection,
+        tx: &mut SendStream,
+        rx: &mut RecvStream,
+        head: Head,
+    ) -> Result<()> {
         if head.len > BODY {
             crate::say(&format!(
                 "■ circle refused {} ({} bytes exceeds limit)",
@@ -100,11 +115,11 @@ impl Node {
         };
         drop(raw);
         drop(permit);
+        let cost = admission::cost(p, &head.path, vetted.body.len());
         let mut tried: Vec<String> = Vec::new();
         let mut saw_limited = false;
         'attempt: for _ in 0..8 {
-            let Ok(mut reservation) = self.reserve_account(conn, p, vetted.body.len(), &tried)
-            else {
+            let Ok(mut reservation) = self.reserve_account(conn, p, cost, &tried) else {
                 return write(
                     tx,
                     if saw_limited {
@@ -174,11 +189,12 @@ impl Node {
                                         | policy::DonorFault::LoginUnavailable
                                 )
                             );
-                            let _ = reservation.settle(
-                                Usage::default(),
-                                None,
-                                &format!("http_{status}"),
-                            );
+                            let label = format!("http_{status}");
+                            let _ = if meta.contains_key(crate::donor::UNSPENT) {
+                                reservation.release(&label)
+                            } else {
+                                reservation.settle(Usage::default(), None, &label)
+                            };
                             if safe {
                                 tried.push(account_id);
                                 continue 'attempt;
@@ -259,6 +275,18 @@ pub(super) struct Routes {
 struct Placement {
     node: Arc<Node>,
     id: EndpointId,
+    /// Changes when the person withdraws "may receive prompts" for this friend.
+    gate: watch::Receiver<u64>,
+}
+impl Placement {
+    /// Ends when this request may no longer run: the circle stopped or the friend may no
+    /// longer see its prompts.
+    async fn withdrawn(&mut self) {
+        tokio::select! {
+            _ = self.gate.changed() => {}
+            _ = self.node.cancelled() => {}
+        }
+    }
 }
 impl Drop for Placement {
     fn drop(&mut self) {
@@ -281,7 +309,9 @@ impl Node {
         size: f64,
     ) -> Vec<EndpointId> {
         let mut st = self.lock();
-        let State { record, runtime } = &mut *st;
+        let State {
+            record, runtime, ..
+        } = &mut *st;
         let routes = &mut runtime.routes;
         let ttl = Duration::from_secs(300);
         routes.cache.retain(|_, at| at.elapsed() < ttl);
@@ -373,10 +403,13 @@ impl Node {
             {
                 break ids;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                _ = self.cancelled() => return fail(503, STOPPED),
+            }
         };
         for id in ids {
-            let conn = {
+            let (conn, gate) = {
                 let mut st = self.lock();
                 if !st
                     .record
@@ -390,12 +423,14 @@ impl Node {
                     continue;
                 };
                 let conn = live.conn.clone();
+                let gate = live.using.subscribe();
                 *st.runtime.routes.active.entry(id).or_default() += 1;
-                conn
+                (conn, gate)
             };
-            let placement = Placement {
+            let mut placement = Placement {
                 node: self.clone(),
                 id,
+                gate,
             };
             // The donor cannot dispatch until the upload ends. Retry a lost
             // connection only before that point, or on an explicit refusal.
@@ -421,8 +456,12 @@ impl Node {
                 if tx.finish().is_err() {
                     return fail(502, "Circle upload interrupted");
                 }
-                match timeout(Duration::from_secs(120), read(&mut rx)).await {
-                    Ok(Ok(reply)) => reply,
+                let reply = tokio::select! {
+                    reply = timeout(Duration::from_secs(120), read(&mut rx)) => reply.ok(),
+                    _ = placement.withdrawn() => None,
+                };
+                match reply {
+                    Some(Ok(reply)) => reply,
                     _ => return fail(502, "Circle request interrupted after upload"),
                 }
             } else {
@@ -499,7 +538,7 @@ impl Node {
 
 fn stream(rx: RecvStream, placement: Placement, sse: bool) -> Response {
     let chunks =
-        futures_util::stream::try_unfold((rx, placement), |(mut rx, placement)| async move {
+        futures_util::stream::try_unfold((rx, placement), |(mut rx, mut placement)| async move {
             let next = timeout(Duration::from_secs(120), async {
                 let n = mesh::length(&mut rx, CHUNK).await?;
                 if n == 0 {
@@ -508,10 +547,11 @@ fn stream(rx: RecvStream, placement: Placement, sse: bool) -> Response {
                 let mut buf = vec![0; n];
                 rx.read_exact(&mut buf).await.map_err(failed)?;
                 Ok::<_, String>(Some(Bytes::from(buf)))
-            })
-            .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
+            });
+            let next = tokio::select! {
+                next = next => next.map_err(io::Error::other)?.map_err(io::Error::other)?,
+                _ = placement.withdrawn() => return Err(io::Error::other(STOPPED)),
+            };
             Ok::<_, io::Error>(next.map(|data| (data, (rx, placement))))
         });
     Response::builder()

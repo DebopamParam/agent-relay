@@ -334,6 +334,37 @@ pub struct Engine {
     pub changed: Notify,
 }
 
+/// Changes `app.json`: reads it, applies `change` and writes it back, with `app.lock` held, so
+/// the app, the tray and a `relay` command at the same time never undo each other. A damaged
+/// file is moved aside and the change made to the defaults, which start nothing. `change` must
+/// be quick and must not itself call this.
+pub fn update_app_file<T>(
+    paths: &Paths,
+    change: impl FnOnce(&mut AppFile) -> Result<T, String>,
+) -> Result<T, String> {
+    let failed = |e: std::io::Error| format!("Cannot save the app's settings: {}", e.kind());
+    let lock = config::lock_file(&paths.home.join("app.lock")).map_err(failed)?;
+    lock.lock().map_err(failed)?;
+    let path = paths.home.join("app.json");
+    let (mut f, before) = match config::read_state::<AppFile>(&path) {
+        Ok(Some(f)) => {
+            let before = serde_json::to_value(&f).ok();
+            (f, before)
+        }
+        Ok(None) => (AppFile::default(), None),
+        Err(config::BadFile::Corrupt) => {
+            config::quarantine(&path).map_err(failed)?;
+            (AppFile::default(), None)
+        }
+        Err(e) => return Err(format!("The app's settings file {e}.")),
+    };
+    let out = change(&mut f)?;
+    if before.is_none() || before != serde_json::to_value(&f).ok() {
+        config::write_json(&path, &f).map_err(failed)?;
+    }
+    Ok(out)
+}
+
 impl Engine {
     pub fn new(paths: Paths) -> Arc<Engine> {
         Arc::new(Engine {
@@ -354,8 +385,34 @@ impl Engine {
         config::read_json(&self.paths.home.join("app.json")).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn save_app_file(&self, f: &AppFile) -> Result<(), String> {
         config::write_json(&self.paths.home.join("app.json"), f).map_err(|e| e.to_string())
+    }
+
+    /// See [`update_app_file`]. Never call it from inside `change`.
+    fn update_app<T>(
+        &self,
+        change: impl FnOnce(&mut AppFile) -> Result<T, String>,
+    ) -> Result<T, String> {
+        update_app_file(&self.paths, change)
+    }
+
+    /// Stops the circle this process runs, then any circle another process runs, except
+    /// `keep`. Err: one of them is still running, so nothing else may start.
+    async fn stop_circles(&self, keep: Option<&str>) -> Result<(), String> {
+        let prev = self.circle_service.lock().await.take();
+        if let Some(prev) = prev {
+            prev.stop().await;
+        }
+        crate::circle::stop_all_external(&self.paths, keep).await?;
+        if self
+            .external_circle_id()
+            .is_some_and(|id| Some(id.as_str()) != keep)
+        {
+            self.set_external_circle(None);
+        }
+        Ok(())
     }
 
     pub fn log_path(&self) -> PathBuf {
@@ -415,18 +472,19 @@ impl Engine {
     pub fn set_update_source(&self, source: &str, url: Option<String>) -> Result<(), String> {
         let parsed = UpdateSource::parse(source)
             .ok_or("Choose official, gateway, custom, or off for updates.")?;
-        let mut f = self.app_file();
-        if parsed == UpdateSource::Custom {
-            let candidate = url.as_deref().unwrap_or(&f.update_url);
-            f.update_url = clean_update_url(candidate)?;
-        } else if let Some(u) = url {
-            let trimmed = u.trim();
-            if !trimmed.is_empty() {
-                f.update_url = clean_update_url(trimmed)?;
+        self.update_app(|f| {
+            if parsed == UpdateSource::Custom {
+                let candidate = url.as_deref().unwrap_or(&f.update_url);
+                f.update_url = clean_update_url(candidate)?;
+            } else if let Some(u) = url {
+                let trimmed = u.trim();
+                if !trimmed.is_empty() {
+                    f.update_url = clean_update_url(trimmed)?;
+                }
             }
-        }
-        f.update_source = parsed;
-        self.save_app_file(&f)?;
+            f.update_source = parsed;
+            Ok(())
+        })?;
         self.changed.notify_one();
         Ok(())
     }
@@ -451,12 +509,10 @@ impl Engine {
     }
 
     pub(crate) fn set_circle_started(&self, on: bool) -> Result<(), String> {
-        let mut f = self.app_file();
-        if f.circle_started != on {
+        self.update_app(|f| {
             f.circle_started = on;
-            self.save_app_file(&f)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(crate) fn set_external_circle(&self, ext: Option<(u16, Value)>) {
@@ -495,16 +551,12 @@ impl Engine {
     /// (preserving saved gateway files) and records the active circle in `app.json`.
     pub(crate) async fn prepare_circle_active(&self, circle_id: &str) -> Result<(), String> {
         self.stop_gateway_only().await;
-        if let Some(ext_id) = self.external_circle_id() {
-            if ext_id != circle_id {
-                let _ = crate::circle::stop_external_in(&self.paths, &ext_id).await;
-                self.set_external_circle(None);
-            }
-        }
-        let mut f = self.app_file();
-        f.active_connection = ActiveConnection::Circle;
-        f.active_circle = circle_id.to_string();
-        self.save_app_file(&f)
+        self.stop_circles(Some(circle_id)).await?;
+        self.update_app(|f| {
+            f.active_connection = ActiveConnection::Circle;
+            f.active_circle = circle_id.to_string();
+            Ok(())
+        })
     }
 
     /// Updates `app.json` cleanly after a circle profile is left or fails initial creation.
@@ -513,23 +565,25 @@ impl Engine {
         if self.external_circle_id().as_deref() == Some(circle_id) {
             self.set_external_circle(None);
         }
-        let mut f = self.app_file();
-        f.circle_started = false;
         let next_circle = crate::circle::list_circles(&self.paths)
             .into_iter()
             .find_map(|c| c["id"].as_str().map(String::from))
             .filter(|id| id != circle_id);
-        if f.active_circle == circle_id {
-            f.active_circle = next_circle.clone().unwrap_or_default();
-        }
-        if f.active_connection == ActiveConnection::Circle && f.active_circle.is_empty() {
-            f.active_connection = if self.joined().is_some() {
-                ActiveConnection::Paused
-            } else {
-                ActiveConnection::Auto
-            };
-        }
-        self.save_app_file(&f)
+        let joined = self.joined().is_some();
+        self.update_app(|f| {
+            f.circle_started = false;
+            if f.active_circle == circle_id {
+                f.active_circle = next_circle.unwrap_or_default();
+            }
+            if f.active_connection == ActiveConnection::Circle && f.active_circle.is_empty() {
+                f.active_connection = if joined {
+                    ActiveConnection::Paused
+                } else {
+                    ActiveConnection::Auto
+                };
+            }
+            Ok(())
+        })
     }
 
     /// Switches which saved connection profile is active (strictly one at a time, or paused),
@@ -543,22 +597,17 @@ impl Engine {
         match parsed {
             ActiveConnection::Paused => {
                 self.stop_gateway_only().await;
-                let prev = self.circle_service.lock().await.take();
-                if let Some(prev) = prev {
-                    prev.stop().await;
-                }
-                if let Some(ext_id) = self
-                    .external_circle_id()
-                    .or_else(|| crate::circle::active_circle_id(&self.paths))
-                {
-                    let _ = crate::circle::stop_external_in(&self.paths, &ext_id).await;
-                }
-                self.set_external_circle(None);
+                // Paused is saved even when a circle elsewhere will not stop: nothing of this
+                // app's may start again, and the person hears what still runs.
+                let stopped = self.stop_circles(None).await;
                 self.clear_circle_boot_error();
-                let mut f = self.app_file();
-                f.circle_started = false;
-                f.active_connection = ActiveConnection::Paused;
-                self.save_app_file(&f)?;
+                self.update_app(|f| {
+                    f.circle_started = false;
+                    f.active_connection = ActiveConnection::Paused;
+                    Ok(())
+                })?;
+                self.changed.notify_one();
+                stopped?;
                 crate::say("■ connection paused");
                 self.changed.notify_one();
                 Ok(())
@@ -573,24 +622,15 @@ impl Engine {
                     return Err("That Team Gateway profile is missing or incomplete.".into());
                 }
                 self.stop_gateway_only().await;
-                let prev = self.circle_service.lock().await.take();
-                if let Some(prev) = prev {
-                    prev.stop().await;
-                }
-                if let Some(ext_id) = self
-                    .external_circle_id()
-                    .or_else(|| crate::circle::active_circle_id(&self.paths))
-                {
-                    let _ = crate::circle::stop_external_in(&self.paths, &ext_id).await;
-                }
-                self.set_external_circle(None);
+                self.stop_circles(None).await?;
                 self.clear_circle_boot_error();
-                let mut f = self.app_file();
-                f.circle_started = false;
-                f.active_gateway = gid.clone();
-                f.active_connection = ActiveConnection::Gateway;
-                self.save_app_file(&f)?;
-                if f.gw_started(&gid) {
+                let started = self.update_app(|f| {
+                    f.circle_started = false;
+                    f.active_gateway = gid.clone();
+                    f.active_connection = ActiveConnection::Gateway;
+                    Ok(f.gw_started(&gid))
+                })?;
+                if started {
                     self.start_session().await?;
                 } else {
                     self.start_preview();
@@ -652,13 +692,14 @@ impl Engine {
 
     /// Removes a saved pending revocation record once the owner has confirmed remote wipe or expiry.
     pub fn dismiss_revocation(&self, id: &str) -> Result<(), String> {
-        let mut f = self.app_file();
-        let before = f.pending_revocations.len();
-        f.pending_revocations.retain(|r| r.id != id);
-        if f.pending_revocations.len() == before {
-            return Err("That pending revocation record was not found.".into());
-        }
-        self.save_app_file(&f)?;
+        self.update_app(|f| {
+            let before = f.pending_revocations.len();
+            f.pending_revocations.retain(|r| r.id != id);
+            if f.pending_revocations.len() == before {
+                return Err("That pending revocation record was not found.".into());
+            }
+            Ok(())
+        })?;
         self.changed.notify_one();
         Ok(())
     }
@@ -809,25 +850,26 @@ impl Engine {
         let out = match joined {
             Ok(device) => {
                 // Stop any previously active gateway or circle (keeping saved profiles intact).
+                // A circle elsewhere that will not stop keeps `active.lock`, so this gateway
+                // cannot start sharing beside it; the membership itself is safe to keep.
                 self.stop_gateway_only().await;
-                let prev = self.circle_service.lock().await.take();
-                if let Some(prev) = prev {
-                    prev.stop().await;
-                }
-                if let Some(ext_id) = self.external_circle_id() {
-                    let _ = crate::circle::stop_external_in(&self.paths, &ext_id).await;
-                    self.set_external_circle(None);
+                if let Err(e) = self.stop_circles(None).await {
+                    self.lock().notice = Some(e);
                 }
                 if device.uses() {
                     let _ = launch::ensure_profiles(&self.paths, config::DEFAULT_MODEL);
                 }
-                let mut f = self.app_file();
-                f.active_gateway = gid.clone();
-                f.set_gw_name(&gid, name.clone());
-                f.set_gw_started(&gid, false);
-                f.circle_started = false;
-                f.active_connection = ActiveConnection::Gateway;
-                let _ = self.save_app_file(&f);
+                let saved = self.update_app(|f| {
+                    f.active_gateway = gid.clone();
+                    f.set_gw_name(&gid, name.clone());
+                    f.set_gw_started(&gid, false);
+                    f.circle_started = false;
+                    f.active_connection = ActiveConnection::Gateway;
+                    Ok(())
+                });
+                if let Err(e) = saved {
+                    self.lock().notice = Some(e);
+                }
                 crate::say(&format!(
                     "joined {} as {} (device {}, profile {})",
                     device.gateway, name, device.device_id, gid
@@ -888,22 +930,20 @@ impl Engine {
         if let Some(d) = self.lock().session.as_ref().and_then(|s| s.donor.clone()) {
             return d.owner();
         }
-        let data: Value = config::read_json(&self.active_gw_paths().owner()).unwrap_or(Value::Null);
-        policy::clean_owner(&data)
+        crate::donor::read_owner(&self.active_gw_paths().owner()).0
     }
 
     /// Saves the owner's settings: through the donor when sharing (the gateway hears at once),
     /// else into `owner.json` for the session to read when it starts.
     fn save_owner(&self, owner: &Owner) -> Result<(), String> {
         if let Some(d) = self.lock().session.as_ref().and_then(|s| s.donor.clone()) {
-            d.set_owner(&owner.to_json());
-            return Ok(());
+            return d.set_owner(&owner.to_json()).map(|_| ());
         }
         let path = self.active_gw_paths().owner();
-        let old: Value = config::read_json(&path).unwrap_or(Value::Null);
+        let (_, key, _) = crate::donor::read_owner(&path);
         let mut saved = owner.to_json();
-        if let Some(k) = old.get("key") {
-            saved["key"] = k.clone();
+        if let Some(k) = key {
+            saved["key"] = json!(k);
         }
         config::write_json(&path, &saved).map_err(|e| e.to_string())
     }
@@ -924,10 +964,11 @@ impl Engine {
             self.save_owner(&logic::clamp_owner(&owner, &admin))?;
         }
         let gid = self.active_gw_id();
-        let mut f = self.app_file();
-        f.set_gw_started(&gid, true);
-        f.keep_fresh = keep_fresh;
-        self.save_app_file(&f)?;
+        self.update_app(|f| {
+            f.set_gw_started(&gid, true);
+            f.keep_fresh = keep_fresh;
+            Ok(())
+        })?;
         let preview = self.lock().preview.take();
         if let Some(p) = preview {
             p.shutdown();
@@ -1029,7 +1070,6 @@ impl Engine {
     /// logins, other saved gateways, and Private Circles are never touched.
     pub async fn leave_gateway(&self, gateway_id: Option<&str>) -> Result<(), String> {
         let _change = self.settings_change.lock().await;
-        let mut f = self.app_file();
         let active_id = self.active_gw_id();
         let gid = gateway_id
             .filter(|s| !s.is_empty())
@@ -1038,7 +1078,8 @@ impl Engine {
         let is_active_gw = gid == active_id;
         let gp = config::gateway_paths(&self.paths, &gid)?;
         let joined = config::load(&gp).ok();
-        let hosted_map = f.gw_hosted(&gid).clone();
+        let hosted_map = self.app_file().gw_hosted(&gid).clone();
+        let mut unresolved = Vec::new();
         let mut confirmed_revoked = std::collections::BTreeSet::new();
         let mut remote_until: std::collections::BTreeMap<String, u64> = Default::default();
         if !hosted_map.is_empty() {
@@ -1080,8 +1121,7 @@ impl Engine {
                     if let Some(rec) =
                         consent.pending_revocation(id, device, key, remote_until.get(id).copied())
                     {
-                        f.pending_revocations.retain(|r| r.id != rec.id);
-                        f.pending_revocations.push(rec);
+                        unresolved.push(rec);
                     }
                 }
             }
@@ -1098,24 +1138,35 @@ impl Engine {
                 s.stop().await;
             }
         }
-        config::delete_gateway_profile(&self.paths, &gid)?;
-        f.clear_gw_meta(&gid);
-        let remaining_gws = config::list_gateway_ids(&self.paths);
-        if remaining_gws.is_empty() {
-            f.disabled_defaults.clear();
-            f.shared_folders.clear();
-        }
-        if is_active_gw {
-            f.active_gateway = remaining_gws.first().cloned().unwrap_or_default();
-            if !remaining_gws.is_empty() || crate::circle::configured(&self.paths) {
-                if f.active_connection != ActiveConnection::Circle {
-                    f.active_connection = ActiveConnection::Paused;
-                }
-            } else {
-                f.active_connection = ActiveConnection::Auto;
+        // The recovery records first: once the key is gone they cannot be made again.
+        self.update_app(|f| {
+            for rec in unresolved {
+                f.pending_revocations.retain(|r| r.id != rec.id);
+                f.pending_revocations.push(rec);
             }
-        }
-        self.save_app_file(&f)?;
+            Ok(())
+        })?;
+        config::delete_gateway_profile(&self.paths, &gid)?;
+        let remaining_gws = config::list_gateway_ids(&self.paths);
+        let has_circle = crate::circle::configured(&self.paths);
+        self.update_app(|f| {
+            f.clear_gw_meta(&gid);
+            if remaining_gws.is_empty() {
+                f.disabled_defaults.clear();
+                f.shared_folders.clear();
+            }
+            if is_active_gw {
+                f.active_gateway = remaining_gws.first().cloned().unwrap_or_default();
+                if !remaining_gws.is_empty() || has_circle {
+                    if f.active_connection != ActiveConnection::Circle {
+                        f.active_connection = ActiveConnection::Paused;
+                    }
+                } else {
+                    f.active_connection = ActiveConnection::Auto;
+                }
+            }
+            Ok(())
+        })?;
         if is_active_gw {
             let ext = self.lock().external_circle.clone();
             let mut st = self.lock();
@@ -1233,7 +1284,7 @@ impl Engine {
         if !Logins::for_folder(&folder, cfg!(target_os = "macos")).has_marker(provider) {
             return Err("No login marker was found in that folder.".into());
         }
-        let mut f = self.app_file();
+        let f = self.app_file();
         if f.added_folders.contains(&folder) {
             return Ok("This folder is already listed.".into());
         }
@@ -1248,8 +1299,12 @@ impl Engine {
         if !found.iter().any(|c| c.folder == folder && !c.primary) {
             return Ok("This account is already listed.".into());
         }
-        f.added_folders.push(folder);
-        self.save_app_file(&f)?;
+        self.update_app(|f| {
+            if !f.added_folders.contains(&folder) {
+                f.added_folders.push(folder);
+            }
+            Ok(())
+        })?;
         *self
             .login_candidates
             .lock()
@@ -1270,7 +1325,7 @@ impl Engine {
     pub async fn set_hosted(self: &Arc<Self>, id: &str, enabled: bool) -> Result<(), String> {
         let _change = self.settings_change.lock().await;
         let gid = self.active_gw_id();
-        let mut f = self.app_file();
+        let f = self.app_file();
         let link = self
             .lock()
             .session
@@ -1310,14 +1365,19 @@ impl Engine {
                 .and(welcome.hosted_access)
                 .ok_or("Hosting unavailable.")?;
             let consent = crate::hosted::Consent::new(&link.device, donor, p, account, &access)?;
-            f.gw_hosted_mut(&gid).insert(id.into(), consent);
+            self.update_app(|f| {
+                f.gw_hosted_mut(&gid).insert(id.into(), consent);
+                Ok(())
+            })?;
         } else {
-            let Some(c) = f.gw_hosted_mut(&gid).get_mut(id) else {
+            let found = self.update_app(|f| {
+                let found = f.gw_hosted_mut(&gid).get_mut(id);
+                Ok(found.map(|c| c.pending = true).is_some())
+            })?;
+            if !found {
                 return Ok(());
-            };
-            c.pending = true;
+            }
             link.hosted.stop(id);
-            self.save_app_file(&f)?;
             link.changed.notify_one();
             for _ in 0..50 {
                 if !link.connected() || link.hosted.state(id).is_some_and(|s| s.state == "revoked")
@@ -1329,14 +1389,17 @@ impl Engine {
             if !link.hosted.state(id).is_some_and(|s| s.state == "revoked") {
                 return Err("Removal pending. The gateway has not confirmed the wipe. Use remote controls or revoke access with the provider.".into());
             }
-            let c = f.gw_hosted_mut(&gid).remove(id).expect("marked pending");
-            if c.account.is_none() {
-                f.disabled_defaults.push(c.provider);
-            } else {
-                f.shared_folders.retain(|folder| folder.key() != id);
-            }
+            self.update_app(|f| {
+                if let Some(c) = f.gw_hosted_mut(&gid).remove(id) {
+                    if c.account.is_none() {
+                        f.disabled_defaults.push(c.provider);
+                    } else {
+                        f.shared_folders.retain(|folder| folder.key() != id);
+                    }
+                }
+                Ok(())
+            })?;
         }
-        self.save_app_file(&f)?;
         self.restart_if_started(f.gw_started(&gid)).await
     }
 
@@ -1349,7 +1412,7 @@ impl Engine {
             return self.set_hosted(id, false).await;
         }
         let _change = self.settings_change.lock().await;
-        let mut f = self.app_file();
+        let f = self.app_file();
         let candidate = self
             .candidates(&f)
             .into_iter()
@@ -1359,21 +1422,23 @@ impl Engine {
         if enabled && !self.admin().contains_key(&p) {
             return Err("The admin has not enabled sharing for this agent.".into());
         }
-        if candidate.primary {
-            f.disabled_defaults.retain(|x| *x != p);
-            if !enabled {
-                f.disabled_defaults.push(p);
-            }
-        } else {
-            f.shared_folders.retain(|x| x != &candidate.folder);
-            if enabled {
-                if f.shared_folders.len() >= protocol::messages::MAX_ACCOUNTS {
-                    return Err("Too many extra logins for this device.".into());
+        self.update_app(|f| {
+            if candidate.primary {
+                f.disabled_defaults.retain(|x| *x != p);
+                if !enabled {
+                    f.disabled_defaults.push(p);
                 }
-                f.shared_folders.push(candidate.folder);
+            } else {
+                f.shared_folders.retain(|x| x != &candidate.folder);
+                if enabled {
+                    if f.shared_folders.len() >= protocol::messages::MAX_ACCOUNTS {
+                        return Err("Too many extra logins for this device.".into());
+                    }
+                    f.shared_folders.push(candidate.folder);
+                }
             }
-        }
-        self.save_app_file(&f)?;
+            Ok(())
+        })?;
         self.restart_if_started(f.gw_started(&gid)).await
     }
 
@@ -1396,19 +1461,14 @@ impl Engine {
             .as_ref()
             .and_then(|s| s.link.accounts.get(id))
             .cloned();
-        let owner = donor.as_ref().map_or_else(
-            || {
-                let data = config::read_json(&path).unwrap_or(Value::Null);
-                policy::clean_owner(&data)
-            },
-            |d| d.owner(),
-        );
+        let owner = donor
+            .as_ref()
+            .map_or_else(|| crate::donor::read_owner(&path).0, |d| d.owner());
         let owner = logic::set_share(&owner, &self.admin(), p, w, value)
             .ok_or("Choose a share within the admin's limit for that agent and window.")?;
         self.hosted_share(id, w, value)?;
         if let Some(donor) = donor {
-            donor.set_owner(&owner.to_json());
-            Ok(())
+            donor.set_owner(&owner.to_json()).map(|_| ())
         } else {
             config::write_json(&path, &owner.to_json()).map_err(|e| e.to_string())
         }
@@ -1427,12 +1487,14 @@ impl Engine {
 
     pub async fn set_keep_fresh(self: &Arc<Self>, on: bool) -> Result<(), String> {
         let _change = self.settings_change.lock().await;
-        let mut f = self.app_file();
+        let f = self.app_file();
         if f.keep_fresh == on {
             return Ok(());
         }
-        f.keep_fresh = on;
-        self.save_app_file(&f)?;
+        self.update_app(|f| {
+            f.keep_fresh = on;
+            Ok(())
+        })?;
         match crate::circle::detect_mode(&self.paths) {
             crate::circle::Mode::Circle => {
                 let prev = self.circle_service.lock().await.take();
@@ -1957,6 +2019,16 @@ impl Engine {
                 .as_ref()
                 .and_then(|s| s["accounts"].as_array())
                 .is_some_and(|accts| accts.iter().any(|a| a["state"] == "duplicate"));
+            // Nobody may use what is shared yet, so nothing is offered to anyone, whatever the
+            // logins could take: not a limit, only friends to approve.
+            let no_approved_consumers = !circle_live
+                .as_ref()
+                .and_then(|s| s["peers"].as_array())
+                .is_some_and(|peers| {
+                    peers
+                        .iter()
+                        .any(|p| p["approved"] == true && p["may_consume"] == true)
+                });
             v["ui_status"] = json!(if !circle_running {
                 "stopped"
             } else if shares && (paused || all_accounts_paused) {
@@ -1965,6 +2037,8 @@ impl Engine {
                 "benched"
             } else if shares && !offering && any_duplicate {
                 "duplicate"
+            } else if shares && ready_logins && no_approved_consumers {
+                "awaiting_friends"
             } else if shares && !offering && ready_logins {
                 "limited"
             } else if shares && !ready_logins {
@@ -2272,15 +2346,7 @@ impl Engine {
     /// Uploading it to the gateway comes later (build plan M6).
     pub fn collect_logs(&self) -> Result<PathBuf, String> {
         let log = std::fs::read(self.log_path()).unwrap_or_default();
-        let device = self.joined().map(|(d, _)| d);
-        let info = format!(
-            "Agent Relay {}\nos {}\ngateway {}\ndevice {}\n",
-            config::version(),
-            config::os(),
-            device.as_ref().map_or("-", |d| d.gateway.as_str()),
-            device.as_ref().map_or("-", |d| d.device_id.as_str()),
-        );
-        let zip = crate::zip::store(&[("app.log", &log), ("info.txt", info.as_bytes())]);
+        let zip = crate::logs::archive(&log);
         let dir = downloads_dir().unwrap_or_else(|| self.paths.logs());
         let stamp = config::now() as u64;
         let path = dir.join(format!("agent-relay-logs-{stamp}.zip"));
@@ -2422,11 +2488,10 @@ impl Engine {
     /// [`install_cli`], remembered in `app.json`.
     pub fn install_cli(&self) -> Result<PathBuf, String> {
         let to = install_cli()?;
-        let mut f = self.app_file();
-        if !f.relay_command {
+        self.update_app(|f| {
             f.relay_command = true;
-            self.save_app_file(&f)?;
-        }
+            Ok(())
+        })?;
         Ok(to)
     }
 }
@@ -3025,5 +3090,103 @@ mod tests {
             .contains("Team Gateway"));
         e.clear_notice();
         assert!(e.view(0.0)["notice"].is_null());
+    }
+
+    #[tokio::test]
+    async fn previewing_an_invitation_changes_nothing_and_a_new_circle_awaits_friends() {
+        let _port = CIRCLE_PORT_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        // A login that is good for long, so that nothing is read or renewed anywhere.
+        config::write_json(
+            &paths.home.join(".credentials.json"),
+            &json!({"claudeAiOauth":{"accessToken":"standin","expiresAt":4102444800000u64}}),
+        )
+        .unwrap();
+        let e = Engine::new(paths.clone());
+        e.circle(json!({"op":"create","name":"Friends","my_name":"Ada"}))
+            .await
+            .unwrap();
+        let code = e.circle(json!({"op":"invite"})).await.unwrap()["code"].clone();
+        let files = || {
+            let mut all: Vec<_> = ["", "circle"]
+                .iter()
+                .flat_map(|d| std::fs::read_dir(paths.home.join(d)).unwrap())
+                .map(|f| f.unwrap().path())
+                .filter(|p| p.is_file())
+                .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+                .collect();
+            all.sort();
+            all
+        };
+        let proxy = e.view(0.0)["proxy"].clone();
+        assert_eq!(proxy["running"], true);
+        let before = files();
+        let v = e
+            .circle(json!({"op":"invite_preview","code":code,"new":true}))
+            .await
+            .unwrap();
+        assert_eq!(v["admin"]["label"], "Ada");
+        assert_eq!(v["already_joined"], true);
+        assert!(e
+            .circle(json!({"op":"invite_preview","code":"circle1_bad"}))
+            .await
+            .is_err());
+        assert!(files() == before, "a file changed");
+        assert_eq!(e.view(0.0)["proxy"], proxy, "still running");
+
+        // Sharing with nobody yet is not a limit that was reached.
+        e.circle(json!({"op":"limits","providers":["claude"],
+            "limits":{"five_hours":100000,"week":200000}}))
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if e.view(0.0)["ui_status"] == "awaiting_friends" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(e.view(0.0)["ui_status"], "awaiting_friends");
+        e.stop().await;
+    }
+
+    #[test]
+    fn a_damaged_settings_file_is_set_aside_and_edits_never_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        std::fs::write(paths.home.join("app.json"), "{damaged").unwrap();
+        update_app_file(&paths, |f| {
+            f.circle_started = true;
+            Ok(())
+        })
+        .unwrap();
+        let aside: Vec<_> = std::fs::read_dir(&paths.home)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains("app.json.corrupt-"))
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), "{damaged");
+
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..10 {
+                        update_app_file(&paths, |f| {
+                            f.active_circle.push('x');
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let f: AppFile = config::read_json(&paths.home.join("app.json")).unwrap();
+        assert!(f.circle_started);
+        assert_eq!(f.active_circle.len(), 40);
     }
 }

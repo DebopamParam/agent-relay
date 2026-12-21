@@ -32,6 +32,15 @@ fn json(status: u16, body: String) -> Response {
     reply(status, body, "application/json")
 }
 
+/// Tells the person where the page is. Its link opens it, so the link goes to the terminal
+/// only; the log, which can be sent to an admin, gets the address without the key.
+pub fn announce(port: u16, key: &str) {
+    println!("Control this device at http://127.0.0.1:{port}/#{key}");
+    crate::say(&format!(
+        "● owner panel listening on http://127.0.0.1:{port}"
+    ));
+}
+
 pub async fn serve(listener: tokio::net::TcpListener, donor: Arc<Donor>, port: u16) {
     let app = axum::Router::new()
         .fallback(handle)
@@ -53,6 +62,9 @@ async fn handle(State(p): State<Arc<Panel>>, req: Request) -> Response {
     if host != format!("127.0.0.1:{}", p.port) && host != format!("localhost:{}", p.port) {
         return json(403, r#"{"error":"wrong host"}"#.into());
     }
+    if !crate::web::origin_ok(&parts.headers) {
+        return json(403, r#"{"error":"wrong origin"}"#.into());
+    }
     let keyed = protocol::ct_eq(
         header("x-owner-key").as_bytes(),
         p.donor.panel_key().as_bytes(),
@@ -70,7 +82,10 @@ async fn handle(State(p): State<Arc<Panel>>, req: Request) -> Response {
             let Ok(data) = serde_json::from_slice::<serde_json::Value>(&raw) else {
                 return json(400, r#"{"error":"bad json"}"#.into());
             };
-            let owner = p.donor.set_owner(&data);
+            let owner = match p.donor.set_owner(&data) {
+                Ok(owner) => owner,
+                Err(e) => return json(500, serde_json::json!({ "error": e }).to_string()),
+            };
             let paused: Vec<&str> = owner.paused.iter().map(|p| p.name()).collect();
             crate::say(&format!(
                 "■ owner settings: paused {}",
@@ -84,5 +99,16 @@ async fn handle(State(p): State<Arc<Panel>>, req: Request) -> Response {
         }
         (_, "/api/state") | (_, "/api/owner") => json(401, r#"{"error":"key required"}"#.into()),
         _ => json(404, r#"{"error":"not found"}"#.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_link_to_the_owner_page_never_reaches_the_log() {
+        super::announce(47999, "panel-secret-key");
+        let log = crate::SAID.lock().unwrap().join("\n") + "\n";
+        assert!(log.contains("owner panel listening on http://127.0.0.1:47999\n"));
+        assert!(!log.contains("panel-secret-key"));
     }
 }

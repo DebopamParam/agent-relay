@@ -28,6 +28,8 @@ For a quick start, set aside 30 seconds to pair once both apps are open and you�
 
 Look for **Ready · Direct** or **Ready · Encrypted relay**. iroh’s public relays help peers meet and carry encrypted traffic when a direct connection fails. QUIC protects both paths end to end. The selected friend and provider see plaintext, peers may learn each other’s IP addresses, and public relay availability and capacity can vary.
 
+**Who runs it.** The circle's ID names its founder's key, so every app can check who the admin is. Alice can name up to three co-admins, hand the role over, and write a welcome with recommended caps. Bob sees who runs the circle before joining. These are recommendations: an admin cannot see, change or turn on anything on somebody else's computer, and Bob's caps change only when Bob chooses to use the recommended ones. A circle made before v0.2.6 has no verified admin until each person picks one.
+
 Pair separately with each friend. Bob and Charlie need their own pairing to keep working together when Alice leaves. **Revoke** disconnects one friend immediately. **Stop circle** disconnects everyone until you start it again.
 
 <a id="team-pool"></a>
@@ -171,6 +173,18 @@ relay agy
 ```
 
 Use both flags to share both ways. Repeating `approve` replaces the permissions. Add `--label "Friend"` to give a friend a local display name, and `--5h 500000 --week 2000000 --slots 1` to change an individual friend's defaults. Use `--providers none` with the same limits command (or `relay circle pause` / `resume`) to stop new spending. Run `relay circle list` to see saved circles, `relay circle create "Name" --new` to add another circle, `relay use gateway | circle [ID] | pause` to switch active workspaces without deleting memberships, `relay circle revoke <id>` to disconnect a friend, `relay circle clear-invites` to invalidate unused invites, `relay circle stop` to stop a running circle, or `relay circle leave` to remove a circle. Use only one sharing device and app home per provider account.
+
+```sh
+relay circle preview                       # read an invite (paste it) before joining; changes nothing
+relay circle policy show                   # the admins' welcome and recommended caps
+relay circle policy set --welcome "Be kind" --pool-5h 1000000 --pool-week 4000000 --invites admins
+relay circle policy apply --pool           # copy the recommended caps into your own limits
+relay circle admin show                    # who runs the circle
+relay circle admin add <id>                # up to three co-admins; remove <id> takes one off
+relay circle admin transfer <id> --confirm # hand the role over; cannot be undone
+```
+
+`policy set`, `admin add`, `admin remove` and `admin transfer` are for the circle's admin (a co-admin may set the policy). `create` and `join` take `--my-name NAME`, which approved friends see. `join` takes `--use-pool-cap` and `--use-member-cap` to start with the recommended caps, and `--allow-non-admin` for an invite from someone the admins asked not to invite. In a circle from before v0.2.6, `relay circle admin claim` offers you as its admin and `relay circle admin pin <id>` trusts one.
 
 `relay serve` also starts an existing circle. Launchers reuse its loopback proxy or start it for the duration of the CLI. Bare agent commands keep using their own logins. `relay account --json` reports `"gateway": "circle"`. The client check tests local compatibility without spending quota. For an app with a custom Codex client name, set `RELAY_CODEX_CLIENTS` to the actual name on both computers before starting.
 
