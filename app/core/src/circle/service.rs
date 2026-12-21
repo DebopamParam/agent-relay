@@ -232,7 +232,21 @@ pub fn valid_circle(paths: &Paths) -> bool {
 }
 
 pub fn detect_mode(paths: &Paths) -> Mode {
-    crate::home::Home::read(paths).mode
+    let gw_paths = config::active_gateway_paths(paths);
+    let has_device_file = gw_paths.device().exists();
+    let has_valid_gateway = config::load(&gw_paths).is_ok();
+    let has_circle_file = configured(paths);
+    let has_valid_circle = valid_circle(paths);
+    let active = config::read_json::<AppFile>(&paths.home.join("app.json"))
+        .map(|f| f.active_connection)
+        .unwrap_or(ActiveConnection::Auto);
+    mode_of(
+        has_device_file,
+        has_valid_gateway,
+        has_circle_file,
+        has_valid_circle,
+        active,
+    )
 }
 
 /// The mode of an app home with these profiles (`has_*_file`), usable or not (`has_valid_*`).

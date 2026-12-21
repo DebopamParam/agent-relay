@@ -98,14 +98,37 @@ pub(crate) fn seen(paths: &Paths) -> Arc<Store> {
         .unwrap_or_default()
 }
 
+fn lock_usage(paths: &Paths) -> std::io::Result<std::fs::File> {
+    let lock_path = paths.home.join("usage.lock");
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match config::lock_file(&lock_path).and_then(|f| f.lock().map(|_| f)) {
+            Ok(f) => return Ok(f),
+            Err(err) => {
+                let transient = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                );
+                last_err = Some(err);
+                if !transient || attempt == 2 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("usage lock unavailable")))
+}
+
 /// Reads the file, applies `change` and writes it back, with nobody else in between: neither
-/// another request of this process nor another process of this device. When the lock file
-/// cannot be used, only this process is kept in line, which beats losing the request.
+/// another request of this process nor another process of this device. If the lock file cannot
+/// be acquired, skip the write rather than risking clobbering another process's updates.
 fn update(paths: &Paths, change: impl FnOnce(&mut Store)) {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let lock = config::lock_file(&paths.home.join("usage.lock"));
-    let _others = lock.and_then(|f| f.lock().map(|_| f));
+    let Ok(_others) = lock_usage(paths) else {
+        return;
+    };
     let mut store = load(paths);
     change(&mut store);
     let _ = config::write_json(&paths.usage(), &store);
@@ -251,6 +274,24 @@ mod tests {
             other.unlock().unwrap();
         });
         assert_eq!(load(&paths).totals["claude"].requests, 2);
+    }
+
+    #[test]
+    fn blocked_lock_path_does_not_overwrite_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        record(&paths, Provider::Codex, 200, Usage::default(), 0.1);
+        assert_eq!(load(&paths).totals["codex"].requests, 1);
+        std::fs::remove_file(dir.path().join("usage.lock")).unwrap();
+        std::fs::create_dir(dir.path().join("usage.lock")).unwrap();
+        record(&paths, Provider::Codex, 200, Usage::default(), 0.1);
+        assert_eq!(
+            load(&paths).totals["codex"].requests,
+            1,
+            "failed lock acquisition must not write without mutual exclusion"
+        );
     }
 
     #[test]

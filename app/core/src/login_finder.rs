@@ -141,9 +141,31 @@ const RECENT: Duration = Duration::from_secs(15);
 /// App homes [`recent`] remembers. An app has one; more are a test run.
 const HOMES: usize = 16;
 
+#[derive(Clone, PartialEq, Eq)]
+struct EnvKey {
+    home: PathBuf,
+    codex_home: PathBuf,
+    claude_dir: PathBuf,
+    claude_json: PathBuf,
+    antigravity_dir: PathBuf,
+}
+
+fn env_key() -> EnvKey {
+    let home = config::home_dir();
+    let logins = Logins::from_env();
+    EnvKey {
+        home,
+        codex_home: logins.codex_home,
+        claude_dir: logins.claude_dir,
+        claude_json: logins.claude_json,
+        antigravity_dir: logins.antigravity_dir,
+    }
+}
+
 struct Found {
     at: Instant,
     manual: Vec<Folder>,
+    env: EnvKey,
     logins: Arc<[Candidate]>,
 }
 
@@ -159,22 +181,46 @@ fn slot(base: &Paths) -> Slot {
     slots.entry(base.home.clone()).or_default().clone()
 }
 
-/// [`discover`], at most every 15 s for one app home and one choice of folders, for whoever
-/// only shows the logins: the window, the tray and the page of a stopped circle. Another
-/// choice of folders is looked at right away, and only one thread looks at a time.
+/// [`discover`], at most every 15 s for one app home, environment and choice of folders, for
+/// whoever only shows the logins: the window, the tray and the page of a stopped circle. Another
+/// environment or choice of folders is looked at right away, and only one thread looks at a time.
 pub(crate) fn recent(base: &Paths, manual: &[Folder]) -> Arc<[Candidate]> {
-    recent_with(base, manual, || discover(manual))
+    recent_with_env(base, manual, env_key(), || discover(manual))
 }
 
+/// Fresh [`discover`] for operational decisions and settings writes, also refreshing [`recent`].
+pub(crate) fn fresh(base: &Paths, manual: &[Folder]) -> Arc<[Candidate]> {
+    let env = env_key();
+    let logins: Arc<[Candidate]> = discover(manual).into();
+    let slot = slot(base);
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Found {
+        at: Instant::now(),
+        manual: manual.to_vec(),
+        env,
+        logins: logins.clone(),
+    });
+    logins
+}
+
+#[cfg(test)]
 fn recent_with(
     base: &Paths,
     manual: &[Folder],
     look: impl FnOnce() -> Vec<Candidate>,
 ) -> Arc<[Candidate]> {
+    recent_with_env(base, manual, env_key(), look)
+}
+
+fn recent_with_env(
+    base: &Paths,
+    manual: &[Folder],
+    env: EnvKey,
+    look: impl FnOnce() -> Vec<Candidate>,
+) -> Arc<[Candidate]> {
     let slot = slot(base);
     let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(found) = last.as_ref() {
-        if found.at.elapsed() < RECENT && found.manual == manual {
+        if found.at.elapsed() < RECENT && found.manual == manual && found.env == env {
             return found.logins.clone();
         }
     }
@@ -182,6 +228,7 @@ fn recent_with(
     *last = Some(Found {
         at: Instant::now(),
         manual: manual.to_vec(),
+        env,
         logins: logins.clone(),
     });
     logins
@@ -189,10 +236,12 @@ fn recent_with(
 
 /// Gives [`recent`] what a [`discover`] of these folders just found.
 pub(crate) fn remember(base: &Paths, manual: &[Folder], logins: Vec<Candidate>) {
+    let env = env_key();
     let slot = slot(base);
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Found {
         at: Instant::now(),
         manual: manual.to_vec(),
+        env,
         logins: logins.into(),
     });
 }
@@ -636,5 +685,32 @@ mod tests {
         assert_eq!(found[0].duplicates, 1);
         assert!(!found[1].primary);
         assert_eq!(found[1].folder.path, other_t3);
+    }
+
+    #[test]
+    fn recent_cache_invalidates_when_environment_roots_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        let env_a = EnvKey {
+            home: dir.path().join("home-a"),
+            codex_home: dir.path().join("home-a/.codex"),
+            claude_dir: dir.path().join("home-a/.claude"),
+            claude_json: dir.path().join("home-a/.claude.json"),
+            antigravity_dir: dir.path().join("home-a/.gemini/antigravity-cli"),
+        };
+        let mut env_b = env_a.clone();
+        env_b.codex_home = dir.path().join("home-b/.codex");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let look = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        };
+        let _ = recent_with_env(&base, &[], env_a.clone(), look);
+        let _ = recent_with_env(&base, &[], env_a.clone(), look);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = recent_with_env(&base, &[], env_b, look);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

@@ -351,13 +351,12 @@ async fn a_body_over_the_limit_is_refused_while_it_arrives() {
     let home = tmp.path().join("me");
     let me = node(Paths { home }, 0, &mut tasks, Default::default()).await;
     const CHUNK: usize = 64 * 1024;
-    let read = Arc::new(AtomicUsize::new(0));
-    // Arrives in pieces, without end, and counts what is taken of it.
+    // Arrives in pieces, without end, and counts what is taken of each stream independently.
     let endless = |given: Option<usize>, key: &str| {
-        let read = read.clone();
-        read.store(0, SeqCst);
+        let read = Arc::new(AtomicUsize::new(0));
+        let counter = read.clone();
         let chunks = futures_util::stream::repeat_with(move || {
-            read.fetch_add(CHUNK, SeqCst);
+            counter.fetch_add(CHUNK, SeqCst);
             Ok::<_, std::io::Error>(vec![b' '; CHUNK])
         });
         // Once refused, the rest is dropped slowly enough to see when the answer came.
@@ -369,11 +368,11 @@ async fn a_body_over_the_limit_is_refused_while_it_arrives() {
         if let Some(n) = given {
             req = req.header("content-length", n);
         }
-        req.body(Body::from_stream(chunks)).unwrap()
+        (req.body(Body::from_stream(chunks)).unwrap(), read)
     };
     let refused = |given| {
-        let req = endless(given, "Bearer local");
-        let (me, read) = (me.clone(), read.clone());
+        let (req, read) = endless(given, "Bearer local");
+        let me = me.clone();
         async move {
             let res = proxy::circle("local", &me, req).await;
             let taken = read.load(SeqCst);
@@ -392,9 +391,10 @@ async fn a_body_over_the_limit_is_refused_while_it_arrives() {
     );
     let taken = refused(Some(request::BODY + 1)).await;
     assert!(taken < slack, "its length says enough: {taken}");
-    // A stranger is turned away before any of it is read.
-    let res = proxy::circle("local", &me, endless(None, "Bearer other")).await;
-    assert_eq!((res.status().as_u16(), read.load(SeqCst)), (401, 0));
+    // A stranger is turned away before any of its own body is read, even while earlier drains finish.
+    let (unauth_req, unauth_read) = endless(None, "Bearer other");
+    let res = proxy::circle("local", &me, unauth_req).await;
+    assert_eq!((res.status().as_u16(), unauth_read.load(SeqCst)), (401, 0));
 
     // Exactly the limit is not too large; the policy looks at it.
     let full = Request::post("/v1/responses")

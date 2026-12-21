@@ -997,7 +997,7 @@ impl Engine {
             st.starting = true;
         }
         let f = self.app_file();
-        let candidates = self.candidates(&f);
+        let candidates = self.fresh_candidates(&f);
         let folders: Vec<Folder> = f
             .shared_folders
             .iter()
@@ -1251,9 +1251,14 @@ impl Engine {
         Ok(())
     }
 
-    /// The logins on this computer, looked for at most every 15 s.
+    /// The logins on this computer, looked for at most every 15 s (display paths).
     fn candidates(&self, f: &AppFile) -> Arc<[Candidate]> {
         login_finder::recent(&self.paths, &f.folders())
+    }
+
+    /// Fresh login discovery for operational setup and settings mutations.
+    fn fresh_candidates(&self, f: &AppFile) -> Arc<[Candidate]> {
+        login_finder::fresh(&self.paths, &f.folders())
     }
 
     pub async fn add_login(&self, provider: &str, path: &str) -> Result<String, String> {
@@ -1308,7 +1313,7 @@ impl Engine {
                 return Err("Stop the previous grant first.".into());
             }
             let candidate = self
-                .candidates(&f)
+                .fresh_candidates(&f)
                 .iter()
                 .find(|c| c.id() == id)
                 .cloned()
@@ -1386,7 +1391,7 @@ impl Engine {
         let _change = self.settings_change.lock().await;
         let f = self.app_file();
         let candidate = self
-            .candidates(&f)
+            .fresh_candidates(&f)
             .iter()
             .find(|c| c.id() == id)
             .cloned()
@@ -1418,7 +1423,7 @@ impl Engine {
     pub async fn set_login_share(&self, id: &str, window: &str, value: f64) -> Result<(), String> {
         let _change = self.settings_change.lock().await;
         let candidate = self
-            .candidates(&self.app_file())
+            .fresh_candidates(&self.app_file())
             .iter()
             .find(|c| c.id() == id)
             .cloned()
@@ -2236,9 +2241,7 @@ fn local_status(mode: Mode, live: Option<&Glance>) -> logic::Status {
 fn local_headline(home: &Home, live: Option<&Glance>) -> String {
     match (home.mode, live) {
         (Mode::Conflict, _) => "Both gateway and circle profiles exist · choose one".into(),
-        (Mode::CorruptCircle, _) => {
-            "Saved circle state is unreadable · reset in Connections".into()
-        }
+        (Mode::CorruptCircle, _) => "Saved circle state is unreadable · reset in Circle".into(),
         (Mode::CorruptGateway, _) => {
             "Saved gateway credentials are incomplete · reset in Team Gateway".into()
         }
@@ -3219,5 +3222,67 @@ mod tests {
         let f: AppFile = config::read_json(&paths.home.join("app.json")).unwrap();
         assert!(f.circle_started);
         assert_eq!(f.active_circle.len(), 40);
+    }
+
+    #[tokio::test]
+    async fn detect_mode_reads_fresh_mode_after_in_place_app_json_edit() {
+        let _port = CIRCLE_PORT_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+        };
+        let device = Device {
+            gateway: "https://gw.example.com".into(),
+            device_id: "dev_fresh_mode".into(),
+            person: "Alice".into(),
+            roles: vec![protocol::messages::Role::Uses],
+            own_donor: None,
+        };
+        config::write_json(&paths.device(), &device).unwrap();
+        config::save_key(&paths.key(), &protocol::DeviceKey::generate()).unwrap();
+        let e = Engine::new(paths.clone());
+        let _ = e
+            .circle(json!({"op": "create", "name": "Studio"}))
+            .await
+            .unwrap();
+
+        let app_path = paths.home.join("app.json");
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(60);
+        let gw_json = r#"{"active_connection":"gateway"}"#;
+        let circle_json = r#"{"active_connection": "circle"}"#;
+        assert_eq!(gw_json.len(), circle_json.len());
+
+        std::fs::write(&app_path, gw_json).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&app_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        assert_eq!(
+            crate::home::Home::read(&paths).mode,
+            crate::circle::Mode::Gateway
+        );
+
+        // Equal-length in-place edit with restored mtime: detect_mode must still read fresh.
+        {
+            use std::io::{Seek, Write};
+            let mut f = std::fs::File::options()
+                .write(true)
+                .open(&app_path)
+                .unwrap();
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(circle_json.as_bytes()).unwrap();
+            f.flush().unwrap();
+            f.set_modified(old_time).unwrap();
+        }
+        assert_eq!(
+            crate::circle::detect_mode(&paths),
+            crate::circle::Mode::Circle
+        );
+        e.set_paused(true).unwrap();
+        assert!(e.paused());
+        assert!(crate::donor::read_owner(&paths.owner()).0.paused.is_empty());
+        e.stop().await;
     }
 }
