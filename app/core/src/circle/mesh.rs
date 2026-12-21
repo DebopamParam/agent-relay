@@ -205,13 +205,7 @@ impl Node {
                     tokio::task::spawn_blocking(move || {
                         let f: crate::engine::AppFile =
                             config::read_json(&base.home.join("app.json")).unwrap_or_default();
-                        let manual: Vec<_> = f
-                            .shared_folders
-                            .iter()
-                            .chain(&f.added_folders)
-                            .cloned()
-                            .collect();
-                        crate::login_finder::discover(&manual)
+                        crate::login_finder::discover(&f.folders())
                     })
                     .await
                     .unwrap_or(cached_candidates)

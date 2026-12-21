@@ -15,12 +15,14 @@
 //! - `codex/`, `claude/`, `codex-serve/`: the relay profiles the agents run with. The
 //!   person's own `~/.codex` and `~/.claude` are never read or written for use of the pool.
 
+use crate::stamp::Cache;
 use protocol::messages::Role;
 use protocol::DeviceKey;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The local proxy port of `relay serve`, as `consumer.py serve`.
 pub const SERVE_PORT: u16 = 47800;
@@ -401,6 +403,22 @@ pub fn load(paths: &Paths) -> Result<(Device, DeviceKey), String> {
     Ok((device, key))
 }
 
+/// The device [`load`] would give, for showing it: files that did not change are not read
+/// again, and the key is only checked, never kept.
+pub(crate) fn joined(paths: &Paths) -> Option<Arc<Device>> {
+    static DEVICES: Cache<Device> = Cache::new();
+    static KEYS_OK: Cache<()> = Cache::new();
+    let device = DEVICES.get(&paths.device(), |raw| serde_json::from_slice(raw).ok())?;
+    let has_key = if key_in_keychain() {
+        device_key(paths).is_ok_and(|k| k.is_some())
+    } else {
+        KEYS_OK
+            .get(&paths.key(), |raw| parse_key(raw).map(|_| ()))
+            .is_some()
+    };
+    has_key.then_some(device)
+}
+
 /// Validates a gateway profile identifier (`"default"` for legacy `<home>/device.json`, or a
 /// short alphanumeric/underscore/dash id under `<home>/gateways/<id>/`).
 pub fn gateway_paths(base: &Paths, id: &str) -> Result<Paths, String> {
@@ -457,16 +475,21 @@ pub fn list_gateway_ids(base: &Paths) -> Vec<String> {
 /// Returns the active gateway profile ID from `app.json`, falling back to the first saved gateway.
 pub fn active_gateway_id(base: &Paths) -> Option<String> {
     let saved = read_json::<serde_json::Value>(&base.home.join("app.json"))
-        .and_then(|v| v.get("active_gateway")?.as_str().map(String::from))
+        .map(|v| saved_gateway_id(&v))
         .unwrap_or_default();
-    if !saved.is_empty() {
-        if let Ok(gp) = gateway_paths(base, &saved) {
-            if gp.device().exists() {
-                return Some(saved);
-            }
-        }
-    }
-    list_gateway_ids(base).into_iter().next()
+    has_gateway(base, &saved)
+        .then_some(saved)
+        .or_else(|| list_gateway_ids(base).into_iter().next())
+}
+
+/// The gateway `app.json` names, whatever else in it is not understood; empty for none.
+pub(crate) fn saved_gateway_id(app: &serde_json::Value) -> String {
+    app["active_gateway"].as_str().unwrap_or_default().into()
+}
+
+/// Whether `id` names a gateway profile that is still there.
+pub(crate) fn has_gateway(base: &Paths, id: &str) -> bool {
+    !id.is_empty() && gateway_paths(base, id).is_ok_and(|gp| gp.device().exists())
 }
 
 /// Returns the `Paths` for the active saved gateway profile (or `base` if none is saved).
@@ -723,8 +746,13 @@ pub fn save_local_port(paths: &Paths, port: u16) -> io::Result<()> {
 }
 
 /// This device's name, for the dashboard: the host name (on macOS the computer's name from
-/// System Settings, as Finder shows it).
+/// System Settings, as Finder shows it). Asked once per run: on macOS it starts a program.
 pub fn host_name() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(read_host_name).clone()
+}
+
+fn read_host_name() -> String {
     let name = mac_computer_name()
         .or_else(|| fs::read_to_string("/etc/hostname").ok())
         .or_else(|| std::env::var("HOSTNAME").ok())

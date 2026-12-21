@@ -8,7 +8,9 @@ use policy::request::{prefix_chain, vet_request, Mark};
 use protocol::messages::Usage;
 use std::io;
 
-const BODY: usize = 4 * 1024 * 1024;
+/// The most a request may carry through a circle.
+pub(crate) const BODY: usize = 4 * 1024 * 1024;
+pub(crate) const TOO_LARGE: &str = "Circle requests are limited to 4 MiB";
 const CHUNK: usize = protocol::frame::MAX_CHUNK;
 
 #[derive(Serialize, Deserialize)]
@@ -115,7 +117,10 @@ impl Node {
         };
         drop(raw);
         drop(permit);
-        let cost = admission::cost(p, &head.path, vetted.body.len());
+        // Every attempt sends the same bytes: only what an attempt needs is kept, and shared.
+        let headers = vetted.headers;
+        let body = Bytes::from(vetted.body);
+        let cost = admission::cost(p, &head.path, body.len());
         let mut tried: Vec<String> = Vec::new();
         let mut saw_limited = false;
         'attempt: for _ in 0..8 {
@@ -133,7 +138,7 @@ impl Node {
             let donor = reservation.donor.clone();
             let account_id = reservation.account_id.clone();
             let (out, mut events) = tokio::sync::mpsc::channel(4);
-            let job = donor.serve_circle(p, &head.path, vetted.clone(), out);
+            let job = donor.serve_circle(p, &head.path, &headers, body.clone(), out);
             tokio::pin!(job);
             let stopped = tx.stopped();
             tokio::pin!(stopped);
@@ -358,7 +363,7 @@ impl Node {
         body: Bytes,
     ) -> Response {
         if body.len() > BODY {
-            return fail(413, "Circle requests are limited to 4 MiB");
+            return fail(413, TOO_LARGE);
         }
         if headers
             .iter()
@@ -389,6 +394,9 @@ impl Node {
             headers: vetted.headers,
             len: vetted.body.len(),
         };
+        let upload = vetted.body;
+        drop(vetted.parsed);
+        drop(body);
         // A launcher may have started the endpoint just before the first request.
         let ids = loop {
             let ids = self.candidates(provider, &session, &marks, head.len as f64 / 4.);
@@ -449,7 +457,7 @@ impl Node {
                 if !self.lock().current(&conn) {
                     continue;
                 }
-                let Ok(Ok(())) = timeout(IO, tx.write_all(&vetted.body)).await else {
+                let Ok(Ok(())) = timeout(IO, tx.write_all(&upload)).await else {
                     let _ = tx.reset(1u32.into());
                     continue;
                 };

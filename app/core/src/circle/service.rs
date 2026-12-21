@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::{update_app_file, ActiveConnection, AppFile};
+use crate::stamp::Cache;
 use crate::{launch, proxy};
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
@@ -87,7 +88,7 @@ pub fn new_circle_id(base: &Paths) -> String {
 }
 
 /// The IDs of all saved circle profiles, readable or not.
-pub(super) fn circle_ids(base: &Paths) -> Vec<String> {
+pub(crate) fn circle_ids(base: &Paths) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     if base.home.join("circle.json").exists() {
         ids.push("default".into());
@@ -111,19 +112,54 @@ pub(super) fn read_record(base: &Paths, id: &str) -> Option<Record> {
 }
 
 /// Adds the fields of one JSON object to another.
-pub(super) fn extend(out: &mut Value, more: Value) {
+pub(crate) fn extend(out: &mut Value, more: Value) {
     if let (Some(out), Value::Object(more)) = (out.as_object_mut(), more) {
         out.extend(more);
     }
 }
 
+/// A saved circle as its file has it, for showing only. It is kept while the file does not
+/// change, so nothing decides from it who may do what, and it can never be written back: the
+/// circle's own ID, which its invitations share, is not in it.
+pub(crate) struct Saved {
+    record: Record,
+    /// Worked out from the signatures when the file was read.
+    standing: admin::Standing,
+}
+
+impl Saved {
+    pub fn name(&self) -> &str {
+        &self.record.name
+    }
+
+    pub fn paused(&self) -> bool {
+        self.record.paused
+    }
+}
+
+/// The saved circle `id`; None when there is none, or its file is unreadable.
+pub(crate) fn saved(base: &Paths, id: &str) -> Option<Arc<Saved>> {
+    static SAVED: Cache<Saved> = Cache::new();
+    let file = circle_paths(base, id).ok()?.home.join("circle.json");
+    SAVED.get(&file, |raw| {
+        let mut record: Record = serde_json::from_slice(raw).ok()?;
+        let standing = record.standing();
+        record.circle = String::new();
+        Some(Saved { record, standing })
+    })
+}
+
 /// Lists all saved circle profiles (legacy `"default"` + `<home>/circles/*/`).
 pub fn list_circles(base: &Paths) -> Vec<Value> {
-    circle_ids(base)
-        .into_iter()
+    list_saved(base, &circle_ids(base))
+}
+
+pub(crate) fn list_saved(base: &Paths, ids: &[String]) -> Vec<Value> {
+    ids.iter()
         .map(|id| {
-            if let Some(r) = read_record(base, &id) {
-                let admin = admin::fields(&r, &r.standing(), &Default::default(), |_| false);
+            if let Some(saved) = saved(base, id) {
+                let r = &saved.record;
+                let admin = admin::fields(r, &saved.standing, &Default::default(), |_| false);
                 json!({
                     "id": id,
                     "name": r.name,
@@ -164,14 +200,21 @@ pub fn active_circle_id(base: &Paths) -> Option<String> {
     let saved = config::read_json::<AppFile>(&base.home.join("app.json"))
         .map(|f| f.active_circle)
         .unwrap_or_default();
-    if !saved.is_empty() {
-        if let Ok(cp) = circle_paths(base, &saved) {
-            if cp.home.join("circle.json").exists() {
-                return Some(saved);
-            }
-        }
+    pick_circle(base, &saved, || circle_ids(base))
+}
+
+/// The circle `app.json` names (`saved`) while it is there, else the first of `ids`.
+pub(crate) fn pick_circle(
+    base: &Paths,
+    saved: &str,
+    ids: impl FnOnce() -> Vec<String>,
+) -> Option<String> {
+    let there =
+        |id: &str| circle_paths(base, id).is_ok_and(|cp| cp.home.join("circle.json").exists());
+    if !saved.is_empty() && there(saved) {
+        return Some(saved.into());
     }
-    circle_ids(base).into_iter().next()
+    ids().into_iter().next()
 }
 
 pub fn configured(paths: &Paths) -> bool {
@@ -189,15 +232,17 @@ pub fn valid_circle(paths: &Paths) -> bool {
 }
 
 pub fn detect_mode(paths: &Paths) -> Mode {
-    let gw_paths = config::active_gateway_paths(paths);
-    let has_device_file = gw_paths.device().exists();
-    let has_valid_gateway = config::load(&gw_paths).is_ok();
-    let has_circle_file = configured(paths);
-    let has_valid_circle = valid_circle(paths);
-    let active = config::read_json::<AppFile>(&paths.home.join("app.json"))
-        .map(|f| f.active_connection)
-        .unwrap_or(ActiveConnection::Auto);
+    crate::home::Home::read(paths).mode
+}
 
+/// The mode of an app home with these profiles (`has_*_file`), usable or not (`has_valid_*`).
+pub(crate) fn mode_of(
+    has_device_file: bool,
+    has_valid_gateway: bool,
+    has_circle_file: bool,
+    has_valid_circle: bool,
+    active: ActiveConnection,
+) -> Mode {
     if has_circle_file
         && !has_valid_circle
         && (!has_valid_gateway || active == ActiveConnection::Circle)
@@ -261,14 +306,29 @@ pub fn device(paths: &Paths) -> Result<config::Device> {
 
 /// Safe, read-only offline summary of a specific Circle profile when not running.
 pub fn summary_in(base: &Paths, id: &str) -> Option<Value> {
-    let cp = circle_paths(base, id).ok()?;
-    let r: Record = config::read_json(&cp.home.join("circle.json"))?;
-    let standing = r.standing();
+    let saved = saved(base, id)?;
+    let app: AppFile = config::read_json(&base.home.join("app.json")).unwrap_or_default();
+    let logins = crate::login_finder::recent(base, &app.folders());
+    Some(summary_of(id, &saved, &logins))
+}
+
+/// The offline summary of a circle that was read already, with the logins found on this
+/// computer.
+pub(crate) fn summary_of(
+    id: &str,
+    saved: &Saved,
+    candidates: &[crate::login_finder::Candidate],
+) -> Value {
+    let Saved {
+        record: r,
+        standing,
+    } = saved;
+    let spent = r.ledger.totals();
     let peers: Vec<_> = r
         .peers
         .iter()
         .map(|(pid, p)| {
-            let stats = r.ledger.peer_stats(*pid);
+            let stats = spent.peer(pid);
             let mut out = json!({
                 "id": pid,
                 "phrase": p.phrase,
@@ -281,35 +341,27 @@ pub fn summary_in(base: &Paths, id: &str) -> Option<Value> {
                 "status": if p.approved { "Stopped" } else { "Verify phrase" },
                 "offers": Value::Null,
                 "active": 0,
-                "served": r.ledger.served(*pid),
-                "served_5h": stats["five_hours"],
-                "served_week": stats["week"],
-                "served_requests_5h": stats["requests_5h"],
-                "served_requests_week": stats["requests_week"],
-                "last_active_at": stats["last_active_at"],
-                "by_provider": stats["by_provider"],
+                "served": stats.week,
+                "served_5h": stats.five_hours,
+                "served_week": stats.week,
+                "served_requests_5h": stats.requests_5h,
+                "served_requests_week": stats.requests_week,
+                "last_active_at": stats.last_at,
+                "by_provider": stats.by_provider(),
                 "my_offers": [],
                 "my_offer_reason": Value::Null,
             });
-            admin::peer_fields(&standing, pid, p, &mut out);
+            admin::peer_fields(standing, pid, p, &mut out);
             out
         })
         .collect();
-    let app_file: AppFile = config::read_json(&base.home.join("app.json")).unwrap_or_default();
-    let manual: Vec<_> = app_file
-        .shared_folders
-        .iter()
-        .chain(&app_file.added_folders)
-        .cloned()
-        .collect();
-    let candidates = crate::login_finder::discover(&manual);
     let accounts: Vec<Value> = candidates
         .iter()
         .map(|c| {
             let p = c.folder.provider;
             let aid = c.id();
             let cfg = r.account_cfg(&aid, p, c.primary);
-            let (served_5h, served_week, requests_week) = r.ledger.account_stats(&aid, p);
+            let account = spent.account(&aid);
             let bench_until = r.ledger.bench_until(&aid, p);
             json!({
                 "id": aid,
@@ -329,16 +381,16 @@ pub fn summary_in(base: &Paths, id: &str) -> Option<Value> {
                 "reason": Value::Null,
                 "bench_until": bench_until,
                 "active": 0,
-                "served_5h": served_5h,
-                "served_week": served_week,
-                "requests_week": requests_week,
+                "served_5h": account.five_hours,
+                "served_week": account.week,
+                "requests_week": account.requests_week,
                 "quota": Value::Null,
                 "expires": Value::Null,
                 "renew_failed": false,
             })
         })
         .collect();
-    let mut usage = r.ledger.circle_stats();
+    let mut usage = spent.circle.to_json();
     usage["active_slots"] = json!(0);
     let mut out = json!({
         "circle_id": id,
@@ -362,9 +414,9 @@ pub fn summary_in(base: &Paths, id: &str) -> Option<Value> {
         "in_flight": [],
         "recent_activity": [],
     });
-    let admin = admin::fields(&r, &standing, &Default::default(), |_| false);
+    let admin = admin::fields(r, standing, &Default::default(), |_| false);
     extend(&mut out, admin);
-    Some(out)
+    out
 }
 
 pub fn summary(paths: &Paths) -> Option<Value> {
@@ -461,6 +513,32 @@ async fn handle(
         .into_response()
 }
 
+/// What the tray shows of a running circle.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Glance {
+    pub name: String,
+    pub shares: bool,
+    pub paused: bool,
+    /// At least one shared login can serve now.
+    pub ready: bool,
+    /// Another process runs it.
+    pub external: bool,
+}
+
+impl Glance {
+    /// From the page of a running circle ([`Service::snapshot`], or another process's).
+    pub fn of(page: &Value) -> Glance {
+        let some = |key: &str| page[key].as_array().is_some_and(|a| !a.is_empty());
+        Glance {
+            name: page["name"].as_str().unwrap_or("Private circle").into(),
+            shares: some("providers"),
+            paused: page["paused"].as_bool().unwrap_or(false),
+            ready: some("ready_logins"),
+            external: page["external"].as_bool().unwrap_or(false),
+        }
+    }
+}
+
 pub struct Service {
     pub(super) node: Arc<Node>,
     tasks: tokio::task::JoinSet<()>,
@@ -479,6 +557,18 @@ impl Service {
         v["external"] = json!(false);
         v["port"] = json!(self.port);
         v
+    }
+
+    /// What the tray shows of it, without building the whole page.
+    pub(crate) fn glance(&self) -> Glance {
+        let st = self.node.lock();
+        Glance {
+            name: st.record.name.clone(),
+            shares: !st.record.providers.is_empty(),
+            paused: st.record.paused,
+            ready: !st.runtime.logins.is_empty(),
+            external: false,
+        }
     }
 
     pub fn name(&self) -> String {

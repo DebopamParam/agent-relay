@@ -17,7 +17,8 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse as _, Response};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt as _;
 use protocol::messages::{MAX_HEADERS, MAX_HEADER_VALUE};
 use provider::Provider;
 use serde_json::json;
@@ -127,6 +128,38 @@ pub(crate) async fn circle(key: &str, node: &Arc<crate::circle::Node>, req: Requ
     request(key, None, Some(node), req).await
 }
 
+/// A request's body of at most `most` bytes. None as soon as it is known to be longer, from
+/// its given length or by reading: no more of it than that is ever kept. (None too when it
+/// breaks off; nobody hears the answer then.)
+async fn read_body(headers: &HeaderMap, body: Body, most: usize) -> Option<Bytes> {
+    let given = headers.get("content-length");
+    let given = given.and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+    let mut chunks = body.into_data_stream();
+    if given.is_none_or(|n| n <= most) {
+        let mut buf = BytesMut::with_capacity(given.unwrap_or(0));
+        loop {
+            match chunks.next().await {
+                None => return Some(buf.freeze()),
+                Some(Err(_)) => return None,
+                Some(Ok(chunk)) if chunk.len() > most - buf.len() => break,
+                Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
+            }
+        }
+    }
+    // The answer goes out now. A client that is still sending would lose it to a connection
+    // reset if the port closed on it, so the rest is taken in, within limits, and dropped.
+    tokio::spawn(tokio::time::timeout(BODY_TIMEOUT, async move {
+        let mut left = protocol::frame::MAX_BODY;
+        while let Some(Ok(chunk)) = chunks.next().await {
+            match left.checked_sub(chunk.len()) {
+                Some(rest) => left = rest,
+                None => break,
+            }
+        }
+    }));
+    None
+}
+
 async fn request(
     expected: &str,
     gateway: Option<&Proxy>,
@@ -174,12 +207,17 @@ async fn request(
     // VictoriaLogs), the donor's, error reports, and the response header.
     let rid = protocol::new_request_id();
     let name = provider.name();
-    let body = axum::body::to_bytes(body, protocol::frame::MAX_BODY);
+    let (most, too_large) = if circle.is_some() {
+        (crate::circle::BODY, crate::circle::TOO_LARGE)
+    } else {
+        (protocol::frame::MAX_BODY, "Request too large")
+    };
+    let body = read_body(&parts.headers, body, most);
     let body = match tokio::time::timeout(BODY_TIMEOUT, body).await {
-        Ok(Ok(body)) => body,
-        Ok(Err(_)) => {
+        Ok(Some(body)) => body,
+        Ok(None) => {
             crate::say(&format!("✗ {rid}  {name}  request too large"));
-            return with_rid(fail(413, "Request too large"), &rid);
+            return with_rid(fail(413, too_large), &rid);
         }
         Err(_) => {
             crate::say(&format!("✗ {rid}  {name}  request body never finished"));

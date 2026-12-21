@@ -343,6 +343,81 @@ async fn pages_of_other_sites_cannot_use_the_local_port() {
     s.stop().await;
 }
 
+/// Too large for a circle: refused while it arrives, not after all of it was kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_over_the_limit_is_refused_while_it_arrives() {
+    let mut tasks = JoinSet::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("me");
+    let me = node(Paths { home }, 0, &mut tasks, Default::default()).await;
+    const CHUNK: usize = 64 * 1024;
+    let read = Arc::new(AtomicUsize::new(0));
+    // Arrives in pieces, without end, and counts what is taken of it.
+    let endless = |given: Option<usize>, key: &str| {
+        let read = read.clone();
+        read.store(0, SeqCst);
+        let chunks = futures_util::stream::repeat_with(move || {
+            read.fetch_add(CHUNK, SeqCst);
+            Ok::<_, std::io::Error>(vec![b' '; CHUNK])
+        });
+        // Once refused, the rest is dropped slowly enough to see when the answer came.
+        let chunks = futures_util::StreamExt::then(chunks, |c| async {
+            sleep(Duration::from_millis(1)).await;
+            c
+        });
+        let mut req = Request::post("/v1/responses").header("authorization", key);
+        if let Some(n) = given {
+            req = req.header("content-length", n);
+        }
+        req.body(Body::from_stream(chunks)).unwrap()
+    };
+    let refused = |given| {
+        let req = endless(given, "Bearer local");
+        let (me, read) = (me.clone(), read.clone());
+        async move {
+            let res = proxy::circle("local", &me, req).await;
+            let taken = read.load(SeqCst);
+            assert_eq!(res.status(), 413);
+            assert!(res.headers().contains_key(protocol::REQUEST_ID_HEADER));
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            assert!(String::from_utf8_lossy(&body).contains("limited to 4 MiB"));
+            taken
+        }
+    };
+    let slack = 32 * CHUNK;
+    let taken = refused(None).await;
+    assert!(
+        (request::BODY..request::BODY + slack).contains(&taken),
+        "{taken}"
+    );
+    let taken = refused(Some(request::BODY + 1)).await;
+    assert!(taken < slack, "its length says enough: {taken}");
+    // A stranger is turned away before any of it is read.
+    let res = proxy::circle("local", &me, endless(None, "Bearer other")).await;
+    assert_eq!((res.status().as_u16(), read.load(SeqCst)), (401, 0));
+
+    // Exactly the limit is not too large; the policy looks at it.
+    let full = Request::post("/v1/responses")
+        .header("authorization", "Bearer local")
+        .body(Body::from(vec![b' '; request::BODY]))
+        .unwrap();
+    assert_ne!(proxy::circle("local", &me, full).await.status(), 413);
+
+    // Over a real connection, a client that sends all of it first still gets the answer.
+    let base = Paths {
+        home: tmp.path().join("service"),
+    };
+    let create = json!({"op":"create","name":"x"});
+    let s = start(&base, "default", create).await.unwrap();
+    let local = config::local_settings(&base, false).unwrap().local_key;
+    let head = format!("POST /v1/responses HTTP/1.1\r\nauthorization: Bearer {local}");
+    let body = " ".repeat(8 * 1024 * 1024);
+    let mut c = raw(s.port, &head, &body, body.len()).await;
+    assert_eq!(status(&mut c).await, 413);
+    s.stop().await;
+    tasks.shutdown().await;
+}
+
 fn spent(peer: EndpointId, tokens: u64) -> admission::Ledger {
     serde_json::from_value(json!({"charges":[{"peer":peer,"at":now() - 10,"id":"one",
         "tokens":tokens,"provider":"codex","account_id":"codex","input_tokens":0,"output_tokens":0}],
