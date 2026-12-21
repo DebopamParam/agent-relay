@@ -23,7 +23,7 @@ use provider::Provider;
 use serde_json::json;
 use std::io;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 
 /// Headers not passed on: hop-by-hop, and the local key the agent sends.
@@ -47,6 +47,9 @@ pub struct Proxy {
     pub key: String,
     pub paths: Paths,
 }
+
+/// How long an app on this computer may take to send a request's body.
+const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Listens on loopback only, never another address.
 pub async fn bind(port: u16) -> io::Result<TcpListener> {
@@ -131,6 +134,9 @@ async fn request(
     req: Request,
 ) -> Response {
     let (parts, body) = req.into_parts();
+    if !crate::web::origin_ok(&parts.headers) {
+        return fail(403, "Not for web pages");
+    }
     // Only the agent this proxy was started for holds the local key.
     let key = local_key(&parts.headers);
     if !protocol::ct_eq(key.as_bytes(), expected.as_bytes()) {
@@ -168,9 +174,17 @@ async fn request(
     // VictoriaLogs), the donor's, error reports, and the response header.
     let rid = protocol::new_request_id();
     let name = provider.name();
-    let Ok(body) = axum::body::to_bytes(body, protocol::frame::MAX_BODY).await else {
-        crate::say(&format!("✗ {rid}  {name}  request too large"));
-        return with_rid(fail(413, "Request too large"), &rid);
+    let body = axum::body::to_bytes(body, protocol::frame::MAX_BODY);
+    let body = match tokio::time::timeout(BODY_TIMEOUT, body).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => {
+            crate::say(&format!("✗ {rid}  {name}  request too large"));
+            return with_rid(fail(413, "Request too large"), &rid);
+        }
+        Err(_) => {
+            crate::say(&format!("✗ {rid}  {name}  request body never finished"));
+            return with_rid(fail(408, "The request body did not arrive in time"), &rid);
+        }
     };
     let headers = pass_headers(&parts.headers);
     let is_check = headers

@@ -13,8 +13,14 @@ use tokio::task::JoinSet;
 use tokio::time::sleep;
 use upstream::net;
 
+mod governance;
+mod reliability;
+
 #[derive(Default)]
 struct ProviderState {
+    /// Answer with this status instead, at once or after `release`.
+    fail: AtomicUsize,
+    gate_fail: AtomicBool,
     bench: AtomicBool,
     count: AtomicUsize,
     active: AtomicUsize,
@@ -42,6 +48,23 @@ async fn upstream(state: Arc<ProviderState>, req: Request) -> Response {
     }
     if path.ends_with("retrieveUserQuotaSummary") {
         return json!({"buckets":[{"bucketId":"gemini-5h","displayName":"short","remainingFraction":1.0},{"bucketId":"gemini-weekly","displayName":"week","remainingFraction":1.0}]}).to_string().into_response();
+    }
+    let fail = state.fail.load(SeqCst);
+    if fail != 0 {
+        state.count.fetch_add(1, SeqCst);
+        if state.gate_fail.load(SeqCst) {
+            state.active.fetch_add(1, SeqCst);
+            state.release.notified().await;
+        }
+        let status = axum::http::StatusCode::from_u16(fail as u16).unwrap();
+        return (status, "{}").into_response();
+    }
+    if path.ends_with("count_tokens") {
+        return (
+            [("content-type", "application/json")],
+            r#"{"input_tokens":12}"#,
+        )
+            .into_response();
     }
     let bytes = axum::body::to_bytes(req.into_body(), 1 << 20)
         .await
@@ -127,6 +150,21 @@ async fn node(
     tasks: &mut JoinSet<()>,
     state: Arc<ProviderState>,
 ) -> Arc<Node> {
+    let init = Init {
+        name: "Friday".into(),
+        circle: Some("test-circle".into()),
+        ..Default::default()
+    };
+    node_in(paths, init, n, tasks, state).await
+}
+
+async fn node_in(
+    paths: Paths,
+    init: Init,
+    n: usize,
+    tasks: &mut JoinSet<()>,
+    state: Arc<ProviderState>,
+) -> Arc<Node> {
     let l = proxy::bind(0).await.unwrap();
     let target = net::Target::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
     tasks.spawn(async move {
@@ -159,14 +197,9 @@ async fn node(
     ] {
         config::write_json(&logins.file(p), &data).unwrap();
     }
-    let mut node = Node::open(
-        &paths,
-        Some(("Friday".into(), "test-circle".into())),
-        logins,
-        true,
-    )
-    .await
-    .unwrap();
+    let mut node = Node::open_in(&paths, &paths, Some(init), logins, true)
+        .await
+        .unwrap();
     Arc::get_mut(&mut Arc::get_mut(&mut node).unwrap().donor)
         .unwrap()
         .use_standin(target);
@@ -438,12 +471,14 @@ async fn ten_peers() {
         .contains("unauthorized"));
     let paths = n[7].donor.paths.clone();
     let logins = n[7].donor.logins.clone();
-    assert!(Node::open(&paths, None, logins.clone(), true)
+    assert!(Node::open_in(&paths, &paths, None, logins.clone(), true)
         .await
         .is_err());
     tasks.shutdown().await;
     drop(nodes);
-    let restarted = Node::open(&paths, None, logins, true).await.unwrap();
+    let restarted = Node::open_in(&paths, &paths, None, logins, true)
+        .await
+        .unwrap();
     assert!(!restarted.lock().record.peers.contains_key(&revoked));
     assert!(restarted.lock().record.ledger.served(revoked) > 128000);
 }

@@ -9,7 +9,8 @@
 //! The command runs from an empty directory with stdin closed and a 60 s limit. Success is
 //! the expiry in the file moving later, not the exit code. If it did not move, the device
 //! tells the gateway (`renew_failed` in `status`, shown as "login could not be renewed") and
-//! does not try that login again until its file changes: no retry loop.
+//! tries that login again after 1, 5, 15 and then every 30 minutes, or as soon as its file
+//! changes: a failure while the network was down must not end sharing for good.
 //!
 //! Never on a copy of the login: renewing a copy logs the real one out. The app never
 //! writes the credential files; only the agent's own CLI does.
@@ -28,6 +29,9 @@ pub const WINDOW_SECONDS: f64 = 300.0;
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the expiries are looked at.
 pub const CHECK: Duration = Duration::from_secs(30);
+
+/// Seconds until the next try after the first, second, third and any later failure.
+const RETRY: [f64; 4] = [60.0, 300.0, 900.0, 1800.0];
 
 /// The CLIs to run, from `RELAY_CODEX_BIN` and `RELAY_CLAUDE_BIN` or the PATH.
 #[derive(Clone, Debug)]
@@ -62,16 +66,24 @@ pub enum Outcome {
     Renewed,
     /// Tried, and the expiry did not move.
     Failed,
-    /// Failed before at this same expiry: not tried again.
+    /// Failed before at this same expiry: not tried again yet.
     Skipped,
+}
+
+/// The failed renewals of one login, at one expiry.
+struct Failure {
+    expiry: f64,
+    attempts: usize,
+    next_try: f64,
+    /// The provider had refused the token, so it is renewed whatever its expiry says.
+    rejected: bool,
 }
 
 /// Renews logins near their expiry, one at a time.
 pub struct Renewer {
     pub logins: Logins,
     pub commands: Commands,
-    /// provider → the expiry a renewal failed at.
-    failed: HashMap<Provider, f64>,
+    failed: HashMap<Provider, Failure>,
     claude_implicit: Option<bool>,
 }
 
@@ -99,16 +111,22 @@ impl Renewer {
         self.check_login(provider, now, false).await
     }
 
-    async fn check_login(&mut self, provider: Provider, now: f64, rejected: bool) -> Outcome {
+    async fn check_login(&mut self, provider: Provider, now: f64, mut rejected: bool) -> Outcome {
         let Some(before) = self.logins.expiry(provider) else {
             self.failed.remove(&provider);
             return Outcome::Fine;
         };
-        if let Some(at) = self.failed.get(&provider) {
-            if *at == before {
-                return Outcome::Skipped;
+        let mut attempts = 0;
+        if let Some(failure) = self.failed.get(&provider) {
+            if failure.expiry == before {
+                if now < failure.next_try {
+                    return Outcome::Skipped;
+                }
+                attempts = failure.attempts;
+                rejected |= failure.rejected;
+            } else {
+                self.failed.remove(&provider); // the file changed: the person or the agent renewed it
             }
-            self.failed.remove(&provider); // the file changed: the person or the agent renewed it
         }
         // ACP refreshes expired access tokens, so checking an unexpired Antigravity
         // login would mark it as failed before the CLI has a reason to renew it.
@@ -118,22 +136,38 @@ impl Renewer {
             return Outcome::Fine;
         }
         crate::say(&format!(
-            "the {} login expires soon; renewing it with the agent's own CLI",
-            provider.name()
+            "the {} login {}; renewing it with the agent's own CLI",
+            provider.name(),
+            if rejected {
+                "was refused by the provider"
+            } else {
+                "expires soon"
+            }
         ));
         self.run(provider).await;
         match self.logins.expiry(provider) {
             Some(after) if after > before => {
+                self.failed.remove(&provider);
                 crate::say(&format!("✓ the {} login was renewed", provider.name()));
                 Outcome::Renewed
             }
             _ => {
+                let wait = RETRY[attempts.min(RETRY.len() - 1)];
                 crate::say(&format!(
-                    "✗ the {} login could not be renewed. Open {} once on this device.",
+                    "✗ the {} login could not be renewed. Trying again in {:.0} min; or open {} once on this device.",
                     provider.name(),
+                    wait / 60.0,
                     provider.name()
                 ));
-                self.failed.insert(provider, before);
+                self.failed.insert(
+                    provider,
+                    Failure {
+                        expiry: before,
+                        attempts: attempts + 1,
+                        next_try: now + wait,
+                        rejected,
+                    },
+                );
                 Outcome::Failed
             }
         }
@@ -464,8 +498,27 @@ printf '{{"claudeAiOauth":{{"accessToken":"sk-ant-oat-test-456","expiresAt":{lat
         );
         assert_eq!(r.check(Provider::Claude, now).await, Outcome::Failed);
         assert_eq!(r.failed(), vec![Provider::Claude]);
-        // No retry loop: the same expiry is not tried again...
-        assert_eq!(r.check(Provider::Claude, now).await, Outcome::Skipped);
+        // No tight loop: the same expiry waits 1, 5, 15, then 30 minutes between tries...
+        let mut at = now;
+        for minutes in [1.0, 5.0, 15.0, 30.0, 30.0] {
+            assert_eq!(
+                r.check(Provider::Claude, at + minutes * 60.0 - 1.0).await,
+                Outcome::Skipped
+            );
+            at += minutes * 60.0;
+            assert_eq!(r.check(Provider::Claude, at).await, Outcome::Failed);
+            assert_eq!(r.failed(), vec![Provider::Claude]);
+        }
+        // ...and the next one can succeed on the same expiry, once the cause is gone.
+        r.commands.claude = dir.path().join("claude-renews");
+        assert_eq!(
+            r.check(Provider::Claude, at + 1800.0).await,
+            Outcome::Renewed
+        );
+        assert!(r.failed().is_empty());
+        claude_file(&claude_dir, (now + 60.0) * 1000.0);
+        r.commands.claude = dir.path().join("claude-stuck");
+        assert_eq!(r.check(Provider::Claude, now).await, Outcome::Failed);
         // ...until the file changes.
         claude_file(&claude_dir, (now + 3600.0) * 1000.0);
         assert_eq!(r.check(Provider::Claude, now).await, Outcome::Fine);

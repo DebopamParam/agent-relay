@@ -76,7 +76,86 @@ impl AccountBlock {
     }
 }
 
+/// `<base>/circle/ledger.json`: what circles that were left had already spent, held under its
+/// own lock while one circle hands it over and another takes it.
+pub(super) struct Shared {
+    path: std::path::PathBuf,
+    _lock: std::fs::File,
+}
+
+impl Shared {
+    pub fn open(base: &Paths) -> Result<Self> {
+        let dir = base.home.join("circle");
+        config::make_dir(&dir).map_err(storage)?;
+        let lock = config::lock_file(&dir.join("ledger.lock")).map_err(storage)?;
+        lock.lock().map_err(storage)?;
+        Ok(Self {
+            path: dir.join("ledger.json"),
+            _lock: lock,
+        })
+    }
+
+    /// None: nothing was carried over. A damaged file is an error, never an empty one: read as
+    /// empty, it would lift the caps and 429 waits it records.
+    pub fn read(&self) -> Result<Option<Ledger>> {
+        config::read_state(&self.path).map_err(|e| {
+            format!(
+                "The usage record of your earlier circles {e}, so past spending cannot be counted. Restore {} from a backup, or delete it to count from zero.",
+                self.path.display()
+            )
+        })
+    }
+
+    /// Adds a left circle's spending. The circle's own file may go only after this.
+    pub fn add(&self, ledger: Ledger) -> Result<()> {
+        let mut all = self.read()?.unwrap_or_default();
+        all.merge(ledger);
+        all.prune();
+        if all.is_empty() {
+            return Ok(());
+        }
+        config::write_json(&self.path, &all)
+            .map_err(|_| "Cannot save this circle's usage record, so nothing was removed.".into())
+    }
+
+    pub fn remove(self) {
+        // Left behind, its charges are known by their IDs and count once.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 impl Ledger {
+    /// Takes in another record: each charge once, at its larger size, and the later waits.
+    pub(super) fn merge(&mut self, other: Ledger) {
+        let mut seen: HashMap<String, usize> = self
+            .charges
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id.clone(), i))
+            .collect();
+        for c in other.charges {
+            match seen.get(&c.id) {
+                Some(&i) => {
+                    if c.tokens > self.charges[i].tokens {
+                        self.charges[i] = c;
+                    }
+                }
+                None => {
+                    seen.insert(c.id.clone(), self.charges.len());
+                    self.charges.push(c);
+                }
+            }
+        }
+        for (p, until) in other.bench {
+            let at = self.bench.entry(p).or_default();
+            *at = until.max(*at);
+        }
+        for (id, until) in other.account_bench {
+            let at = self.account_bench.entry(id).or_default();
+            *at = until.max(*at);
+        }
+    }
+
     pub(super) fn prune(&mut self) {
         let t = now();
         self.charges.retain(|c| c.at + WEEK > t);
@@ -307,6 +386,17 @@ fn push_activity(buf: &mut VecDeque<ActivityEvent>, ev: ActivityEvent) {
 }
 
 impl Reservation<'_> {
+    /// Takes the charge back. Only for a request that certainly cost nothing: it never left
+    /// this device, or the provider refused it outright. Everything else keeps its charge.
+    pub fn release(&mut self, status: &str) -> Result<()> {
+        self.settle(Usage::default(), None, status)?;
+        let mut st = self.node.lock();
+        self.node.update(&mut st, |r| {
+            r.ledger.charges.retain(|c| c.id != self.id);
+            Ok(())
+        })
+    }
+
     pub fn settle(&mut self, usage: Usage, bench: Option<u64>, status: &str) -> Result<()> {
         self.settled = true;
         let total = usage.input.saturating_add(usage.output);
@@ -349,7 +439,15 @@ impl Reservation<'_> {
     }
 }
 
-pub(super) fn cost(provider: Provider, bytes: usize) -> u64 {
+pub(super) fn cost(provider: Provider, path: &str, bytes: usize) -> u64 {
+    // Counting tokens runs no model, so there is no output to allow for.
+    if path
+        .split('?')
+        .next()
+        .is_some_and(|p| p.ends_with("/count_tokens"))
+    {
+        return bytes as u64;
+    }
     // Charge canonical bytes as input plus an output allowance. Codex has no
     // configurable output cap in the Responses subscription API.
     bytes as u64
@@ -634,7 +732,8 @@ impl Node {
             .iter()
             .copied()
             .filter(|&p| {
-                self.peer_can_fit(st, id, cost(p, 1)) && !self.eligible_accounts(st, p).is_empty()
+                self.peer_can_fit(st, id, cost(p, "", 1))
+                    && !self.eligible_accounts(st, p).is_empty()
             })
             .collect()
     }
@@ -659,7 +758,7 @@ impl Node {
         if !any_enabled {
             return Some("No accounts enabled for sharing".into());
         }
-        let min_cost = cost(Provider::Claude, 1);
+        let min_cost = cost(Provider::Claude, "", 1);
         if friend.custom_limits && !r.ledger.fits(Some(id), friend.limits, min_cost) {
             return Some("Member's custom token cap reached".into());
         }
@@ -696,12 +795,11 @@ impl Node {
         &self,
         conn: &Connection,
         p: Provider,
-        bytes: usize,
+        tokens: u64,
         exclude: &[String],
     ) -> Result<Reservation<'_>> {
         let mut st = self.lock();
         let peer = conn.remote_id();
-        let tokens = cost(p, bytes);
         if !st.current(conn) || !self.peer_can_fit(&st, peer, tokens) {
             return Err("Busy".into());
         }

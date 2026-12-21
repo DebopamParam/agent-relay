@@ -104,6 +104,8 @@ pub struct Session {
     pub panel_port: Option<u16>,
     runner: JoinHandle<Fatal>,
     tasks: Vec<JoinHandle<()>>,
+    /// Held while this session shares, so that no circle shares the same logins.
+    active: Option<config::ActivePool>,
 }
 
 impl Session {
@@ -120,6 +122,11 @@ impl Session {
         if opts.serve && !device.uses() {
             return Err(StartError::NotInvitedToUse);
         }
+        let active = if opts.share {
+            Some(take_logins(paths).await.map_err(StartError::Other)?)
+        } else {
+            None
+        };
         let mut tasks = Vec::new();
         let settings = Settings {
             slots: opts.slots.clamp(1, protocol::messages::MAX_SLOTS),
@@ -275,6 +282,7 @@ impl Session {
             panel_port,
             runner,
             tasks,
+            active,
         })
     }
 
@@ -299,6 +307,21 @@ impl Session {
         for donor in self.link.donor.iter().chain(self.link.accounts.values()) {
             donor.drop_all();
         }
+        drop(self.active);
+    }
+}
+
+/// Takes the logins for the active gateway. A circle that was just stopped may need a moment
+/// to let go.
+async fn take_logins(paths: &Paths) -> Result<config::ActivePool, String> {
+    let id = config::active_gateway_id(paths).unwrap_or_else(|| "default".into());
+    let mut left = 20;
+    loop {
+        match config::ActivePool::gateway(paths, &id) {
+            Err(_) if left > 0 => left -= 1,
+            other => return other,
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

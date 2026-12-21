@@ -39,6 +39,8 @@ pub const PING: Duration = Duration::from_secs(10);
 /// A socket that brought nothing for this long is taken for dead.
 pub const IDLE: Duration = Duration::from_secs(35);
 const HANDSHAKE: Duration = Duration::from_secs(10);
+/// Longest a gateway may take to answer the WebSocket upgrade.
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(15);
 const OUTBOX: usize = 256;
 /// Consumer acks are sent once this much is passed on, or when the stream's queue is empty.
 pub const ACK_BATCH: u64 = 64 * 1024;
@@ -587,10 +589,15 @@ impl Link {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME))
             .max_frame_size(Some(MAX_FRAME));
-        let (ws, _) =
-            tokio_tungstenite::client_async_with_config(self.ws_url(), stream, Some(config))
-                .await
-                .map_err(|e| short_error(&e.to_string()))?;
+        // A gateway (or a proxy in front of it) that takes the connection and never answers the
+        // upgrade must not hold the link: without this it would neither connect nor retry.
+        let (ws, _) = tokio::time::timeout(
+            UPGRADE_TIMEOUT,
+            tokio_tungstenite::client_async_with_config(self.ws_url(), stream, Some(config)),
+        )
+        .await
+        .map_err(|_| "no answer to the upgrade".to_string())?
+        .map_err(|e| short_error(&e.to_string()))?;
         let (mut sink, mut stream) = ws.split();
 
         // challenge → hello → welcome
@@ -1161,7 +1168,7 @@ fn short_error(text: &str) -> String {
     text.chars().take(120).collect()
 }
 
-fn jitter() -> f64 {
+pub(crate) fn jitter() -> f64 {
     let mut b = [0u8; 2];
     let _ = getrandom(&mut b);
     f64::from(u16::from_le_bytes(b)) / 65535.0

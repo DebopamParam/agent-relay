@@ -37,12 +37,31 @@ pub(super) enum Hello {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Summary {
+pub(super) struct Summary {
     approved: bool,
     offers: Vec<Provider>,
     address: EndpointAddr,
     #[serde(default)]
     claims: Vec<AccountClaim>,
+    // From v0.2.6, to approved friends only. Older apps ignore these. The documents are kept
+    // as sent, so that one that does not read cannot end the connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) name: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) gov_have: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) governance: Option<Value>,
+}
+
+/// How long a connection may say nothing before a new one from the same friend replaces it.
+/// A heartbeat comes every two seconds.
+const SILENT: Duration = Duration::from_secs(8);
+
+/// The wait before calling a friend again: 2 s, doubled for each call that failed, at most a
+/// minute, and spread so that a circle does not call all at once.
+fn redial(failures: u32) -> Duration {
+    let base = 2f64.powi(failures.clamp(1, 6) as i32).min(60.0);
+    Duration::from_secs_f64((base * (0.75 + crate::link::jitter() * 0.5)).min(60.0))
 }
 
 impl Node {
@@ -51,6 +70,7 @@ impl Node {
         tasks.spawn(self.clone().check_logins());
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         let mut dialing: HashMap<EndpointId, tokio::task::AbortHandle> = HashMap::new();
+        let mut waiting: HashMap<EndpointId, (u32, Instant)> = HashMap::new();
         loop {
             tokio::select! {
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
@@ -65,8 +85,20 @@ impl Node {
                 _ = tick.tick() => {
                     dialing.retain(|_, handle| !handle.is_finished());
                     let st = self.lock();
+                    waiting.retain(|id, _| st.record.peers.contains_key(id));
                     for (&id, peer) in &st.record.peers {
-                        if st.runtime.live.contains_key(&id) || dialing.contains_key(&id) { continue; }
+                        if st.runtime.live.contains_key(&id) {
+                            waiting.remove(&id);
+                            continue;
+                        }
+                        let (failures, next) = waiting.get(&id).copied().unwrap_or((0, Instant::now()));
+                        // A friend whose device removed this one is not called: it calls, or
+                        // the two pair again.
+                        if dialing.contains_key(&id) || peer.revoked_by_remote || next > Instant::now() {
+                            continue;
+                        }
+                        let failures = failures.saturating_add(1);
+                        waiting.insert(id, (failures, Instant::now() + redial(failures)));
                         dialing.insert(id, tasks.spawn(self.clone().dial(peer.addr.clone())));
                     }
                 }
@@ -91,7 +123,7 @@ impl Node {
                 let _ = tx.finish();
                 let _ = timeout(IO, tx.stopped()).await;
             }
-            Hello::Connect => self.connected(conn, tx, rx).await,
+            Hello::Connect => self.connected(conn, tx, rx, true).await,
         }
     }
 
@@ -100,17 +132,27 @@ impl Node {
         if addr.id < self.endpoint.id() {
             tokio::time::sleep(Duration::from_millis(600)).await;
         }
-        if self.lock().runtime.live.contains_key(&addr.id) {
+        // Connected or removed in the meantime.
+        let id = addr.id;
+        let wanted = || {
+            let st = self.lock();
+            st.record.peers.contains_key(&id) && !st.runtime.live.contains_key(&id)
+        };
+        if !wanted() {
             return;
         }
         let Ok(Ok(conn)) = timeout(IO, self.endpoint.connect(addr, ALPN)).await else {
             return;
         };
+        if !wanted() {
+            conn.close(code::DUPLICATE.into(), b"duplicate");
+            return;
+        }
         let Ok(Ok((mut tx, rx))) = timeout(IO, conn.open_bi()).await else {
             return;
         };
         if write(&mut tx, &Hello::Connect).await.is_ok() {
-            self.connected(conn, tx, rx).await;
+            self.connected(conn, tx, rx, false).await;
         }
     }
 
@@ -145,7 +187,7 @@ impl Node {
                 let st = self.lock();
                 (
                     st.record.clone(),
-                    st.record.revision,
+                    st.record.settings_revision,
                     st.runtime.candidates.clone(),
                 )
             };
@@ -366,13 +408,38 @@ impl Node {
         }
     }
 
-    async fn connected(self: Arc<Self>, conn: Connection, mut tx: SendStream, mut rx: RecvStream) {
+    async fn connected(
+        self: Arc<Self>,
+        conn: Connection,
+        mut tx: SendStream,
+        mut rx: RecvStream,
+        incoming: bool,
+    ) {
         let id = conn.remote_id();
         {
             let mut st = self.lock();
-            if !st.record.peers.contains_key(&id) || st.runtime.live.contains_key(&id) {
-                conn.close(1u32.into(), b"unauthorized");
+            let Some(peer) = st.record.peers.get(&id) else {
+                conn.close(code::REVOKED.into(), b"unauthorized");
                 return;
+            };
+            let back = peer.revoked_by_remote;
+            if let Some(old) = st.runtime.live.get(&id) {
+                if old.conn.close_reason().is_none() && old.at.elapsed() < SILENT {
+                    conn.close(code::DUPLICATE.into(), b"duplicate");
+                    return;
+                }
+                // The friend is calling from a new connection while the old one says nothing:
+                // it restarted or changed networks. Both ends prove their key, so the new one
+                // is as good.
+                old.conn.close(code::DUPLICATE.into(), b"replaced");
+            }
+            if incoming && back {
+                let _ = self.update_settings(&mut st, |r| {
+                    if let Some(p) = r.peers.get_mut(&id) {
+                        p.revoked_by_remote = false;
+                    }
+                    Ok(())
+                });
             }
             st.runtime.live.insert(
                 id,
@@ -382,6 +449,8 @@ impl Node {
                     claims: vec![],
                     at: Instant::now(),
                     remote_approved: false,
+                    serving: watch::channel(0).0,
+                    using: watch::channel(0).0,
                 },
             );
         }
@@ -406,11 +475,49 @@ impl Node {
                 }
             }
         }
-        conn.close(0u32.into(), b"offline");
+        // Why the other side closed, before this side adds its own reason.
+        let removed = matches!(
+            conn.close_reason(),
+            Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
+                if c.error_code == code::REVOKED.into()
+        );
+        conn.close(code::OFFLINE.into(), b"offline");
         let mut st = self.lock();
         if st.current(&conn) {
             st.runtime.live.remove(&id);
         }
+        let known = st.record.peers.get(&id);
+        if removed && known.is_some_and(|p| !p.revoked_by_remote) {
+            crate::say(&format!(
+                "○ circle: friend {} no longer has this device",
+                &id.to_string()[..8]
+            ));
+            let _ = self.update_settings(&mut st, |r| {
+                if let Some(p) = r.peers.get_mut(&id) {
+                    p.revoked_by_remote = true;
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// This device's address, or the last one it had. Waits a little when there was never one.
+    async fn last_address(&self) -> Result<EndpointAddr> {
+        for _ in 0..20 {
+            let known = {
+                let current = self.address();
+                let mut st = self.lock();
+                if let Ok(address) = current {
+                    st.runtime.address = Some(address);
+                }
+                st.runtime.address.clone()
+            };
+            if let Some(address) = known {
+                return Ok(address);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        self.address()
     }
 
     async fn heartbeat(
@@ -421,14 +528,30 @@ impl Node {
     ) -> Result<()> {
         let id = conn.remote_id();
         loop {
+            // A relay that is away for a moment is no reason to drop a working connection.
+            let address = self.last_address().await?;
             let summary = {
-                let st = self.lock();
-                let p = st.record.peers.get(&id).ok_or("revoked")?;
+                let mut st = self.lock();
+                let approved = st.record.peers.get(&id).ok_or("revoked")?.approved;
+                // Before the four words are compared, a friend learns nothing but an address.
+                let (gov_have, governance) = if approved {
+                    self.governance_for(&mut st, id)
+                } else {
+                    (None, None)
+                };
                 Summary {
-                    approved: p.approved,
+                    approved,
                     offers: self.offers(&st, id),
-                    address: self.address()?,
-                    claims: self.local_claims(&st),
+                    address,
+                    claims: if approved {
+                        self.local_claims(&st)
+                    } else {
+                        vec![]
+                    },
+                    name: (approved && !st.record.my_name.is_empty())
+                        .then(|| json!(st.record.my_name)),
+                    gov_have,
+                    governance,
                 }
             };
             let remote: Summary = timeout(IO, async {
@@ -444,17 +567,33 @@ impl Node {
             {
                 return Err(failed(()));
             }
-            let addr = self.checked_addr(remote.address)?;
+            // An address this device cannot use changes nothing: the last good one stays.
+            let addr = self.checked_addr(remote.address).ok();
+            let name = remote.name.as_ref().and_then(Value::as_str);
+            let name = name.map(admin::clean_name).filter(|n| !n.is_empty());
             {
                 let mut st = self.lock();
                 if !st.current(conn) {
                     return Err(failed(()));
                 }
-                if st.record.peers[&id].addr != addr {
+                let peer = st.record.peers.get(&id).ok_or("revoked")?;
+                let approved = peer.approved;
+                let addr = addr.filter(|a| peer.addr != *a);
+                let name = name.filter(|n| approved && peer.remote_name.as_ref() != Some(n));
+                if addr.is_some() || name.is_some() {
                     self.update(&mut st, |r| {
-                        r.peers.get_mut(&id).ok_or("revoked")?.addr = addr;
+                        let peer = r.peers.get_mut(&id).ok_or("revoked")?;
+                        if let Some(addr) = addr {
+                            peer.addr = addr;
+                        }
+                        if name.is_some() {
+                            peer.remote_name = name;
+                        }
                         Ok(())
                     })?;
+                }
+                if approved {
+                    let _ = self.governance_from(&mut st, id, remote.gov_have, remote.governance);
                 }
                 let live = st.runtime.live.get_mut(&id).ok_or("revoked")?;
                 live.at = Instant::now();
@@ -472,5 +611,25 @@ impl State {
             .live
             .get(&conn.remote_id())
             .is_some_and(|l| l.conn.stable_id() == conn.stable_id())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_friend_that_is_away_is_called_less_and_less() {
+        for (failures, low, high) in [
+            (1, 1.5, 2.5),
+            (3, 6.0, 10.0),
+            (6, 45.0, 60.0),
+            (99, 45.0, 60.0),
+        ] {
+            for _ in 0..50 {
+                let wait = redial(failures).as_secs_f64();
+                assert!((low..=high).contains(&wait), "{failures}: {wait}");
+            }
+        }
     }
 }

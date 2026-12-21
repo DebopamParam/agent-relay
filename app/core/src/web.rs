@@ -156,6 +156,28 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     port_ok && (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
 }
 
+/// A browser names the page a request comes from in `Origin`. When it is there, it must be this
+/// very server, as the person reached it: `http://` and the same loopback host and port as
+/// `Host` (so a page on another local port, or a public site, is refused while an SSH forward
+/// onto a different port keeps working). Requests without one come from CLIs and plain page
+/// loads; they still need the key.
+pub(crate) fn origin_ok(headers: &axum::http::HeaderMap) -> bool {
+    let mut origins = headers.get_all("origin").iter();
+    let Some(origin) = origins.next() else {
+        return true;
+    };
+    let host = headers.get("host").and_then(|v| v.to_str().ok());
+    origins.next().is_none()
+        && origin
+            .to_str()
+            .ok()
+            .and_then(|o| o.strip_prefix("http://"))
+            .zip(host)
+            .is_some_and(|(from, host)| {
+                is_loopback_host(host) && from.eq_ignore_ascii_case(host.trim())
+            })
+}
+
 pub fn router(engine: Arc<Engine>, key: String) -> axum::Router {
     axum::Router::new()
         .fallback(handle)
@@ -178,6 +200,9 @@ async fn handle(State(st): State<Arc<WebState>>, req: Request) -> Response {
     };
     if !is_loopback_host(&header("host")) {
         return json_reply(StatusCode::FORBIDDEN, json!({"error": "wrong host"}));
+    }
+    if !origin_ok(&parts.headers) {
+        return json_reply(StatusCode::FORBIDDEN, json!({"error": "wrong origin"}));
     }
     match (&parts.method, parts.uri.path()) {
         (&Method::GET, "/") | (&Method::GET, "/index.html") => {
@@ -423,6 +448,37 @@ mod tests {
         assert!(!is_loopback_host("127.0.0.1.evil.example:47900"));
         assert!(!is_loopback_host("127.0.0.1:0"));
         assert!(!is_loopback_host(""));
+    }
+
+    #[test]
+    fn a_browser_page_elsewhere_is_refused_by_its_origin() {
+        let ok = |host: &str, origins: &[&str]| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert("host", host.parse().unwrap());
+            for o in origins {
+                h.append("origin", o.parse().unwrap());
+            }
+            origin_ok(&h)
+        };
+        assert!(ok("127.0.0.1:47900", &[]), "a CLI sends none");
+        assert!(ok("127.0.0.1:47900", &["http://127.0.0.1:47900"]));
+        assert!(ok("localhost:8766", &["http://localhost:8766"]), "forward");
+        assert!(ok("[::1]:47900", &["http://[::1]:47900"]));
+        for (host, origins) in [
+            ("127.0.0.1:47900", &["https://evil.example"][..]),
+            ("127.0.0.1:47900", &["null"]),
+            ("127.0.0.1:47900", &["http://127.0.0.1:3000"]),
+            ("127.0.0.1:47900", &["http://localhost:47900"]),
+            ("127.0.0.1:47900", &["https://127.0.0.1:47900"]),
+            ("127.0.0.1:47900", &["http://127.0.0.1:47900.evil.example"]),
+            ("evil.example", &["http://evil.example"]),
+            (
+                "127.0.0.1:47900",
+                &["http://127.0.0.1:47900", "https://evil.example"],
+            ),
+        ] {
+            assert!(!ok(host, origins), "{host} {origins:?}");
+        }
     }
 
     #[test]

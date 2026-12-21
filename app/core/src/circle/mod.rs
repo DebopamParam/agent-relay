@@ -1,5 +1,6 @@
 //! One circle per app home. The file lock spans the lifetime of the only admission
 //! authority. A separate key directory also isolates the macOS Keychain account.
+mod admin;
 mod admission;
 mod control;
 mod mesh;
@@ -11,7 +12,8 @@ mod tests;
 pub use service::{
     active_circle_id, circle_paths, command, configured, detect_mode, device, leave, leave_circle,
     list_circles, new_circle_id, probe_external, probe_external_in, start, start_circle,
-    stop_external_in, summary, summary_in, valid_circle, Mode, Service,
+    stop_all_external, stop_external_in, summary, summary_in, valid_circle, External, Mode,
+    Service, Shutdown,
 };
 
 use crate::config::{self, Paths};
@@ -22,9 +24,10 @@ use provider::Provider;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 use tokio::time::timeout;
 
 const ALPN: &[u8] = b"agent-relay/circle/1";
@@ -37,6 +40,18 @@ fn now() -> u64 {
 fn failed<E>(_: E) -> String {
     "Circle connection interrupted".into()
 }
+const STOPPED: &str = "This circle was stopped";
+
+/// Why a connection was closed on purpose. Apps from before v0.2.6 send only 0 and 1, and 1
+/// for both a removed friend and a second connection, so it means nothing for sure.
+mod code {
+    pub const OFFLINE: u32 = 0;
+    /// The other side does not have this device as a friend, or just removed it.
+    pub const REVOKED: u32 = 2;
+    /// A second connection between the same two devices.
+    pub const DUPLICATE: u32 = 3;
+}
+
 fn storage<E>(_: E) -> String {
     "Cannot read or save private circle state".into()
 }
@@ -52,6 +67,17 @@ struct Peer {
     limits: Limits,
     #[serde(default)]
     custom_limits: bool,
+    /// The name this friend chose for themselves. Shown until the person here gives them one.
+    #[serde(
+        default,
+        deserialize_with = "admin::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    remote_name: Option<String>,
+    /// This friend's device said it no longer has this one. It is not called again until it
+    /// calls, or the two pair again.
+    #[serde(default, deserialize_with = "admin::lenient")]
+    revoked_by_remote: bool,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -102,8 +128,43 @@ struct Record {
     ledger: admission::Ledger,
     #[serde(default)]
     paused: bool,
+    /// Counts every write, usage included.
     #[serde(default)]
     revision: u64,
+    /// Counts only what a person can edit, so that a friend's request never looks like someone
+    /// else's edit. This is the `revision` of the view.
+    #[serde(default)]
+    settings_revision: u64,
+    /// "created" or "invited"; None for a circle from before v0.2.6.
+    #[serde(default, deserialize_with = "admin::lenient")]
+    joined_via: Option<String>,
+    #[serde(default, deserialize_with = "admin::lenient")]
+    created_at: Option<u64>,
+    /// The name this person chose for approved friends to see. Empty: none.
+    #[serde(default, deserialize_with = "admin::lenient")]
+    my_name: String,
+    // Damaged admin data must never make the circle unreadable, and is never trusted: who the
+    // admins are is worked out from the signatures every time (`Record::standing`).
+    #[serde(default, deserialize_with = "admin::lenient")]
+    governance: admin::Governance,
+    /// In a circle whose ID names no founder: the key the person chose to trust.
+    #[serde(default, deserialize_with = "admin::lenient")]
+    admin_pin: Option<EndpointId>,
+    #[serde(default, deserialize_with = "admin::lenient")]
+    admin_conflict: bool,
+    /// The last policy the person has seen.
+    #[serde(default, deserialize_with = "admin::lenient")]
+    policy_ack: admin::GovVersion,
+}
+
+/// What a new circle starts from.
+#[derive(Default)]
+struct Init {
+    name: String,
+    /// The circle of an invitation. None: this device founds it, and the ID commits to its key.
+    circle: Option<String>,
+    my_name: String,
+    governance: admin::Governance,
 }
 
 impl Record {
@@ -228,6 +289,16 @@ struct Live {
     claims: Vec<AccountClaim>,
     at: Instant,
     remote_approved: bool,
+    /// Cancel what the friend is running here, and what runs there for this device. Each
+    /// changes when the matching permission is withdrawn.
+    serving: watch::Sender<u64>,
+    using: watch::Sender<u64>,
+}
+
+impl Live {
+    fn fresh(&self) -> bool {
+        self.at.elapsed() < IO && self.conn.close_reason().is_none()
+    }
 }
 
 #[derive(Default)]
@@ -238,6 +309,13 @@ struct Runtime {
     candidates: Vec<crate::login_finder::Candidate>,
     sharing_since: HashMap<String, u64>,
     invitations: HashMap<String, u64>,
+    /// Used invites, by the key that used them, until they expire: the same device may try
+    /// again when its first attempt was cut off half way.
+    spent: HashMap<String, (EndpointId, u64)>,
+    exchange: HashMap<EndpointId, admin::Exchange>,
+    claims: admin::Claims,
+    /// The last address this device could be reached at.
+    address: Option<EndpointAddr>,
     active: HashMap<EndpointId, u32>,
     active_by_account: HashMap<String, u32>,
     in_flight: Vec<ActiveRequest>,
@@ -247,6 +325,8 @@ struct Runtime {
 
 struct State {
     record: Record,
+    /// `record.standing()`, worked out again whenever what it depends on changes.
+    standing: admin::Standing,
     runtime: Runtime,
 }
 
@@ -260,12 +340,51 @@ pub(crate) struct Node {
     uploads: Semaphore,
     started: Instant,
     loopback: bool,
-    _lock: std::fs::File,
+    /// Set under the state lock when the circle stops. Nothing is written after it, so the
+    /// next owner of the lock file never meets a late write from this one.
+    closed: AtomicBool,
+    cancel: watch::Sender<bool>,
+    /// A new circle has not taken over `<base>/circle/ledger.json` yet.
+    absorb: AtomicBool,
+    circle_lock: Mutex<Option<std::fs::File>>,
 }
 
 impl Node {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().expect("circle state")
+        // Every change to the state is made whole before it is stored, so a panic elsewhere
+        // leaves nothing half done, and `Drop` code must be able to run after one.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ends when the circle stops.
+    pub(super) async fn cancelled(&self) {
+        let _ = self.cancel.subscribe().wait_for(|stopped| *stopped).await;
+    }
+
+    /// Refuses all further writes and ends every request and connection. Does not wait.
+    fn fence(&self) {
+        let st = self.lock();
+        self.closed.store(true, SeqCst);
+        for live in st.runtime.live.values() {
+            live.conn.close(code::OFFLINE.into(), b"offline");
+        }
+        drop(st);
+        self.cancel.send_replace(true);
+        self.stop_extra();
+    }
+
+    fn release(&self) {
+        self.circle_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    /// Stops the circle for good and gives up its lock, whoever still holds this node.
+    async fn shutdown(&self) {
+        self.fence();
+        let _ = timeout(Duration::from_secs(3), self.endpoint.close()).await;
+        self.release();
     }
 
     pub(super) fn donor_for(&self, account_id: &str) -> Option<Arc<Donor>> {
@@ -305,28 +424,53 @@ impl Node {
         state: &mut State,
         change: impl FnOnce(&mut Record) -> Result<T>,
     ) -> Result<T> {
+        if self.closed.load(SeqCst) {
+            return Err(STOPPED.into());
+        }
         let mut next = state.record.clone();
         let result = change(&mut next)?;
         next.revision = next.revision.saturating_add(1);
-        config::write_json(&self.circle_dir.join("circle.json"), &next).map_err(storage)?;
+        let file = self.circle_dir.join("circle.json");
+        if self.absorb.load(SeqCst) {
+            // The spending of a circle that was left counts in this one. Its file goes only
+            // once this circle's is safely written.
+            let shared = admission::Shared::open(&self.base)?;
+            if let Some(old) = shared.read()? {
+                next.ledger.merge(old);
+                next.ledger.prune();
+            }
+            config::write_json(&file, &next).map_err(storage)?;
+            self.absorb.store(false, SeqCst);
+            shared.remove();
+        } else {
+            config::write_json(&file, &next).map_err(storage)?;
+        }
+        let same = next.governance == state.record.governance
+            && next.admin_pin == state.record.admin_pin
+            && next.peers.len() == state.record.peers.len();
         state.record = next;
+        if !same {
+            state.standing = state.record.standing();
+        }
         Ok(result)
     }
 
-    #[cfg(test)]
-    async fn open(
-        paths: &Paths,
-        init: Option<(String, String)>,
-        logins: Logins,
-        loopback: bool,
-    ) -> Result<Arc<Self>> {
-        Self::open_in(paths, paths, init, logins, loopback).await
+    /// [`Node::update`] for what a person edits: open forms elsewhere learn they are stale.
+    fn update_settings<T>(
+        &self,
+        state: &mut State,
+        change: impl FnOnce(&mut Record) -> Result<T>,
+    ) -> Result<T> {
+        self.update(state, |r| {
+            r.settings_revision = r.settings_revision.saturating_add(1);
+            change(r)
+        })
     }
 
     async fn open_in(
         base: &Paths,
         circle_paths: &Paths,
-        init: Option<(String, String)>,
+        init: Option<Init>,
         logins: Logins,
         loopback: bool,
     ) -> Result<Arc<Self>> {
@@ -355,8 +499,16 @@ impl Node {
             .write(true)
             .open(keys.home.join("lock"))
             .map_err(storage)?;
-        lock.try_lock()
-            .map_err(|_| "This circle is already running")?;
+        // Another process may look at the lock for a moment to see whether a circle runs.
+        for left in (0..10).rev() {
+            if lock.try_lock().is_ok() {
+                break;
+            }
+            if left == 0 {
+                return Err("This circle is already running".into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let file = circle_paths.home.join("circle.json");
         let stored = if loopback {
             config::load_key(&keys.key())
@@ -377,18 +529,26 @@ impl Node {
             None => return Err("Circle identity is missing".into()),
         };
         let secret = SecretKey::from_bytes(&key.secret_bytes());
-        let record: Record = if file.try_exists().map_err(storage)? {
+        let absorb = !file.try_exists().map_err(storage)?;
+        let mut record: Record = if !absorb {
             config::read_json(&file).ok_or_else(|| storage(()))?
         } else {
-            let (name, circle) = init.ok_or("Create or join a circle first")?;
-            // Carry over active rolling-window accounting and 429 benches from a prior circle so
-            // leaving and recreating cannot bypass budget or bench protection.
-            let ledger_path = base.home.join("circle/ledger.json");
-            let mut ledger: admission::Ledger = config::read_json(&ledger_path).unwrap_or_default();
-            ledger.prune();
-            let _ = std::fs::remove_file(&ledger_path);
+            let init = init.ok_or("Create or join a circle first")?;
+            // The rolling windows and 429 benches of a circle that was left carry over, so that
+            // leaving and starting again gets around neither. A damaged file stops this here;
+            // the file itself stays until the first write (`Node::update`).
+            admission::Shared::open(base)?.read()?;
+            let founder = init.circle.is_none();
+            let circle = init
+                .circle
+                .unwrap_or_else(|| admin::new_circle(&secret.public()));
+            let governance = if founder {
+                admin::found(&secret, &circle, &init.my_name)?
+            } else {
+                init.governance
+            };
             Record {
-                name,
+                name: init.name,
                 circle,
                 id: secret.public(),
                 peers: BTreeMap::new(),
@@ -399,14 +559,29 @@ impl Node {
                     five_hours: 2_000_000,
                     week: 8_000_000,
                 },
-                ledger,
+                ledger: admission::Ledger::default(),
                 paused: false,
                 revision: 0,
+                settings_revision: 0,
+                joined_via: Some(if founder { "created" } else { "invited" }.into()),
+                created_at: Some(now()),
+                my_name: init.my_name,
+                governance,
+                admin_pin: None,
+                admin_conflict: false,
+                policy_ack: Default::default(),
             }
         };
         if record.id != secret.public() {
             return Err("Circle identity mismatch".into());
         }
+        if !record.governance.is_empty()
+            && admin::verify(&record.circle, record.admin_pin, &record.governance).is_none()
+        {
+            crate::say("! circle: the saved admin record is damaged; waiting for a friend's copy");
+            record.governance = Default::default();
+        }
+        let standing = record.standing();
         let transport = iroh::endpoint::QuicTransportConfig::builder()
             .max_concurrent_uni_streams(0u32.into())
             .max_concurrent_bidi_streams(128u32.into())
@@ -443,12 +618,16 @@ impl Node {
             circle_dir: circle_paths.home.clone(),
             state: Mutex::new(State {
                 record,
+                standing,
                 runtime: Runtime::default(),
             }),
             uploads: Semaphore::new(64),
             started: Instant::now(),
             loopback,
-            _lock: lock,
+            closed: AtomicBool::new(false),
+            cancel: watch::channel(false).0,
+            absorb: AtomicBool::new(absorb),
+            circle_lock: Mutex::new(Some(lock)),
         }))
     }
 }
