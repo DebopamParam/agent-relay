@@ -21,6 +21,18 @@ import {
   Settings,
   Workspace,
   tabsFor,
+  RoleBadge,
+  CircleOnboardingModal,
+  ConfirmDialog,
+  InvitePreviewCard,
+  CircleView,
+  App,
+  humanizeError,
+  sanitizeUntrustedText,
+  circleRole,
+  circleCapabilities,
+  describeCircleStatus,
+  shouldUpdateRootView,
 } from './ui/app.js';
 
 // Minimal DOM shim sufficient for Preact's `render()` and DOM assertions.
@@ -649,4 +661,329 @@ test('Circle multi-account sharing, stop-at sliders, diagnostics, and realtime l
   assert.match(blockedFriend.textContent, /Codex rate-limited \(429\) — retrying in 45s/);
   assert.match(blockedFriend.textContent, /5-hour used/);
   assert.match(blockedFriend.textContent, /Weekly used/);
+  assert.match(blockedFriend.textContent, /tokens served to om this week/);
+});
+
+function fireClick(el) {
+  const entries = [...el._listeners.entries()];
+  const clickEntry = entries.find(([k]) => k.toLowerCase().includes('click')) || entries[0];
+  assert.ok(clickEntry, `expected click listener on <${el.tagName}> "${el.textContent}"`);
+  const [type, fn] = clickEntry;
+  fn.call(el, { type, target: el, currentTarget: el, preventDefault() {} });
+}
+
+test('RoleBadge, role helpers, humanizeError, and untrusted text sanitization work safely', () => {
+  assert.match(renderToDom(html`<${RoleBadge} role="admin" />`).textContent, /Admin/);
+  assert.match(renderToDom(html`<${RoleBadge} role="co_admin" />`).textContent, /Co-admin/);
+  assert.match(renderToDom(html`<${RoleBadge} role="member" />`).textContent, /Member/);
+  assert.match(renderToDom(html`<${RoleBadge} role="unknown" />`).textContent, /No admin/);
+
+  // Defensive fallbacks for legacy payloads missing role/can
+  assert.equal(circleRole({}), 'admin');
+  assert.equal(circleRole({ is_admin: false }), 'member');
+  assert.equal(circleRole({ role: 'co_admin', is_admin: true }), 'co_admin');
+  assert.deepEqual(circleCapabilities({ role: 'member', is_admin: false }), { invite: false, edit_policy: false, manage_admins: false });
+  assert.deepEqual(circleCapabilities({ role: 'co_admin', is_admin: true }), { invite: true, edit_policy: true, manage_admins: false });
+  assert.deepEqual(circleCapabilities({ role: 'admin', is_admin: true }), { invite: true, edit_policy: true, manage_admins: true });
+
+  // humanizeError maps raw network errors cleanly
+  assert.match(humanizeError('TypeError: Failed to fetch'), /Can’t reach Agent Relay right now/);
+  assert.match(humanizeError('NetworkError when attempting to fetch resource'), /Can’t reach Agent Relay right now/);
+  assert.equal(humanizeError('Error: Invite expired'), 'Invite expired');
+
+  // sanitizeUntrustedText strips BiDi override & control chars
+  assert.equal(sanitizeUntrustedText('Hello \u202Eevil\u202C \u0007world'), 'Hello evil world');
+
+  // Unified status helper handles awaiting_friends and connected_no_logins
+  assert.deepEqual(
+    describeCircleStatus({ running: true, providers: ['codex'], offering_providers: [], accounts: [{ enabled: true, found: true }], peers: [] }, 'awaiting_friends'),
+    ['warn', 'Waiting for friends'],
+  );
+  assert.deepEqual(
+    describeCircleStatus({ running: true, providers: ['codex'], offering_providers: [], accounts: [{ enabled: true, found: false }], peers: [] }, 'connected_no_logins'),
+    ['warn', 'Sign in to share'],
+  );
+});
+
+test('CircleFriend displays role badges, remote_name fallback, revoked_by_remote clarity, and admin controls', () => {
+  const remoteNamedPeer = {
+    id: '4e3284fb413800000000000000000000',
+    label: '',
+    remote_name: 'Alice-Mac',
+    role: 'admin',
+    is_admin: true,
+    phrase: 'cedar lime river fox',
+    approved: true,
+    may_consume: true,
+    may_receive_prompts: true,
+    status: 'Ready · Direct',
+    offers: ['codex'],
+    my_offers: ['codex'],
+    served_5h: 10_000,
+    served_week: 50_000,
+    limits: { five_hours: 1_000_000, week: 4_000_000, slots: 0 },
+  };
+  const adminPeerRoot = renderToDom(html`<${CircleFriend} peer=${remoteNamedPeer} />`);
+  assert.match(adminPeerRoot.textContent, /Alice-Mac/);
+  assert.match(adminPeerRoot.textContent, /Admin/);
+  assert.match(adminPeerRoot.textContent, /tokens served to Alice-Mac this week/);
+
+  const revokedPeer = {
+    ...remoteNamedPeer,
+    role: 'member',
+    is_admin: false,
+    revoked_by_remote: true,
+    status: 'Offline',
+  };
+  const revokedRoot = renderToDom(html`<${CircleFriend} peer=${revokedPeer} canManageAdmins=${true} />`);
+  assert.match(revokedRoot.textContent, /Removed by peer/);
+  assert.match(revokedRoot.textContent, /removed you from their circle on their side/);
+  assert.match(revokedRoot.textContent, /Make co-admin/);
+  assert.match(revokedRoot.textContent, /Transfer admin…/);
+});
+
+test('InvitePreviewCard renders verified admin, welcome note, recommended caps, and gates non-admin invites', () => {
+  const preview = {
+    name: 'Friday Club',
+    governance: 'verified',
+    admin: { id: '4e3284fb41389999', label: 'Alice', verified: 'anchored' },
+    inviter: { id: '9988776655443322', label: 'Bob', role: 'member' },
+    policy: {
+      epoch: 1,
+      seq: 2,
+      welcome: 'Welcome! \u202EKeep sharing evenings.',
+      invites: 'admins',
+      pool: { five_hours: 1_000_000, week: 4_000_000 },
+      member: { five_hours: 250_000, week: 1_000_000 },
+    },
+  };
+  const root = renderToDom(html`<${InvitePreviewCard} preview=${preview} busy=${false} onConfirm=${() => {}} onCancel=${() => {}} />`);
+  assert.match(root.textContent, /Friday Club/);
+  assert.match(root.textContent, /Alice/);
+  assert.match(root.textContent, /4e3284fb4138/);
+  assert.match(root.textContent, /Welcome! Keep sharing evenings\./);
+  assert.doesNotMatch(root.textContent, /\u202E/);
+  assert.match(root.textContent, /You stay in control — nothing is shared until you turn it on/);
+  assert.match(root.textContent, /asks only its admins to invite people/);
+
+  const joinBtn = root.findAll((n) => n.tagName === 'button').find((b) => b.textContent === 'Join circle');
+  assert.ok(joinBtn, 'Join circle button present');
+  assert.equal(joinBtn.getAttribute('disabled') !== null || joinBtn.disabled === true, true, 'Join circle disabled until Join anyway checked');
+});
+
+test('ConfirmDialog renders accessible alertdialog with Cancel and Confirm buttons and custom IDs', () => {
+  let confirmed = 0;
+  let cancelled = 0;
+  const root = renderToDom(html`<${ConfirmDialog}
+    open=${true}
+    title="Leave Friday Club?"
+    body="Remove local membership."
+    warning="You are the admin."
+    confirmLabel="Confirm leave circle"
+    confirmId="confirm-leave-circle"
+    cancelId="cancel-leave-circle"
+    onConfirm=${() => { confirmed += 1; }}
+    onCancel=${() => { cancelled += 1; }} />`);
+
+  const dialog = root.findAll((n) => n.getAttribute('role') === 'alertdialog')[0];
+  assert.ok(dialog, 'alertdialog rendered');
+  assert.match(root.textContent, /Leave Friday Club\?/);
+  assert.match(root.textContent, /You are the admin\./);
+
+  const confirmBtn = root.findAll((n) => n.getAttribute('id') === 'confirm-leave-circle')[0];
+  const cancelBtn = root.findAll((n) => n.getAttribute('id') === 'cancel-leave-circle')[0];
+  assert.ok(confirmBtn && cancelBtn);
+  fireClick(cancelBtn);
+  fireClick(confirmBtn);
+  assert.equal(cancelled, 1);
+  assert.equal(confirmed, 1);
+});
+
+test('CircleOnboardingModal renders Admin vs Member Card 1, Card 2 Use Pool/SAS, Card 3 toggles & skip, and Card 4 checklist', () => {
+  const baseView = {
+    configured: true,
+    running: true,
+    port: 47800,
+    name: 'Studio Circle',
+    role: 'admin',
+    is_admin: true,
+    can: { invite: true, edit_policy: true, manage_admins: true },
+    policy: { welcome: 'Pool spare limits nicely!', pool: { five_hours: 1_000_000, week: 4_000_000 } },
+    peers: [],
+    accounts: [
+      { id: 'codex', provider: 'codex', name: 'Codex', found: true, enabled: false, stop_at_5h: 85, email: 'a@test.com', plan: 'Plus' },
+    ],
+  };
+
+  // Card 1 — Admin with 0 peers sees RoleBadge Admin, welcome note, and Copy first invite CTA
+  const card1Admin = renderToDom(html`<${CircleOnboardingModal} open=${true} initialStep=${0} view=${baseView} v=${{ cli: { installed: true, path: '/usr/local/bin/relay' } }} />`);
+  assert.match(card1Admin.textContent, /Welcome to Studio Circle/);
+  assert.match(card1Admin.textContent, /Admin/);
+  assert.match(card1Admin.textContent, /Pool spare limits nicely!/);
+  assert.match(card1Admin.textContent, /Copy first invite/);
+
+  // Card 1 — Member with unapproved peer sees Member badge and pending check status
+  const memberView = {
+    ...baseView,
+    role: 'member',
+    is_admin: false,
+    can: { invite: false, edit_policy: false, manage_admins: false },
+    peers: [{ id: 'abc123456789', label: 'Alice', phrase: 'mouse glove bubble elm', approved: false, may_consume: false, may_receive_prompts: false }],
+  };
+  const card1Member = renderToDom(html`<${CircleOnboardingModal} open=${true} initialStep=${0} view=${memberView} v=${{}} />`);
+  assert.match(card1Member.textContent, /Member/);
+  assert.match(card1Member.textContent, /1 friend waiting for 4-word check/);
+
+  // Card 2 — Unapproved peer renders inline 4-word SAS verification box & failover diagram
+  const card2Sas = renderToDom(html`<${CircleOnboardingModal} open=${true} initialStep=${1} view=${memberView} v=${{}} />`);
+  assert.match(card2Sas.textContent, /Local Proxy :47800/);
+  assert.match(card2Sas.textContent, /Auto-failover/);
+  assert.match(card2Sas.textContent, /mouse glove bubble elm/);
+  assert.match(card2Sas.textContent, /Verify & Enable Use Pool/);
+
+  // Card 2 — Approved peer with Use Pool off renders 1-click Enable Use Pool
+  const card2Enable = renderToDom(html`<${CircleOnboardingModal} open=${true} initialStep=${1} view=${{
+    ...memberView,
+    peers: [{ ...memberView.peers[0], approved: true, may_receive_prompts: false }],
+  }} v=${{}} />`);
+  assert.match(card2Enable.textContent, /Enable Use Pool/);
+
+  // Card 3 — Detected account quick toggle & Skip for now button when 0 enabled
+  const card3 = renderToDom(html`<${CircleOnboardingModal} open=${true} initialStep=${2} view=${baseView} v=${{}} />`);
+  assert.match(card3.textContent, /Share your idle quota safely/);
+  assert.match(card3.textContent, /Codex/);
+  assert.match(card3.textContent, /Stop at 85%/);
+  assert.match(card3.textContent, /Skip for now — just use the pool/);
+  assert.equal(card3.findAll((n) => n.getAttribute('role') === 'switch').length, 1);
+
+  // Card 4 — Live checklist with Install CLI & Finish CTA
+  const card4 = renderToDom(html`<${CircleOnboardingModal} open=${true} initialStep=${3} view=${{ ...baseView, running: false }} v=${{ cli: { installed: false, bundled: true } }} act=${() => {}} />`);
+  assert.match(card4.textContent, /You’re ready to roll/);
+  assert.match(card4.textContent, /Start circle/);
+  assert.match(card4.textContent, /Install relay CLI/);
+  assert.match(card4.textContent, /Finish & Open Circle/);
+});
+
+test('Workspace sidebar renders circle role subtext and amber pending_verify badge', () => {
+  const baseSettings = { keep_fresh: true, autostart: false, update_source: 'official', update_host: 'agent-relay.debopamchowdhury.com', default_update_host: 'agent-relay.debopamchowdhury.com', default_update_url: 'https://agent-relay.debopamchowdhury.com' };
+  const { doc, container } = createMiniDom();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    render(html`<${Workspace} v=${{
+      version: '0.2.6', mode: 'paused', phase: 'main', tray: 'paused', ui_status: 'awaiting_friends',
+      headline: 'Waiting for friends',
+      circles: [
+        { id: 'c1', name: 'Studio', role: 'admin', is_admin: true, peers: 1, running: true, pending_verify: 2 },
+        { id: 'c2', name: 'Friends', role: 'member', is_admin: false, peers: 3, running: false, pending_verify: 0 },
+      ],
+      settings: baseSettings, update: { enabled: false },
+    }} />`, container);
+    assert.match(container.textContent, /Admin · Active/);
+    assert.match(container.textContent, /Member · 3 friends/);
+    assert.match(container.textContent, /Waiting for friends/);
+    const badges = container.findAll((n) => n.className.split(' ').includes('ws-badge'));
+    assert.equal(badges.length, 1);
+    assert.equal(badges[0].textContent, '2');
+  } finally {
+    render(null, container);
+    globalThis.document = prevDoc;
+  }
+});
+
+test('R2 regression: CircleView actionErr survives subsequent successful peers polls', async () => {
+  const { doc, container } = createMiniDom();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  const circlePayload = {
+    circle_id: 'c1',
+    configured: true,
+    running: false,
+    name: 'Test Circle',
+    role: 'admin',
+    is_admin: true,
+    can: { invite: true, edit_policy: true, manage_admins: true },
+    peers: [],
+    providers: [],
+    limits: { five_hours: 1_000_000, week: 4_000_000, slots: 0 },
+  };
+  let peersCalls = 0;
+  const mockCall = async (_cmd, { action }) => {
+    if (action.op === 'peers') {
+      peersCalls += 1;
+      return { ...circlePayload };
+    }
+    if (action.op === 'start') {
+      throw new Error('Could not bind circle endpoint');
+    }
+    return { ...circlePayload };
+  };
+
+  try {
+    render(html`<${CircleView}
+      v=${{ mode: 'paused', circles: [{ id: 'c1', name: 'Test Circle', running: false }] }}
+      circleId="c1"
+      isNew=${false}
+      callApi=${mockCall}
+      pollMs=${25} />`, container);
+
+    // Wait for Preact afterPaint (100ms without rAF) + initial peers poll
+    await new Promise((r) => setTimeout(r, 160));
+    assert.ok(peersCalls >= 1, 'initial peers poll ran');
+
+    // Trigger a failing Start action
+    const startBtn = container.findAll((n) => n.getAttribute('id') === 'circle-start')[0];
+    assert.ok(startBtn, 'Start circle button rendered');
+    const peersBeforeAction = peersCalls;
+    fireClick(startBtn);
+
+    // Wait for action rejection AND multiple follow-up successful peers polls
+    await new Promise((r) => setTimeout(r, 220));
+    assert.ok(peersCalls > peersBeforeAction, 'follow-up peers polls ran after action finished');
+    const actionErrEl = container.findAll((n) => n.getAttribute('id') === 'circle-action-error')[0];
+    assert.ok(actionErrEl, 'actionErr stayed visible after successful poll');
+    assert.match(actionErrEl.textContent, /Could not bind circle endpoint/);
+    assert.equal(container.findAll((n) => n.getAttribute('id') === 'circle-poll-error').length, 0);
+  } finally {
+    render(null, container);
+    globalThis.document = prevDoc;
+  }
+});
+
+test('Zero-rerender polling guard skips unchanged root views and recovers cleanly from poll errors', async () => {
+  const sample = {
+    version: '0.2.6', mode: 'none', phase: 'join', tray: 'attention', ui_status: 'setup',
+    headline: 'Choose a Gateway or Private Circle',
+    settings: { keep_fresh: true, autostart: false, update_source: 'official' },
+    update: { enabled: false },
+  };
+  const first = shouldUpdateRootView(null, sample);
+  assert.equal(first.changed, true);
+  const second = shouldUpdateRootView(first.json, JSON.parse(JSON.stringify(sample)));
+  assert.equal(second.changed, false);
+  const third = shouldUpdateRootView(first.json, { ...sample, headline: 'Updated' });
+  assert.equal(third.changed, true);
+
+  // Verify App performs multiple polls on unchanged payloads with ZERO extra root re-renders
+  const { doc, container } = createMiniDom();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  let calls = 0;
+  let renders = 0;
+  const mockCall = async () => {
+    calls += 1;
+    // Return fresh deep clones of identical data on every poll
+    return JSON.parse(JSON.stringify(sample));
+  };
+  try {
+    render(html`<${App} callApi=${mockCall} pollMs=${30} onRootRender=${() => { renders += 1; }} />`, container);
+    // Initial mount (1) + first data load (2); subsequent identical polls must NOT re-render!
+    await new Promise((r) => setTimeout(r, 260));
+    assert.ok(calls >= 3, `expected >= 3 polls, got ${calls}`);
+    assert.equal(renders, 2, `expected exactly 2 renders (loading + first view), got ${renders} across ${calls} identical polls`);
+    assert.match(container.textContent, /Choose a Gateway or Private Circle/);
+  } finally {
+    render(null, container);
+    globalThis.document = prevDoc;
+  }
 });
