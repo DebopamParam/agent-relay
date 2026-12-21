@@ -679,12 +679,12 @@ test('RoleBadge, role helpers, humanizeError, and untrusted text sanitization wo
   assert.match(renderToDom(html`<${RoleBadge} role="unknown" />`).textContent, /No admin/);
 
   // Defensive fallbacks for legacy payloads missing role/can
-  assert.equal(circleRole({}), 'admin');
-  assert.equal(circleRole({ is_admin: false }), 'member');
+  assert.equal(circleRole({}), 'unknown');
+  assert.equal(circleRole({ is_admin: false }), 'unknown');
   assert.equal(circleRole({ role: 'co_admin', is_admin: true }), 'co_admin');
   assert.deepEqual(circleCapabilities({ role: 'member', is_admin: false }), { invite: false, edit_policy: false, manage_admins: false });
-  assert.deepEqual(circleCapabilities({ role: 'co_admin', is_admin: true }), { invite: true, edit_policy: true, manage_admins: false });
-  assert.deepEqual(circleCapabilities({ role: 'admin', is_admin: true }), { invite: true, edit_policy: true, manage_admins: true });
+  assert.deepEqual(circleCapabilities({ role: 'co_admin', is_admin: true }), { invite: false, edit_policy: false, manage_admins: false });
+  assert.deepEqual(circleCapabilities({ role: 'admin', is_admin: true, can: { invite: false, edit_policy: false, manage_admins: false } }), { invite: false, edit_policy: false, manage_admins: false });
 
   // humanizeError maps raw network errors cleanly
   assert.match(humanizeError('TypeError: Failed to fetch'), /Can’t reach Agent Relay right now/);
@@ -872,7 +872,7 @@ test('Workspace sidebar renders circle role subtext and amber pending_verify bad
   try {
     render(html`<${Workspace} v=${{
       version: '0.2.6', mode: 'paused', phase: 'main', tray: 'paused', ui_status: 'awaiting_friends',
-      headline: 'Waiting for friends',
+      headline: 'Testing the tray',
       circles: [
         { id: 'c1', name: 'Studio', role: 'admin', is_admin: true, peers: 1, running: true, pending_verify: 2 },
         { id: 'c2', name: 'Friends', role: 'member', is_admin: false, peers: 3, running: false, pending_verify: 0 },
@@ -881,7 +881,7 @@ test('Workspace sidebar renders circle role subtext and amber pending_verify bad
     }} />`, container);
     assert.match(container.textContent, /Admin · Active/);
     assert.match(container.textContent, /Member · 3 friends/);
-    assert.match(container.textContent, /Waiting for friends/);
+    assert.equal(container.findAll((n) => n.getAttribute('id') === 'tray-state')[0].textContent, 'Waiting for friends');
     const badges = container.findAll((n) => n.className.split(' ').includes('ws-badge'));
     assert.equal(badges.length, 1);
     assert.equal(badges[0].textContent, '2');
@@ -970,8 +970,10 @@ test('Zero-rerender polling guard skips unchanged root views and recovers cleanl
   globalThis.document = doc;
   let calls = 0;
   let renders = 0;
+  let fail = false;
   const mockCall = async () => {
     calls += 1;
+    if (fail) throw Error("offline fixture");
     // Return fresh deep clones of identical data on every poll
     return JSON.parse(JSON.stringify(sample));
   };
@@ -982,8 +984,326 @@ test('Zero-rerender polling guard skips unchanged root views and recovers cleanl
     assert.ok(calls >= 3, `expected >= 3 polls, got ${calls}`);
     assert.equal(renders, 2, `expected exactly 2 renders (loading + first view), got ${renders} across ${calls} identical polls`);
     assert.match(container.textContent, /Choose a Gateway or Private Circle/);
+    fail = true;
+    await settle(100);
+    assert.match(container.textContent, /offline fixture/);
+    fail = false;
+    await settle(100);
+    assert.doesNotMatch(container.textContent, /offline fixture/);
+    assert.equal(renders, 4);
   } finally {
     render(null, container);
     globalThis.document = prevDoc;
   }
+});
+
+const settle = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function interactive(t) {
+  const { doc, container } = createMiniDom();
+  const prev = globalThis.document;
+  globalThis.document = doc;
+  t.after(() => {
+    render(null, container);
+    globalThis.document = prev;
+  });
+  const all = (tag) => container.findAll((n) => n.tagName === tag);
+  const button = (text) => all('button').find((b) => b.textContent.trim() === text);
+  const fire = async (el, event = 'click', props = {}) => {
+    assert.ok(el, 'expected an element for ' + event);
+    Object.assign(el, props);
+    const [type, fn] = [...el._listeners].find(([key]) => key.toLowerCase() === event) || [];
+    assert.ok(fn, 'missing listener for ' + event);
+    fn.call(el, { type, target: el, currentTarget: el, preventDefault() {} });
+    await settle();
+  };
+  return { container, mount: (node) => render(node, container), all, button, fire };
+}
+
+const caps = (five_hours, week) => ({ five_hours, week });
+const alice = { id: 'a'.repeat(64), label: 'Alice', phrase: 'one two three four', approved: true };
+const circle = {
+  circle_id: 'c1', name: 'Studio', role: 'member', configured: true, running: true, revision: 7,
+  limits: caps(1000, 2000), providers: ['codex'], peers: [alice],
+};
+const rootView = (cs) => ({
+  mode: 'circle', phase: 'main', active_circle: cs.circle_id, circle_summary: cs,
+  circles: [{ id: cs.circle_id, name: cs.name, running: true }], settings: {}, update: {},
+});
+
+test('guide verification binds circle, peer and phrase and never grants contribution implicitly', async (t) => {
+  const { mount, fire, all, button, container } = interactive(t);
+  const actions = [];
+  const a = { ...alice, approved: false };
+  const b = { ...a, label: 'Bob', id: 'b'.repeat(64), phrase: 'red green blue gray' };
+  const show = (peers, changes) => mount(html`<${CircleOnboardingModal} open view=${{
+    ...circle, role: 'admin', peers, accounts: [{ id: 'codex', provider: 'codex', found: true }], ...changes,
+  }} run=${async (action) => actions.push(action)} />`);
+  show([a, b]);
+  await settle(140);
+  await fire(button('Next: Use the Pool →'));
+  const check = () => fire(all('input')[0], 'change', { checked: true });
+  const verify = () => button('Verify & Enable Use Pool');
+  for (const [peers, changes] of [[[b, a]], [[a]], [[{ ...a, phrase: b.phrase }]], [[a]], [[a], { circle_id: 'c2' }]]) {
+    await check();
+    assert.equal(verify().getAttribute('disabled'), null);
+    show(peers, changes);
+    assert.notEqual(verify().getAttribute('disabled'), null);
+    await fire(verify()); // even synthetic dispatch to a disabled control must fail
+    assert.equal(actions.length, 0);
+  }
+  assert.match(container.textContent, /tool calls/);
+  await check();
+  await fire(verify());
+  assert.deepEqual(actions[0], { op: 'approve', id: a.id, phrase: a.phrase, label: 'Alice',
+    expected_revision: 7, may_consume: false, may_receive_prompts: true, custom_limits: false });
+  show([{ ...alice, may_consume: true }], { revision: 8 });
+  await fire(button('Enable Use Pool'));
+  assert.equal(actions[1].may_consume, true);
+  assert.equal(actions[1].expected_revision, 8);
+  await fire(button('Next: Contribute →'));
+  await fire(all('button').find((x) => x.getAttribute('role') === 'switch'));
+  assert.deepEqual(actions[2], { op: 'account', id: 'codex', provider: 'codex', enabled: true });
+});
+
+test('member limits require confirmation for custom and inherited increases and invalidate on policy change', async (t) => {
+  const { mount, button, fire, container } = interactive(t);
+  const actions = [];
+  const show = async (seq, member = caps(5001, 10001)) => {
+    const cs = { ...circle, policy_unseen: true, policy: { epoch: 1, seq, member, providers: ['codex'] },
+      peers: [{ ...alice, custom_limits: true, limits: caps(100, 500) }, { ...alice, label: 'Bob', id: 'bob' }] };
+    mount(html`<${CircleView} v=${rootView(cs)} circleId="c1"
+      callApi=${async (_, { action }) => { actions.push(action); return cs; }} />`);
+    await settle(150);
+  };
+  await show(1);
+  await fire(button('Apply caps'));
+  assert.equal(actions.length, 0);
+  const dialog = container.findAll((n) => n.getAttribute('role') === 'alertdialog')[0];
+  for (const text of ['Alice', 'Bob', '100', '500', '1000', '2000', '5001', '10001']) {
+    assert.ok(dialog.textContent.replaceAll(',', '').includes(text), text);
+  }
+  assert.match(container.textContent, /Recommended.*Codex/);
+  await show(2);
+  assert.ok(!button('Apply higher caps'));
+  await fire(button('Apply caps'));
+  await fire(button('Apply higher caps'));
+  assert.deepEqual(actions.pop(), { op: 'policy_apply', circle_id: 'c1', epoch: 1, seq: 2, member: true, pool: false });
+  await show(3, caps(0, 0));
+  await fire(button('Apply caps'));
+  assert.equal(actions.pop().member, true);
+});
+
+test('editor rejects drafts opened before a new policy including the first policy', async (t) => {
+  const { mount, button, fire, all, container } = interactive(t);
+  const actions = [];
+  const show = async (seq) => {
+    const cs = { ...circle, role: 'admin', can: { edit_policy: true }, policy: seq && { epoch: 1, seq, welcome: 'Note ' + seq } };
+    mount(html`<${CircleView} v=${rootView(cs)} circleId="c1"
+      callApi=${async (_, { action }) => { actions.push(action); return cs; }} />`);
+    await settle(150);
+  };
+  await show(null);
+  for (const seq of [1, 2]) {
+    await fire(button('Edit welcome & recommendations'));
+    await show(seq);
+    await fire(all('form').find((f) => f.getAttribute('id') === 'circle-policy-editor'), 'submit');
+    assert.equal(actions.length, 0);
+    assert.match(container.textContent, /reload/i);
+    await fire(button('Close'));
+  }
+  for (const seq of [2, null]) {
+    await show(seq);
+    await fire(button('Edit welcome & recommendations'));
+    await fire(all('form').find((f) => f.getAttribute('id') === 'circle-policy-editor'), 'submit');
+    assert.deepEqual(actions.pop().expected_policy, seq ? { epoch: 1, seq } : null);
+  }
+});
+
+test('new connection defers already joined invites and retries a port failure with the exact confirmed flags', async (t) => {
+  const { mount, button, fire, all, container } = interactive(t);
+  const actions = [];
+  let already = true;
+  const callApi = async (_, { action }) => {
+    if (action.op === 'invite_preview') return { already_joined: already, policy: { providers: ['codex'], pool: caps(0, 0), member: caps(0, 0) } };
+    actions.push(action);
+    throw Error('Port 47800 is already in use');
+  };
+  mount(html`<${CircleView} isNew callApi=${callApi} />`);
+  await settle(140);
+  await fire(all('input')[1], 'input', { value: 'circle1_fixture' });
+  await fire(all('form')[1], 'submit');
+  assert.match(container.textContent, /saved circle/i);
+  assert.ok(!button('Join circle'));
+  await fire(button('Cancel'));
+  already = false;
+  await fire(all('form')[1], 'submit');
+  assert.match(container.textContent, /Recommended.*Codex/);
+  const boxes = all('input').filter((el) => el.getAttribute('type') === 'checkbox');
+  assert.equal(boxes.length, 2);
+  for (const box of boxes) await fire(box, 'change', { checked: true });
+  await fire(button('Join circle'));
+  assert.doesNotMatch(container.textContent, /relay circle start/);
+  await fire(button('Retry'));
+  const expected = { op: 'join', code: 'circle1_fixture', new: true, apply_policy_pool: true, apply_policy_member: true, allow_non_admin_invite: false };
+  assert.deepEqual(actions, [expected, expected]);
+});
+
+test('roster can remove an unpaired co-admin by key', async (t) => {
+  const { mount, fire, button } = interactive(t);
+  const actions = [];
+  const cs = { ...circle, role: 'admin', can: { manage_admins: true }, admins: [{ id: 'b'.repeat(64), label: 'Alice', paired: false }] };
+  mount(html`<${CircleView} v=${rootView(cs)} circleId="c1"
+    callApi=${async (_, { action }) => { actions.push(action); return cs; }} />`);
+  await settle(140);
+  await fire(button('Remove co-admin'));
+  assert.deepEqual(actions, [{ op: 'admin_remove', id: cs.admins[0].id, circle_id: 'c1' }]);
+});
+
+test('an in-flight root read cannot undo a successful pause, even across a failed refresh', async (t) => {
+  const { mount, button, fire, container } = interactive(t);
+  const reads = [];
+  const callApi = async (cmd, args) => {
+    if (cmd === 'view') return new Promise((resolve, reject) => reads.push({ resolve, reject }));
+    assert.equal(args.action.op, 'pause');
+    await settle(20);
+    return { ...circle, paused: true, revision: 8 };
+  };
+  mount(html`<${App} callApi=${callApi} pollMs=${20} />`);
+  await settle(160);
+  reads.shift().resolve(rootView(circle));
+  await settle(160);
+  assert.equal(reads.length, 1);
+  await fire(button('Pause sharing'));
+  await settle(170);
+  assert.ok(button('Resume sharing'));
+  reads.shift().resolve(rootView({ ...circle, name: 'Stale snapshot' }));
+  await settle(150);
+  assert.doesNotMatch(container.textContent, /Stale snapshot/);
+  reads.shift().reject(Error('refresh failed'));
+  await settle(80);
+  assert.match(container.textContent, /refresh failed/);
+  assert.ok(button('Resume sharing'));
+  reads.shift().resolve(rootView({ ...circle, revision: 8, paused: false }));
+  await settle(140);
+  assert.ok(button('Pause sharing'));
+});
+
+test('a successful void set_login retains the switch state and reports success', async (t) => {
+  const { mount, fire, all, container } = interactive(t);
+  const calls = [];
+  const v = { mode: 'gateway', phase: 'main', settings: {}, device: { shares: true, gateway_host: 'fixture' },
+    admin: { codex: {} }, served_today: { requests: 0, input: 0, output: 0 },
+    logins: [{ id: 'login', provider: 'codex', name: 'Codex', folder: 'fixture', found: true, shared: true, enabled: true }] };
+  mount(html`<${Workspace} v=${v} callApi=${async (...args) => { calls.push(args); return null; }} />`);
+  await settle(150);
+  const toggle = all('button').find((n) => n.getAttribute('role') === 'switch');
+  await fire(toggle);
+  assert.deepEqual(calls, [['set_login', { id: 'login', enabled: false }]]);
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
+  assert.match(container.textContent, /Stopped sharing Codex/);
+  assert.doesNotMatch(container.textContent, /Could not update/);
+});
+
+test('storage denial is safe across remounts and long untrusted names stay isolated from keys', async (t) => {
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw Error('denied'); } });
+  t.after(() => {
+    if (old) Object.defineProperty(globalThis, 'localStorage', old);
+    else delete globalThis.localStorage;
+  });
+  const { mount, container, fire, button, all } = interactive(t);
+  const controls = '\u061c\u200e\u200f\u202e\u2067\u009f\n\r\t';
+  const clean = 'W'.repeat(64);
+  const name = controls + clean;
+  const admin = { id: 'e'.repeat(64), label: name, verified: 'none' };
+  const cs = { ...circle, id: 'storage-fixture', name, role: 'unknown', can: {}, admin, peers: [{ ...alice, approved: false, remote_name: name }] };
+  const actions = [];
+  const show = () => mount(html`<${Workspace} v=${rootView(cs)} callApi=${async (_, { action }) => { actions.push(action); return cs; }} />`);
+  show();
+  await settle(180);
+  await fire(button('Skip guide'));
+  mount(null);
+  show();
+  await settle(180);
+  assert.ok(!button('Skip guide'));
+  assert.equal(sanitizeUntrustedText(name), clean);
+  assert.ok(container.textContent.includes(clean));
+  assert.doesNotMatch(container.textContent, /[\u061c\u200e\u200f\u202e\u2067\u009f]/);
+  assert.match(container.textContent, /Unverified admin claim/);
+  assert.ok(all('bdi').some((n) => n.textContent === admin.id.slice(0, 12)));
+  assert.ok(all('bdi').some((n) => n.textContent === admin.id));
+  assert.ok(all('input').some((n) => n.getAttribute('placeholder') === clean));
+  await fire(all('button').find((n) => n.textContent.startsWith('Trust ')));
+  assert.deepEqual(actions, [{ op: 'admin_pin', id: admin.id, circle_id: 'c1' }]);
+});
+
+test('legacy preview failure requires an explicit join decision', async (t) => {
+  const { mount, button, fire, all } = interactive(t);
+  const actions = [];
+  mount(html`<${CircleView} isNew callApi=${async (_, { action }) => {
+    actions.push(action);
+    if (action.op === 'invite_preview') throw Error('Start this circle first.');
+    return circle;
+  }} />`);
+  await settle(140);
+  await fire(all('input')[1], 'input', { value: 'fixture' });
+  await fire(all('form')[1], 'submit');
+  assert.equal(actions.length, 1);
+  await fire(button('Join without preview'));
+  assert.deepEqual(actions[1], { op: 'join', code: 'fixture', new: true });
+});
+
+test('member settings bind promotion, removal, transfer and the revoke warning to the selected key', async (t) => {
+  const { mount, all, fire, button, container } = interactive(t);
+  const actions = [];
+  const show = (coAdmin) => mount(html`<${CircleFriend} peer=${alice} canManageAdmins coAdmin=${coAdmin}
+    run=${async (action) => actions.push(action)} />`);
+  show(false);
+  await fire(all('details').find((n) => n.className === 'login-options'), 'toggle', { open: true });
+  await fire(button('Make co-admin'));
+  show(true);
+  await fire(button('Revoke'));
+  assert.match(container.textContent, /leaves their co-admin role intact/i);
+  await fire(button('Cancel'));
+  await fire(button('Remove co-admin'));
+  show(false);
+  await fire(button('Transfer admin…'));
+  assert.equal(actions.length, 2);
+  assert.ok(all('dialog')[0].textContent.includes(alice.id));
+  await fire(button('Transfer admin'));
+  assert.deepEqual(actions, [
+    { op: 'admin_add', id: alice.id },
+    { op: 'admin_remove', id: alice.id },
+    { op: 'admin_transfer', id: alice.id, confirm: true },
+  ]);
+});
+
+test('existing memberships can pair without applying or acknowledging a new policy', async (t) => {
+  const { mount, all, button, fire } = interactive(t);
+  const preview = { already_joined: true, inviter: { role: 'member' },
+    policy: { invites: 'admins', member: caps(300, 600), pool: caps(500, 800) } };
+  let flags;
+  mount(html`<${InvitePreviewCard} existing preview=${preview} onConfirm=${(opts) => { flags = opts; }} />`);
+  assert.equal(all('input').length, 1);
+  assert.notEqual(button('Join circle').getAttribute('disabled'), null);
+  await fire(all('input')[0], 'change', { checked: true });
+  await fire(button('Join circle'));
+  assert.deepEqual(flags, { allow_non_admin_invite: true });
+});
+
+test('mixed cap changes identify the pool and invalidate consent when inherited limits change', async (t) => {
+  const { mount, button, all, fire } = interactive(t);
+  const show = async (limits) => {
+    const cs = { ...circle, limits, policy_unseen: true, policy: { epoch: 1, seq: 1, pool: caps(5000, 8000) } };
+    mount(html`<${CircleView} v=${rootView(cs)} circleId="c1" />`);
+    await settle(150);
+  };
+  await show(caps(2000, 9000));
+  await fire(button('Apply caps'));
+  const text = all('dialog')[0].textContent;
+  assert.match(text, /Pool.*2000 → 5000.*9000 → 8000/s);
+  assert.match(text, /Alice.*2000 → 5000.*9000 → 8000/s);
+  await show(caps(2100, 9000));
+  assert.equal(all('dialog').length, 0);
 });
