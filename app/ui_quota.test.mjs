@@ -27,6 +27,8 @@ import {
   InvitePreviewCard,
   CircleView,
   App,
+  ToastStack,
+  toast,
   humanizeError,
   sanitizeUntrustedText,
   circleRole,
@@ -1306,4 +1308,129 @@ test('mixed cap changes identify the pool and invalidate consent when inherited 
   assert.match(text, /Alice.*2000 → 5000.*9000 → 8000/s);
   await show(caps(2100, 9000));
   assert.equal(all('dialog').length, 0);
+});
+
+test('ToastStack promotes to top layer above open dialogs when Popover API is available', async (t) => {
+  const { mount, all } = interactive(t);
+  const events = [];
+  let popoverOpen = false;
+  let dialogOpen = false;
+  const doc = globalThis.document;
+  const origHTMLElement = globalThis.HTMLElement;
+  const origQuery = doc.querySelector;
+  const FakeHTMLElement = function () {};
+  FakeHTMLElement.prototype = { showPopover() {} };
+  globalThis.HTMLElement = FakeHTMLElement;
+  doc.querySelector = (sel) => (sel === 'dialog[open]' && dialogOpen ? { open: true } : origQuery?.call(doc, sel));
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = origCreate(tag);
+    el.matches = (sel) => sel === ':popover-open' && popoverOpen;
+    el.showPopover = () => { popoverOpen = true; events.push('show'); };
+    el.hidePopover = () => { popoverOpen = false; events.push('hide'); };
+    return el;
+  };
+  t.after(() => {
+    if (origHTMLElement === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = origHTMLElement;
+    doc.querySelector = origQuery;
+    doc.createElement = origCreate;
+  });
+
+  mount(html`<${ToastStack} />`);
+  await settle(140);
+  toast('First notice', { tone: 'ok', duration: 0 });
+  await settle(20);
+  const stack = all('div').find((n) => n.className === 'toast-stack');
+  assert.ok(stack);
+  assert.equal(stack.getAttribute('popover'), 'manual');
+  assert.deepEqual(events, ['show']);
+
+  // Second toast with no open dialog should not hide/re-show.
+  toast('Second notice', { tone: 'info', duration: 0 });
+  await settle(20);
+  assert.deepEqual(events, ['show']);
+
+  // New toast while a modal dialog is open re-promotes the stack above the dialog.
+  dialogOpen = true;
+  toast('Above dialog', { tone: 'bad', duration: 0 });
+  await settle(20);
+  assert.deepEqual(events, ['show', 'hide', 'show']);
+});
+
+test('Round 2 polish: blurred activity emails, SVG failover arrow, deduplicated Identity, saved label toast, functional CircleLimits', async (t) => {
+  const { mount, all, fire, button, container } = interactive(t);
+
+  // 1. Live activity blurs email account labels and keeps non-email labels plain text.
+  const activityView = {
+    ...circle,
+    in_flight: [{ id: 'r1', peer_label: 'Bob', provider: 'codex', account_label: 'alice@example.com', started_at: 100 }],
+    recent_activity: [
+      { id: 'e1', at: 100, peer_label: 'Bob', provider: 'codex', account_label: 'alice@example.com', tokens: 1200, duration_ms: 420, status: 'ok' },
+      { id: 'e2', at: 99, peer_label: 'Bob', provider: 'claude', account_label: '.claude-work', tokens: 800, duration_ms: 310, status: 'ok' },
+    ],
+  };
+  mount(html`<${CircleLiveActivity} view=${activityView} nowSec=${105} />`);
+  const emailButtons = all('button').filter((b) => b.className === 'email');
+  assert.equal(emailButtons.length, 2);
+  assert.ok(emailButtons.every((b) => b.textContent === 'alice@example.com'));
+  assert.match(container.textContent, /\.claude-work/);
+
+  // 2. Onboarding Card 2 uses inline SVG failover arrow with no missing-glyph U+21B7.
+  mount(html`<${CircleOnboardingModal} open initialStep=${1} view=${{ ...circle, role: 'admin', peers: [] }} />`);
+  assert.ok(!container.textContent.includes('\u21b7'), 'must not contain tofu U+21B7 glyph');
+  assert.ok(all('svg').some((s) => (s.getAttribute('class') || '').includes('failover-ic')));
+
+  // 3. Identity deduplicates when label equals 12-char key prefix, and approval toast uses newly saved label.
+  const prefixId = 'deadbeef1234' + '0'.repeat(52);
+  mount(html`<div>
+    <${ToastStack} />
+    <${CircleView} v=${rootView({ ...circle, admin: { id: prefixId, label: 'deadbeef1234', verified: 'anchored' } })} circleId="c1" />
+  </div>`);
+  await settle(140);
+  const ident = all('div').find((d) => d.className === 'circle-identity');
+  assert.ok(ident);
+  const bdis = ident.findAll((n) => n.tagName === 'bdi');
+  assert.equal(bdis.filter((n) => n.textContent === 'deadbeef1234').length, 1, 'prefix should not appear twice');
+
+  const unapproved = { ...alice, approved: false, label: '', remote_name: '', phrase: 'mint lake oak bell' };
+  mount(html`<div>
+    <${ToastStack} />
+    <${CircleFriend} peer=${unapproved} revision=${7} run=${async () => true} />
+  </div>`);
+  await settle(140);
+  await fire(all('input').find((i) => i.getAttribute('type') === 'text'), 'input', { value: 'Nora' });
+  const verifyBox = all('input').find((i) => i.getAttribute('type') === 'checkbox' && i.parentNode?.textContent?.includes('All four words'));
+  await fire(verifyBox, 'change', { checked: true });
+  await fire(button('Approve friend'));
+  await settle(20);
+  assert.match(container.textContent, /Nora approved/);
+
+  // 4. Functional CircleLimits updates preserve both fields when updated back-to-back, and actionErr scrolls + toasts.
+  let scrolled = false;
+  const doc = globalThis.document;
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = origCreate(tag);
+    el.scrollIntoView = () => { scrolled = true; };
+    return el;
+  };
+  t.after(() => { doc.createElement = origCreate; });
+
+  const calls = [];
+  mount(html`<div>
+    <${ToastStack} />
+    <${CircleView} v=${rootView({ ...circle, role: 'admin', can: { edit_policy: true } })} circleId="c1"
+      callApi=${async (_, { action }) => { calls.push(action); throw Error('Cannot save right now'); }} />
+  </div>`);
+  await settle(140);
+  const capInputs = all('input').filter((i) => i.getAttribute('type') === 'number');
+  await fire(capInputs[0], 'input', { value: '123456' });
+  await fire(capInputs[1], 'input', { value: '654321' });
+  await fire(button('Save pool caps'));
+  await settle(140);
+  assert.equal(calls[0]?.limits?.five_hours, 123456);
+  assert.equal(calls[0]?.limits?.week, 654321);
+  assert.equal(scrolled, true, '#circle-action-error should scroll into view');
+  assert.ok(all('div').some((d) => (d.className || '').includes('toast bad') && d.textContent.includes('Cannot save right now')));
 });

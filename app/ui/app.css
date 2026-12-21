@@ -612,6 +612,7 @@ details .cmds + .lab { margin-top: 12px; }
 }
 
 button.email {
+  height: auto;
   min-height: 0;
   border: 0;
   padding: 0;
@@ -927,7 +928,7 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .modal-dialog, .modal-dialog > *, .modal-dialog h2, .modal-dialog button, .circles button {
   min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal;
 }
-.circle-role-bar button, .modal-dialog button, .circles button { height: auto; min-height: 30px; }
+.circle-role-bar button:not(.email), .modal-dialog button:not(.email), .circles button:not(.email) { height: auto; min-height: 30px; }
 .circle-role-bar button { flex-wrap: wrap; }
 .circle-identity { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-weight: 600; }
 .circle-identity summary { cursor: pointer; font: 12px monospace; color: var(--muted); }
@@ -943,7 +944,7 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   display: flex; align-items: center; gap: 10px;
   padding: 13px 16px 11px; border-bottom: 1px solid var(--line);
 }
-.onboard-steps { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.onboard-steps { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; padding: 4px 2px; margin: -4px -2px; }
 .onboard-steps::-webkit-scrollbar { display: none; }
 .onboard-step-btn {
   height: 24px; padding: 0 9px; border-radius: 99px; font-size: 11.5px; font-weight: 500;
@@ -985,7 +986,8 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px;
   border-radius: 8px; background: var(--panel); border: 1px solid var(--line-2); color: var(--text); font-weight: 500;
 }
-.failover-arrow { color: var(--live); font-family: var(--mono); font-size: 11px; }
+.failover-arrow { display: inline-flex; align-items: center; gap: 4px; color: var(--live); font-family: var(--mono); font-size: 11px; }
+.failover-ic { width: 14px; height: 14px; flex: none; }
 .onboard-use-ready { display: flex; flex-direction: column; gap: 10px; }
 .onboard-cmd-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
 .onboard-accounts {
@@ -1012,6 +1014,12 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   position: fixed; right: 16px; bottom: 16px; z-index: 120;
   display: flex; flex-direction: column; gap: 8px; max-width: min(360px, calc(100vw - 32px));
   pointer-events: none;
+}
+.toast-stack[popover] {
+  inset: auto; right: 16px; bottom: 16px;
+  margin: 0; padding: 0; border: 0;
+  background: transparent; color: inherit;
+  overflow: visible; width: auto; height: auto;
 }
 .toast {
   pointer-events: auto;
@@ -1068,11 +1076,11 @@ body.is-hidden .board .matrix i {
 @media (max-width: 540px) {
   .mode-picker, .onboard-pillars, .onboard-safety-chips, .onboard-cmd-grid { grid-template-columns: 1fr; }
   .onboard-step-btn .step-text { display: none; }
-  .onboard-step-btn { width: 26px; padding: 0; justify-content: center; }
+  .modal-dialog .onboard-step-btn { width: 30px; height: 30px; min-height: 30px; padding: 0; justify-content: center; }
   .modal-backdrop { padding: 10px; }
   .onboard-body { padding: 16px 14px; }
   .onboard-foot { padding: 10px 14px; }
-  .toast-stack { left: 12px; right: 12px; bottom: 12px; max-width: none; }
+  .toast-stack, .toast-stack[popover] { left: 12px; right: 12px; bottom: 12px; max-width: none; }
 }
 @media (max-width: 400px) {
   .card > header, .card-head { flex-wrap: wrap; row-gap: 6px; }

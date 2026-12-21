@@ -98,6 +98,25 @@ export function ToastStack() {
   const timers = useRef(new Map());
   const paused = useRef(false);
   const exits = useRef(new Map());
+  const stackRef = useRef(null);
+  const supportsPopover = typeof HTMLElement !== 'undefined' && typeof HTMLElement.prototype?.showPopover === 'function';
+  const latestId = items.length ? items[items.length - 1].id : 0;
+
+  useLayoutEffect(() => {
+    const el = stackRef.current;
+    if (!el || typeof el.showPopover !== 'function') return;
+    try {
+      const open = typeof el.matches === 'function' && el.matches(':popover-open');
+      if (open && typeof document !== 'undefined' && document.querySelector?.('dialog[open]')) {
+        el.hidePopover?.();
+        el.showPopover();
+      } else if (!open) {
+        el.showPopover();
+      }
+    } catch {
+      /* ignore detached or unsupported popover state */
+    }
+  }, [latestId]);
 
   const removeNow = (id) => {
     exits.current.delete(id);
@@ -162,7 +181,7 @@ export function ToastStack() {
   };
 
   if (!items.length) return null;
-  return html`<div class="toast-stack" role="region" aria-label="Notifications" aria-live="polite"
+  return html`<div ref=${stackRef} popover=${supportsPopover ? 'manual' : null} class="toast-stack" role="region" aria-label="Notifications" aria-live="polite"
     onMouseMove=${pauseAll} onMouseLeave=${resumeAll} onFocusIn=${pauseAll} onFocusOut=${resumeAll}>
     ${items.map((item) => html`<div key=${item.id} class=${`toast ${item.tone}${item.exiting ? ' exiting' : ''}`}>
       <span class=${`dot ${item.tone === 'info' ? 'live' : item.tone}`}></span>
@@ -334,7 +353,8 @@ export function peerDisplayName(peer) {
 
 function Identity({ person }) {
   const id = sanitizeUntrustedText(person.id);
-  const name = sanitizeUntrustedText(person.label) || sanitizeUntrustedText(person.remote_name);
+  const rawName = sanitizeUntrustedText(person.label) || sanitizeUntrustedText(person.remote_name);
+  const name = rawName && rawName !== id && rawName !== id.slice(0, 12) ? rawName : '';
   return html`<div class="circle-identity">
     ${name && html`<bdi>${name}</bdi>`}
     <details><summary><bdi dir="ltr">${id.slice(0, 12)}</bdi></summary>
@@ -550,7 +570,7 @@ function CircleLimits({ idPrefix, value, set, errors = {} }) {
         <input type="number" inputMode="numeric" min="0" max=${max} step="1"
           value=${value[key] ?? ''} aria-invalid=${hasErr ? 'true' : 'false'}
           aria-describedby=${hasErr ? errId : null}
-          onInput=${(e) => set({ ...value, [key]: e.target.value })} />
+          onInput=${(e) => { const nextVal = e.target.value; set((prev) => ({ ...prev, [key]: nextVal })); }} />
         ${hasErr && html`<span id=${errId} class="field-err" role="alert">${errors[key]}</span>`}
       </label>`;
     })}</div>
@@ -716,7 +736,8 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       setHasUserEdit(false);
       setConflict(false);
       lastRev.current = revision != null ? revision + 1 : null;
-      toast(peer.approved ? `Saved settings for ${displayName}` : `${displayName} approved`, { tone: 'ok' });
+      const savedName = sanitizeUntrustedText(label) || displayName;
+      toast(peer.approved ? `Saved settings for ${savedName}` : `${savedName} approved`, { tone: 'ok' });
     }
   };
 
@@ -991,12 +1012,15 @@ export function CircleLiveActivity({ view, nowSec = Math.floor(Date.now() / 1000
 
     ${inFlight.length > 0 && html`<div class="circle-inflight">
       <h3>In progress right now</h3>
-      <ul class="circle-activity-list">${inFlight.map((req) => html`<li key=${req.id} class="inflight-row">
-        <span class="dot live"></span>
-        <b class="who">${sanitizeUntrustedText(req.peer_label)}</b>
-        <span class="what">${NAMES[req.provider] || req.provider} · ${req.account_label}</span>
-        <span class="meta num">${Math.max(0, Math.floor(nowSec - req.started_at))}s</span>
-      </li>`)}</ul>
+      <ul class="circle-activity-list">${inFlight.map((req) => {
+        const acct = sanitizeUntrustedText(req.account_label);
+        return html`<li key=${req.id} class="inflight-row">
+          <span class="dot live"></span>
+          <b class="who">${sanitizeUntrustedText(req.peer_label)}</b>
+          <span class="what">${NAMES[req.provider] || req.provider} · ${acct.includes('@') ? html`<${Email} text=${acct} />` : acct}</span>
+          <span class="meta num">${Math.max(0, Math.floor(nowSec - req.started_at))}s</span>
+        </li>`;
+      })}</ul>
     </div>`}
 
     ${peers.length > 0 && html`<div class="circle-peer-totals">
@@ -1021,10 +1045,11 @@ export function CircleLiveActivity({ view, nowSec = Math.floor(Date.now() / 1000
       <ul class="circle-activity-list">${activity.slice(0, 15).map((ev) => {
         const badgeTone = ev.status === 'ok' ? 'ok' : ev.status === '429' ? 'warn' : 'bad';
         const badgeLabel = ev.status === 'ok' ? 'OK' : ev.status === '429' ? '429' : ev.status;
+        const acct = sanitizeUntrustedText(ev.account_label);
         return html`<li key=${ev.id}>
           <span class="when">${formatRelativeAge(ev.at, nowSec)}</span>
           <b class="who">${sanitizeUntrustedText(ev.peer_label)}</b>
-          <span class="what">${NAMES[ev.provider] || ev.provider} · ${ev.account_label}</span>
+          <span class="what">${NAMES[ev.provider] || ev.provider} · ${acct.includes('@') ? html`<${Email} text=${acct} />` : acct}</span>
           <span class="tok num">${ev.tokens > 0 ? `${tokens(ev.tokens)} tok` : '—'}</span>
           <span class="dur num">${formatDurationMs(ev.duration_ms)}</span>
           <span class=${`pill mini ${badgeTone}`}>${badgeLabel}</span>
@@ -1631,7 +1656,7 @@ export function CircleOnboardingModal({
             <span class="failover-node">Local Proxy :${port}</span>
             <span class="failover-arrow">→</span>
             <span class="failover-node">Friend A (cap / 429)</span>
-            <span class="failover-arrow">↷ Auto-failover →</span>
+            <span class="failover-arrow"><svg class="failover-ic" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 10.5C4 5.5 10 4.5 13 8.5M13 8.5V5M13 8.5H9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg> Auto-failover →</span>
             <span class="failover-node">Friend B</span>
           </div>
           <p class="note" id="onboard-desc">Every friend sets safe <b>5-hour</b> and <b>weekly</b> caps on their accounts. When one friend hits a cap or rate limit (429), Agent Relay automatically fails over to the next available friend you’ve paired with.</p>
@@ -1818,6 +1843,11 @@ export function CircleView({
   const [guideOpen, setGuideOpen] = useState(false);
   const tickNow = Math.floor(Date.now() / 1000);
   const generation = useRef(0);
+  const actionErrRef = useRef(null);
+  useEffect(() => {
+    if (!actionErr) return;
+    actionErrRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+  }, [actionErr]);
   const invitingRef = useRef(false);
   const lastViewJsonRef = useRef(initialSummary ? JSON.stringify(initialSummary) : null);
   const autoCheckedKey = useRef('');
@@ -1986,6 +2016,7 @@ export function CircleView({
         }
         setRetryAction(parsePortConflict(msg) ? action : null);
         setActionErr(msg);
+        toast(msg, { tone: 'bad' });
       }
       return false;
     } finally {
@@ -2013,7 +2044,9 @@ export function CircleView({
         setPreview({ code: trimmed, legacy: true });
         return;
       }
-      setActionErr(humanizeError(e));
+      const msg = humanizeError(e);
+      setActionErr(msg);
+      toast(msg, { tone: 'bad' });
     } finally {
       setBusy(false);
       setBusyOp('');
@@ -2124,7 +2157,7 @@ export function CircleView({
   const backupName = circleId && circleId !== 'default' ? `circle-${circleId}.json.bak` : 'circle.json.bak';
   if (corrupt) {
     return html`<div class="circles">
-      ${actionErr && html`<div class="err update-banner" role="alert"><span class="grow">${actionErr}</span><button type="button" class="small" onClick=${() => setActionErr('')}>Dismiss</button></div>`}
+      ${actionErr && html`<div ref=${actionErrRef} class="err update-banner" id="circle-action-error" role="alert"><span class="grow">${actionErr}</span><button type="button" class="small" onClick=${() => setActionErr('')}>Dismiss</button></div>`}
       ${pollErr && html`<p class="err" role="alert">${pollErr}</p>`}
       <section class="card" id="corrupt-circle-recovery">
         <header class="card-head"><h2>Unreadable Private Circle state</h2><${Pill} tone="bad">Needs recovery<//></header>
@@ -2153,7 +2186,7 @@ export function CircleView({
     ${!configured && v.unresolved_hosted && v.mode === 'gateway' && html`<p class="note t-warn">Note: Gateway-direct hosted tokens on your Team Gateway stay active on the gateway until wiped or expired; local sharing stops when switching.</p>`}
     ${portConflict ? html`<${PortConflictCard} port=${portConflict} busy=${busy} circleId=${configured && !isNew ? circleId : null}
       onRetry=${() => run(actionErr ? retryAction : { op: 'start' })} />`
-      : actionErr && html`<div class="err update-banner" id="circle-action-error" role="alert">
+      : actionErr && html`<div ref=${actionErrRef} class="err update-banner" id="circle-action-error" role="alert">
         <span class="grow">${actionErr}</span>
         <button type="button" class="small" onClick=${() => setActionErr('')}>Dismiss</button>
       </div>`}
