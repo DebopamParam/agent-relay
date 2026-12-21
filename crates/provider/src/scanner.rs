@@ -74,7 +74,12 @@ impl UsageScanner {
             buf.drain(..cursor);
         }
         if buf.capacity() > Self::LIMIT {
-            buf.shrink_to_fit();
+            let target = if buf.len() <= Self::LIMIT / 2 {
+                buf.len()
+            } else {
+                Self::LIMIT
+            };
+            buf.shrink_to(target);
         }
         self.buffer = buf;
     }
@@ -436,5 +441,22 @@ data: "usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":3,"candid
         unary.finish_json();
         assert!(unary.finished());
         assert_eq!(unary.tokens(), (50, 10, 20));
+    }
+
+    #[test]
+    fn large_incomplete_block_above_half_limit_does_not_shrink_thrash() {
+        let mut s = UsageScanner::new(Provider::Antigravity);
+        let chunk = vec![b'a'; 64 * 1024];
+        // Feed 5.5 MiB without a block boundary: buffer stays <= LIMIT without quadratic shrink thrashing.
+        for _ in 0..88 {
+            s.feed(&chunk);
+            assert!(s.buffer.capacity() <= UsageScanner::LIMIT);
+        }
+        assert_eq!(s.buffer.len(), 88 * 64 * 1024);
+        // Crossing LIMIT drops the oversized block and reclaims capacity.
+        let tail = vec![b'a'; UsageScanner::LIMIT - s.buffer.len() + 1];
+        s.feed(&tail);
+        assert!(s.buffer.is_empty());
+        assert!(s.buffer.capacity() <= UsageScanner::LIMIT);
     }
 }

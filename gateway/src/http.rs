@@ -294,6 +294,9 @@ pub async fn json_body(req: &mut Req) -> Result<Map<String, Value>, Response> {
     if length.is_some_and(|n| n != raw.len() as u64) {
         return Err(unreadable());
     }
+    if raw.is_empty() {
+        return Ok(Map::new());
+    }
     serde_json::from_slice(&raw)
         .map_err(|_| api_error(400, "Body must be a JSON object", "relay_error"))
 }
@@ -474,8 +477,42 @@ async fn post(relay: Arc<Relay>, req: Req) -> Response {
     admin_mutation(relay, req).await
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let bare = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
+}
+
+fn normalized_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        ("http", url.strip_prefix("http://")?)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let default_port = if scheme == "https" { ":443" } else { ":80" };
+    let host = authority.strip_suffix(default_port).unwrap_or(authority);
+    Some(format!("{scheme}://{host}"))
+}
+
+fn first_header_token<'a>(req: &'a Req, name: &str) -> Option<&'a str> {
+    req.headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Native API clients may omit both browser headers. If supplied, each must agree
-/// with the request origin. Only a local or configured proxy can report TLS.
+/// with the request origin. Only a local or configured proxy can report TLS or a
+/// forwarded host.
 fn same_origin(req: &Req, public_url: &str) -> bool {
     let mut sites = req.headers.get_all("sec-fetch-site").iter();
     if sites.next().is_some_and(|s| s != "same-origin") || sites.next().is_some() {
@@ -493,18 +530,47 @@ fn same_origin(req: &Req, public_url: &str) -> bool {
         return false;
     }
     let peer = req.peer.ip().to_canonical();
-    let tls = public_url.starts_with("https://")
-        || ((peer.is_loopback() || trusted_proxies().contains(&peer))
-            && req.header("x-forwarded-proto") == "https");
-    let (scheme, default_port) = if tls {
-        ("https", ":443")
-    } else {
-        ("http", ":80")
+    let trusted = peer.is_loopback() || trusted_proxies().contains(&peer);
+    let forwarded_proto = trusted
+        .then(|| first_header_token(req, "x-forwarded-proto"))
+        .flatten();
+    let matches = |scheme: &str, h: &str| {
+        let default_port = if scheme == "https" { ":443" } else { ":80" };
+        let h = h.strip_suffix(default_port).unwrap_or(h);
+        origin
+            .as_bytes()
+            .eq_ignore_ascii_case(format!("{scheme}://{h}").as_bytes())
     };
-    let host = host.strip_suffix(default_port).unwrap_or(host);
-    origin
-        .as_bytes()
-        .eq_ignore_ascii_case(format!("{scheme}://{host}").as_bytes())
+    let tls = if let Some(proto) = forwarded_proto {
+        proto.eq_ignore_ascii_case("https")
+    } else if peer.is_loopback() && is_loopback_host(host) {
+        // Direct local HTTP (or SSH port-forward) to an HTTPS-configured gateway.
+        false
+    } else {
+        public_url.starts_with("https://")
+    };
+    let scheme = if tls { "https" } else { "http" };
+    if matches(scheme, host) {
+        return true;
+    }
+    if trusted {
+        if let Some(fhost) = first_header_token(req, "x-forwarded-host") {
+            if matches(scheme, fhost) {
+                return true;
+            }
+        }
+        // Reverse proxies that rewrite Host to the upstream loopback address (e.g. nginx)
+        // still forward the browser's Origin matching the configured public_url.
+        if let Some(pub_origin) = normalized_origin(public_url) {
+            if origin
+                .as_bytes()
+                .eq_ignore_ascii_case(pub_origin.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// All dashboard writes pass through here, including actions with no parameters.
@@ -646,10 +712,47 @@ mod tests {
         assert!(same_origin(&req, "http://relay.test:8443"));
         req.headers.append(header::ORIGIN, url.parse().unwrap());
         assert!(!same_origin(&req, url));
+
+        // Reverse-proxy & local-HTTP edge cases.
+        let mut proxied = request(Body::empty());
+        proxied.peer = "127.0.0.1:5000".parse().unwrap();
+        proxied
+            .headers
+            .insert(header::HOST, "127.0.0.1:8787".parse().unwrap());
+        proxied
+            .headers
+            .insert("x-forwarded-proto", "HTTPS, http".parse().unwrap());
+        proxied
+            .headers
+            .insert("x-forwarded-host", "relay.test".parse().unwrap());
+        proxied
+            .headers
+            .insert(header::ORIGIN, "https://relay.test".parse().unwrap());
+        assert!(same_origin(&proxied, "http://127.0.0.1:8787"));
+
+        // Reverse proxy rewriting Host without X-Forwarded-Host still matches public_url.
+        proxied.headers.remove("x-forwarded-host");
+        assert!(same_origin(&proxied, "https://relay.test/dashboard"));
+
+        // Direct local HTTP / SSH port-forward to an HTTPS-configured gateway.
+        let mut local_http = request(Body::empty());
+        local_http.peer = "127.0.0.1:5000".parse().unwrap();
+        local_http
+            .headers
+            .insert(header::HOST, "127.0.0.1:8787".parse().unwrap());
+        local_http
+            .headers
+            .insert(header::ORIGIN, "http://127.0.0.1:8787".parse().unwrap());
+        assert!(same_origin(&local_http, "https://relay.test"));
     }
 
     #[tokio::test]
     async fn json_body_checks_streamed_size_and_read_errors() {
+        // Empty bodies on DELETE / bodyless POST default to an empty JSON object.
+        assert_eq!(
+            json_body(&mut request(Body::empty())).await.unwrap(),
+            Map::new()
+        );
         let mut bytes = vec![b' '; 65536];
         bytes[..2].copy_from_slice(b"{}");
         assert!(json_body(&mut request(Body::from(bytes.clone())))
