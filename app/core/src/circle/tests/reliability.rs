@@ -598,3 +598,20 @@ async fn a_panic_under_the_lock_does_not_take_the_circle_down() {
         .unwrap();
     tasks.shutdown().await;
 }
+
+#[tokio::test]
+async fn leaving_with_empty_circle_id_never_deletes_app_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        home: tmp.path().into(),
+    };
+    let keep = paths.home.join("app.json");
+    std::fs::write(&keep, b"{}").unwrap();
+    std::fs::write(paths.home.join("circle.json"), b"{bad").unwrap();
+    service::leave_circle(&paths, "").await.unwrap();
+    assert!(
+        paths.home.exists() && keep.exists(),
+        "empty circle_id must never wipe app home"
+    );
+    assert!(paths.home.join("circle.json.bak").exists());
+}

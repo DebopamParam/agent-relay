@@ -540,7 +540,7 @@ impl Drop for Service {
     }
 }
 
-fn validate_init(cp: &Paths, init: &Value) -> Result<Option<Init>> {
+fn validate_init(base: &Paths, cp: &Paths, init: &Value) -> Result<Option<Init>> {
     let my_name = match init["my_name"].as_str().map(str::trim) {
         Some(name) if !name.is_empty() => Some(admin::clean_name(name))
             .filter(|n| !n.is_empty())
@@ -565,6 +565,14 @@ fn validate_init(cp: &Paths, init: &Value) -> Result<Option<Init>> {
             Some("join") => {
                 let invite = control::Invite::decode(init["code"].as_str().unwrap_or(""))?;
                 control::may_join(&invite, init)?;
+                if let Some(existing) = circle_ids(base)
+                    .into_iter()
+                    .find(|id| read_record(base, id).is_some_and(|r| r.circle == invite.circle))
+                {
+                    return Err(format!(
+                        "You are already in this circle (`{existing}`). Open it (or pass `--circle {existing}`) to pair with this friend."
+                    ));
+                }
                 Ok(Some(Init {
                     governance: admin::of_invite(&invite).0,
                     name: admin::clean_name(&invite.name),
@@ -601,7 +609,7 @@ fn own_logins(_base: &Paths) -> Logins {
 }
 
 async fn open_in(base: &Paths, cp: &Paths, init: &Value) -> Result<Arc<Node>> {
-    let setup = validate_init(cp, init)?;
+    let setup = validate_init(base, cp, init)?;
     let node = Node::open_in(base, cp, setup, own_logins(base), LOOPBACK).await?;
     let ready = if init["op"] == "join" {
         node.action(init).await.map(|_| ())
@@ -636,8 +644,19 @@ pub async fn start_circle(
     renew: bool,
     init: &Value,
 ) -> Result<Service> {
+    if config::active_gateway_id(base).is_some() {
+        let active = config::read_json::<AppFile>(&base.home.join("app.json"))
+            .map(|f| f.active_connection)
+            .unwrap_or_default();
+        if matches!(active, ActiveConnection::Gateway | ActiveConnection::Auto) {
+            return Err(
+                "Pause or switch away from your Team Gateway first (`relay use circle` or in Connections). Do not share one login from two pools."
+                    .into(),
+            );
+        }
+    }
     let cp = circle_paths(base, circle_id)?;
-    let _ = validate_init(&cp, init)?;
+    let _ = validate_init(base, &cp, init)?;
     let listener = proxy::bind(port).await.map_err(|_| {
         format!(
             "Local proxy port {port} is already in use by another process. Stop the other Agent Relay process, or run `relay circle start --port <port>`."
@@ -884,7 +903,7 @@ pub async fn leave_circle(base: &Paths, id: &str) -> Result<()> {
     }
     config::delete_device_key(&keys)?;
     drop(_lock);
-    if id != "default" {
+    if !id.is_empty() && id != "default" && cp.home != base.home {
         let _ = std::fs::remove_dir_all(&cp.home);
     }
     Ok(())
@@ -902,7 +921,10 @@ pub async fn command(paths: &Paths, args: &Value) -> Result<Value> {
     if args["op"] == "invite_preview" {
         return admin::preview(paths, args["code"].as_str().unwrap_or(""));
     }
-    let requested_id = args["circle_id"].as_str().map(String::from);
+    let requested_id = args["circle_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let create_new = args["new"].as_bool().unwrap_or(false);
     let id = if create_new && matches!(args["op"].as_str(), Some("create" | "join")) {
         new_circle_id(paths)
@@ -1125,7 +1147,7 @@ impl crate::engine::Engine {
         if self.is_joining() {
             return Err("Finish or cancel the gateway join in progress first.".into());
         }
-        let _ = validate_init(&cp, &args)?;
+        let _ = validate_init(&self.paths, &cp, &args)?;
 
         // Stop any OTHER running circle or active gateway first (strictly one active pool at a time!).
         let prev = service.take();

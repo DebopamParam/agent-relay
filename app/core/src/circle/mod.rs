@@ -474,20 +474,6 @@ impl Node {
         logins: Logins,
         loopback: bool,
     ) -> Result<Arc<Self>> {
-        if config::active_gateway_id(base).is_some() {
-            let active = config::read_json::<crate::engine::AppFile>(&base.home.join("app.json"))
-                .map(|f| f.active_connection)
-                .unwrap_or_default();
-            if matches!(
-                active,
-                crate::engine::ActiveConnection::Gateway | crate::engine::ActiveConnection::Auto
-            ) {
-                return Err(
-                    "Pause or switch away from your Team Gateway first (`relay use circle` or in Connections). Do not share one login from two pools."
-                        .into(),
-                );
-            }
-        }
         let keys = Paths {
             home: circle_paths.home.join("circle"),
         };

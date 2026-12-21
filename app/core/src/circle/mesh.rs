@@ -434,7 +434,7 @@ impl Node {
                 old.conn.close(code::DUPLICATE.into(), b"replaced");
             }
             if incoming && back {
-                let _ = self.update_settings(&mut st, |r| {
+                let _ = self.update(&mut st, |r| {
                     if let Some(p) = r.peers.get_mut(&id) {
                         p.revoked_by_remote = false;
                     }
@@ -492,7 +492,7 @@ impl Node {
                 "○ circle: friend {} no longer has this device",
                 &id.to_string()[..8]
             ));
-            let _ = self.update_settings(&mut st, |r| {
+            let _ = self.update(&mut st, |r| {
                 if let Some(p) = r.peers.get_mut(&id) {
                     p.revoked_by_remote = true;
                 }

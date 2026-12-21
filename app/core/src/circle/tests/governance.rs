@@ -178,6 +178,16 @@ async fn admin_documents_reach_every_friend_and_change_nothing_of_theirs() {
         .is_err());
 
     // The role moves on, and with it the policy. Bo's device signs the rest by itself.
+    wait(|| {
+        let st = ada.lock();
+        let want = admin::have(&st.record, &st.standing);
+        st.runtime
+            .exchange
+            .get(&bo.endpoint.id())
+            .and_then(|e| e.have_for_test())
+            == Some(&want)
+    })
+    .await;
     let transfer = json!({"op":"admin_transfer","id":bo.endpoint.id()});
     assert!(
         act(ada, transfer.clone()).await.is_err(),
@@ -541,4 +551,111 @@ fn heartbeats_work_with_v0_2_5_both_ways() {
     });
     assert_eq!(pair, json!({"Pair":{"code":"c","addr":old.address}}));
     assert_eq!(ALPN, b"agent-relay/circle/1");
+}
+
+#[tokio::test]
+async fn policy_preconditions_reject_concurrent_first_write_and_stale_revision() {
+    let mut tasks = JoinSet::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let (nodes, _) = circle(&mut tasks, tmp.path(), 0).await;
+    let n = &nodes[0];
+    // First publish succeeds with explicit expected_policy: null.
+    n.action(&json!({
+        "op": "policy_set",
+        "welcome": "First",
+        "pool": {"five_hours": 100000, "week": 400000},
+        "invites": "admins",
+        "expected_policy": null,
+    }))
+    .await
+    .unwrap();
+    // Second publish asserting expected_policy: null must fail!
+    let err = n
+        .action(&json!({
+            "op": "policy_set",
+            "welcome": "Clobber",
+            "expected_policy": null,
+        }))
+        .await
+        .unwrap_err();
+    assert!(err.contains("changed elsewhere"), "{err}");
+
+    // Clearing invites with null resets it to anyone.
+    let v = n
+        .action(&json!({
+            "op": "policy_set",
+            "invites": null,
+            "expected_policy": {"epoch": 1, "seq": 1},
+        }))
+        .await
+        .unwrap();
+    assert_eq!(v["policy"]["invites"], "anyone");
+
+    // Stale expected_revision on policy_apply is rejected.
+    let stale_rev = v["revision"].as_u64().unwrap().saturating_sub(1);
+    let err = n
+        .action(&json!({
+            "op": "policy_apply",
+            "epoch": 1,
+            "seq": 2,
+            "pool": true,
+            "member": false,
+            "expected_revision": stale_rev,
+        }))
+        .await
+        .unwrap_err();
+    assert!(err.contains("changed"), "{err}");
+
+    // Matching expected_revision succeeds.
+    n.action(&json!({
+        "op": "policy_apply",
+        "epoch": 1,
+        "seq": 2,
+        "pool": true,
+        "member": false,
+        "expected_revision": v["revision"],
+    }))
+    .await
+    .unwrap();
+    tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn joining_an_already_joined_circle_with_new_flag_is_refused() {
+    let tmp_a = tempfile::tempdir().unwrap();
+    let tmp_b = tempfile::tempdir().unwrap();
+    let a = Paths {
+        home: tmp_a.path().into(),
+    };
+    let b = Paths {
+        home: tmp_b.path().into(),
+    };
+    let svc_a = service::start_circle(
+        &a,
+        "default",
+        0,
+        false,
+        &json!({"op":"create","name":"Club"}),
+    )
+    .await
+    .unwrap();
+    let code = svc_a.node.action(&json!({"op":"invite"})).await.unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let svc_b = service::start_circle(&b, "default", 0, false, &json!({"op":"join","code":code}))
+        .await
+        .unwrap();
+    let code2 = svc_a.node.action(&json!({"op":"invite"})).await.unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Attempting to create a second local profile for the same circle must fail.
+    let err = service::start_circle(&b, "c_second", 0, false, &json!({"op":"join","code":code2}))
+        .await
+        .err()
+        .expect("duplicate profile join must fail");
+    assert!(err.contains("already in this circle"), "{err}");
+    svc_b.stop().await;
+    svc_a.stop().await;
 }

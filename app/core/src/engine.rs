@@ -2019,6 +2019,14 @@ impl Engine {
                 .as_ref()
                 .and_then(|s| s["accounts"].as_array())
                 .is_some_and(|accts| accts.iter().any(|a| a["state"] == "duplicate"));
+            let any_limited = circle_live
+                .as_ref()
+                .and_then(|s| s["accounts"].as_array())
+                .is_some_and(|accts| {
+                    accts
+                        .iter()
+                        .any(|a| a["enabled"] == true && a["state"] == "limited")
+                });
             // Nobody may use what is shared yet, so nothing is offered to anyone, whatever the
             // logins could take: not a limit, only friends to approve.
             let no_approved_consumers = !circle_live
@@ -2035,6 +2043,8 @@ impl Engine {
                 "paused"
             } else if shares && !offering && any_benched {
                 "benched"
+            } else if shares && !offering && any_limited {
+                "limited"
             } else if shares && !offering && any_duplicate {
                 "duplicate"
             } else if shares && ready_logins && no_approved_consumers {

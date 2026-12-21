@@ -1088,7 +1088,7 @@ test('member limits require confirmation for custom and inherited increases and 
   assert.ok(!button('Apply higher caps'));
   await fire(button('Apply caps'));
   await fire(button('Apply higher caps'));
-  assert.deepEqual(actions.pop(), { op: 'policy_apply', circle_id: 'c1', epoch: 1, seq: 2, member: true, pool: false });
+  assert.deepEqual(actions.pop(), { op: 'policy_apply', circle_id: 'c1', epoch: 1, seq: 2, member: true, pool: false, expected_revision: 7 });
   await show(3, caps(0, 0));
   await fire(button('Apply caps'));
   assert.equal(actions.pop().member, true);

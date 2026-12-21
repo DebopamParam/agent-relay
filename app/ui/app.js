@@ -483,20 +483,24 @@ export function describeCircleStatus(view, uiStatus = null) {
   if (view.external) return ['ok', `Running via CLI (:${view.port})`];
   const hasProviders = (view.providers || []).length > 0;
   const offering = (view.offering_providers || []).length > 0;
+  const accounts = view.accounts || [];
   if (view.paused && hasProviders) return ['warn', 'Paused'];
-  if (hasProviders && !offering) {
-    const accounts = view.accounts || [];
-    if (accounts.some((a) => a.enabled && a.state === 'benched')) return ['warn', 'Rate-limited (429)'];
-    if (accounts.some((a) => a.enabled && a.state === 'limited')) return ['warn', 'At quota cap'];
-    if (accounts.some((a) => a.enabled && a.state === 'duplicate')) return ['warn', 'Shared elsewhere'];
-    if (uiStatus && STATUS_PILL[uiStatus]) return STATUS_PILL[uiStatus];
+  if (hasProviders) {
+    if (!offering) {
+      if (accounts.some((a) => a.enabled && a.state === 'benched')) return ['warn', 'Rate-limited (429)'];
+      if (accounts.some((a) => a.enabled && a.state === 'limited')) return ['warn', 'At quota cap'];
+      if (accounts.some((a) => a.enabled && a.state === 'duplicate')) return ['warn', 'Shared elsewhere'];
+    }
     const hasReady = (view.ready_logins || []).length > 0 || accounts.some((a) => a.enabled && a.found);
     const hasConsumers = (view.peers || []).some((p) => p.approved && p.may_consume);
-    if (hasReady && !hasConsumers) return ['warn', 'Waiting for friends'];
-    if (!hasReady) return ['warn', 'Sign in to share'];
-    return ['warn', 'At quota cap'];
+    if (uiStatus === 'awaiting_friends' || (hasReady && !hasConsumers)) return ['warn', 'Waiting for friends'];
+    if (!offering) {
+      if (uiStatus && STATUS_PILL[uiStatus]) return STATUS_PILL[uiStatus];
+      if (!hasReady) return ['warn', 'Sign in to share'];
+      return ['warn', 'At quota cap'];
+    }
+    return ['ok', 'Sharing'];
   }
-  if (hasProviders && offering) return ['ok', 'Sharing'];
   return ['ok', 'Ready'];
 }
 
@@ -1332,7 +1336,7 @@ function CirclePolicyBanner({ view, run, busy }) {
   const raisesCap = ready && changes.some(({ before, after }) =>
     after.five_hours > before.five_hours || after.week > before.week);
   const binding = policy
-    ? JSON.stringify([view.circle_id, policy.epoch, policy.seq, policy.pool, policy.member, changes]) : null;
+    ? JSON.stringify([view.circle_id, view.revision ?? null, policy.epoch, policy.seq, policy.pool, policy.member, changes]) : null;
   useLayoutEffect(() => setConfirmation(null), [binding]);
   if (!binding) return null;
 
@@ -1344,13 +1348,15 @@ function CirclePolicyBanner({ view, run, busy }) {
 
   const applyNow = async () => {
     if (busy || !ready || (raisesCap && confirmation !== binding)) return;
-    const ok = await run({
+    const payload = {
       op: 'policy_apply',
       epoch: policy.epoch,
       seq: policy.seq,
       pool: hasPool,
       member: hasMember,
-    });
+    };
+    if (typeof view.revision === 'number') payload.expected_revision = view.revision;
+    const ok = await run(payload);
     setConfirmation(null);
     if (ok) toast('Recommended caps applied', { tone: 'ok' });
   };
@@ -2115,19 +2121,20 @@ export function CircleView({
         onConfirm=${(opts) => run({ op: 'join', code: preview.code, ...opts })} />`);
   const [statusTone, statusLabel] = describeCircleStatus(view, v.active_circle === circleId ? v.ui_status : null);
 
+  const backupName = circleId && circleId !== 'default' ? `circle-${circleId}.json.bak` : 'circle.json.bak';
   if (corrupt) {
     return html`<div class="circles">
       ${actionErr && html`<div class="err update-banner" role="alert"><span class="grow">${actionErr}</span><button type="button" class="small" onClick=${() => setActionErr('')}>Dismiss</button></div>`}
       ${pollErr && html`<p class="err" role="alert">${pollErr}</p>`}
       <section class="card" id="corrupt-circle-recovery">
         <header class="card-head"><h2>Unreadable Private Circle state</h2><${Pill} tone="bad">Needs recovery<//></header>
-        <p class="note">The saved <code>circle.json</code> file for this circle could not be read. Resetting saves a backup (<code>circle.json.bak</code>) and removes the damaged record without touching your local provider logins.</p>
+        <p class="note">The saved <code>circle.json</code> file for this circle could not be read. Resetting saves a backup (<code>${backupName}</code>) and removes the damaged record without touching your local provider logins.</p>
         <div><button type="button" class="danger" disabled=${busy} onClick=${() => setConfirmReset(true)}>Reset damaged circle</button></div>
       </section>
       <${ConfirmDialog}
         open=${confirmReset}
         title="Reset damaged circle?"
-        body=${html`Back up the unreadable file to <code>circle.json.bak</code> and remove this damaged circle profile? Your local provider logins and other workspaces stay untouched.`}
+        body=${html`Back up the unreadable file to <code>${backupName}</code> and remove this damaged circle profile? Your local provider logins and other workspaces stay untouched.`}
         confirmLabel=${busy ? 'Resetting…' : 'Confirm reset'}
         busy=${busy}
         onCancel=${() => setConfirmReset(false)}

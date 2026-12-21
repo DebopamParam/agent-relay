@@ -597,13 +597,17 @@ impl Exchange {
     pub(super) fn sent_for_test(&self) -> Option<u64> {
         self.sent.as_ref().map(|(have, _)| have.version.epoch)
     }
+
+    pub(super) fn have_for_test(&self) -> Option<&GovHave> {
+        self.have.as_ref()
+    }
 }
 
 /// Admin claims in a circle from before v0.2.6, by the key they start from. Nothing here is
 /// trusted until the person pins it.
 pub(super) type Claims = BTreeMap<EndpointId, (Governance, Standing)>;
 
-fn have(record: &Record, standing: &Standing) -> GovHave {
+pub(super) fn have(record: &Record, standing: &Standing) -> GovHave {
     GovHave {
         version: standing.version,
         digest: if record.governance.is_empty() {
@@ -671,7 +675,10 @@ impl Node {
                 let start = gov.handoffs.first().or(gov.grant.as_ref()).map(|s| s.by);
                 if let Some(start) = start.filter(|s| Some(*s) != st.record.admin_pin) {
                     let claims = &mut st.runtime.claims;
-                    if claims.len() < FRIENDS || claims.contains_key(&start) {
+                    let newer = claims
+                        .get(&start)
+                        .is_none_or(|(_, existing)| claim.version > existing.version);
+                    if newer && (claims.len() < FRIENDS || claims.contains_key(&start)) {
                         claims.insert(start, (gov, claim));
                     }
                     return Ok(());
@@ -736,12 +743,17 @@ impl Node {
                 if was.role(&me) == "admin" {
                     root()?;
                 }
-                let expected = &args["expected_policy"];
-                if !expected.is_null()
-                    && (expected["epoch"].as_u64(), expected["seq"].as_u64())
-                        != (Some(was.version.epoch), Some(was.version.seq))
-                {
-                    return Err("The circle's policy changed elsewhere while you were editing. Reload and try again.".into());
+                if let Some(expected) = args.get("expected_policy") {
+                    let matches = if expected.is_null() {
+                        was.policy.is_none()
+                    } else {
+                        was.policy.is_some()
+                            && (expected["epoch"].as_u64(), expected["seq"].as_u64())
+                                == (Some(was.version.epoch), Some(was.version.seq))
+                    };
+                    if !matches {
+                        return Err("The circle's policy changed elsewhere while you were editing. Reload and try again.".into());
+                    }
                 }
                 let next = edited(policy.unwrap_or_default(), args)?;
                 self.update_settings(st, |r| {
@@ -781,6 +793,15 @@ impl Node {
                 })
             }
             "policy_apply" => {
+                if args["expected_revision"]
+                    .as_u64()
+                    .is_some_and(|rev| rev != st.record.settings_revision)
+                {
+                    return Err(
+                        "Your local limits or friends changed while you were reviewing this policy. Reload and try again."
+                            .into(),
+                    );
+                }
                 let Some(policy) = policy else {
                     return Err("This circle has no recommended limits.".into());
                 };
@@ -848,6 +869,12 @@ impl Node {
                             .into(),
                     );
                 }
+                if ex.and_then(|e| e.have.as_ref()) != Some(&have(&st.record, &st.standing)) {
+                    return Err(
+                        "Wait a moment for this friend to finish syncing the latest admin record, then try again."
+                            .into(),
+                    );
+                }
                 if st.record.governance.handoffs.len() >= MAX_HANDOFFS {
                     return Err(
                         "This circle's admin role was handed over four times already.".into(),
@@ -883,22 +910,44 @@ impl Node {
                 })
             }
             "admin_pin" => {
-                let peers = st.record.peers.iter().filter(|(_, p)| p.approved);
-                let known: Vec<_> = peers
+                let mut known: Vec<EndpointId> = st
+                    .record
+                    .peers
+                    .iter()
+                    .filter(|(_, p)| p.approved)
                     .map(|(id, _)| *id)
-                    .filter(|id| !st.runtime.claims.contains_key(id))
-                    .chain(st.runtime.claims.keys().copied())
                     .collect();
-                let id = find(args, known.iter())?;
-                let claim = st.runtime.claims.get(&id).map(|(g, _)| g.clone());
+                for (start, (_, standing)) in &st.runtime.claims {
+                    if !known.contains(start) {
+                        known.push(*start);
+                    }
+                    if let Some(root_id) = standing.root {
+                        if !known.contains(&root_id) {
+                            known.push(root_id);
+                        }
+                    }
+                }
+                let matched = find(args, known.iter())?;
+                let (pin_id, claim) = if let Some((g, _)) = st.runtime.claims.get(&matched) {
+                    (matched, Some(g.clone()))
+                } else if let Some((start, (g, _))) = st
+                    .runtime
+                    .claims
+                    .iter()
+                    .find(|(_, (_, standing))| standing.root == Some(matched))
+                {
+                    (*start, Some(g.clone()))
+                } else {
+                    (matched, None)
+                };
                 self.update_settings(st, |r| {
                     r.governance = claim.unwrap_or_default();
-                    r.admin_pin = Some(id);
+                    r.admin_pin = Some(pin_id);
                     r.admin_conflict = false;
                     r.policy_ack = GovVersion::default();
                     Ok(())
                 })?;
-                st.runtime.claims.remove(&id);
+                st.runtime.claims.remove(&pin_id);
                 Ok(())
             }
             _ => Err("Unknown circle action".into()),
@@ -1005,11 +1054,14 @@ fn edited(old: Policy, args: &Value) -> Result<Policy> {
             names
         }
     };
-    let invites = match args.get("invites").map(Value::as_str) {
+    let invites = match args.get("invites") {
         None => old.invites,
-        Some(Some("anyone")) => InviteRule::Anyone,
-        Some(Some("admins")) => InviteRule::Admins,
-        Some(_) => return Err("Choose who may invite: anyone or admins".into()),
+        Some(Value::Null) => InviteRule::Anyone,
+        Some(v) => match v.as_str() {
+            Some("anyone") => InviteRule::Anyone,
+            Some("admins") => InviteRule::Admins,
+            _ => return Err("Choose who may invite: anyone or admins".into()),
+        },
     };
     Ok(Policy {
         welcome,

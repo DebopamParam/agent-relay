@@ -28,9 +28,9 @@ The version is `(number of handoffs, epoch, seq)`; the higher one wins. Two diff
 
 | Operation | Who | Arguments |
 | --- | --- | --- |
-| `policy_set` | admins | any of `welcome`, `pool`, `member`, `providers`, `invites` (null clears, a missing field stays), `expected_policy` `{epoch, seq}` |
+| `policy_set` | admins | any of `welcome`, `pool`, `member`, `providers`, `invites` (null clears, a missing field stays), `expected_policy` (`{epoch, seq}`, or `null` to require no policy exists yet) |
 | `policy_ack` | anyone | `epoch`, `seq`: the person has read it |
-| `policy_apply` | anyone, for this device | `epoch`, `seq`, `pool`, `member`: copies the recommended caps into its own limits (`member`: of the friends it has now). Never turns on sharing, an agent or a permission |
+| `policy_apply` | anyone, for this device | `epoch`, `seq`, `pool`, `member`, optional `expected_revision`: copies the recommended caps into its own limits (`member`: of the friends it has now). Never turns on sharing, an agent or a permission |
 | `admin_add`, `admin_remove` | root | `id`; a co-admin must be an approved friend |
 | `admin_transfer` | root | `id`, `confirm: true`; the friend must be online with v0.2.6 or later. Cannot be undone |
 | `admin_claim`, `admin_pin` | circles from before v0.2.6 | claim offers this device as admin; `admin_pin` `{id}` trusts one key |

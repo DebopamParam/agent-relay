@@ -429,8 +429,10 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
         match action.as_str() {
             "policy" | "admin" => return circle_admin_args(&action, &mut args, a, as_json),
             "create" | "join" | "preview" => {
-                if let Some(name) = args.value("--my-name")? {
-                    a["my_name"] = json!(name);
+                if action != "preview" {
+                    if let Some(name) = args.value("--my-name")? {
+                        a["my_name"] = json!(name);
+                    }
                 }
                 if action == "create" {
                     if args.rest.len() != 1 {
@@ -439,13 +441,15 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
                     a["name"] = json!(args.rest.remove(0));
                     return Ok((a, as_json));
                 }
-                for (flag, field) in [
-                    ("--use-pool-cap", "apply_policy_pool"),
-                    ("--use-member-cap", "apply_policy_member"),
-                    ("--allow-non-admin", "allow_non_admin_invite"),
-                ] {
-                    if args.flag(flag) {
-                        a[field] = json!(true);
+                if action == "join" {
+                    for (flag, field) in [
+                        ("--use-pool-cap", "apply_policy_pool"),
+                        ("--use-member-cap", "apply_policy_member"),
+                        ("--allow-non-admin", "allow_non_admin_invite"),
+                    ] {
+                        if args.flag(flag) {
+                            a[field] = json!(true);
+                        }
                     }
                 }
                 if action == "preview" {
@@ -680,6 +684,9 @@ async fn confirm_caps(paths: &Paths, a: &mut serde_json::Value) -> Result<(), St
     }
     a["epoch"] = policy["epoch"].clone();
     a["seq"] = policy["seq"].clone();
+    if let Some(rev) = view["revision"].as_u64() {
+        a["expected_revision"] = json!(rev);
+    }
     let mut raised = Vec::new();
     let mut compare = |who: &str, own: &serde_json::Value, new: &serde_json::Value| {
         for (window, name) in [("five_hours", "5 h"), ("week", "week")] {
