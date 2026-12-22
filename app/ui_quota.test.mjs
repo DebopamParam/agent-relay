@@ -36,6 +36,7 @@ import {
   describeCircleStatus,
   shouldUpdateRootView,
   inviteCodeHint,
+  peerJoinedAs,
 } from './ui/app.js';
 
 // Minimal DOM shim sufficient for Preact's `render()` and DOM assertions.
@@ -1141,7 +1142,7 @@ test('new connection defers already joined invites and retries a port failure wi
   };
   mount(html`<${CircleView} isNew callApi=${callApi} />`);
   await settle(140);
-  await fire(all('input')[1], 'input', { value: 'circle1_fixture' });
+  await fire(all('input').find((i) => i.getAttribute('placeholder') === 'circle1_…'), 'input', { value: 'circle1_fixture' });
   await fire(all('form')[1], 'submit');
   assert.match(container.textContent, /saved circle/i);
   assert.ok(!button('Join circle'));
@@ -1259,7 +1260,7 @@ test('legacy preview failure requires an explicit join decision', async (t) => {
     return circle;
   }} />`);
   await settle(140);
-  await fire(all('input')[1], 'input', { value: 'fixture' });
+  await fire(all('input').find((i) => i.getAttribute('placeholder') === 'circle1_…'), 'input', { value: 'fixture' });
   await fire(all('form')[1], 'submit');
   assert.equal(actions.length, 1);
   await fire(button('Join without preview'));
@@ -1903,4 +1904,261 @@ test('Pass 2 review fixes: remote revoke closes dialogs, drafts survive tab swit
   await fire(all('button').find((b) => b.getAttribute('id') === 'circle-tab-activity'));
   const notice = container.findAll((n) => n.getAttribute('id') === 'circle-verify-notice')[0];
   assert.ok(notice?.findAll((n) => n.tagName === 'bdi' && n.textContent === 'BobRTL').length === 1);
+});
+
+// --- Names in a circle --------------------------------------------------------------------
+
+const byId = (container, id) => container.findAll((n) => n.getAttribute('id') === id)[0];
+const enabled = (el) => el.getAttribute('disabled') == null;
+const withStorage = (t) => {
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const kept = new Map();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) } });
+  t.after(() => { if (old) Object.defineProperty(globalThis, 'localStorage', old); else delete globalThis.localStorage; });
+  return kept;
+};
+// A saved circle whose friends are paired and that is days old: past the onboarding guide.
+const settled = (id, extra = {}) => ({ ...circle, circle_id: id, id: `${id}-key`, created_at: 1, ...extra });
+
+test('peerJoinedAs names the first name only when it differs from every name shown', () => {
+  const id = 'c'.repeat(64);
+  assert.equal(peerJoinedAs({ id, remote_name: 'Bob', joined_name: 'Bob' }), '', 'never renamed');
+  assert.equal(peerJoinedAs({ id, remote_name: 'Bobby', joined_name: 'Bob' }), 'Bob', 'renamed');
+  assert.equal(peerJoinedAs({ id, label: 'Work Bob', remote_name: 'Bobby', joined_name: 'Bob' }), 'Bob', 'renamed under a nickname');
+  assert.equal(peerJoinedAs({ id, label: 'Work Bob', remote_name: 'Bob', joined_name: 'Bob' }), '', 'a nickname is not a rename');
+  assert.equal(peerJoinedAs({ id, label: 'Bob', remote_name: 'Bobby', joined_name: 'Bob' }), '', 'the nickname already says it');
+  assert.equal(peerJoinedAs({ id, remote_name: 'Bobby', joined_name: '\u202EB\u0007ob\u202C ' }), 'Bob', 'control and direction characters go');
+  assert.equal(peerJoinedAs({ id, remote_name: 'Bob', joined_name: '\u2067Bob\u2069' }), '', 'and are not a difference');
+  for (const peer of [null, undefined, {}, { id }, { id, remote_name: 'Bob' }, { id, joined_name: null }, { id, joined_name: ' \u200f ' }]) {
+    assert.equal(peerJoinedAs(peer), '');
+  }
+});
+
+test('creating and joining carry the name, filled in from the last one used', async (t) => {
+  const { mount, all, button, fire, container } = interactive(t);
+  const actions = [];
+  const callApi = async (_, { action }) => {
+    if (action.op === 'invite_preview') return {
+      name: 'Studio',
+      inviter: { id: alice.id, role: 'admin' },
+      admin: { id: alice.id, label: 'Alice', verified: 'anchored' },
+    };
+    actions.push(action);
+    throw Error('stop here');
+  };
+  const show = (v) => mount(html`<${CircleView} isNew v=${v} callApi=${callApi} />`);
+  const code = () => all('input').find((i) => i.getAttribute('placeholder') === 'circle1_…');
+  show({ my_name: 'Ada' });
+  await settle(140);
+  const mine = () => byId(container, 'create-my-name');
+  assert.equal(mine().getAttribute('value'), 'Ada');
+  assert.equal(mine().getAttribute('maxLength'), '40');
+  assert.match(container.textContent, /Circle name.*Your name.*Shown to friends once you both approve/);
+  await fire(all('input')[0], 'input', { value: 'Studio' });
+  await fire(all('form')[0], 'submit');
+  await fire(mine(), 'input', { value: '  Ada L \u202E' });
+  await fire(all('form')[0], 'submit');
+  await fire(mine(), 'input', { value: '   ' });
+  await fire(all('form')[0], 'submit');
+  assert.deepEqual(actions.splice(0), [
+    { op: 'create', name: 'Studio', my_name: 'Ada', new: true },
+    { op: 'create', name: 'Studio', my_name: 'Ada L', new: true },
+    { op: 'create', name: 'Studio', new: true },
+  ]);
+
+  await fire(mine(), 'input', { value: 'Bob' });
+  await fire(code(), 'input', { value: 'circle1_fixture' });
+  await fire(all('form')[1], 'submit');
+  const joining = () => byId(container, 'join-my-name');
+  assert.equal(joining().getAttribute('value'), 'Bob', 'a name already typed comes along');
+  assert.match(container.textContent, /Invited by\s*Alice/, 'the name is on the admin entry only');
+  assert.match(container.textContent, /Shown automatically once you both approve/);
+  await fire(joining(), 'input', { value: 'Bobby' });
+  await fire(button('Join circle'));
+  assert.equal(actions[0].my_name, 'Bobby');
+
+  // Pairing inside a saved circle never asks again or changes the name.
+  let sent;
+  mount(html`<${InvitePreviewCard} existing myName="Ada" preview=${{ already_joined: true }} onConfirm=${(o) => { sent = o; }} />`);
+  assert.ok(!joining());
+  await fire(button('Join circle'));
+  assert.ok(!('my_name' in sent));
+});
+
+test('the first guide card edits the name: Save keeps it there, Next saves on the way', async (t) => {
+  const { mount, button, fire, container } = interactive(t);
+  const actions = [];
+  let answer = () => true;
+  let closed = 0;
+  const show = (my_name, v = {}) => mount(html`<${CircleOnboardingModal} open view=${{ ...circle, my_name }} v=${v}
+    run=${async (action) => { actions.push(action); return answer(); }} onClose=${() => { closed += 1; }} />`);
+  const field = () => byId(container, 'onboard-my-name');
+  const form = () => container.findAll((n) => n.className === 'onboard-name')[0];
+  show('Ada', { my_name: 'Other' });
+  await settle(140);
+  assert.equal(field().getAttribute('value'), 'Ada', 'this circle wins over the remembered name');
+  assert.ok(!enabled(button('Save')), 'nothing changed');
+  await fire(field(), 'input', { value: '  ' });
+  assert.ok(!enabled(button('Save')), 'a blank name is not a name');
+  await fire(field(), 'input', { value: 'Ada L' });
+  await fire(form(), 'submit');
+  assert.deepEqual(actions.splice(0), [{ op: 'my_name', my_name: 'Ada L' }]);
+  show('Ada L');
+  await settle(20);
+  assert.match(container.textContent, /Welcome to Studio/);
+  assert.ok(!enabled(button('Save')));
+  await fire(button('Next: Use the Pool →'));
+  assert.deepEqual(actions, [], 'an unchanged name is not sent again');
+  assert.match(container.textContent, /automatic failover/);
+  await fire(button('← Back'));
+
+  // A refused name keeps the card; while it is being saved nothing closes the guide.
+  await fire(field(), 'input', { value: 'Bad' });
+  answer = () => false;
+  await fire(button('Next: Use the Pool →'));
+  assert.match(container.textContent, /Welcome to Studio/);
+  assert.equal(field().value, 'Bad');
+  let finish;
+  answer = () => new Promise((resolve) => { finish = resolve; });
+  await fire(button('Next: Use the Pool →'));
+  assert.ok(!enabled(button('Skip guide')) && !enabled(field()));
+  await fire(button('Skip guide'));
+  await fire(container.findAll((n) => n.getAttribute('aria-label') === 'Close onboarding guide')[0]);
+  assert.equal(closed, 0);
+  finish(true);
+  await settle(20);
+  assert.match(container.textContent, /automatic failover/);
+  assert.deepEqual(actions.map((a) => a.my_name), ['Bad', 'Bad']);
+
+  // The remembered name shows in a circle that has none, and Next keeps what the card shows.
+  mount(null);
+  actions.length = 0;
+  answer = () => true;
+  show('', { my_name: 'Ada' });
+  await settle(140);
+  assert.equal(field().getAttribute('value'), 'Ada');
+  await fire(button('Next: Use the Pool →'));
+  assert.deepEqual(actions, [{ op: 'my_name', my_name: 'Ada' }]);
+});
+
+test('a saved circle without a name asks for one once, and never on top of the guide', async (t) => {
+  const kept = withStorage(t);
+  const { mount, all, button, fire, container } = interactive(t);
+  const actions = [];
+  const open = async (cs, v = {}) => {
+    mount(null);
+    mount(html`<${CircleView} v=${{ ...rootView(cs), ...v }} circleId=${cs.circle_id}
+      callApi=${async (_, { action }) => { actions.push(action); return { ...cs, my_name: action.my_name, joined_name: action.my_name }; }} />`);
+    await settle(140);
+  };
+  const sheet = () => byId(container, 'circle-name-sheet');
+
+  await open(settled('n-none'));
+  assert.equal(all('dialog').length, 0, 'a view that says nothing about names is left alone');
+  await open(settled('n-null', { my_name: null }));
+  assert.equal(all('dialog').length, 0);
+  await open(settled('n-named', { my_name: 'Ada' }));
+  assert.equal(all('dialog').length, 0);
+
+  // New circles get the guide, whose first card has the field. Closing it does not chain another pop-up.
+  await open(settled('n-new', { my_name: '', peers: [] }));
+  assert.equal(all('dialog').length, 1);
+  assert.ok(!sheet() && byId(container, 'onboard-my-name'));
+  await fire(button('Skip guide'));
+  await settle(40);
+  assert.equal(all('dialog').length, 0);
+
+  await open(settled('n-old', { my_name: '' }), { my_name: 'Ada' });
+  assert.equal(all('dialog').length, 1);
+  assert.match(sheet().textContent, /What should friends call you\?.*Shown automatically to friends in this circle once you approve each other\./);
+  assert.equal(byId(container, 'circle-my-name').getAttribute('value'), 'Ada');
+  assert.ok(byId(container, 'circle-my-name').getAttribute('data-autofocus') != null);
+  await fire(button('Not now'));
+  assert.equal(all('dialog').length, 0);
+  assert.ok([...kept.keys()].some((k) => k.includes('circle-name') && k.includes('n-old')));
+  await open(settled('n-old', { my_name: '' }));
+  assert.equal(all('dialog').length, 0, 'Not now is remembered');
+
+  await open(settled('n-save', { my_name: '' }));
+  assert.ok(!enabled(button('Save name')), 'empty');
+  await fire(byId(container, 'circle-my-name'), 'input', { value: ' Carol ' });
+  await fire(sheet(), 'submit');
+  await settle(20);
+  assert.deepEqual(actions, [{ op: 'my_name', my_name: 'Carol', circle_id: 'n-save' }]);
+  assert.equal(all('dialog').length, 0);
+});
+
+test('Manage edits the name, locks it while saving and keeps the first one in sight', async (t) => {
+  const { mount, all, button, fire, container } = interactive(t);
+  const sent = [];
+  let finish;
+  const view = (extra) => studio({ my_name: 'Bob', joined_name: 'Bob', ...extra });
+  const show = (extra) => mount(html`<div><${ToastStack} /><${CircleView} v=${view(extra)} circleId="c1" callApi=${(_, { action }) => {
+    sent.push(action);
+    return new Promise((resolve, reject) => { finish = { ok: (r) => resolve(r), no: () => reject(Error('Enter a short name')) }; });
+  }} /></div>`);
+  const row = () => byId(container, 'circle-manage-sheet').findAll((n) => n.tagName === 'li')[0];
+  const field = () => byId(container, 'circle-my-name');
+  show();
+  await settle(140);
+  await fire(button('Manage'));
+  assert.equal(row().textContent.trim(), 'Your nameBobEdit name');
+  await fire(button('Edit name'));
+  assert.equal(all('dialog').length, 1, 'it replaces the circle settings');
+  assert.match(all('dialog')[0].textContent, /Edit your name.*Updates automatically for approved friends in this circle\. Friends will also see that you joined as “Bob”\./);
+  assert.equal(field().getAttribute('value'), 'Bob');
+  assert.ok(!enabled(button('Save name')));
+  await fire(field(), 'input', { value: 'Bobby' });
+  await fire(byId(container, 'circle-name-sheet'), 'submit');
+  assert.ok(!enabled(field()) && !enabled(button('Cancel')), 'locked while saving');
+  finish.no();
+  await settle(20);
+  assert.match(byId(container, 'circle-name-sheet').textContent, /Enter a short name/);
+  assert.equal(field().value, 'Bobby', 'a refused name can be corrected');
+  await fire(byId(container, 'circle-name-sheet'), 'submit');
+  finish.ok(view({ my_name: 'Bobby' }).circle_summary);
+  await settle(20);
+  assert.equal(sent.at(-1).op, 'my_name');
+  assert.equal(sent.at(-1).my_name, 'Bobby');
+  assert.equal(all('dialog').length, 0);
+  assert.match(container.textContent, /Friends will see you as Bobby/);
+  await fire(button('Manage'));
+  assert.match(row().textContent, /Your nameBobby · joined as “Bob”Edit name/);
+  assert.ok(row().findAll((n) => n.tagName === 'bdi' && n.textContent === 'Bob').length);
+  mount(null);
+  show({ my_name: '', joined_name: '' });
+  await settle(140);
+  if (button('Not now')) await fire(button('Not now'));
+  await fire(button('Manage'));
+  assert.match(row().textContent, /Your nameNot setSet name/);
+});
+
+test('friends show the name they chose without a nickname, and what they joined as after a rename', async (t) => {
+  const { mount, all, button, fire, container } = interactive(t);
+  const sent = [];
+  const id = 'b'.repeat(64);
+  const show = (peer) => mount(html`<div><${ToastStack} /><${CircleFriend} revision=${7}
+    peer=${{ id, label: '', phrase: 'one two three four', approved: true, ...peer }} run=${async (a) => { sent.push(a); return true; }} /></div>`);
+  show({ approved: false });
+  await settle(140);
+  const nickname = all('details').find((d) => d.className === 'login-options');
+  assert.equal(nickname.getAttribute('open'), null, 'folded away');
+  assert.match(nickname.textContent, /Optional local nicknameTheir chosen name appears automatically once both sides approve\./);
+  await fire(all('input').find((i) => i.parentNode.textContent.includes('All four words')), 'change', { checked: true });
+  await fire(button('Approve friend'));
+  assert.equal(sent[0].label, '', 'approving needs no name');
+  assert.match(container.textContent, /Friend approved/);
+
+  show({ remote_name: 'Bobby', joined_name: '\u202EBob' });
+  await settle(140);
+  const caption = () => all('span').filter((n) => n.className === 'joined-as');
+  assert.equal(caption().length, 1);
+  assert.equal(caption()[0].textContent, 'joined as “Bob”');
+  assert.equal(caption()[0].findAll((n) => n.tagName === 'bdi')[0].textContent, 'Bob');
+  await fire(button('Settings'));
+  assert.equal(caption().length, 2, 'the row and Member settings');
+  assert.match(all('dialog')[0].textContent, /Only you see this\. Leave it empty to show the name they chose, “Bobby”\./);
+  show({ remote_name: 'Bob', joined_name: 'Bob' });
+  await settle(140);
+  assert.equal(caption().length, 0);
 });

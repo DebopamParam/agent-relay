@@ -31,6 +31,7 @@ const dispatchRefresh = () => {
 const isDocHidden = () => typeof document !== 'undefined' && document.hidden === true;
 
 const seenGuides = new Set();
+const seenNamePrompts = new Set();
 const safeStorage = {
   get(key) {
     try { return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null; }
@@ -409,12 +410,24 @@ export function peerDisplayName(peer) {
   return sanitizeUntrustedText(peer.id).slice(0, 12);
 }
 
+// The name a friend first used here, once it no longer matches what they are called now.
+export function peerJoinedAs(peer) {
+  const joined = sanitizeUntrustedText(peer?.joined_name);
+  return joined && joined !== sanitizeUntrustedText(peer.remote_name) && joined !== peerDisplayName(peer) ? joined : '';
+}
+
+function JoinedAs({ name }) {
+  return html`<span class="joined-as">joined as “<bdi>${name}</bdi>”</span>`;
+}
+
 function Identity({ person }) {
   const id = sanitizeUntrustedText(person.id);
+  const joined = peerJoinedAs(person);
   const rawName = sanitizeUntrustedText(person.label) || sanitizeUntrustedText(person.remote_name);
   const name = rawName && rawName !== id && rawName !== id.slice(0, 12) ? rawName : '';
   return html`<div class="circle-identity">
     ${name && html`<bdi>${name}</bdi>`}
+    ${joined && html`<${JoinedAs} name=${joined} />`}
     <details><summary><bdi dir="ltr">${id.slice(0, 12)}</bdi></summary>
       <code><bdi dir="ltr">${id}</bdi></code>
     </details>
@@ -584,6 +597,41 @@ export function describeCircleStatus(view, uiStatus = null) {
 
 // --- Private Circles -------------------------------------------------------------------
 
+// The name you choose for yourself: the same field when you create, join, or read the guide.
+function YourName({ id, value, onInput, hint, disabled = false }) {
+  return html`<label class="field your-name"><span class="field-top">Your name<em id=${`${id}-hint`}>${hint}</em></span>
+    <input type="text" id=${id} maxLength="40" autoComplete="off" spellcheck="false" placeholder="Alex"
+      aria-label="Your name" aria-describedby=${`${id}-hint`} disabled=${disabled} value=${value}
+      onInput=${(e) => onInput(e.target.value)} /></label>`;
+}
+
+// Only a circle run by an older terminal process cannot take a name.
+const canSetMyName = (view) => typeof view?.my_name === 'string' || !view?.external;
+
+// mode: 'ask' when no name is set yet, 'edit' to change one. It is fixed while the pop-up is open.
+export function CircleNameSheet({ mode, view, fallback = '', busy = false, error = '', onSave, onClose }) {
+  const [draft, setDraft] = useState(null);
+  useLayoutEffect(() => setDraft(null), [mode]);
+  const saved = sanitizeUntrustedText(view?.my_name);
+  const joined = sanitizeUntrustedText(view?.joined_name);
+  const editing = mode === 'edit';
+  const value = draft ?? (saved || sanitizeUntrustedText(fallback));
+  const clean = sanitizeUntrustedText(value);
+  const ready = !busy && !!clean && clean !== saved;
+  return html`<${Sheet} open=${!!mode} id="circle-name-sheet" title=${editing ? 'Edit your name' : 'What should friends call you?'}
+    busy=${busy} error=${error} onClose=${onClose}
+    onSubmit=${(e) => { e.preventDefault(); if (ready) onSave(clean); }}
+    foot=${html`<button type="button" class="ghost" disabled=${busy} onClick=${() => !busy && onClose()}>${editing ? 'Cancel' : 'Not now'}</button>
+      <button type="submit" class="main" disabled=${!ready}>${busy ? 'Saving…' : 'Save name'}</button>`}>
+    <p class="note" id="circle-name-note">${editing
+      ? html`Updates automatically for approved friends in this circle.${joined && html` Friends will also see that you joined as “<bdi>${joined}</bdi>”.`}`
+      : 'Shown automatically to friends in this circle once you approve each other.'}</p>
+    <input type="text" id="circle-my-name" data-autofocus maxLength="40" autoComplete="off" spellcheck="false" placeholder="Alex"
+      aria-label="Your name" aria-describedby="circle-name-note" disabled=${busy} value=${value}
+      onInput=${(e) => { if (!busy) setDraft(e.target.value); }} />
+  <//>`;
+}
+
 export function validateCircleLimits(raw) {
   const errors = {};
   const parseIntField = (val, max, label) => {
@@ -699,7 +747,7 @@ function enableUsePool(peer, revision) {
   return {
     op: 'approve',
     id: peer.id,
-    label: sanitizeUntrustedText(peer.label || (!peer.approved && peer.remote_name) || ''),
+    label: sanitizeUntrustedText(peer.label), // a nickname only if there is one, so their own name keeps updating
     phrase: peer.phrase,
     expected_revision: revision,
     may_consume: !!peer.approved && !!peer.may_consume,
@@ -823,8 +871,8 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       setConflict(false);
       lastRev.current = revision != null ? revision + 1 : null;
       setSettingsOpen(false);
-      const savedName = sanitizeUntrustedText(label) || displayName;
-      toast(peer.approved ? `Saved settings for ${savedName}` : `${savedName} approved`, { tone: 'ok' });
+      const savedName = sanitizeUntrustedText(label) || sanitizeUntrustedText(peer.remote_name);
+      toast(peer.approved ? `Saved settings for ${savedName || displayName}` : `${savedName || 'Friend'} approved`, { tone: 'ok' });
     }
   };
 
@@ -843,8 +891,10 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
     <label class="check"><span><b>Use Pool</b><span class="sub">Your requests run on this friend’s accounts, so their computer sees your prompts and code and returns tool calls.</span></span>
       <input type="checkbox" role="switch" disabled=${busy} checked=${receive} onChange=${(e) => { if (busy) return; setReceive(e.target.checked); setHasUserEdit(true); }} /></label>
   </div>`;
-  const nameField = html`<label class="field">Friend’s name on this computer<input type="text" maxLength="40" disabled=${busy} value=${label} placeholder=${sanitizeUntrustedText(peer.remote_name) || id.slice(0, 12)}
-    onInput=${(e) => { if (busy) return; setLabel(e.target.value); setHasUserEdit(true); }} /></label>`;
+  const remoteName = sanitizeUntrustedText(peer.remote_name);
+  const nameField = html`<label class="field">Friend’s name on this computer<input type="text" maxLength="40" disabled=${busy} value=${label} placeholder=${remoteName || id.slice(0, 12)}
+    onInput=${(e) => { if (busy) return; setLabel(e.target.value); setHasUserEdit(true); }} />
+    ${peer.approved && remoteName && html`<span class="sub">Only you see this. Leave it empty to show the name they chose, “<bdi>${remoteName}</bdi>”.</span>`}</label>`;
   const conflictNotice = conflict && html`<div class="notice" role="alert">
     <div class="grow">
       <div>Saved settings for ${displayName} changed elsewhere while you were editing.</div>
@@ -881,12 +931,12 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       }
     }} />`;
   const removedNotice = revokedByRemote && html`<div class="notice" role="status">
-    <span class="grow"><b>${displayName}</b> removed you from their circle on their side. Revoke them here to clear this entry, or ask for a new invite.</span>
+    <span class="grow"><b><bdi>${displayName}</bdi></b> removed you from their circle on their side. Revoke them here to clear this entry, or ask for a new invite.</span>
   </div>`;
 
   // The four words stay in the open: pairing is never verified behind another click.
   if (!peer.approved) {
-    const unnamed = !sanitizeUntrustedText(peer.label) && !sanitizeUntrustedText(peer.remote_name);
+    const nickname = sanitizeUntrustedText(label);
     return html`<section class="card friend-pending">
       ${head}
       ${revokeDialog}
@@ -902,7 +952,10 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
         <button type="button" class="main" disabled=${busy || !check.ok || !verified} onClick=${() => save(conflict)}>
           ${conflict ? 'Overwrite saved permissions' : 'Approve friend'}</button>
       </div>
-      <details class="login-options" open=${unnamed}><summary>Name this friend</summary>${nameField}</details>
+      <details class="login-options"><summary>Optional local nickname${nickname && html`: <bdi>${nickname}</bdi>`}</summary>
+        <p class="note">Their chosen name appears automatically once both sides approve.</p>
+        ${nameField}
+      </details>
     </section>`;
   }
 
@@ -919,7 +972,7 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
     ${!revokedByRemote && isDirty && html`<p class="note t-warn" role="status">${conflict ? 'Saved settings changed while you were editing — open Settings to resolve.' : 'You have unsaved settings for this friend.'}</p>`}
     ${!revokedByRemote && peer.offers?.length > 0 && !peer.may_receive_prompts && html`
       <div class="notice" role="status">
-        <span class="grow">${displayName} is offering ${peer.offers.map((p) => NAMES[p]).join(' · ')}, but <b>Use Pool</b> is off. Enabling it lets their computer receive prompts and code and return tool calls.</span>
+        <span class="grow"><bdi>${displayName}</bdi> is offering ${peer.offers.map((p) => NAMES[p]).join(' · ')}, but <b>Use Pool</b> is off. Enabling it lets their computer receive prompts and code and return tool calls.</span>
         <button type="button" class="small" disabled=${busy} onClick=${async () => {
           const ok = await run?.(enableUsePool(peer, revision));
           if (ok) toast(`Use Pool enabled for ${displayName}`, { tone: 'ok' });
@@ -1087,7 +1140,7 @@ function RecentRequests({ events, nowSec }) {
     const acct = sanitizeUntrustedText(ev.account_label);
     return html`<li key=${ev.id}>
       <span class="when">${formatRelativeAge(ev.at, nowSec)}</span>
-      <b class="who">${sanitizeUntrustedText(ev.peer_label)}</b>
+      <b class="who"><bdi>${sanitizeUntrustedText(ev.peer_label)}</bdi></b>
       <span class="what">${NAMES[ev.provider] || ev.provider} · ${acct.includes('@') ? html`<${Email} text=${acct} />` : acct}</span>
       <span class="tok num">${ev.tokens > 0 ? `${tokens(ev.tokens)} tok` : '—'}</span>
       <span class="dur num">${formatDurationMs(ev.duration_ms)}</span>
@@ -1133,7 +1186,7 @@ export function CircleLiveActivity({ view, nowSec = Math.floor(Date.now() / 1000
         const acct = sanitizeUntrustedText(req.account_label);
         return html`<li key=${req.id} class="inflight-row">
           <span class="dot live"></span>
-          <b class="who">${sanitizeUntrustedText(req.peer_label)}</b>
+          <b class="who"><bdi>${sanitizeUntrustedText(req.peer_label)}</bdi></b>
           <span class="what">${NAMES[req.provider] || req.provider} · ${acct.includes('@') ? html`<${Email} text=${acct} />` : acct}</span>
           <span class="meta num">${Math.max(0, Math.floor(nowSec - req.started_at))}s</span>
         </li>`;
@@ -1155,7 +1208,7 @@ export function CircleLiveActivity({ view, nowSec = Math.floor(Date.now() / 1000
         const byProv = Object.entries(p.by_provider || {}).filter(([, st]) => (st?.week || 0) > 0);
         return html`<li key=${p.id} class="circle-peer-row">
           <div class="row">
-            <b class="grow">${name}</b>
+            <b class="grow"><bdi>${name}</bdi></b>
             ${(p.active || 0) > 0 && html`<${Pill} tone="live">${p.active} active<//>`}
             <span class="sub num">5h: <b>${tokens(p.served_5h || 0)}</b> / ${tokens(eff?.five_hours || 0)} · week: <b>${tokens(p.served_week ?? p.served ?? 0)}</b> / ${tokens(eff?.week || 0)}</span>
           </div>
@@ -1379,19 +1432,21 @@ function PortConflictCard({ port, busy, onRetry, circleId }) {
   </div>`;
 }
 
-export function InvitePreviewCard({ preview, busy, onConfirm, onCancel, existing = false }) {
+export function InvitePreviewCard({ preview, busy, onConfirm, onCancel, existing = false, myName = '' }) {
   const policy = preview?.policy || null;
   const hasPoolCaps = policy?.pool != null;
   const hasMemberCaps = policy?.member != null;
   const [applyPool, setApplyPool] = useState(false);
   const [applyMember, setApplyMember] = useState(false);
   const [allowNonAdmin, setAllowNonAdmin] = useState(false);
+  const [name, setName] = useState(() => sanitizeUntrustedText(myName));
+  const cleanName = sanitizeUntrustedText(name);
 
   const inviter = preview?.inviter || null;
   const inviterRole = inviter?.role || 'member';
   const nonAdminWarn = policy?.invites === 'admins' && inviterRole !== 'admin' && inviterRole !== 'co_admin';
   const admin = preview?.admin || null;
-  // The verified admin's own invite names one person, not two.
+  // The verified admin's own invite names one person, not two. Only the admin entry has the name.
   const byAdmin = !!admin && !!inviter && admin.id === inviter.id && admin.verified === 'anchored' && inviterRole === 'admin';
   const welcomeText = sanitizeUntrustedText(policy?.welcome);
   const gov = preview?.governance || 'absent';
@@ -1411,7 +1466,7 @@ export function InvitePreviewCard({ preview, busy, onConfirm, onCancel, existing
       </div>`}
       ${inviter && html`<div class="row">
         <span class="sub">Invited by</span>
-        <${Identity} person=${inviter} />
+        <${Identity} person=${byAdmin ? admin : inviter} />
         <${RoleBadge} role=${inviterRole} />
       </div>`}
       ${welcomeText && html`<blockquote class="policy-quote">${welcomeText}</blockquote>`}
@@ -1437,6 +1492,8 @@ export function InvitePreviewCard({ preview, busy, onConfirm, onCancel, existing
     : html`
       ${existing && html`<p class="note">Pairing keeps your existing limits. Review recommendations in your saved circle.</p>`}
 
+      ${!existing && html`<${YourName} id="join-my-name" value=${name} disabled=${busy} onInput=${setName}
+        hint="Shown automatically once you both approve" />`}
       ${!existing && hasPoolCaps && html`<label class="check-inline"><input type="checkbox" checked=${applyPool} onChange=${(e) => setApplyPool(e.target.checked)} /> Use the recommended pool caps as my limits</label>`}
       ${!existing && hasMemberCaps && html`<label class="check-inline"><input type="checkbox" checked=${applyMember} onChange=${(e) => setApplyMember(e.target.checked)} /> Set custom caps for every friend paired at join time</label>`}
 
@@ -1452,6 +1509,7 @@ export function InvitePreviewCard({ preview, busy, onConfirm, onCancel, existing
           onClick=${() => onConfirm({
             // Supplying even false flags acknowledges the policy on the server.
             ...(!existing ? { apply_policy_pool: applyPool, apply_policy_member: applyMember } : {}),
+            ...(!existing && cleanName ? { my_name: cleanName } : {}),
             allow_non_admin_invite: nonAdminWarn ? allowNonAdmin : false,
           })}>${busy ? 'Joining circle…' : 'Join circle'}</button>
         <button type="button" disabled=${busy} onClick=${onCancel}>Cancel</button>
@@ -1670,6 +1728,8 @@ const ONBOARD_STEPS = [
 
 const onboardKey = (circleId, endpointId) =>
   `agent-relay:circle-onboarding:v1:${circleId || 'default'}:${endpointId || 'local'}`;
+const namePromptKey = (circleId, endpointId) =>
+  `agent-relay:circle-name:v1:${circleId || 'default'}:${endpointId || 'local'}`;
 
 export function CircleOnboardingModal({
   open,
@@ -1694,19 +1754,39 @@ export function CircleOnboardingModal({
   const sasChecked = !!target && target === checkedTarget;
   useLayoutEffect(() => setCheckedTarget(null), [target, open]);
   const [cliBusy, setCliBusy] = useState(false);
+  const [nameDraft, setNameDraft] = useState(null);
+  const [nameSaving, setNameSaving] = useState(false);
   const [step, dir] = stepState;
 
   useLayoutEffect(() => {
-    if (open) setStepState([initialStep, 1]);
+    if (!open) return;
+    setStepState([initialStep, 1]);
+    setNameDraft(null);
   }, [open, initialStep]);
 
-  const go = (next) => {
+  const modalBusy = busy || cliBusy || nameSaving;
+  const nameField = canSetMyName(view);
+  const savedName = sanitizeUntrustedText(view?.my_name);
+  const nameValue = nameDraft ?? (savedName || sanitizeUntrustedText(v.my_name));
+  const myName = sanitizeUntrustedText(nameValue);
+  const nameDirty = nameField && !!myName && myName !== savedName;
+  const saveName = async () => {
+    if (!nameDirty || modalBusy || !run) return false;
+    setNameSaving(true);
+    const ok = await run({ op: 'my_name', my_name: myName });
+    setNameSaving(false);
+    if (ok) setNameDraft(null);
+    return ok;
+  };
+
+  // Leaving the first card keeps the name shown on it. If it cannot be saved, the card stays with the error.
+  const go = async (next) => {
     const clamped = Math.max(0, Math.min(3, next));
     if (clamped === step) return;
+    if (step === 0 && nameDirty && !await saveName()) return;
     setStepState([clamped, clamped > step ? 1 : -1]);
   };
 
-  const modalBusy = busy || cliBusy;
   const dialogRef = useModal(open && !!view, modalBusy, () => onClose?.('dismissed'), step, go);
 
   if (!open || !view) return null;
@@ -1781,6 +1861,14 @@ export function CircleOnboardingModal({
               ? html`You manage this circle as <b>${roleLabel(role)}</b>. Approved friends pool spare AI coding limits directly with you.`
               : html`You joined <b>${circleName}</b> as a <b>Member</b>. Pool spare AI coding limits directly with friends you approve.`}
           </p>
+          ${nameField && html`<form class="onboard-name" onSubmit=${async (e) => {
+            e.preventDefault();
+            if (await saveName()) toast(`Friends will see you as ${myName}`, { tone: 'ok' });
+          }}>
+            <${YourName} id="onboard-my-name" value=${nameValue} disabled=${modalBusy} onInput=${setNameDraft}
+              hint="Shown to friends once you both approve" />
+            <button type="submit" disabled=${modalBusy || !nameDirty}>${nameSaving ? 'Saving…' : 'Save'}</button>
+          </form>`}
           ${welcomeNote && html`<blockquote class="policy-quote"><span class="sub">From circle admin</span><p>${welcomeNote}</p></blockquote>`}
           <div class="onboard-pillars">
             <div class="onboard-pillar"><b>Direct P2P (QUIC)</b><span>Requests go straight between computers. No central server.</span></div>
@@ -1822,7 +1910,7 @@ export function CircleOnboardingModal({
 
           <p class="note">Use Pool lets the selected friend’s computer receive your prompts and code and return tool calls, even if that friend is the admin. Contributing your quota is a separate choice.</p>
           ${pendingPeer ? html`<div class="circle-verify" key=${target}>
-            <p class="note">Compare these four words with <b>${peerDisplayName(pendingPeer)}</b> on a call or in person:</p>
+            <p class="note">Compare these four words with <b><bdi>${peerDisplayName(pendingPeer)}</bdi></b> on a call or in person:</p>
             <strong>${pendingPeer.phrase}</strong>
             <label class="check-inline"><input type="checkbox" checked=${sasChecked} onChange=${(e) => setCheckedTarget(e.target.checked ? target : null)} /> All four words match what my friend sees</label>
             <div class="row">
@@ -1837,7 +1925,7 @@ export function CircleOnboardingModal({
             </div>
           </div>`
           : peerNeedsUsePool ? html`<div class="notice">
-            <span class="grow"><b>${peerDisplayName(peerNeedsUsePool)}</b> is paired, but <b>Use Pool</b> is off. Enabling it lets their computer receive prompts and code and return tool calls.</span>
+            <span class="grow"><b><bdi>${peerDisplayName(peerNeedsUsePool)}</bdi></b> is paired, but <b>Use Pool</b> is off. Enabling it lets their computer receive prompts and code and return tool calls.</span>
             <button type="button" class="small main" disabled=${busy || !running} onClick=${async () => {
               if (busy || !running) return;
               const ok = await run?.(enableUsePool(peerNeedsUsePool, view.revision));
@@ -1950,7 +2038,7 @@ export function CircleOnboardingModal({
         </div>
         <div class="row">
           ${step === 2 && enabledCount === 0 && html`<button type="button" class="small" onClick=${() => go(3)}>Skip for now — just use the pool</button>`}
-          ${step === 0 && html`<button type="button" class="main" onClick=${() => go(1)}>Next: Use the Pool →</button>`}
+          ${step === 0 && html`<button type="button" class="main" disabled=${nameDirty && modalBusy} onClick=${() => go(1)}>Next: Use the Pool →</button>`}
           ${step === 1 && html`<button type="button" class="main" onClick=${() => go(2)}>Next: Contribute →</button>`}
           ${step === 2 && html`<button type="button" class="main" onClick=${() => go(3)}>Next: Ready →</button>`}
           ${step === 3 && html`<button type="button" class="main" disabled=${modalBusy} onClick=${() => !modalBusy && onClose?.('completed')}>Finish & Open Circle</button>`}
@@ -2023,6 +2111,7 @@ export function CircleView({
   const [busy, setBusy] = useState(false);
   const [busyOp, setBusyOp] = useState('');
   const [name, setName] = useState('');
+  const [myName, setMyName] = useState(null); // null until typed: the remembered name shows
   const [code, setCode] = useState('');
   const [preview, setPreview] = useState(null);
   const [localInvite, setLocalInvite] = useState(null);
@@ -2032,6 +2121,7 @@ export function CircleView({
   const [policySession, setPolicySession] = useState(0);
   const policyDirty = useRef(false);
   const [guideOpen, setGuideOpen] = useState(false);
+  const [nameSheet, setNameSheet] = useState(''); // '', 'ask' or 'edit'
   const [section, setSection] = useState('friends');
   const [manageOpen, setManageOpen] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
@@ -2045,6 +2135,7 @@ export function CircleView({
   const invitingRef = useRef(false);
   const lastViewJsonRef = useRef(initialSummary ? JSON.stringify(initialSummary) : null);
   const autoCheckedKey = useRef('');
+  const guidedKey = useRef('');
 
   const invite = setLiftedInvite ? liftedInvite : localInvite;
   const setInvite = (val) => {
@@ -2068,6 +2159,7 @@ export function CircleView({
     setConfirmReset(false);
     setRetryAction(null);
     setGuideOpen(false);
+    setNameSheet('');
     setPolicyOpen(false);
     setPolicySession(0);
     policyDirty.current = false;
@@ -2075,6 +2167,7 @@ export function CircleView({
     setManageOpen(false);
     setPairOpen(false);
     setName('');
+    setMyName(null);
     setCode('');
     if (!setLiftedInvite) setLocalInvite(null);
   }, [circleId, isNew]);
@@ -2105,28 +2198,51 @@ export function CircleView({
   for (const p of view?.peers || []) deadlines.push(nextAge(p.last_active_at, tickNow));
   useDeadline(tickNow, deadlines);
 
-  // Auto-open onboarding modal on new create/join or brand-new unguided circles.
+  // Auto-open onboarding modal on new create/join or brand-new unguided circles. Its first card
+  // asks for a name; a circle past onboarding that still has none gets the one-field pop-up, once.
   useEffect(() => {
     if (isNew || !view || !view.configured || view.corrupt) return;
+    if (circleId && view.circle_id && view.circle_id !== circleId) return; // still the previous circle's view
+    const key = onboardKey(circleId || view.circle_id, view.id);
     if (autoOpenGuide) {
+      guidedKey.current = key;
       setGuideOpen(true);
       onGuideConsumed?.();
       return;
     }
-    const key = onboardKey(circleId || view.circle_id, view.id);
     if (autoCheckedKey.current === key) return;
     autoCheckedKey.current = key;
-    if (seenGuides.has(key) || safeStorage.get(key)) return;
     const now = Math.floor(Date.now() / 1000);
     const peersList = view.peers || [];
     const isFresh = peersList.length === 0
       || peersList.some((p) => !p.approved)
       || (view.created_at && now - view.created_at < 86400);
-    if (isFresh) {
+    if (isFresh && !seenGuides.has(key) && !safeStorage.get(key)) {
       seenGuides.add(key);
+      guidedKey.current = key;
       setGuideOpen(true);
+      return;
     }
-  }, [isNew, circleId, view?.configured, view?.corrupt, view?.id, autoOpenGuide]);
+    const nameKey = namePromptKey(circleId || view.circle_id, view.id);
+    if (guideOpen || guidedKey.current === key || typeof view.my_name !== 'string' || sanitizeUntrustedText(view.my_name)
+        || seenNamePrompts.has(nameKey) || safeStorage.get(nameKey)) return;
+    seenNamePrompts.add(nameKey);
+    setNameSheet('ask');
+  }, [isNew, circleId, view?.circle_id, view?.configured, view?.corrupt, view?.id, autoOpenGuide]);
+
+  const closeNameSheet = () => {
+    if (nameSheet === 'ask') {
+      const key = namePromptKey(circleId || view?.circle_id, view?.id);
+      seenNamePrompts.add(key);
+      safeStorage.set(key, 'dismissed');
+    }
+    setNameSheet('');
+  };
+  const saveMyName = async (next) => {
+    if (!await run({ op: 'my_name', my_name: next })) return;
+    setNameSheet('');
+    toast(`Friends will see you as ${next}`, { tone: 'ok' });
+  };
 
   const closeGuide = (reason) => {
     setGuideOpen(false);
@@ -2212,7 +2328,7 @@ export function CircleView({
         }
         setRetryAction(parsePortConflict(msg) ? action : null);
         setActionErr(msg);
-        if (!pairOpen) toast(msg, { tone: 'bad' }); // the pair pop-up shows it
+        if (!pairOpen && action.op !== 'my_name') toast(msg, { tone: 'bad' }); // the pop-up it came from shows it
       }
       return false;
     } finally {
@@ -2336,6 +2452,10 @@ export function CircleView({
   const admins = view?.admins || [];
   const bootErr = !isNew && v.active_circle === circleId ? v.circle_boot_error : '';
   const portConflict = actionErr ? retryAction && parsePortConflict(actionErr) : parsePortConflict(bootErr);
+  const myCircleName = sanitizeUntrustedText(view?.my_name);
+  const myJoinedName = sanitizeUntrustedText(view?.joined_name);
+  const newMyName = myName ?? sanitizeUntrustedText(v.my_name);
+  const cleanNewName = sanitizeUntrustedText(newMyName);
   const cancelPreview = () => {
     setPreview(null);
     setRetryAction(null);
@@ -2345,8 +2465,8 @@ export function CircleView({
     ? html`<${ConfirmDialog} open title="Join without a preview?"
         body="This version cannot preview the invite or check for an existing membership. Only continue with a trusted invitation. For a saved circle, pair inside that circle."
         confirmLabel="Join without preview" busy=${busy} onCancel=${cancelPreview}
-        onConfirm=${() => { setPreview(null); run({ op: 'join', code: preview.code }); }} />`
-    : html`<${InvitePreviewCard} preview=${preview.data} busy=${busy} existing=${configured}
+        onConfirm=${() => { setPreview(null); run({ op: 'join', code: preview.code, ...(!configured && cleanNewName ? { my_name: cleanNewName } : {}) }); }} />`
+    : html`<${InvitePreviewCard} preview=${preview.data} busy=${busy} existing=${configured} myName=${newMyName}
         onCancel=${cancelPreview}
         onConfirm=${(opts) => run({ op: 'join', code: preview.code, ...opts })} />`);
   const policyKey = circleId || view?.circle_id || 'default';
@@ -2429,10 +2549,11 @@ export function CircleView({
     ${pollErr && html`<p class="err" id="circle-poll-error" role="alert">${pollErr}</p>`}
 
     ${!configured ? html`<div class=${`circle-start-grid${preview ? ' one' : ''}`}>
-      ${!preview && html`<form class="card" onSubmit=${(e) => { e.preventDefault(); if (!busy && name.trim()) run({ op: 'create', name: name.trim() }); }}>
+      ${!preview && html`<form class="card" onSubmit=${(e) => { e.preventDefault(); if (!busy && name.trim()) run({ op: 'create', name: name.trim(), ...(cleanNewName ? { my_name: cleanNewName } : {}) }); }}>
         <header><h2>Create a Private Circle</h2></header>
         <p class="note">Start a new circle and invite friends. You become its admin.</p>
         <label class="field">Circle name<input type="text" maxLength="64" placeholder="Friday Club" value=${name} onInput=${(e) => setName(e.target.value)} /></label>
+        <${YourName} id="create-my-name" value=${newMyName} disabled=${busy} onInput=${setMyName} hint="Shown to friends once you both approve" />
         <button id="circle-create" type="submit" class="main" disabled=${busy || !name.trim()}>${busyOp === 'create' ? html`<span class="spin" aria-hidden="true"></span>Creating circle…` : 'Create circle'}</button>
       </form>`}
       ${preview ? previewCard
@@ -2562,6 +2683,11 @@ export function CircleView({
           </div>`)}
         </div>`}
         <ul class="manage-list">
+          ${canSetMyName(view) && html`<li><span class="grow"><b>Your name</b><span class="sub">${myCircleName
+            ? html`<bdi>${myCircleName}</bdi>${myJoinedName && myJoinedName !== myCircleName && html` · <${JoinedAs} name=${myJoinedName} />`}`
+            : 'Not set'}</span></span>
+            <button type="button" class="small" id="circle-edit-name" disabled=${busy} aria-haspopup="dialog"
+              onClick=${() => { setManageOpen(false); setNameSheet(myCircleName ? 'edit' : 'ask'); }}>${myCircleName ? 'Edit name' : 'Set name'}</button></li>`}
           ${caps.edit_policy && html`<li><span class="grow"><b>Welcome & recommendations${hasPolicyDraft && html` <${Pill} tone="warn">Draft saved<//>`}</b><span class="sub">The note and suggested caps new friends see.</span></span>
             <button type="button" class="small" disabled=${busy} aria-haspopup="dialog" onClick=${openPolicy}>Edit policy</button></li>`}
           ${running && pendingInvites > 0 && html`<li><span class="grow"><b>Unused invites</b><span class="sub">${pendingInvites} not used yet.</span></span>
@@ -2580,6 +2706,9 @@ export function CircleView({
           </ul>
         </details>
       <//>
+
+      <${CircleNameSheet} mode=${nameSheet} view=${view} fallback=${v.my_name} busy=${busy} error=${actionErr}
+        onSave=${saveMyName} onClose=${closeNameSheet} />
 
       ${caps.edit_policy && policySession > 0 && html`<${CirclePolicyEditor} key=${policySession} open=${policyOpen} view=${view} run=${run} busy=${busy}
         error=${actionErr} dirtyRef=${policyDirty} draftKey=${policyKey} draftStore=${draftMaps.policy} onClose=${() => setPolicyOpen(false)} onDiscard=${discardPolicy} />`}

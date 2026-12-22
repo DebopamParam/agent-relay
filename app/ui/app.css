@@ -247,6 +247,7 @@ input[type=text]:focus, input[type=number]:focus, textarea:focus, select:focus-v
 }
 .field-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .field-top em { color: var(--faint); font-size: 11.5px; }
+.your-name .field-top { flex-wrap: wrap; gap: 0 8px; } /* a narrow card puts the hint on its own line */
 .field-hint { margin-top: -4px; color: var(--warn); font-size: 12px; }
 input[type=text]::placeholder, textarea::placeholder { color: var(--faint); }
 
@@ -987,6 +988,7 @@ dialog.modal-backdrop:not([open]) { display: none; }
 .modal-dialog button:not(.email), .circles button:not(.email) { height: auto; min-height: 32px; padding-block: 5px; }
 .modal-dialog button.small, .circles button.small:not(.email) { min-height: 28px; padding-block: 3px; }
 .circle-identity { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-weight: 600; }
+.joined-as { color: var(--muted); font-size: 12px; font-weight: 400; }
 .circle-identity summary { cursor: pointer; font: 12px var(--mono); color: var(--muted); }
 .circle-identity summary bdi { white-space: nowrap; }
 .modal-error { margin: 0; padding: 8px 16px; overflow-y: auto; max-height: 25vh; }
@@ -1013,6 +1015,9 @@ dialog.modal-backdrop:not([open]) { display: none; }
 .manage-list { display: flex; flex-direction: column; }
 .manage-list li { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
 .manage-list b { display: block; font-weight: 500; }
+.manage-list .grow { min-width: 0; overflow-wrap: anywhere; }
+.manage-list button { flex: none; }
+.manage-list .joined-as { color: inherit; }
 
 /* The circle page: a slim head, then one panel at a time */
 .circle-head-card .card-head { flex-wrap: wrap; }
@@ -1069,6 +1074,9 @@ dialog.modal-backdrop:not([open]) { display: none; }
   animation: onboard-slide 250ms var(--ease-out) both;
 }
 .onboard-hero { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.onboard-name { display: flex; align-items: flex-end; gap: 8px; }
+.onboard-name .field { flex: 1; min-width: 0; }
+.modal-dialog .onboard-name button { flex: none; min-height: 36px; }
 .onboard-title { font-size: 18px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.25; }
 .onboard-pillars { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .onboard-safety-chips { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
