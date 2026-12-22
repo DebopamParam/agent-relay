@@ -632,7 +632,7 @@ export function CircleNameSheet({ mode, view, fallback = '', busy = false, error
           ? html` Matches your original name “<bdi>${joined}</bdi>” — the joined-as note will clear.`
           : ''}`
       : view?.role === 'admin'
-        ? 'Shown automatically once you and a friend both approve. Founder names also appear on invite previews.'
+        ? 'Shown automatically once you and a friend both approve (and on future invites after admin updates).'
         : 'Shown automatically once you and a friend both approve.'}</p>
     <input type="text" id="circle-my-name" data-autofocus maxLength="40" autoComplete="off" spellcheck="false" placeholder="Alex"
       aria-label="Your name" aria-describedby="circle-name-note" disabled=${busy} value=${value}
@@ -1878,7 +1878,7 @@ export function CircleOnboardingModal({
             <${YourName} id="onboard-my-name" value=${nameValue} disabled=${modalBusy} onInput=${setNameDraft}
               placeholder=${sanitizeUntrustedText(v.my_name) || 'Alex'}
               hint=${role === 'admin'
-                ? 'Shown once you both approve; founder name also appears on invites'
+                ? 'Shown once you both approve (and on invites after admin updates)'
                 : 'Shown to friends once you both approve'} />
             <button type="submit" disabled=${modalBusy || !nameDirty}>${nameSaving ? 'Saving…' : 'Save'}</button>
           </form>`}

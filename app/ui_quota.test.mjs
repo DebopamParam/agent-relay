@@ -1996,7 +1996,7 @@ test('the first guide card edits the name: Save keeps it there, Next saves on th
   const form = () => container.findAll((n) => n.className === 'onboard-name')[0];
   show('Ada', { my_name: 'Other' }, { role: 'admin' });
   await settle(140);
-  assert.match(container.textContent, /founder name also appears on invites/);
+  assert.match(container.textContent, /and on invites after admin updates/);
   assert.equal(field().getAttribute('value'), 'Ada', 'this circle wins over the remembered name');
   assert.ok(!enabled(button('Save')), 'nothing changed');
   await fire(field(), 'input', { value: '  ' });
