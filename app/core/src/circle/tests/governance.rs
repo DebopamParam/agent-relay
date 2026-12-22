@@ -659,3 +659,133 @@ async fn joining_an_already_joined_circle_with_new_flag_is_refused() {
     svc_b.stop().await;
     svc_a.stop().await;
 }
+
+#[tokio::test]
+async fn names_show_automatically_on_approval_and_renames_preserve_joined_name() {
+    let mut tasks = JoinSet::new();
+    let dir = tempfile::tempdir().unwrap();
+    let ada = node_in(
+        Paths {
+            home: dir.path().join("a"),
+        },
+        Init {
+            name: "Club".into(),
+            my_name: "Alice".into(),
+            ..Default::default()
+        },
+        0,
+        &mut tasks,
+        Default::default(),
+    )
+    .await;
+    let code = ada.action(&json!({"op":"invite"})).await.unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let circle_id = ada.lock().record.circle.clone();
+    let bob = node_in(
+        Paths {
+            home: dir.path().join("b"),
+        },
+        Init {
+            name: "Club".into(),
+            circle: Some(circle_id),
+            my_name: "Bob".into(),
+            ..Default::default()
+        },
+        1,
+        &mut tasks,
+        Default::default(),
+    )
+    .await;
+    bob.action(&json!({"op":"join","code":code})).await.unwrap();
+
+    // Before approval, heartbeat does not disclose remote_name.
+    wait(|| !ada.view()["peers"].as_array().unwrap().is_empty()).await;
+    assert!(ada.view()["peers"][0]["remote_name"].is_null());
+
+    // Both approve WITHOUT typing a local nickname (`label: ""`).
+    let a_id = ada.endpoint.id().to_string();
+    let b_id = bob.endpoint.id().to_string();
+    let phrase_a = ada.view()["peers"][0]["phrase"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let phrase_b = bob.view()["peers"][0]["phrase"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ada.action(&json!({"op":"approve","id":b_id,"phrase":phrase_a,"label":"","may_consume":true,"may_receive_prompts":true}))
+        .await
+        .unwrap();
+    bob.action(&json!({"op":"approve","id":a_id,"phrase":phrase_b,"label":"","may_consume":true,"may_receive_prompts":true}))
+        .await
+        .unwrap();
+
+    // Both sides automatically show each other's chosen name and latch joined_name.
+    wait(|| {
+        ada.view()["peers"][0]["remote_name"] == "Bob"
+            && bob.view()["peers"][0]["remote_name"] == "Alice"
+    })
+    .await;
+    assert_eq!(ada.view()["my_name"], "Alice");
+    assert_eq!(ada.view()["joined_name"], "Alice");
+    assert_eq!(ada.view()["peers"][0]["joined_name"], "Bob");
+    assert_eq!(bob.view()["peers"][0]["joined_name"], "Alice");
+
+    // Bob edits his name: Alice automatically sees "Bobby" while joined_name stays "Bob".
+    let updated = bob
+        .action(&json!({"op":"my_name","my_name":"Bobby"}))
+        .await
+        .unwrap();
+    assert_eq!(updated["my_name"], "Bobby");
+    assert_eq!(updated["joined_name"], "Bob");
+    wait(|| ada.view()["peers"][0]["remote_name"] == "Bobby").await;
+    assert_eq!(ada.view()["peers"][0]["joined_name"], "Bob");
+
+    // Alice (the founder/admin) also renames herself: Bob sees "Alice Chen" with joined_name "Alice",
+    // and admin.label updates to "Alice Chen".
+    let ada_updated = ada
+        .action(&json!({"op":"my_name","my_name":"Alice Chen"}))
+        .await
+        .unwrap();
+    assert_eq!(ada_updated["my_name"], "Alice Chen");
+    assert_eq!(ada_updated["joined_name"], "Alice");
+    assert_eq!(ada_updated["admin"]["label"], "Alice Chen");
+    wait(|| bob.view()["peers"][0]["remote_name"] == "Alice Chen").await;
+    assert_eq!(bob.view()["peers"][0]["joined_name"], "Alice");
+    assert_eq!(bob.view()["admin"]["label"], "Alice Chen");
+
+    // An existing unnamed user setting their name for the first time latches joined_name to that
+    // first name, and a later edit preserves it.
+    let carol = node_in(
+        Paths {
+            home: dir.path().join("c"),
+        },
+        Init {
+            name: "Legacy".into(),
+            my_name: String::new(),
+            ..Default::default()
+        },
+        2,
+        &mut tasks,
+        Default::default(),
+    )
+    .await;
+    assert_eq!(carol.view()["my_name"], "");
+    assert_eq!(carol.view()["joined_name"], "");
+    let first = carol
+        .action(&json!({"op":"my_name","my_name":"Carol"}))
+        .await
+        .unwrap();
+    assert_eq!(first["my_name"], "Carol");
+    assert_eq!(first["joined_name"], "Carol");
+    let renamed = carol
+        .action(&json!({"op":"my_name","my_name":"Caroline"}))
+        .await
+        .unwrap();
+    assert_eq!(renamed["my_name"], "Caroline");
+    assert_eq!(renamed["joined_name"], "Carol");
+
+    tasks.shutdown().await;
+}

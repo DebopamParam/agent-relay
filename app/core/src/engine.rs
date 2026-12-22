@@ -197,6 +197,9 @@ pub struct AppFile {
     /// before this computer left the gateway offline.
     #[serde(default)]
     pub pending_revocations: Vec<crate::hosted::PendingRevocation>,
+    /// Remembered default display name for Private Circles (pre-fills create/join/name prompts).
+    #[serde(default)]
+    pub my_name: String,
 }
 
 impl AppFile {
@@ -306,6 +309,7 @@ impl Default for AppFile {
             active_gateway: String::new(),
             gateway_profiles: Default::default(),
             pending_revocations: Vec::new(),
+            my_name: String::new(),
         }
     }
 }
@@ -1811,6 +1815,7 @@ impl Engine {
                 "headline": headline,
                 "hint_gateway": hint_gateway,
                 "host_name": host_name,
+                "my_name": f.my_name,
                 "misplaced": misplaced(),
             }),
         );

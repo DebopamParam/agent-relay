@@ -46,6 +46,7 @@ const HELP: &str = "relay: use or share Codex, Claude Code and Antigravity throu
   relay circle limits --providers codex,claude,antigravity --5h N --week N --slots N
                        select authorized providers and total token caps, or --providers none
   relay circle revoke <id>
+  relay circle name <name> [--circle ID]            set or update your display name in the circle
   relay circle policy show | set | apply            the welcome and recommended caps of the admins
                        set (admins): [--welcome TEXT] [--pool-5h N --pool-week N]
                          [--member-5h N --member-week N] [--providers codex,claude,antigravity | none]
@@ -467,6 +468,13 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
                 }
                 a["code"] = json!(code.trim());
             }
+            "name" | "my_name" => {
+                if args.rest.len() != 1 {
+                    return Err("Give your display name: relay circle name <name>".into());
+                }
+                a["op"] = json!("my_name");
+                a["my_name"] = json!(args.rest.remove(0));
+            }
             "invite" | "peers" | "leave" | "stop" => {}
             "clear-invites" | "clear_invites" => {
                 a["op"] = json!("clear_invites");
@@ -577,11 +585,17 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
             let id = p["id"].as_str().unwrap_or_default();
             let short = &id[..id.len().min(12)];
             let label = p["label"].as_str().unwrap_or_default();
-            let who = if label.is_empty() {
+            let remote = p["remote_name"].as_str().unwrap_or_default();
+            let joined = p["joined_name"].as_str().unwrap_or_default();
+            let display = if !label.is_empty() { label } else { remote };
+            let mut who = if display.is_empty() {
                 short.to_string()
             } else {
-                format!("{label} ({short})")
+                format!("{display} ({short})")
             };
+            if !joined.is_empty() && !remote.is_empty() && joined != remote && joined != display {
+                who.push_str(&format!(" [joined as \"{joined}\"]"));
+            }
             let pl = &p["limits"];
             println!(
                 "{who}  {}  \"{}\"  share={} receive={}  ({}/5h, {}/wk, {} slots)",

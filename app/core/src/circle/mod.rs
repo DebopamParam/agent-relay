@@ -78,6 +78,13 @@ struct Peer {
         skip_serializing_if = "Option::is_none"
     )]
     remote_name: Option<String>,
+    /// The first self-chosen name observed for this approved friend, kept immutable across renames.
+    #[serde(
+        default,
+        deserialize_with = "admin::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    joined_name: Option<String>,
     /// This friend's device said it no longer has this one. It is not called again until it
     /// calls, or the two pair again.
     #[serde(default, deserialize_with = "admin::lenient")]
@@ -147,6 +154,9 @@ struct Record {
     /// The name this person chose for approved friends to see. Empty: none.
     #[serde(default, deserialize_with = "admin::lenient")]
     my_name: String,
+    /// The first self-chosen name this person used in this circle, kept across renames.
+    #[serde(default, deserialize_with = "admin::lenient")]
+    joined_name: String,
     // Damaged admin data must never make the circle unreadable, and is never trusted: who the
     // admins are is worked out from the signatures every time (`Record::standing`).
     #[serde(default, deserialize_with = "admin::lenient")]
@@ -555,6 +565,7 @@ impl Node {
                 settings_revision: 0,
                 joined_via: Some(if founder { "created" } else { "invited" }.into()),
                 created_at: Some(now()),
+                joined_name: init.my_name.clone(),
                 my_name: init.my_name,
                 governance,
                 admin_pin: None,

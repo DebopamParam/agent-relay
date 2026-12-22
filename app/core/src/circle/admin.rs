@@ -1078,19 +1078,26 @@ fn short(id: &EndpointId) -> String {
     id.to_string().chars().take(12).collect()
 }
 
-/// What to call an admin: this person's own label, then the name the admin chose, then the key.
+/// What to call an admin: your own live name, this person's local label, the friend's live
+/// self-chosen name, the founder's signed name, then the key prefix.
 fn label(record: &Record, standing: &Standing, id: &EndpointId) -> String {
+    if *id == record.id && !record.my_name.is_empty() {
+        return record.my_name.clone();
+    }
     let own = record.peers.get(id).map(|p| p.label.as_str());
     if let Some(own) = own.filter(|l| !l.is_empty()) {
         return own.into();
+    }
+    let remote = record.peers.get(id).and_then(|p| p.remote_name.as_deref());
+    if let Some(remote) = remote.filter(|n| !n.is_empty()) {
+        return remote.into();
     }
     let chosen = if standing.root.as_ref() == Some(id) {
         standing.root_name.as_str()
     } else {
         ""
     };
-    let remote = record.peers.get(id).and_then(|p| p.remote_name.as_deref());
-    match remote.filter(|_| chosen.is_empty()).unwrap_or(chosen) {
+    match chosen {
         "" => short(id),
         name => name.into(),
     }
@@ -1166,6 +1173,14 @@ pub(super) fn peer_fields(s: &Standing, id: &EndpointId, peer: &Peer, out: &mut 
     });
     out["is_admin"] = json!(s.is_admin(id));
     out["remote_name"] = json!(peer.remote_name);
+    let joined = peer
+        .joined_name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            (s.root == Some(*id) && !s.root_name.is_empty()).then_some(s.root_name.as_str())
+        });
+    out["joined_name"] = json!(joined);
     out["revoked_by_remote"] = json!(peer.revoked_by_remote);
 }
 

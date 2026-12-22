@@ -12,11 +12,12 @@ const LOOPBACK: bool = cfg!(test);
 /// The longest answer of a running circle: ten friends, forty logins and the last requests.
 const ANSWER: usize = 1024 * 1024;
 /// Operations that need no connection, so they also work on a circle that is not running.
-const OFFLINE_OPS: [&str; 12] = [
+const OFFLINE_OPS: [&str; 13] = [
     "limits",
     "account",
     "pause",
     "revoke",
+    "my_name",
     "policy_set",
     "policy_ack",
     "policy_apply",
@@ -26,6 +27,26 @@ const OFFLINE_OPS: [&str; 12] = [
     "admin_pin",
     "admin_transfer",
 ];
+
+fn remember_my_name(paths: &Paths, view: &Value) {
+    let Some(name) = view["my_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let cleaned = admin::clean_name(name);
+    if cleaned.is_empty() {
+        return;
+    }
+    let _ = update_app_file(paths, |f| {
+        if f.my_name != cleaned {
+            f.my_name = cleaned;
+        }
+        Ok(())
+    });
+}
 
 /// Centralized connection mode for an app home so GUI, tray, CLI launchers, and `relay account`
 /// never disagree about what is active.
@@ -406,6 +427,11 @@ pub(crate) fn summary_of(
         .collect();
     let mut usage = spent.circle.to_json();
     usage["active_slots"] = json!(0);
+    let joined_name = if r.joined_name.is_empty() {
+        r.my_name.as_str()
+    } else {
+        r.joined_name.as_str()
+    };
     let mut out = json!({
         "circle_id": id,
         "configured": true,
@@ -413,6 +439,8 @@ pub(crate) fn summary_of(
         "external": false,
         "name": r.name,
         "id": r.id,
+        "my_name": r.my_name,
+        "joined_name": joined_name,
         "peers": peers,
         "accounts": accounts,
         "limits": r.limits,
@@ -1195,6 +1223,9 @@ impl crate::engine::Engine {
                 res["port"] = json!(port);
             }
             if OFFLINE_OPS.contains(&op) || matches!(op, "approve" | "join") {
+                if op == "my_name" {
+                    remember_my_name(&self.paths, &res);
+                }
                 self.changed.notify_one();
             }
             return Ok(res);
@@ -1216,6 +1247,9 @@ impl crate::engine::Engine {
                     val["running"] = json!(true);
                     val["port"] = json!(port);
                     self.set_external_circle(Some((port, val.clone())));
+                }
+                if op == "my_name" {
+                    remember_my_name(&self.paths, &val);
                 }
                 self.changed.notify_one();
                 return Ok(val);
@@ -1241,6 +1275,9 @@ impl crate::engine::Engine {
             let mut forwarded = args.clone();
             forwarded["circle_id"] = json!(target_id);
             let out = command(&self.paths, &forwarded).await?;
+            if op == "my_name" {
+                remember_my_name(&self.paths, &out);
+            }
             self.changed.notify_one();
             return Ok(out);
         }
@@ -1296,6 +1333,9 @@ impl crate::engine::Engine {
             engine.set_external_circle(None);
             engine.changed.notify_one();
         });
+        if matches!(op, "create" | "join") {
+            remember_my_name(&self.paths, &view);
+        }
         let _ = self.set_circle_started(true);
         self.clear_circle_boot_error();
         self.changed.notify_one();

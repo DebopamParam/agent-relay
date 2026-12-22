@@ -200,6 +200,7 @@ impl Node {
                     limits: Limits::default(),
                     custom_limits: false,
                     remote_name: None,
+                    joined_name: None,
                     revoked_by_remote: false,
                 },
             );
@@ -381,11 +382,18 @@ impl Node {
             .take(30)
             .cloned()
             .collect();
+        let joined_name = if st.record.joined_name.is_empty() {
+            st.record.my_name.clone()
+        } else {
+            st.record.joined_name.clone()
+        };
         let mut out = json!({
             "configured": true,
             "running": true,
             "name": st.record.name,
             "id": st.record.id,
+            "my_name": st.record.my_name,
+            "joined_name": joined_name,
             "limits": st.record.limits,
             "providers": st.record.providers,
             "offering_providers": ready,
@@ -523,6 +531,28 @@ impl Node {
             }
             op if op.starts_with("policy_") || op.starts_with("admin_") => {
                 self.admin_action(op, args)?;
+            }
+            "my_name" => {
+                let raw = args["my_name"]
+                    .as_str()
+                    .ok_or("Enter a short name (up to 40 characters)")?
+                    .trim();
+                let cleaned = admin::clean_name(raw);
+                if cleaned.is_empty() {
+                    return Err("Enter a short name (up to 40 characters)".into());
+                }
+                let mut st = self.lock();
+                self.update(&mut st, |r| {
+                    if r.joined_name.is_empty() {
+                        r.joined_name = if r.my_name.is_empty() {
+                            cleaned.clone()
+                        } else {
+                            r.my_name.clone()
+                        };
+                    }
+                    r.my_name = cleaned.clone();
+                    Ok(())
+                })?;
             }
             "pause" => {
                 let paused = args["paused"].as_bool().unwrap_or(true);

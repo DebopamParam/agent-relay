@@ -632,10 +632,12 @@ impl Node {
         if local_healthy && (local_since, self.endpoint.id().to_string()) < (since, id.clone()) {
             return None;
         }
-        Some(if peer.label.is_empty() {
-            id.chars().take(12).collect()
-        } else {
+        Some(if !peer.label.is_empty() {
             peer.label.clone()
+        } else if let Some(remote) = peer.remote_name.as_deref().filter(|n| !n.is_empty()) {
+            remote.into()
+        } else {
+            id.chars().take(12).collect()
         })
     }
 
@@ -861,10 +863,12 @@ impl Node {
             .peers
             .get(&peer)
             .map(|f| {
-                if f.label.is_empty() {
-                    peer.to_string().chars().take(12).collect()
-                } else {
+                if !f.label.is_empty() {
                     f.label.clone()
+                } else if let Some(remote) = f.remote_name.as_deref().filter(|n| !n.is_empty()) {
+                    remote.into()
+                } else {
+                    peer.to_string().chars().take(12).collect()
                 }
             })
             .unwrap_or_else(|| peer.to_string().chars().take(12).collect());

@@ -48,6 +48,8 @@ pub(super) struct Summary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) name: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) joined_name: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) gov_have: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) governance: Option<Value>,
@@ -544,6 +546,10 @@ impl Node {
                     },
                     name: (approved && !st.record.my_name.is_empty())
                         .then(|| json!(st.record.my_name)),
+                    joined_name: (approved
+                        && !st.record.joined_name.is_empty()
+                        && st.record.joined_name != st.record.my_name)
+                        .then(|| json!(st.record.joined_name)),
                     gov_have,
                     governance,
                 }
@@ -565,6 +571,10 @@ impl Node {
             let addr = self.checked_addr(remote.address).ok();
             let name = remote.name.as_ref().and_then(Value::as_str);
             let name = name.map(admin::clean_name).filter(|n| !n.is_empty());
+            let remote_joined = remote.joined_name.as_ref().and_then(Value::as_str);
+            let remote_joined = remote_joined
+                .map(admin::clean_name)
+                .filter(|n| !n.is_empty());
             {
                 let mut st = self.lock();
                 if !st.current(conn) {
@@ -573,15 +583,35 @@ impl Node {
                 let peer = st.record.peers.get(&id).ok_or("revoked")?;
                 let approved = peer.approved;
                 let addr = addr.filter(|a| peer.addr != *a);
-                let name = name.filter(|n| approved && peer.remote_name.as_ref() != Some(n));
-                if addr.is_some() || name.is_some() {
+                let new_name = name.filter(|n| approved && peer.remote_name.as_ref() != Some(n));
+                // Latch the peer's original joined_name once and never overwrite it, so a later
+                // rename always shows who they originally joined as.
+                let latch_joined = (approved && peer.joined_name.is_none())
+                    .then(|| {
+                        peer.remote_name
+                            .clone()
+                            .filter(|n| !n.is_empty())
+                            .or_else(|| {
+                                (st.standing.root == Some(id) && !st.standing.root_name.is_empty())
+                                    .then(|| st.standing.root_name.clone())
+                            })
+                            .or(remote_joined)
+                            .or_else(|| new_name.clone())
+                    })
+                    .flatten();
+                if addr.is_some() || new_name.is_some() || latch_joined.is_some() {
                     self.update(&mut st, |r| {
                         let peer = r.peers.get_mut(&id).ok_or("revoked")?;
                         if let Some(addr) = addr {
                             peer.addr = addr;
                         }
-                        if name.is_some() {
-                            peer.remote_name = name;
+                        if peer.joined_name.is_none() {
+                            if let Some(joined) = latch_joined {
+                                peer.joined_name = Some(joined);
+                            }
+                        }
+                        if new_name.is_some() {
+                            peer.remote_name = new_name;
                         }
                         Ok(())
                     })?;
