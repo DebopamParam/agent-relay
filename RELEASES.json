@@ -1,4 +1,14 @@
 {
+  "0.2.6": {
+    "summary": "Verifiable Circle Admins, editable member display names with joined-as history, focused single-screen Circle UI & Onboarding Guide, reliability/security hardening, and 86x faster view hot paths",
+    "changes": [
+      "Added cryptographically verifiable Circle Admins and up to 3 co-admins (no central server): signed founder grants, co-admin management, admin handover/transfer, legacy circle claim/pin, signed welcome notes, recommended pool/member caps with explicit consent confirmation, and pre-join Invite Preview showing the verified admin and warnings on non-admin invites",
+      "Added editable Private Circle member display names: set your name on Create Circle, Invite Preview, or Onboarding Card 1 (plus a one-time 'What should friends call you?' pop-up for existing unnamed circles), edit anytime via Manage -> Edit name or `relay circle name <name>`, show friends' names automatically once both sides approve (mutual wire-level privacy gating, up to 40 multibyte characters), and keep an immutable `joined as \"original name\"` history across renames",
+      "Redesigned the Private Circle screen to fit one uncluttered view: Friends / Sharing / Activity sub-tabs, focused pop-up dialogs (Member settings, Edit policy, Pair with a friend, Add folder, Manage circle), interactive 4-step Onboarding Guide, single-track usage + stop-at sliders, readable token cap hints, and unsaved draft retention across tab and workspace switches",
+      "Hardened Circle reliability and security: release reserved debits on provably uncharged provider errors (4xx/5xx), keep running streams alive when editing friend names or caps, atomic crash-safe config writes with `.corrupt-*` quarantine, exclusive `active.lock` across processes, safe leave ledger carry-over, and bounded body/frame guards",
+      "Optimized engine and gateway performance: 86x faster engine view and 194x faster tray hot paths via cached snapshots and single-pass ledger aggregation, zero-rerender polling guards, faster SSE pool broadcasts, and hardened reverse-proxy origin and admin write checks"
+    ]
+  },
   "0.2.5": {
     "summary": "Removed Private Circle concurrent slot cap, added Circle duplicate-account arbitration & handoff, simplified to Use Pool / Contribute to Pool, and added Circle diagnostics",
     "changes": [
