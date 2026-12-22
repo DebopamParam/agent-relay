@@ -193,6 +193,26 @@ export function ToastStack() {
 
 // --- Modal focus trap & ConfirmDialog ----------------------------------------------------
 
+// A closed dialog leaves the page at once, so focus and the page behind it are free again. An
+// inert copy fades out in its place: opacity and transform only, and none with reduced motion.
+function fadeOutCopy(dialog, scrollTop) {
+  const box = dialog.querySelector?.('.modal-dialog');
+  if (!box?.cloneNode || !document.body || typeof matchMedia !== 'function' ||
+      matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const ghost = document.createElement('div');
+  ghost.className = 'modal-backdrop leaving';
+  ghost.inert = true;
+  ghost.setAttribute('aria-hidden', 'true');
+  ghost.append(box.cloneNode(true));
+  for (const el of ghost.querySelectorAll('[id]')) el.removeAttribute('id');
+  document.body.append(ghost);
+  const body = ghost.querySelector('.onboard-body');
+  if (body) body.scrollTop = scrollTop;
+  const gone = () => ghost.remove();
+  ghost.addEventListener('animationend', (e) => { if (e.target === ghost) gone(); });
+  setTimeout(gone, 400);
+}
+
 // Native modal dialogs live in the top layer and make the rest of the document inert.
 // Keep the opening focus target stable across action and step updates.
 function useModal(open, busy, onCancel, step, go) {
@@ -231,12 +251,17 @@ function useModal(open, busy, onCancel, step, go) {
       const next = i < 0 ? (e.shiftKey ? items.length - 1 : 0) : (i + (e.shiftKey ? -1 : 1) + items.length) % items.length;
       items[next].focus();
     };
+    let scrollTop = 0;
+    const scrolled = (e) => { if (e.target.classList?.contains('onboard-body')) scrollTop = e.target.scrollTop; };
     dialog.addEventListener('cancel', cancel);
+    dialog.addEventListener('scroll', scrolled, true);
     document.addEventListener('keydown', keydown);
     return () => {
       document.removeEventListener('keydown', keydown);
       dialog.removeEventListener('cancel', cancel);
+      dialog.removeEventListener('scroll', scrolled, true);
       dialog.close();
+      fadeOutCopy(dialog, scrollTop);
       const fallback = document.querySelector('.tabs [aria-current="page"], .ws-item.on');
       (opener?.isConnected && !opener.disabled && opener !== document.body ? opener : fallback)?.focus();
     };
@@ -566,7 +591,8 @@ function CircleLimits({ idPrefix, value, set, errors = {} }) {
     <div class="circle-limits">${fields.map(([key, title, max]) => {
       const errId = `${idPrefix}-${key}-err`;
       const hasErr = !!errors[key];
-      return html`<label class="field">${title}
+      const n = Number(value[key]);
+      return html`<label class="field"><span class="field-top">${title}${!hasErr && n >= 1000 && html` <em class="num">${tokens(n)}</em>`}</span>
         <input type="number" inputMode="numeric" min="0" max=${max} step="1"
           value=${value[key] ?? ''} aria-invalid=${hasErr ? 'true' : 'false'}
           aria-describedby=${hasErr ? errId : null}
@@ -761,13 +787,15 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
     </div>`}
     <label class="field">Friend’s name on this computer<input type="text" maxLength="40" value=${label} placeholder=${sanitizeUntrustedText(peer.remote_name) || id.slice(0, 12)}
       onInput=${(e) => { setLabel(e.target.value); setHasUserEdit(true); }} /></label>
-    <div class="row">
-      <label><input type="checkbox" checked=${share} onChange=${(e) => { setShare(e.target.checked); setHasUserEdit(true); }} /> Contribute to Pool</label>
-      <label><input type="checkbox" checked=${receive} onChange=${(e) => { setReceive(e.target.checked); setHasUserEdit(true); }} /> Use Pool</label>
+    <div class="circle-directions">
+      <label class="check"><span><b>Contribute to Pool</b><span class="sub">This friend can use the accounts you share, up to your limits.</span></span>
+        <input type="checkbox" checked=${share} onChange=${(e) => { setShare(e.target.checked); setHasUserEdit(true); }} /></label>
+      <label class="check"><span><b>Use Pool</b><span class="sub">Your requests run on this friend’s accounts, so their computer sees your prompts and code.</span></span>
+        <input type="checkbox" checked=${receive} onChange=${(e) => { setReceive(e.target.checked); setHasUserEdit(true); }} /></label>
     </div>
     ${receive && html`<p class="note">Lets this friend’s machine see your code and prompts and return tool calls when routing your requests to their quota. If their limit runs out, requests automatically fail over to another available friend in this circle.</p>`}
     ${share && peer.approved && html`<div class="circle-custom-limits">
-      <label><input type="checkbox" checked=${customLimits} onChange=${(e) => { setCustomLimits(e.target.checked); setHasUserEdit(true); }} /> Use custom token limits for ${displayName}</label>
+      <label class="check-inline"><input type="checkbox" checked=${customLimits} onChange=${(e) => { setCustomLimits(e.target.checked); setHasUserEdit(true); }} /> Use custom token limits for ${displayName}</label>
       ${customLimits
         ? html`<${CircleLimits} idPrefix=${`peer-${id.slice(0, 8)}`} value=${limits} set=${(next) => { setLimits(next); setHasUserEdit(true); }} errors=${check.errors} />`
         : html`<p class="note">Sharing from this circle’s pool limits. Need separate accounts or rules for another group? Create another circle from <b>+ New connection</b>.</p>`}
@@ -779,8 +807,7 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       ${isDirty && peer.approved && html`<button type="button" class="small" disabled=${busy} onClick=${reloadLatest}>Discard edits</button>`}
     </div>
     ${peer.approved && canManageAdmins && peerRole !== 'admin' && (peerRole || !peer.is_admin) && html`<div class="circle-admin-actions">
-      <span class="sub">Circle admin role</span>
-      <${Identity} person=${peer} />
+      <div class="row"><span class="sub">Circle admin role</span><${Identity} person=${peer} /></div>
       <div class="row">
         ${peerRole === 'co_admin'
           ? html`<button type="button" class="small" disabled=${busy} onClick=${async () => {
@@ -800,11 +827,11 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
   const statusText = revokedByRemote ? 'Removed by peer' : peer.status;
 
   return html`<section class="card">
-    <header><div class="grow"><${Identity} person=${peer} /></div>
+    <header class="circle-friend-head"><div class="grow"><${Identity} person=${peer} /></div>
       ${peerRole && html`<${RoleBadge} role=${peerRole} />`}
       ${activeSlots > 0 && html`<${Pill} tone="live">${activeSlots} active<//>`}
       <span class=${`pill ${statusTone}`}>${statusText}</span>
-      <button type="button" class="small revoke" disabled=${busy} onClick=${() => setConfirmRevoke(true)}>Revoke</button></header>
+      <button type="button" class="small ghost revoke" disabled=${busy} onClick=${() => setConfirmRevoke(true)}>Revoke</button></header>
     <${ConfirmDialog}
       open=${confirmRevoke}
       title=${`Revoke ${displayName}?`}
@@ -855,8 +882,8 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       <${UsageBar} label="5-hour used" used=${served5h} limit=${effectiveLimits?.five_hours ?? 0} />
       <${UsageBar} label="Weekly used" used=${servedWeek} limit=${effectiveLimits?.week ?? 0} />
       <div class="circle-friend-meta">
-        <span>Active: <b>${activeSlots}</b>${peer.custom_limits ? ' · custom cap' : ' · circle pool'}</span>
-        <span>${tokens(servedWeek)} tokens served to ${displayName} this week${peer.served_requests_week ? ` (${peer.served_requests_week} req)` : ''}</span>
+        <span>${peer.custom_limits ? 'Limited by a custom cap' : 'Limited by the circle pool cap'}</span>
+        <span><b>${tokens(servedWeek)}</b> tokens served to ${displayName} this week${peer.served_requests_week ? ` (${peer.served_requests_week} req)` : ''}</span>
         ${byProv.length > 0 && html`<span class="circle-prov-split">${byProv.map(([p, st]) => `${NAMES[p] || p}: ${tokens(st.week)}`).join(' · ')}</span>`}
       </div>
     </div>`}
@@ -864,7 +891,7 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       <div class="circle-verify">
         <p>Compare these words on a call or in person. If they differ, revoke this friend.</p>
         <strong>${peer.phrase}</strong>
-        <label><input type="checkbox" checked=${verified} onChange=${(e) => setVerified(e.target.checked)} /> All four words match</label>
+        <label class="check-inline"><input type="checkbox" checked=${verified} onChange=${(e) => setVerified(e.target.checked)} /> All four words match</label>
       </div>
       ${controls}
     ` : html`
@@ -904,15 +931,13 @@ function CircleAccountSlider({ label, usedPct, resetAt, stopAt, disabled, onComm
         ${pct != null ? `${Math.round(pct)}% used · ` : ''}stop at <b>${val}%</b>
       </span>
     </div>
-    ${pct != null && html`<div class="meter-track circle-quota-track">
-      <span class=${`meter-fill ${atLimit ? 'bad' : pct >= val - 10 ? 'warn' : 'ok'}`} style=${`--p:${(pct / 100).toFixed(4)}`}></span>
-      <i class="meter-cap" style=${`left:${val}%`} title=${`Stop sharing at ${val}%`}></i>
-    </div>`}
+    <div class="stop-slider" style=${`--cap:${val}%`}>
+      <div class="meter-track">${pct != null && html`<span class=${`meter-fill ${atLimit ? 'bad' : pct >= val - 10 ? 'warn' : 'ok'}`} style=${`--p:${(pct / 100).toFixed(4)}`}></span>`}</div>
     <input type="range" min="5" max="100" step="5" value=${val} disabled=${disabled}
-      aria-label=${`${label} stop-at percentage`}
-      style=${fill(val, 100)}
+      aria-label=${`${label} stop-at percentage`} aria-valuetext=${`Stop sharing at ${val}%${pct != null ? `, ${Math.round(pct)}% used now` : ''}`}
       onInput=${(e) => { setDragging(true); setVal(Number(e.target.value)); }}
       onChange=${(e) => { const n = Number(e.target.value); setDragging(false); setVal(n); onCommit(n); }} />
+    </div>
   </div>`;
 }
 
@@ -955,12 +980,12 @@ function CircleAccountRow({ account: a, circleName, busy, run, nowSec, onTouched
     ${a.renew_failed && html`<p class="t-bad">Login could not be renewed — sign in again in this folder.</p>`}
     ${a.enabled && html`
       <div class="row circle-acct-actions">
+        <span class="sub grow">
+          Served: <b>${tokens(a.served_5h || 0)}</b> (5h) · <b>${tokens(a.served_week || 0)}</b> (week)${a.requests_week ? ` · ${a.requests_week} req` : ''}
+        </span>
         <button type="button" class="small" disabled=${busy} onClick=${() => updateAccount({ paused: !a.paused })}>
           ${a.paused ? 'Resume account' : 'Pause account'}
         </button>
-        <span class="sub">
-          Served: <b>${tokens(a.served_5h || 0)}</b> (5h) · <b>${tokens(a.served_week || 0)}</b> (week)${a.requests_week ? ` · ${a.requests_week} req` : ''}
-        </span>
       </div>
       ${usesNativeQuota && html`<${QuotaSummary} quota=${q} nowSec=${nowSec} />`}
       <div class="circle-stop-sliders">
@@ -1191,7 +1216,8 @@ export function CircleSharing({ view, localLogins = [], v, act, run, busy, nowSe
 
     ${act && html`<div class="row">
       <button type="button" class="small" onClick=${() => { setAdding(!adding); setAddMsg(''); }} aria-expanded=${adding}>Add a folder…</button>
-      ${v?.skill && html`<${Copy} label="Copy prompt" toastLabel="Copied login-folder prompt" text=${`Read the Find login folders section of the Agent Relay skill at "${v.skill}". Find the folders where my Claude Code, Codex and Antigravity logins live, including custom homes in environment variables, shell setup and CLI wrappers. Report the agent and absolute path for each folder so I can add it in Agent Relay. Do not open, print, copy or refresh any credentials.`} />`}
+      ${v?.skill && html`<${Copy} label="Copy prompt" toastLabel="Copied login-folder prompt" text=${`Read the Find login folders section of the Agent Relay skill at "${v.skill}". Find the folders where my Claude Code, Codex and Antigravity logins live, including custom homes in environment variables, shell setup and CLI wrappers. Report the agent and absolute path for each folder so I can add it in Agent Relay. Do not open, print, copy or refresh any credentials.`} />
+        <span class="sub">Paste the prompt into a coding agent to find login folders.</span>`}
     </div>`}
     ${adding && html`<form class="login-folder" onSubmit=${submitAddFolder}>
       <label>Agent <select value=${addProvider} onChange=${(e) => setAddProvider(e.target.value)}>
@@ -1280,6 +1306,8 @@ export function InvitePreviewCard({ preview, busy, onConfirm, onCancel, existing
   const inviterRole = inviter?.role || 'member';
   const nonAdminWarn = policy?.invites === 'admins' && inviterRole !== 'admin' && inviterRole !== 'co_admin';
   const admin = preview?.admin || null;
+  // The verified admin's own invite names one person, not two.
+  const byAdmin = !!admin && !!inviter && admin.id === inviter.id && admin.verified === 'anchored' && inviterRole === 'admin';
   const welcomeText = sanitizeUntrustedText(policy?.welcome);
   const gov = preview?.governance || 'absent';
 
@@ -1291,13 +1319,13 @@ export function InvitePreviewCard({ preview, busy, onConfirm, onCancel, existing
       ${gov === 'invalid' && html`<${Pill} tone="warn">Admin signature invalid<//>`}
     </header>
     <div class="invite-preview-meta">
-      ${admin && html`<div class="row">
+      ${admin && !byAdmin && html`<div class="row">
         <span class="sub">${admin.verified === 'none' ? 'Unverified admin claim' : 'Admin'}</span>
         <${Identity} person=${admin} />
         ${admin.verified === 'anchored' && html`<span class="sub">· verified for this circle</span>`}
       </div>`}
       ${inviter && html`<div class="row">
-        <span class="sub">Invited by:</span>
+        <span class="sub">Invited by</span>
         <${Identity} person=${inviter} />
         <${RoleBadge} role=${inviterRole} />
       </div>`}
@@ -1398,8 +1426,8 @@ function CirclePolicyBanner({ view, run, busy }) {
     </header>
     ${welcomeText && html`<blockquote class="policy-quote">${welcomeText}</blockquote>`}
     <${ProviderAdvice} policy=${policy} />
-    ${hasPool && html`<p class="note">Recommended pool cap: ${policy.pool.five_hours} / 5h · ${policy.pool.week} / week</p>`}
-    ${hasMember && html`<p class="note">Set custom limits for every current friend: ${policy.member.five_hours} / 5h · ${policy.member.week} / week</p>`}
+    ${hasPool && html`<p class="note">Recommended pool cap: ${tokens(policy.pool.five_hours)} / 5h · ${tokens(policy.pool.week)} / week</p>`}
+    ${hasMember && html`<p class="note">Set custom limits for every current friend: ${tokens(policy.member.five_hours)} / 5h · ${tokens(policy.member.week)} / week</p>`}
     ${(hasPool || hasMember) && html`<div class="note">${ready ? comparison : 'Waiting for current limits before applying recommendations.'}</div>`}
     <p class="note">Recommendations are advisory only — your own switches and caps stay untouched unless you apply them.</p>
     <div class="row">
@@ -1467,7 +1495,7 @@ function CirclePolicyEditor({ view, run, busy, onClose }) {
     </header>
     ${stale && html`<p class="err" role="alert">The policy changed while you were editing. Close and reopen this editor to reload the latest version.</p>`}
     <p class="note">Signed with your admin key and shown to members as advice. Members always control their own switches and caps.</p>
-    <label class="field">Welcome note <span class="sub">(${welcome.length} / 280)</span>
+    <label class="field"><span class="field-top">Welcome note <em class="num">${welcome.length} / 280</em></span>
       <textarea rows="2" maxLength="280" value=${welcome} placeholder="Welcome! Share idle quota when you can."
         onInput=${(e) => setWelcome(e.target.value)} />
     </label>
@@ -1648,16 +1676,17 @@ export function CircleOnboardingModal({
         </div>`}
 
         ${step === 1 && html`<div class="onboard-card" key="step-1" style=${`--dir:${dir}`}>
-          <span class="sub">Step 2 of 4</span>
           <h2 class="onboard-title" id="onboard-title">Use the pool & automatic failover</h2>
-          <div class="failover-diagram" aria-label="Failover diagram">
+          <div class="failover-diagram" role="img" aria-label=${`Your CLI or app sends requests to the local proxy on port ${port}. It uses Friend A, and fails over to Friend B when Friend A hits a cap or a 429.`}>
             <span class="failover-node">Your CLI / App</span>
-            <span class="failover-arrow">→</span>
+            <span class="failover-arrow turn">→</span>
             <span class="failover-node">Local Proxy :${port}</span>
-            <span class="failover-arrow">→</span>
-            <span class="failover-node">Friend A (cap / 429)</span>
-            <span class="failover-arrow"><svg class="failover-ic" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 10.5C4 5.5 10 4.5 13 8.5M13 8.5V5M13 8.5H9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg> Auto-failover →</span>
-            <span class="failover-node">Friend B</span>
+            <span class="failover-arrow turn">→</span>
+            <div class="failover-lanes">
+            <span class="failover-node spent">Friend A (cap / 429)</span>
+            <span class="failover-arrow"><svg class="failover-ic" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 10.5C4 5.5 10 4.5 13 8.5M13 8.5V5M13 8.5H9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg> Auto-failover</span>
+            <span class="failover-node next">Friend B</span>
+            </div>
           </div>
           <p class="note" id="onboard-desc">Every friend sets safe <b>5-hour</b> and <b>weekly</b> caps on their accounts. When one friend hits a cap or rate limit (429), Agent Relay automatically fails over to the next available friend you’ve paired with.</p>
           ${(view.policy?.pool || view.policy?.member) && html`<div class="policy-caps-summary">
@@ -1703,7 +1732,6 @@ export function CircleOnboardingModal({
         </div>`}
 
         ${step === 2 && html`<div class="onboard-card" key="step-2" style=${`--dir:${dir}`}>
-          <span class="sub">Step 3 of 4</span>
           <h2 class="onboard-title" id="onboard-title">Share your idle quota safely</h2>
           <p class="note" id="onboard-desc">Contributing is completely optional. Turn on any local account below — your logins stay strictly on this computer.</p>
           <div class="onboard-safety-chips">
@@ -1732,7 +1760,6 @@ export function CircleOnboardingModal({
         </div>`}
 
         ${step === 3 && html`<div class="onboard-card" key="step-3" style=${`--dir:${dir}`}>
-          <span class="sub">Step 4 of 4</span>
           <h2 class="onboard-title" id="onboard-title">You’re ready to roll</h2>
           <p class="note" id="onboard-desc">Here’s your live setup checklist for <b>${circleName}</b>. You can reopen this guide anytime from the Circle header.</p>
           <div class="onboard-checklist">
@@ -1805,6 +1832,19 @@ export function CircleOnboardingModal({
       </div>
     </div>
   </dialog>`;
+}
+
+// What a pasted invite is, when it is not the kind this field takes. A hint only: the server decides.
+export function inviteCodeHint(raw, kind) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  if (kind === 'circle') {
+    if (text.startsWith('circle1_') || 'circle1_'.startsWith(text)) return '';
+    return /^[a-z-]+:\/\/|inv_/i.test(text)
+      ? 'This looks like a Team Gateway link. Choose Team Gateway to use it.'
+      : 'Circle invite codes start with circle1_.';
+  }
+  return text.startsWith('circle1_') ? 'This is a Private Circle invite. Choose Private Circle to use it.' : '';
 }
 
 export function CircleView({
@@ -2121,6 +2161,7 @@ export function CircleView({
   }, [busy, circleId, isNew, isActiveLocal]);
 
   const activeLabel = activeWorkspaceLabel(v);
+  const codeHint = inviteCodeHint(code, 'circle');
   const configured = !isNew && !!(view?.configured || (v.circles || []).some((c) => c.id === circleId));
   const corrupt = !isNew && !!(view?.corrupt || (v.circles || []).find((c) => c.id === circleId)?.corrupt);
   const running = !!(view?.running);
@@ -2160,7 +2201,7 @@ export function CircleView({
       ${actionErr && html`<div ref=${actionErrRef} class="err update-banner" id="circle-action-error" role="alert"><span class="grow">${actionErr}</span><button type="button" class="small" onClick=${() => setActionErr('')}>Dismiss</button></div>`}
       ${pollErr && html`<p class="err" role="alert">${pollErr}</p>`}
       <section class="card" id="corrupt-circle-recovery">
-        <header class="card-head"><h2>Unreadable Private Circle state</h2><${Pill} tone="bad">Needs recovery<//></header>
+        <header class="card-head"><h2 class="grow">Unreadable Private Circle state</h2><${Pill} tone="bad">Needs recovery<//></header>
         <p class="note">The saved <code>circle.json</code> file for this circle could not be read. Resetting saves a backup (<code>${backupName}</code>) and removes the damaged record without touching your local provider logins.</p>
         <div><button type="button" class="danger" disabled=${busy} onClick=${() => setConfirmReset(true)}>Reset damaged circle</button></div>
       </section>
@@ -2194,19 +2235,22 @@ export function CircleView({
     ${pollErr && html`<p class="err" id="circle-poll-error" role="alert">${pollErr}</p>`}
     ${statusMsg && html`<p class="notice" role="status">${statusMsg}</p>`}
 
-    ${!configured ? html`
-      <form class="card" onSubmit=${(e) => { e.preventDefault(); if (!busy && name.trim()) run({ op: 'create', name: name.trim() }); }}>
+    ${!configured ? html`<div class=${`circle-start-grid${preview ? ' one' : ''}`}>
+      ${!preview && html`<form class="card" onSubmit=${(e) => { e.preventDefault(); if (!busy && name.trim()) run({ op: 'create', name: name.trim() }); }}>
         <header><h2>Create a Private Circle</h2></header>
+        <p class="note">Start a new circle and invite friends. You become its admin.</p>
         <label class="field">Circle name<input type="text" maxLength="64" placeholder="Friday Club" value=${name} onInput=${(e) => setName(e.target.value)} /></label>
         <button id="circle-create" type="submit" class="main" disabled=${busy || !name.trim()}>${busyOp === 'create' ? html`<span class="spin" aria-hidden="true"></span>Creating circle…` : 'Create circle'}</button>
-      </form>
+      </form>`}
       ${preview ? previewCard
       : html`<form class="card" onSubmit=${(e) => { e.preventDefault(); if (!busy && code.trim()) requestPreview(code); }}>
         <header><h2>Join a friend’s circle</h2></header>
-        <label class="field">Circle invite code<input type="text" autoComplete="off" spellcheck="false" placeholder="circle1_…" value=${code} onInput=${(e) => setCode(e.target.value)} /></label>
-        <button type="submit" disabled=${busy || !code.trim()}>${busyOp === 'invite_preview' ? html`<span class="spin" aria-hidden="true"></span>Checking invite…` : busyOp === 'join' ? html`<span class="spin" aria-hidden="true"></span>Connecting to friend…` : 'Pair with a friend'}</button>
+        <p class="note">Paste the invite they sent. You review it before you join.</p>
+        <label class="field">Circle invite code<input type="text" autoComplete="off" spellcheck="false" placeholder="circle1_…" value=${code} aria-describedby=${codeHint ? 'circle-code-hint' : null} onInput=${(e) => setCode(e.target.value)} /></label>
+        ${codeHint && html`<p class="field-hint" id="circle-code-hint" role="status">${codeHint}</p>`}
+        <button type="submit" class=${code.trim() ? 'main' : ''} disabled=${busy || !code.trim()}>${busyOp === 'invite_preview' ? html`<span class="spin" aria-hidden="true"></span>Checking invite…` : busyOp === 'join' ? html`<span class="spin" aria-hidden="true"></span>Connecting to friend…` : 'Pair with a friend'}</button>
       </form>`}
-    ` : html`
+    </div>` : html`
       ${otherActive && html`<div class="ws-banner" id="circle-switch-banner">
         <div class="ws-banner-text">
           <b>${activeLabel} is currently active</b>
@@ -2216,9 +2260,9 @@ export function CircleView({
         <button type="button" class="main" disabled=${busy} onClick=${() => run({ op: 'start' })}>Pause & switch here</button>
       </div>`}
 
-      <section class="card">
+      <section class="card circle-head-card">
         <header class="card-head">
-          <h2 class="grow">${sanitizeUntrustedText(view?.name) || sanitizeUntrustedText((v.circles || []).find((c) => c.id === circleId)?.name) || 'Private circle'}</h2>
+          <h2 class="grow circle-name">${sanitizeUntrustedText(view?.name) || sanitizeUntrustedText((v.circles || []).find((c) => c.id === circleId)?.name) || 'Private circle'}</h2>
           <${RoleBadge} role=${role} />
           <${Pill} tone=${statusTone}>${statusLabel}<//>
           <button type="button" id="circle-open-guide" class="small ghost" onClick=${() => setGuideOpen(true)}>
@@ -2228,17 +2272,17 @@ export function CircleView({
         </header>
 
         <div class="circle-role-bar">
-          ${role === 'admin'
+          <div class="circle-role-text">${role === 'admin'
             ? html`<span class="sub">You are the admin${(view?.admins?.length || 0) > 0 ? ` · ${view.admins.length} co-admin${view.admins.length === 1 ? '' : 's'}` : ''}.</span>`
             : role === 'co_admin'
               ? html`<span class="sub">You are a co-admin.</span>`
               : role === 'unknown'
                 ? html`<span class="sub">No verified admin recorded.</span>`
                 : html`<span class="sub">You’re a member of this circle.</span>`}
-          ${view?.admin && html`<div>
-            ${view.admin.verified === 'anchored' ? 'Verified admin' : view.admin.verified === 'pinned' ? 'Trusted admin' : 'Unverified admin claim'}
+          ${view?.admin && html`<div class="circle-admin-key">
+            <span class=${view.admin.verified === 'none' ? 't-warn' : 'sub'}>${view.admin.verified === 'anchored' ? 'Verified admin' : view.admin.verified === 'pinned' ? 'Trusted admin' : 'Unverified admin claim'}</span>
             <${Identity} person=${view.admin} />
-          </div>`}
+          </div>`}</div>
           ${caps.edit_policy && !policyOpen && html`<button type="button" class="small" disabled=${busy} onClick=${() => setPolicyOpen(true)}>Edit welcome & recommendations</button>`}
           ${view?.role === 'unknown' && view.can && !view.admin && html`<button type="button" class="small" disabled=${busy} onClick=${async () => {
             const ok = await run({ op: 'admin_claim' });
@@ -2263,15 +2307,16 @@ export function CircleView({
         ${view?.transfer_pending && html`<div class="notice" role="status">Admin transfer is pending — waiting for the new admin to publish the next grant.</div>`}
         ${!view?.policy_unseen && sanitizeUntrustedText(view?.policy?.welcome) && html`<blockquote class="policy-quote">${sanitizeUntrustedText(view.policy.welcome)}</blockquote>`}
 
-        <p class="note">${peers.length} of ${maxFriends} friends${pendingInvites ? ` · ${pendingInvites} pending invite${pendingInvites === 1 ? '' : 's'}` : ''}${slotsLeft === 0 ? ' · Circle capacity full' : ''}. Approved friends pool directly pairwise with you — no central server. Two friends who haven’t paired with each other don’t share automatically. If one account or friend hits a limit, requests automatically fail over to another available one. Want separate rules for another group? Create another circle from <b>+ New connection</b>.${external ? html` Managed by a terminal <code>relay circle start</code> process; changes here sync directly with it.` : ''}</p>
+        <p class="circle-count"><b>${peers.length} of ${maxFriends} friends</b>${pendingInvites ? ` · ${pendingInvites} pending invite${pendingInvites === 1 ? '' : 's'}` : ''}${slotsLeft === 0 ? ' · Circle capacity full' : ''}</p>
+        ${external && html`<p class="note">Managed by a terminal <code>relay circle start</code> process; changes here sync directly with it.</p>`}
         <div class="row">
           ${running ? html`
             ${caps.invite
-              ? html`<button type="button" class=${isAdmin ? 'main' : 'small'} disabled=${busy || slotsLeft === 0} onClick=${() => run({ op: 'invite' })}>${busyOp === 'invite' ? html`<span class="spin" aria-hidden="true"></span>Creating invite…` : 'Copy a new invite'}</button>`
+              ? html`<button type="button" class=${isAdmin ? 'main' : ''} disabled=${busy || slotsLeft === 0} onClick=${() => run({ op: 'invite' })}>${busyOp === 'invite' ? html`<span class="spin" aria-hidden="true"></span>Creating invite…` : 'Copy a new invite'}</button>`
               : html`<span class="sub">Ask the circle admin to invite additional friends.</span>`}
-            ${hasProviders && html`<button type="button" class="small" disabled=${busy} onClick=${() => run({ op: 'pause', paused: !view.paused })}>${view.paused ? 'Resume sharing' : 'Pause sharing'}</button>`}
-            ${pendingInvites > 0 && html`<button type="button" class="small" disabled=${busy} onClick=${() => run({ op: 'clear_invites' })}>Clear unused invites</button>`}
-            <button type="button" class="small" disabled=${busy} onClick=${() => run({ op: 'stop' })}>Stop circle</button>
+            ${hasProviders && html`<button type="button" disabled=${busy} onClick=${() => run({ op: 'pause', paused: !view.paused })}>${view.paused ? 'Resume sharing' : 'Pause sharing'}</button>`}
+            ${pendingInvites > 0 && html`<button type="button" class="ghost" disabled=${busy} onClick=${() => run({ op: 'clear_invites' })}>Clear unused invites</button>`}
+            <button type="button" class="ghost push" disabled=${busy} onClick=${() => run({ op: 'stop' })}>Stop circle</button>
           ` : html`
             <button type="button" class="main" id="circle-start" disabled=${busy} onClick=${() => run({ op: 'start' })}>${otherActive ? 'Switch to this circle' : 'Start circle'}</button>
           `}
@@ -2283,6 +2328,14 @@ export function CircleView({
           </div>
           ${!inviteExpired && html`<${Cmd} text=${invite.code} shown=${invite.showCode ? invite.code : `Single use · ${formatCountdown(invite.expiresAt, tickNow)}`} copyLabel="Copy circle invite code" toastLabel="Circle invite copied" />`}
         </div>`}
+        <details class="login-options"><summary>How a circle works</summary>
+          <ul class="facts-list">
+            <li>Approved friends pool directly pairwise with you — no central server.</li>
+            <li>Two friends who haven’t paired with each other don’t share automatically.</li>
+            <li>If one account or friend hits a limit, requests automatically fail over to another available one.</li>
+            <li>Want separate rules for another group? Create another circle from <b>+ New connection</b>.</li>
+          </ul>
+        </details>
       </section>
 
       ${policyOpen && caps.edit_policy && html`<${CirclePolicyEditor} view=${view} run=${run} busy=${busy} onClose=${() => setPolicyOpen(false)} />`}
@@ -2296,16 +2349,19 @@ export function CircleView({
       ${running && (peers.length === 0
         ? html`<section class="card circle-empty">
             <header><h2>No friends paired yet</h2></header>
-            <p class="note">${isAdmin ? 'Mint a single-use invite above and send it to a friend, or paste an invite code they sent you below.' : 'Paste an invite code from a friend in this circle to pair directly.'}</p>
+            ${isAdmin && caps.invite
+              ? html`<ol class="steps">
+                <li><b>Copy a new invite</b> above and send it to a friend. It works once, for 10 minutes.</li>
+                <li>They paste it into Agent Relay on their computer.</li>
+                <li>Compare the four words on a call, then approve each other.</li>
+              </ol>
+              <p class="note">Did a friend send you an invite instead? Paste it here.</p>`
+              : html`<p class="note">Paste an invite code from a friend in this circle to pair directly.</p>`}
             ${preview ? previewCard
             : html`<form class="row" onSubmit=${(e) => { e.preventDefault(); if (!busy && code.trim()) requestPreview(code); }}>
               <input type="text" class="grow" autoComplete="off" spellcheck="false" aria-label="Circle invite code" placeholder="Paste a circle1_… invite code" value=${code} onInput=${(e) => setCode(e.target.value)} />
               <button type="submit" disabled=${busy || !code.trim()}>${busyOp === 'invite_preview' ? 'Checking…' : 'Pair with a friend'}</button>
             </form>`}
-            <div class="row">
-              ${isAdmin && caps.invite && html`<button type="button" class="small main" disabled=${busy || slotsLeft === 0} onClick=${() => run({ op: 'invite' })}>Copy invite code</button>`}
-              <button type="button" class="small ghost" onClick=${() => setGuideOpen(true)}>Open Onboarding Guide</button>
-            </div>
           </section>`
         : preview ? previewCard
         : html`<section class="card">
@@ -2371,6 +2427,7 @@ function GatewayJoin({ v, act }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const joining = v.joining || busy;
+  const linkHint = inviteCodeHint(link, 'gateway');
   const go = async (e) => {
     e.preventDefault(); setBusy(true); setErr('');
     try { await call('join', { link: link.trim(), name }); dispatchRefresh(); }
@@ -2389,7 +2446,8 @@ function GatewayJoin({ v, act }) {
       <p class="note">Creating this computer’s key locally and exchanging the one-time invite with the gateway (times out after 20 seconds).</p>
       <div><button type="button" id="cancel-join" onClick=${cancel}>Cancel</button></div></section>`
     : html`<form class="card" onSubmit=${go}>
-      <label class="field">Invite link<input type="text" id="invite" value=${link} onInput=${(e) => setLink(e.target.value)} placeholder="https://relay.example.com/join#inv_…" autoComplete="off" spellcheck="false" /></label>
+      <label class="field">Invite link<input type="text" id="invite" value=${link} onInput=${(e) => setLink(e.target.value)} placeholder="https://relay.example.com/join#inv_…" autoComplete="off" spellcheck="false" aria-describedby=${linkHint ? 'gateway-link-hint' : null} /></label>
+      ${linkHint && html`<p class="field-hint" id="gateway-link-hint" role="status">${linkHint}</p>`}
       <label class="field">This computer's name<input type="text" id="name" value=${name} onInput=${(e) => setName(e.target.value)} maxLength="40" /></label>
       <button class="main big" id="join" disabled=${!link.trim() || busy}>${busy ? html`<span class="spin" aria-hidden="true"></span>Joining gateway…` : 'Join'}</button>
     </form>`}
@@ -2459,7 +2517,7 @@ function LeaveRelayControl({ v, act, gateway, idSuffix = '' }) {
 function NewConnectionScreen({ v, act, onCircleCreated, setTab, callApi }) {
   const [choice, setChoice] = useState('gateway');
   const activeLabel = activeWorkspaceLabel(v);
-  return html`<div class="span-all join-shell">
+  return html`<div class="span-all join-shell wide">
     ${activeLabel && html`<div class="ws-banner">
       <div class="ws-banner-text">
         <b>${activeLabel} is currently active</b>
@@ -2858,6 +2916,7 @@ export function Logins({ v, act, preview }) {
   <div class="row">
     <button type="button" class="small" onClick=${() => { setAdding(!adding); setMessage(''); }} aria-expanded=${adding}>Add a folder…</button>
     <${Copy} label="Copy prompt" toastLabel="Copied login-folder prompt" text=${`Read the Find login folders section of the Agent Relay skill at "${v.skill}". Find the folders where my Claude Code, Codex and Antigravity logins live, including custom homes in environment variables, shell setup and CLI wrappers. Report the agent and absolute path for each folder so I can add it in Agent Relay. Do not open, print, copy or refresh any credentials.`} />
+    <span class="sub">Paste the prompt into a coding agent to find login folders.</span>
   </div>
   ${adding && html`<form class="login-folder" onSubmit=${add}>
     <label>Agent <select value=${selected} onChange=${(e) => setProvider(e.target.value)}>
@@ -2893,7 +2952,7 @@ function LocalLoginsCard({ v, act, setTab }) {
             ${inCircle && isShared && html`<span class="pill mute">${Math.round(l.stop_at_5h ?? 85)}% cap</span>`}
             <${Pill} tone=${pill[0]}>${pill[1]}<//></div>
           ${(l.email || l.plan) && html`<span class="acct">${l.email && html`<${Email} key=${l.email} text=${l.email} />`}${l.email && l.plan ? ' · ' : ''}${l.plan || ''}</span>`}
-          <span class="sub">${l.folder}</span>
+          <span class="sub">${l.found || l.email || l.enabled ? l.folder : `Sign in with its CLI to use ${l.folder}`}</span>
           ${inCircle && l.enabled && l.reason && html`<p class="note t-warn">${l.reason}</p>`}
         </div></li>`;
       })}</ul>` : html`<p class="note">No local Claude Code, Codex, or Antigravity logins detected yet.</p>`}
@@ -2903,7 +2962,7 @@ function LocalLoginsCard({ v, act, setTab }) {
           const res = await act('set_keep_fresh', { on });
           if (res !== null) toast(on ? 'Automatic login renewal enabled' : 'Automatic login renewal paused', { tone: 'info' });
         }} /></label>`}
-      <div class="row">
+      <div class="row note-action">
         <p class="note grow">Add extra folders or adjust per-account stop-at limits in the Circle tab. Your credentials never leave this computer.</p>
         ${inCircle && setTab && html`<button type="button" class="small" onClick=${() => setTab('circle')}>Manage sharing in Circle →</button>`}
       </div>

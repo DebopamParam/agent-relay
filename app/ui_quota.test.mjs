@@ -35,6 +35,7 @@ import {
   circleCapabilities,
   describeCircleStatus,
   shouldUpdateRootView,
+  inviteCodeHint,
 } from './ui/app.js';
 
 // Minimal DOM shim sufficient for Preact's `render()` and DOM assertions.
@@ -664,6 +665,8 @@ test('Circle multi-account sharing, stop-at sliders, diagnostics, and realtime l
   assert.match(blockedFriend.textContent, /5-hour used/);
   assert.match(blockedFriend.textContent, /Weekly used/);
   assert.match(blockedFriend.textContent, /tokens served to om this week/);
+  assert.match(blockedFriend.textContent, /1 active/);
+  assert.match(blockedFriend.textContent, /their computer sees your prompts/);
 });
 
 function fireClick(el) {
@@ -1433,4 +1436,96 @@ test('Round 2 polish: blurred activity emails, SVG failover arrow, deduplicated 
   assert.equal(calls[0]?.limits?.week, 654321);
   assert.equal(scrolled, true, '#circle-action-error should scroll into view');
   assert.ok(all('div').some((d) => (d.className || '').includes('toast bad') && d.textContent.includes('Cannot save right now')));
+});
+
+test('inviteCodeHint names the wrong kind of invite and stays quiet for the right one', () => {
+  // Quiet while empty, while the prefix is being typed, and for any real circle code (even one that contains inv_).
+  for (const ok of ['', '   ', null, 'c', 'circle1', 'circle1_', 'circle1_abc', '  circle1_abc  ', 'circle1_xinv_y']) {
+    assert.equal(inviteCodeHint(ok, 'circle'), '', `circle: ${ok}`);
+  }
+  assert.match(inviteCodeHint('https://relay.example.com/join#inv_abc', 'circle'), /Team Gateway/);
+  assert.match(inviteCodeHint('agent-relay://join?code=inv_abc', 'circle'), /Team Gateway/);
+  assert.match(inviteCodeHint('inv_abc', 'circle'), /Team Gateway/);
+  assert.match(inviteCodeHint('hello', 'circle'), /start with circle1_/);
+  assert.match(inviteCodeHint(' circle1_abc', 'gateway'), /Private Circle/);
+  for (const ok of ['', 'https://relay.example.com/join#inv_abc', 'inv_abc']) assert.equal(inviteCodeHint(ok, 'gateway'), '');
+});
+
+test('a wrong-kind circle code hints next to the field without blocking the server check', async (t) => {
+  const { mount, all, button, fire, container } = interactive(t);
+  mount(html`<${CircleView} v=${{ mode: 'none', phase: 'join', circles: [], settings: {}, update: {} }} isNew />`);
+  await settle(140);
+  const input = () => all('input').find((i) => i.getAttribute('placeholder') === 'circle1_…');
+  assert.equal(input().getAttribute('aria-describedby'), null);
+  await fire(input(), 'input', { value: 'https://relay.example.com/join#inv_abc' });
+  const hint = all('p').find((p) => p.getAttribute('id') === 'circle-code-hint');
+  assert.match(hint?.textContent || '', /Team Gateway/);
+  assert.equal(input().getAttribute('aria-describedby'), 'circle-code-hint');
+  assert.equal(button('Pair with a friend').getAttribute('disabled'), null, 'a hint never disables the button');
+  await fire(input(), 'input', { value: 'circle1_abc' });
+  assert.ok(!all('p').some((p) => p.getAttribute('id') === 'circle-code-hint'));
+  assert.match(container.textContent, /Create a Private Circle/);
+});
+
+test('invite preview merges the inviter row only for the same cryptographically anchored admin', () => {
+  const id = '4e3284fb4138' + '0'.repeat(52);
+  const rows = (admin, inviter) => {
+    const root = renderToDom(html`<${InvitePreviewCard} busy=${false} onConfirm=${() => {}} onCancel=${() => {}}
+      preview=${{ name: 'Friday Club', governance: 'verified', admin, inviter, policy: null }} />`);
+    return { text: root.textContent, keys: root.findAll((n) => n.tagName === 'bdi' && n.textContent.includes('4e3284fb4138')).length };
+  };
+  const anchored = { id, label: 'Alice', verified: 'anchored' };
+  const merged = rows(anchored, { id, label: 'Alice', role: 'admin' });
+  assert.match(merged.text, /Invited by/);
+  const other = rows(anchored, { id: '9'.repeat(64), label: 'Bob', role: 'member' });
+  assert.match(other.text, /Alice/);
+  assert.match(other.text, /Bob/);
+  // Anything short of an anchored admin keeps its own row, so its weaker standing stays visible.
+  const pinned = rows({ ...anchored, verified: 'pinned' }, { id, label: 'Alice', role: 'admin' });
+  assert.ok(pinned.keys > merged.keys, `unanchored admin must keep a separate row (${pinned.keys} vs ${merged.keys})`);
+});
+
+test('each stop-at limit is one labelled slider on one track, with the stop mark at its value', () => {
+  const account = {
+    id: 'codex', provider: 'codex', name: 'Codex', primary: true, folder: '.codex', email: 'a@example.com', plan: 'Pro',
+    found: true, enabled: true, paused: false, stop_at_5h: 70, stop_at_week: 90, state: 'sharing', served_5h: 0, served_week: 0,
+    quota: { primary_pct: 40, primary_reset_at: 1800003600, secondary_pct: null, secondary_reset_at: null },
+  };
+  const root = renderToDom(html`<${CircleSharing} view=${{ ...circle, providers: ['codex'], accounts: [account] }} v=${{ skill: '' }}
+    act=${() => {}} run=${() => {}} busy=${false} nowSec=${1800000000} />`);
+  const sliders = root.findAll((n) => n.className === 'stop-slider');
+  assert.equal(sliders.length, 2);
+  assert.deepEqual(sliders.map((s) => s.style.cssText || s.getAttribute('style')), ['--cap:70%', '--cap:90%']);
+  const ranges = sliders.flatMap((s) => s.findAll((n) => n.tagName === 'input'));
+  assert.equal(ranges.length, 2, 'one range input per limit, no second bar');
+  assert.ok(ranges.every((r) => r.getAttribute('aria-label') && r.getAttribute('aria-valuetext')));
+  assert.match(ranges[0].getAttribute('aria-valuetext'), /70%/);
+  assert.ok(sliders[0].findAll((n) => n.className.includes('meter-fill')).length === 1, 'known usage fills the track');
+  assert.ok(sliders[1].findAll((n) => n.className.includes('meter-fill')).length === 0, 'unknown usage draws no invented fill');
+});
+
+test('an admin with no friends sees three steps, one primary invite and the explanation behind a disclosure', async (t) => {
+  const { mount, all, container } = interactive(t);
+  mount(html`<${CircleView} v=${rootView({ ...circle, role: 'admin', can: { invite: true, edit_policy: true }, peers: [] })} circleId="c1" />`);
+  await settle(140);
+  assert.match(container.textContent, /No friends paired yet/);
+  const steps = all('ol').find((o) => o.className.includes('steps'));
+  assert.equal(steps?.findAll((n) => n.tagName === 'li').length, 3);
+  assert.match(steps.textContent, /four words/);
+  const invites = all('button').filter((b) => /invite/i.test(b.textContent) && b.className.includes('main'));
+  assert.deepEqual(invites.map((b) => b.textContent.trim()), ['Copy a new invite']);
+  const how = all('details').find((d) => d.textContent.startsWith('How a circle works'));
+  assert.equal(how?.className, 'login-options');
+  assert.match(how.textContent, /no central server/);
+  assert.ok(!how.getAttribute('open'));
+});
+
+test('token caps show a readable amount beside the raw number', async (t) => {
+  const { mount, all, fire } = interactive(t);
+  mount(html`<${CircleView} v=${rootView({ ...circle, role: 'admin', limits: caps(600000, 2500000) })} circleId="c1" />`);
+  await settle(140);
+  const hint = () => all('em').filter((e) => e.className === 'num').map((e) => e.textContent);
+  assert.deepEqual(hint().slice(0, 2), ['600k', '2.5M']);
+  await fire(all('input').find((i) => i.getAttribute('type') === 'number'), 'input', { value: '500' });
+  assert.ok(!hint().includes('600k'), 'small numbers need no short form');
 });
