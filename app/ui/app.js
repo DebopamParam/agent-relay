@@ -789,9 +789,9 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       onInput=${(e) => { setLabel(e.target.value); setHasUserEdit(true); }} /></label>
     <div class="circle-directions">
       <label class="check"><span><b>Contribute to Pool</b><span class="sub">This friend can use the accounts you share, up to your limits.</span></span>
-        <input type="checkbox" checked=${share} onChange=${(e) => { setShare(e.target.checked); setHasUserEdit(true); }} /></label>
+        <input type="checkbox" role="switch" checked=${share} onChange=${(e) => { setShare(e.target.checked); setHasUserEdit(true); }} /></label>
       <label class="check"><span><b>Use Pool</b><span class="sub">Your requests run on this friend’s accounts, so their computer sees your prompts and code.</span></span>
-        <input type="checkbox" checked=${receive} onChange=${(e) => { setReceive(e.target.checked); setHasUserEdit(true); }} /></label>
+        <input type="checkbox" role="switch" checked=${receive} onChange=${(e) => { setReceive(e.target.checked); setHasUserEdit(true); }} /></label>
     </div>
     ${receive && html`<p class="note">Lets this friend’s machine see your code and prompts and return tool calls when routing your requests to their quota. If their limit runs out, requests automatically fail over to another available friend in this circle.</p>`}
     ${share && peer.approved && html`<div class="circle-custom-limits">

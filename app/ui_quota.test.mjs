@@ -1529,3 +1529,16 @@ test('token caps show a readable amount beside the raw number', async (t) => {
   await fire(all('input').find((i) => i.getAttribute('type') === 'number'), 'input', { value: '500' });
   assert.ok(!hint().includes('600k'), 'small numbers need no short form');
 });
+
+test('friend direction switches expose role=switch and modal exit copy is never hidden by :not([open])', async (t) => {
+  const { readFileSync } = await import('node:fs');
+  const css = readFileSync(new URL('./ui/app.css', import.meta.url), 'utf8');
+  assert.match(css, /dialog\.modal-backdrop:not\(\[open\]\)\s*\{\s*display:\s*none;\s*\}/);
+  assert.doesNotMatch(css, /(?:^|\n)\.modal-backdrop:not\(\[open\]\)/);
+
+  const { mount, all } = interactive(t);
+  mount(html`<${CircleFriend} peer=${alice} revision=${7} run=${async () => true} />`);
+  await settle(140);
+  const switches = all('input').filter((i) => i.getAttribute('role') === 'switch');
+  assert.equal(switches.length, 2, 'Contribute to Pool and Use Pool must expose role=switch');
+});
