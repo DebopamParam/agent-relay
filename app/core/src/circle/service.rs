@@ -36,7 +36,7 @@ fn remember_my_name(paths: &Paths, view: &Value) {
     else {
         return;
     };
-    let cleaned = admin::clean_name(name);
+    let cleaned = admin::clean_person_name(name);
     if cleaned.is_empty() {
         return;
     }
@@ -674,9 +674,9 @@ impl Drop for Service {
 
 fn validate_init(base: &Paths, cp: &Paths, init: &Value) -> Result<Option<Init>> {
     let my_name = match init["my_name"].as_str().map(str::trim) {
-        Some(name) if !name.is_empty() => Some(admin::clean_name(name))
+        Some(name) if !name.is_empty() => Some(admin::clean_person_name(name))
             .filter(|n| !n.is_empty())
-            .ok_or("Choose a shorter name")?,
+            .ok_or("Enter a short name (up to 40 characters)")?,
         _ => String::new(),
     };
     let exists = cp.home.join("circle.json").exists();
@@ -686,7 +686,7 @@ fn validate_init(base: &Paths, cp: &Paths, init: &Value) -> Result<Option<Init>>
                 let name = init["name"]
                     .as_str()
                     .filter(|s| control::valid_name(s))
-                    .ok_or("Give the circle a short name")?;
+                    .ok_or("Give the circle a short name (up to 64 characters)")?;
                 Ok(Some(Init {
                     name: name.into(),
                     circle: None,

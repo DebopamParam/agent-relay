@@ -328,6 +328,23 @@ def main():
         procs.append(subprocess.Popen([RELAY, "share", "--no-panel"], env=senv, stdout=open(tmp / "sam.log", "w"),
                                       stderr=subprocess.STDOUT))
 
+        # Private Circle CLI display-name smoke in a throwaway home (unnamed -> set -> rename -> multibyte -> 41-char reject).
+        cenv = {**env, "RELAY_APP_HOME": str(tmp / "circle-cli")}
+        c_create = subprocess.run([RELAY, "circle", "create", "Smoke Club", "--json"], env=cenv, capture_output=True, text=True, timeout=30)
+        c_created = json.loads(c_create.stdout) if c_create.returncode == 0 else {}
+        check("circle CLI creates an unnamed circle", c_create.returncode == 0 and c_created.get("my_name") == "" and c_created.get("joined_name") == "", c_create.stderr or c_create.stdout)
+        c_set = subprocess.run([RELAY, "circle", "name", "Sam", "--json"], env=cenv, capture_output=True, text=True, timeout=30)
+        c_named = json.loads(c_set.stdout) if c_set.returncode == 0 else {}
+        check("circle CLI sets display name and latches joined_name", c_set.returncode == 0 and c_named.get("my_name") == "Sam" and c_named.get("joined_name") == "Sam", c_set.stderr or c_set.stdout)
+        c_ren = subprocess.run([RELAY, "circle", "my_name", "Samuel", "--json"], env=cenv, capture_output=True, text=True, timeout=30)
+        c_renamed = json.loads(c_ren.stdout) if c_ren.returncode == 0 else {}
+        check("circle CLI alias renames while keeping joined_name", c_ren.returncode == 0 and c_renamed.get("my_name") == "Samuel" and c_renamed.get("joined_name") == "Sam", c_ren.stderr or c_ren.stdout)
+        c_mb = subprocess.run([RELAY, "circle", "name", "王" * 22, "--json"], env=cenv, capture_output=True, text=True, timeout=30)
+        check("circle CLI accepts 22 multibyte characters (66 UTF-8 bytes)", c_mb.returncode == 0 and json.loads(c_mb.stdout).get("my_name") == "王" * 22, c_mb.stderr or c_mb.stdout)
+        c_long = subprocess.run([RELAY, "circle", "name", "x" * 41, "--json"], env=cenv, capture_output=True, text=True, timeout=30)
+        check("circle CLI rejects 41-character display names", c_long.returncode != 0, c_long.stdout)
+        subprocess.run([RELAY, "circle", "leave", "--json"], env=cenv, capture_output=True, text=True, timeout=30)
+
         display = ":%d" % (90 + os.getpid() % 9)
         procs.append(subprocess.Popen(["Xvfb", display, "-screen", "0", "1600x1000x24", "-nolisten", "tcp"],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))

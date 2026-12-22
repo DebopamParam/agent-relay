@@ -54,8 +54,23 @@ impl Invite {
     }
 }
 
+pub(super) const MAX_CIRCLE_NAME_CHARS: usize = 64;
+pub(super) const MAX_PERSON_NAME_CHARS: usize = 40;
+
 pub(super) fn valid_name(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= 64 && !name.chars().any(char::is_control)
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= MAX_CIRCLE_NAME_CHARS
+        && trimmed.len() <= 256
+        && !name.chars().any(char::is_control)
+}
+
+pub(super) fn valid_person_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= MAX_PERSON_NAME_CHARS
+        && trimmed.len() <= 160
+        && !name.chars().any(char::is_control)
 }
 
 // Four independent bytes from this TLS handshake, bound to the exact signed invitation.
@@ -537,7 +552,7 @@ impl Node {
                     .as_str()
                     .ok_or("Enter a short name (up to 40 characters)")?
                     .trim();
-                let cleaned = admin::clean_name(raw);
+                let cleaned = admin::clean_person_name(raw);
                 if cleaned.is_empty() {
                     return Err("Enter a short name (up to 40 characters)".into());
                 }
@@ -658,8 +673,8 @@ impl Node {
                             return Err("Compare all four words with your friend first".into());
                         }
                         if let Some(label) = args["label"].as_str() {
-                            if !label.is_empty() && !valid_name(label) {
-                                return Err("Choose a shorter name".into());
+                            if !label.is_empty() && !valid_person_name(label) {
+                                return Err("Enter a short name (up to 40 characters)".into());
                             }
                             p.label = label.into();
                         }

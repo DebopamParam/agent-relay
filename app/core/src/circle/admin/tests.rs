@@ -270,6 +270,17 @@ fn untrusted_text_is_shown_safely() {
     assert_eq!(clean_text(html), html);
     assert_eq!(clean_name("\u{202E}\u{200B}"), "");
     assert_eq!(clean_name(&"x".repeat(65)), "");
+    assert_eq!(clean_name(&"王".repeat(64)), "王".repeat(64));
+    assert_eq!(clean_name(&"王".repeat(65)), "");
+    assert_eq!(clean_person_name("\u{202E}\u{200B}"), "");
+    assert_eq!(clean_person_name(&"x".repeat(40)), "x".repeat(40));
+    assert_eq!(clean_person_name(&"x".repeat(41)), "");
+    // 22 CJK characters = 66 UTF-8 bytes (fits 40-char limit; previously rejected at 64 bytes).
+    assert_eq!(clean_person_name(&"王".repeat(22)), "王".repeat(22));
+    assert_eq!(clean_person_name(&"王".repeat(40)), "王".repeat(40));
+    assert_eq!(clean_person_name(&"王".repeat(41)), "");
+    assert_eq!(clean_person_name(&"🎉".repeat(40)), "🎉".repeat(40));
+    assert_eq!(clean_person_name(&"🎉".repeat(41)), "");
 
     // Even a policy signed by an app that does not clean is cleaned here.
     let c = circle();

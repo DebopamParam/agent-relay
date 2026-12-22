@@ -598,9 +598,9 @@ export function describeCircleStatus(view, uiStatus = null) {
 // --- Private Circles -------------------------------------------------------------------
 
 // The name you choose for yourself: the same field when you create, join, or read the guide.
-function YourName({ id, value, onInput, hint, disabled = false }) {
+function YourName({ id, value, onInput, hint, placeholder = 'Alex', disabled = false }) {
   return html`<label class="field your-name"><span class="field-top">Your name<em id=${`${id}-hint`}>${hint}</em></span>
-    <input type="text" id=${id} maxLength="40" autoComplete="off" spellcheck="false" placeholder="Alex"
+    <input type="text" id=${id} maxLength="40" autoComplete="off" spellcheck="false" placeholder=${placeholder}
       aria-label="Your name" aria-describedby=${`${id}-hint`} disabled=${disabled} value=${value}
       onInput=${(e) => onInput(e.target.value)} /></label>`;
 }
@@ -618,14 +618,22 @@ export function CircleNameSheet({ mode, view, fallback = '', busy = false, error
   const value = draft ?? (saved || sanitizeUntrustedText(fallback));
   const clean = sanitizeUntrustedText(value);
   const ready = !busy && !!clean && clean !== saved;
+  const showsJoined = !!(joined && clean && clean !== joined);
+  const revertsJoined = !!(joined && clean && clean === joined && saved && saved !== joined);
   return html`<${Sheet} open=${!!mode} id="circle-name-sheet" title=${editing ? 'Edit your name' : 'What should friends call you?'}
     busy=${busy} error=${error} onClose=${onClose}
     onSubmit=${(e) => { e.preventDefault(); if (ready) onSave(clean); }}
     foot=${html`<button type="button" class="ghost" disabled=${busy} onClick=${() => !busy && onClose()}>${editing ? 'Cancel' : 'Not now'}</button>
       <button type="submit" class="main" disabled=${!ready}>${busy ? 'Saving…' : 'Save name'}</button>`}>
     <p class="note" id="circle-name-note">${editing
-      ? html`Updates automatically for approved friends in this circle.${joined && html` Friends will also see that you joined as “<bdi>${joined}</bdi>”.`}`
-      : 'Shown automatically to friends in this circle once you approve each other.'}</p>
+      ? html`Updates automatically for friends you’ve both approved.${showsJoined
+        ? html` Friends without a local nickname for you may also see that you joined as “<bdi>${joined}</bdi>”.`
+        : revertsJoined
+          ? html` Matches your original name “<bdi>${joined}</bdi>” — the joined-as note will clear.`
+          : ''}`
+      : view?.role === 'admin'
+        ? 'Shown automatically once you and a friend both approve. Founder names also appear on invite previews.'
+        : 'Shown automatically once you and a friend both approve.'}</p>
     <input type="text" id="circle-my-name" data-autofocus maxLength="40" autoComplete="off" spellcheck="false" placeholder="Alex"
       aria-label="Your name" aria-describedby="circle-name-note" disabled=${busy} value=${value}
       onInput=${(e) => { if (!busy) setDraft(e.target.value); }} />
@@ -1767,16 +1775,17 @@ export function CircleOnboardingModal({
   const modalBusy = busy || cliBusy || nameSaving;
   const nameField = canSetMyName(view);
   const savedName = sanitizeUntrustedText(view?.my_name);
-  const nameValue = nameDraft ?? (savedName || sanitizeUntrustedText(v.my_name));
+  // Keep an intentionally unnamed circle blank until the user types; never silently autosave another circle's name.
+  const nameValue = nameDraft ?? savedName;
   const myName = sanitizeUntrustedText(nameValue);
-  const nameDirty = nameField && !!myName && myName !== savedName;
+  const nameDirty = nameField && nameDraft !== null && !!myName && myName !== savedName;
   const saveName = async () => {
     if (!nameDirty || modalBusy || !run) return false;
     setNameSaving(true);
-    const ok = await run({ op: 'my_name', my_name: myName });
+    const res = await run({ op: 'my_name', my_name: myName });
     setNameSaving(false);
-    if (ok) setNameDraft(null);
-    return ok;
+    if (res) setNameDraft(null);
+    return res;
   };
 
   // Leaving the first card keeps the name shown on it. If it cannot be saved, the card stays with the error.
@@ -1863,10 +1872,14 @@ export function CircleOnboardingModal({
           </p>
           ${nameField && html`<form class="onboard-name" onSubmit=${async (e) => {
             e.preventDefault();
-            if (await saveName()) toast(`Friends will see you as ${myName}`, { tone: 'ok' });
+            const res = await saveName();
+            if (res) toast(`Friends will see you as ${sanitizeUntrustedText(res?.my_name) || myName}`, { tone: 'ok' });
           }}>
             <${YourName} id="onboard-my-name" value=${nameValue} disabled=${modalBusy} onInput=${setNameDraft}
-              hint="Shown to friends once you both approve" />
+              placeholder=${sanitizeUntrustedText(v.my_name) || 'Alex'}
+              hint=${role === 'admin'
+                ? 'Shown once you both approve; founder name also appears on invites'
+                : 'Shown to friends once you both approve'} />
             <button type="submit" disabled=${modalBusy || !nameDirty}>${nameSaving ? 'Saving…' : 'Save'}</button>
           </form>`}
           ${welcomeNote && html`<blockquote class="policy-quote"><span class="sub">From circle admin</span><p>${welcomeNote}</p></blockquote>`}
@@ -2239,9 +2252,11 @@ export function CircleView({
     setNameSheet('');
   };
   const saveMyName = async (next) => {
-    if (!await run({ op: 'my_name', my_name: next })) return;
+    const res = await run({ op: 'my_name', my_name: next });
+    if (!res) return;
+    const shown = sanitizeUntrustedText(res?.my_name) || next;
     setNameSheet('');
-    toast(`Friends will see you as ${next}`, { tone: 'ok' });
+    toast(`Friends will see you as ${shown}`, { tone: 'ok' });
   };
 
   const closeGuide = (reason) => {
@@ -2319,7 +2334,7 @@ export function CircleView({
         }
       }
       dispatchRefresh();
-      return true;
+      return result ?? true;
     } catch (e) {
       if (current === generation.current) {
         let msg = humanizeError(e);
@@ -2553,7 +2568,8 @@ export function CircleView({
         <header><h2>Create a Private Circle</h2></header>
         <p class="note">Start a new circle and invite friends. You become its admin.</p>
         <label class="field">Circle name<input type="text" maxLength="64" placeholder="Friday Club" value=${name} onInput=${(e) => setName(e.target.value)} /></label>
-        <${YourName} id="create-my-name" value=${newMyName} disabled=${busy} onInput=${setMyName} hint="Shown to friends once you both approve" />
+        <${YourName} id="create-my-name" value=${newMyName} disabled=${busy} onInput=${setMyName}
+          hint="Shown on invite previews and once friends approve" />
         <button id="circle-create" type="submit" class="main" disabled=${busy || !name.trim()}>${busyOp === 'create' ? html`<span class="spin" aria-hidden="true"></span>Creating circle…` : 'Create circle'}</button>
       </form>`}
       ${preview ? previewCard

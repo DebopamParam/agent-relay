@@ -276,10 +276,20 @@ pub(super) fn clean_text(text: &str) -> String {
         .to_string()
 }
 
-/// A self-chosen name, or nothing when it is not one we would show.
+/// A circle name, or nothing when it is not one we would show.
 pub(super) fn clean_name(name: &str) -> String {
     let name = clean_text(name);
     if control::valid_name(&name) {
+        name
+    } else {
+        String::new()
+    }
+}
+
+/// A self-chosen person display name (up to 40 characters), or nothing when invalid.
+pub(super) fn clean_person_name(name: &str) -> String {
+    let name = clean_text(name);
+    if control::valid_person_name(&name) {
         name
     } else {
         String::new()
@@ -411,7 +421,7 @@ pub(super) fn verify(circle: &str, pin: Option<EndpointId>, gov: &Governance) ->
     }
     standing.granted = true;
     standing.version.epoch = grant.epoch;
-    standing.root_name = clean_name(&grant.root_name);
+    standing.root_name = clean_person_name(&grant.root_name);
     standing.admins = grant.admins;
     if let Some(s) = &gov.policy {
         let mut p: Policy = open(s, POLICY_DOMAIN)?;
@@ -501,7 +511,7 @@ fn regrant(
         circle: tag.clone(),
         epoch,
         root: key.public(),
-        root_name: clean_name(name),
+        root_name: clean_person_name(name),
         admins,
     };
     let policy = match policy {
@@ -1178,7 +1188,11 @@ pub(super) fn peer_fields(s: &Standing, id: &EndpointId, peer: &Peer, out: &mut 
         .as_deref()
         .filter(|n| !n.is_empty())
         .or_else(|| {
-            (s.root == Some(*id) && !s.root_name.is_empty()).then_some(s.root_name.as_str())
+            (peer.approved
+                && peer.remote_name.is_some()
+                && s.root == Some(*id)
+                && !s.root_name.is_empty())
+            .then_some(s.root_name.as_str())
         });
     out["joined_name"] = json!(joined);
     out["revoked_by_remote"] = json!(peer.revoked_by_remote);

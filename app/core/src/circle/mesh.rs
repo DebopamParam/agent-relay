@@ -529,6 +529,8 @@ impl Node {
             let summary = {
                 let mut st = self.lock();
                 let approved = st.record.peers.get(&id).ok_or("revoked")?.approved;
+                let mutual =
+                    approved && st.runtime.live.get(&id).is_some_and(|l| l.remote_approved);
                 // Before the four words are compared, a friend learns nothing but an address.
                 let (gov_have, governance) = if approved {
                     self.governance_for(&mut st, id)
@@ -544,9 +546,9 @@ impl Node {
                     } else {
                         vec![]
                     },
-                    name: (approved && !st.record.my_name.is_empty())
+                    name: (mutual && !st.record.my_name.is_empty())
                         .then(|| json!(st.record.my_name)),
-                    joined_name: (approved
+                    joined_name: (mutual
                         && !st.record.joined_name.is_empty()
                         && st.record.joined_name != st.record.my_name)
                         .then(|| json!(st.record.joined_name)),
@@ -570,10 +572,10 @@ impl Node {
             // An address this device cannot use changes nothing: the last good one stays.
             let addr = self.checked_addr(remote.address).ok();
             let name = remote.name.as_ref().and_then(Value::as_str);
-            let name = name.map(admin::clean_name).filter(|n| !n.is_empty());
+            let name = name.map(admin::clean_person_name).filter(|n| !n.is_empty());
             let remote_joined = remote.joined_name.as_ref().and_then(Value::as_str);
             let remote_joined = remote_joined
-                .map(admin::clean_name)
+                .map(admin::clean_person_name)
                 .filter(|n| !n.is_empty());
             {
                 let mut st = self.lock();
@@ -582,23 +584,28 @@ impl Node {
                 }
                 let peer = st.record.peers.get(&id).ok_or("revoked")?;
                 let approved = peer.approved;
+                let mutual = approved && remote.approved;
                 let addr = addr.filter(|a| peer.addr != *a);
-                let new_name = name.filter(|n| approved && peer.remote_name.as_ref() != Some(n));
+                let new_name = name.filter(|n| mutual && peer.remote_name.as_ref() != Some(n));
                 // Latch the peer's original joined_name once and never overwrite it, so a later
-                // rename always shows who they originally joined as.
-                let latch_joined = (approved && peer.joined_name.is_none())
-                    .then(|| {
-                        peer.remote_name
-                            .clone()
-                            .filter(|n| !n.is_empty())
-                            .or_else(|| {
-                                (st.standing.root == Some(id) && !st.standing.root_name.is_empty())
-                                    .then(|| st.standing.root_name.clone())
-                            })
-                            .or(remote_joined)
-                            .or_else(|| new_name.clone())
-                    })
-                    .flatten();
+                // rename always shows who they originally joined as. Prefer locally observed
+                // history, then the peer's explicit joined_name over the mutable admin grant so
+                // late joiners after a co-admin regrant still latch the founder's original name.
+                let latch_joined = (mutual
+                    && peer.joined_name.is_none()
+                    && (new_name.is_some() || remote_joined.is_some()))
+                .then(|| {
+                    peer.remote_name
+                        .clone()
+                        .filter(|n| !n.is_empty())
+                        .or(remote_joined)
+                        .or_else(|| new_name.clone())
+                        .or_else(|| {
+                            (st.standing.root == Some(id) && !st.standing.root_name.is_empty())
+                                .then(|| st.standing.root_name.clone())
+                        })
+                })
+                .flatten();
                 if addr.is_some() || new_name.is_some() || latch_joined.is_some() {
                     self.update(&mut st, |r| {
                         let peer = r.peers.get_mut(&id).ok_or("revoked")?;

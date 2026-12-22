@@ -429,7 +429,7 @@ async fn an_invitation_always_fits_an_older_app() {
     let tmp = tempfile::tempdir().unwrap();
     let init = Init {
         name: "\"".repeat(64),
-        my_name: "\"".repeat(64),
+        my_name: "王".repeat(40),
         ..Default::default()
     };
     let paths = Paths {
@@ -446,7 +446,7 @@ async fn an_invitation_always_fits_an_older_app() {
     assert_eq!(admin::of_invite(&invite).2, "verified");
 
     // What does not fit is left out, the policy first, and an invitation is still made.
-    for (extra, policy, governance) in [(500, false, true), (4000, false, false)] {
+    for (extra, policy, governance) in [(600, false, true), (4000, false, false)] {
         n.lock().record.governance.grant.as_mut().unwrap().body += &" ".repeat(extra);
         let code = n.invite().await.unwrap();
         assert!(code.len() <= 4096, "{}", code.len());
@@ -682,6 +682,15 @@ async fn names_show_automatically_on_approval_and_renames_preserve_joined_name()
         .as_str()
         .unwrap()
         .to_string();
+    // Invite preview intentionally shows the founder's verified name before pairing.
+    let preview = admin::preview(
+        &Paths {
+            home: dir.path().join("b"),
+        },
+        &code,
+    )
+    .unwrap();
+    assert_eq!(preview["admin"]["label"], "Alice");
     let circle_id = ada.lock().record.circle.clone();
     let bob = node_in(
         Paths {
@@ -689,7 +698,7 @@ async fn names_show_automatically_on_approval_and_renames_preserve_joined_name()
         },
         Init {
             name: "Club".into(),
-            circle: Some(circle_id),
+            circle: Some(circle_id.clone()),
             my_name: "Bob".into(),
             ..Default::default()
         },
@@ -704,7 +713,8 @@ async fn names_show_automatically_on_approval_and_renames_preserve_joined_name()
     wait(|| !ada.view()["peers"].as_array().unwrap().is_empty()).await;
     assert!(ada.view()["peers"][0]["remote_name"].is_null());
 
-    // Both approve WITHOUT typing a local nickname (`label: ""`).
+    // Unilateral approval: Alice approves Bob first while Bob has NOT approved Alice yet.
+    // Neither side discloses or records heartbeat names until both sides approve.
     let a_id = ada.endpoint.id().to_string();
     let b_id = bob.endpoint.id().to_string();
     let phrase_a = ada.view()["peers"][0]["phrase"]
@@ -718,6 +728,12 @@ async fn names_show_automatically_on_approval_and_renames_preserve_joined_name()
     ada.action(&json!({"op":"approve","id":b_id,"phrase":phrase_a,"label":"","may_consume":true,"may_receive_prompts":true}))
         .await
         .unwrap();
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    assert!(ada.view()["peers"][0]["remote_name"].is_null());
+    assert!(bob.view()["peers"][0]["remote_name"].is_null());
+    assert!(bob.view()["peers"][0]["joined_name"].is_null());
+
+    // Now Bob approves Alice WITHOUT typing a local nickname (`label: ""`).
     bob.action(&json!({"op":"approve","id":a_id,"phrase":phrase_b,"label":"","may_consume":true,"may_receive_prompts":true}))
         .await
         .unwrap();
@@ -743,6 +759,29 @@ async fn names_show_automatically_on_approval_and_renames_preserve_joined_name()
     wait(|| ada.view()["peers"][0]["remote_name"] == "Bobby").await;
     assert_eq!(ada.view()["peers"][0]["joined_name"], "Bob");
 
+    // Multibyte boundary: 22 Chinese chars (66 UTF-8 bytes) and 40 Chinese chars (120 bytes) pass;
+    // 41 ASCII or 41 Chinese chars fail with the 40-character message.
+    let cjk22 = "王".repeat(22);
+    let mb_ok = bob
+        .action(&json!({"op":"my_name","my_name":cjk22}))
+        .await
+        .unwrap();
+    assert_eq!(mb_ok["my_name"], cjk22);
+    assert_eq!(mb_ok["joined_name"], "Bob");
+    assert!(bob
+        .action(&json!({"op":"my_name","my_name":"x".repeat(41)}))
+        .await
+        .unwrap_err()
+        .contains("40 characters"));
+    assert!(bob
+        .action(&json!({"op":"my_name","my_name":"王".repeat(41)}))
+        .await
+        .unwrap_err()
+        .contains("40 characters"));
+    bob.action(&json!({"op":"my_name","my_name":"Bobby"}))
+        .await
+        .unwrap();
+
     // Alice (the founder/admin) also renames herself: Bob sees "Alice Chen" with joined_name "Alice",
     // and admin.label updates to "Alice Chen".
     let ada_updated = ada
@@ -755,6 +794,73 @@ async fn names_show_automatically_on_approval_and_renames_preserve_joined_name()
     wait(|| bob.view()["peers"][0]["remote_name"] == "Alice Chen").await;
     assert_eq!(bob.view()["peers"][0]["joined_name"], "Alice");
     assert_eq!(bob.view()["admin"]["label"], "Alice Chen");
+
+    // Alice changes co-admins (regrant signs root_name = "Alice Chen"), then invites Dave.
+    // Dave sees "Alice Chen" on the invite preview, and after mutual approval latches Alice's
+    // true original joined_name ("Alice"), NOT the regranted root_name ("Alice Chen").
+    ada.action(&json!({"op":"admin_add","id":b_id}))
+        .await
+        .unwrap();
+    let dave_code = ada.action(&json!({"op":"invite"})).await.unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dave_preview = admin::preview(
+        &Paths {
+            home: dir.path().join("d"),
+        },
+        &dave_code,
+    )
+    .unwrap();
+    assert_eq!(dave_preview["admin"]["label"], "Alice Chen");
+    let dave = node_in(
+        Paths {
+            home: dir.path().join("d"),
+        },
+        Init {
+            name: "Club".into(),
+            circle: Some(circle_id),
+            my_name: "Dave".into(),
+            ..Default::default()
+        },
+        3,
+        &mut tasks,
+        Default::default(),
+    )
+    .await;
+    dave.action(&json!({"op":"join","code":dave_code}))
+        .await
+        .unwrap();
+    let d_id = dave.endpoint.id().to_string();
+    wait(|| {
+        ada.view()["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == d_id)
+    })
+    .await;
+    let phrase_ad = ada.view()["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == d_id)
+        .unwrap()["phrase"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let phrase_da = dave.view()["peers"][0]["phrase"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ada.action(&json!({"op":"approve","id":d_id,"phrase":phrase_ad,"label":"","may_consume":true,"may_receive_prompts":true}))
+        .await
+        .unwrap();
+    dave.action(&json!({"op":"approve","id":a_id,"phrase":phrase_da,"label":"","may_consume":true,"may_receive_prompts":true}))
+        .await
+        .unwrap();
+    wait(|| dave.view()["peers"][0]["remote_name"] == "Alice Chen").await;
+    assert_eq!(dave.view()["peers"][0]["joined_name"], "Alice");
 
     // An existing unnamed user setting their name for the first time latches joined_name to that
     // first name, and a later edit preserves it.

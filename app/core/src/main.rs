@@ -12,7 +12,7 @@
 //! relay account check [claude|codex|antigravity] [--client-name NAME] [--json] [--port P]
 //! relay skill path | print
 //! relay owner [pause|resume <codex|claude|antigravity>]
-//! relay circle create | join | preview | start | invite | peers | approve | limits | revoke
+//! relay circle create | join | preview | start | invite | peers | approve | limits | revoke | name
 //! relay circle policy show | set | apply
 //! relay circle admin show | add | remove | transfer | claim | pin
 //! relay circle list | pause | resume | stop | clear-invites | leave
@@ -46,7 +46,7 @@ const HELP: &str = "relay: use or share Codex, Claude Code and Antigravity throu
   relay circle limits --providers codex,claude,antigravity --5h N --week N --slots N
                        select authorized providers and total token caps, or --providers none
   relay circle revoke <id>
-  relay circle name <name> [--circle ID]            set or update your display name in the circle
+  relay circle name <name> [--circle ID]            set or update your display name (up to 40 chars; alias: my_name)
   relay circle policy show | set | apply            the welcome and recommended caps of the admins
                        set (admins): [--welcome TEXT] [--pool-5h N --pool-week N]
                          [--member-5h N --member-week N] [--providers codex,claude,antigravity | none]
@@ -56,8 +56,9 @@ const HELP: &str = "relay: use or share Codex, Claude Code and Antigravity throu
   relay circle admin show | add <id> | remove <id> | transfer <id> --confirm
                        up to three co-admins; a transfer cannot be undone. In a circle from
                        before 0.2.6: claim offers yourself, pin <id> trusts that person
-                       create and join take --my-name NAME, the name approved friends see; join
-                       also takes --use-pool-cap, --use-member-cap and --allow-non-admin
+                       create and join take --my-name NAME (up to 40 chars; shown to mutually
+                       approved friends, and for founders also on invite previews); join also
+                       takes --use-pool-cap, --use-member-cap and --allow-non-admin
   relay circle leave | stop | pause | resume | clear-invites [--circle ID]
                        leave deletes local circle membership (active budget ledger kept)
 
@@ -553,6 +554,14 @@ async fn cmd_circle(mut args: Args, paths: &Paths) -> ExitCode {
             );
         }
         println!("Circle stopped.");
+    } else if matches!(action.as_str(), "name" | "my_name") {
+        let current = view["my_name"].as_str().unwrap_or_default();
+        let joined = view["joined_name"].as_str().unwrap_or_default();
+        if !joined.is_empty() && joined != current {
+            println!("Display name: {current} (joined as \"{joined}\")");
+        } else {
+            println!("Display name: {current}");
+        }
     } else if action == "preview" {
         print_preview(&view);
     } else if matches!(action.as_str(), "policy" | "admin") {

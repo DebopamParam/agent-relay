@@ -640,16 +640,32 @@ async fn strangers_learn_nothing_and_a_new_connection_replaces_a_silent_one() {
     let approve = json!({"op":"approve","id":id,"phrase":phrase,"may_consume":true});
     a.action(&approve).await.unwrap();
     a.lock().runtime.live.get_mut(&id).unwrap().at -= Duration::from_secs(10);
-    let (_third, _tx3, mut rx3) = connect().await;
+    let (_third, mut tx3, mut rx3) = connect().await;
     let why = timeout(Duration::from_secs(3), first.closed())
         .await
         .unwrap();
     assert!(why.to_string().contains("replaced"), "{why}");
+    // Before B confirms approval on the wire, A withholds its display name (mutual approval).
     let seen: Value = mesh::read(&mut rx3).await.unwrap();
-    assert_eq!(seen["name"], "Ada");
+    assert!(seen.get("name").is_none(), "name waits for mutual approval");
     assert_eq!(seen["claims"].as_array().unwrap().len(), 1);
     assert_eq!(seen["gov_have"]["epoch"], 1);
     assert!(seen.get("governance").is_none(), "only to an app that asks");
+    assert!(!seen.to_string().contains("ada@example.com"));
+    // Once B replies with approved=true, A's next heartbeat includes its display name.
+    mesh::write(
+        &mut tx3,
+        &json!({
+            "approved": true,
+            "offers": [],
+            "address": b.address().unwrap(),
+            "claims": [],
+        }),
+    )
+    .await
+    .unwrap();
+    let seen: Value = mesh::read(&mut rx3).await.unwrap();
+    assert_eq!(seen["name"], "Ada");
     assert!(!seen.to_string().contains("ada@example.com"));
     tasks.shutdown().await;
 }

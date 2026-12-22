@@ -1,6 +1,6 @@
 # A terminal, or an app that takes a command
 
-For `"gateway": "circle"` in `relay account --json`, keep the same account settings. Check availability with `relay circle peers`. Start the local proxy with `relay serve`. The launchers `relay codex`, `relay claude` and `relay agy` can also start it for one command.
+For `"gateway": "circle"` in `relay account --json`, keep the same account settings. Check availability with `relay circle peers`, and update your display name with `relay circle name <name>` (alias `my_name`, up to 40 characters). Start the local proxy with `relay serve`. The launchers `relay codex`, `relay claude` and `relay agy` can also start it for one command.
 
 Tested in Agent Relay's end-to-end test.
 
