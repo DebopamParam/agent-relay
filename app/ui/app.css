@@ -691,8 +691,7 @@ button.email > .blurred { filter: blur(5px); }
   .navigation .tabs button.on { background: var(--raise); box-shadow: none; }
   .workspace-body { padding: 28px clamp(18px, 2.5vw, 44px); gap: 16px; }
   .circle-head-card .circle-name { display: none; } /* the page title already says it */
-  .circle-head-card #circle-open-guide { margin-left: auto; }
-  .page-title { display: block; font-size: clamp(22px, 2vw, 32px); letter-spacing: -.03em; }
+    .page-title { display: block; font-size: clamp(22px, 2vw, 32px); letter-spacing: -.03em; }
   .tab-content { gap: 16px; }
   .tab-content > .card { padding: 18px; }
   .workspace .login-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; }
@@ -799,8 +798,8 @@ select:hover { border-color: var(--muted); }
 .circle-kpi span { font-size: 11px; color: var(--muted); }
 .circle-kpi b { font-size: 18px; font-weight: 600; letter-spacing: -0.02em; color: var(--text); }
 .circle-kpi em { font-size: 11px; line-height: 1.35; color: var(--faint); font-style: normal; }
-.circle-inflight, .circle-peer-totals, .circle-recent { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
-.circle-inflight h3, .circle-peer-totals h3, .circle-recent h3, .circle-caps-divider h3 {
+.circle-inflight, .circle-recent { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
+.circle-inflight h3, .circle-recent h3, .circle-caps-divider h3 {
   font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--faint);
 }
 .circle-activity-list, .circle-peer-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
@@ -818,16 +817,7 @@ select:hover { border-color: var(--muted); }
   display: flex; flex-direction: column; gap: 3px; padding: 7px 10px;
   border-radius: 8px; background: var(--inset);
 }
-.circle-friend-usage {
-  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px;
-  padding: 10px 12px; border-radius: 10px; background: var(--inset); border: 1px solid var(--line);
-}
-.circle-friend-meta {
-  grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px 14px;
-  font-size: 11.5px; color: var(--muted); padding-top: 8px; border-top: 1px solid var(--line);
-}
-.circle-friend-meta b { color: var(--text); font-weight: 600; }
-.circle-prov-split { color: var(--faint); }
+.circle-friend-usage { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; }
 .circle-meter { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .circle-meter-top { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--muted); }
 .circle-meter-top b { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
@@ -857,8 +847,6 @@ select:hover { border-color: var(--muted); }
 .circle-stop-head b { color: var(--text); font-weight: 600; }
 .circle-stop-head em { font-style: normal; color: var(--faint); margin-left: 4px; }
 .circle-caps-divider { padding-top: 10px; border-top: 1px solid var(--line); margin-top: 4px; }
-.circle-member-settings { display: flex; flex-direction: column; gap: 12px; }
-details.login-options > .circle-member-settings { display: flex; }
 .circle-directions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .circle-directions .check { padding: 10px 12px; border-radius: 10px; background: var(--inset); border: 1px solid var(--line); }
 @media (max-width: 599px) { .circle-directions { grid-template-columns: 1fr; } }
@@ -932,17 +920,9 @@ details.login-options > .circle-member-settings { display: flex; }
 .mode-card-desc { font-size: 11.5px; line-height: 1.4; color: var(--muted); font-weight: 400; }
 
 /* --- Circle Admin, Policy, Pre-Join Preview & Recovery --------------------------------- */
-.circle-role-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-  padding: 7px 8px 7px 12px; border-radius: 10px; background: var(--inset); border: 1px solid var(--line);
-}
-.circle-role-bar code { font-size: 11px; color: var(--muted); }
-.circle-role-text { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 12px; flex: 1 1 240px; }
 .circle-admin-key { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-size: 12px; }
-.circle-count { font-size: 12.5px; color: var(--muted); }
-.circle-count b { color: var(--text); font-weight: 500; }
 .facts-list, .steps { display: flex; flex-direction: column; gap: 6px; font-size: 12px; line-height: 1.5; color: var(--muted); }
-details.login-options > .facts-list { display: flex; }
+details.login-options > :is(.facts-list, .circle-stop-sliders, .circle-activity-list, .circle-peer-list) { display: flex; }
 .facts-list li { position: relative; padding-left: 14px; }
 .facts-list li::before { content: ''; position: absolute; left: 2px; top: 7px; width: 4px; height: 4px; border-radius: 50%; background: var(--faint); }
 .steps { counter-reset: step; gap: 8px; }
@@ -953,12 +933,12 @@ details.login-options > .facts-list { display: flex; }
 }
 .steps b, .facts-list b { color: var(--text); font-weight: 500; }
 .circle-admin-actions {
-  display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line);
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line);
 }
 .invite-preview { border-color: color-mix(in srgb, var(--live) 32%, var(--line)); }
 .invite-preview-meta { display: flex; flex-direction: column; gap: 6px; }
 .invite-sovereignty {
-  padding: 9px 11px; border-radius: 9px; background: var(--inset); border: 1px solid var(--line);
+  display: grid; gap: 6px; font-size: 12.5px; padding: 10px 12px; border-radius: 9px; background: var(--inset); border: 1px solid var(--line);
 }
 .policy-quote {
   margin: 0; padding: 9px 12px; border-radius: 9px;
@@ -972,13 +952,14 @@ details.login-options > .facts-list { display: flex; }
 }
 .policy-caps-summary b { color: var(--text); }
 .policy-banner { border-color: color-mix(in srgb, var(--live) 34%, var(--line)); }
-.policy-editor .policy-section { display: flex; flex-direction: column; gap: 8px; }
+.policy-section { display: flex; flex-direction: column; gap: 8px; }
 .port-recovery { flex-direction: column; align-items: stretch; }
 .port-recovery-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .circle-empty { border-style: dashed; border-color: var(--line-2); }
 
 /* --- Modal System (Onboarding Deck & ConfirmDialog) ------------------------------------ */
 .modal-backdrop::backdrop { background: transparent; }
+.modal-backdrop:focus { outline: none; }
 dialog.modal-backdrop:not([open]) { display: none; }
 .modal-backdrop {
   position: fixed; inset: 0; width: 100vw; height: 100vh; max-width: none; max-height: none;
@@ -998,14 +979,13 @@ dialog.modal-backdrop:not([open]) { display: none; }
 .modal-backdrop.leaving { z-index: 110; pointer-events: none; animation: modal-backdrop-out 140ms var(--ease-snap) both; }
 .modal-backdrop.leaving .modal-dialog { animation: modal-drop 140ms var(--ease-snap) both; }
 .modal-backdrop.leaving .onboard-card { animation: none; }
-.page-title, .ws-banner-text, .circle-role-bar, .circle-role-bar > *, .circles h2,
+.page-title, .ws-banner-text, .circles h2,
 .circles header > *, .circle-identity, .circle-identity > *, .circle-identity code,
 .modal-dialog, .modal-dialog > *, .modal-dialog h2, .modal-dialog button, .circles button {
   min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal;
 }
-.circle-role-bar button:not(.email), .modal-dialog button:not(.email), .circles button:not(.email) { height: auto; min-height: 32px; padding-block: 5px; }
-.circle-role-bar button.small, .modal-dialog button.small, .circles button.small:not(.email) { min-height: 28px; padding-block: 3px; }
-.circle-role-bar button { flex-wrap: wrap; }
+.modal-dialog button:not(.email), .circles button:not(.email) { height: auto; min-height: 32px; padding-block: 5px; }
+.modal-dialog button.small, .circles button.small:not(.email) { min-height: 28px; padding-block: 3px; }
 .circle-identity { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-weight: 600; }
 .circle-identity summary { cursor: pointer; font: 12px var(--mono); color: var(--muted); }
 .circle-identity summary bdi { white-space: nowrap; }
@@ -1015,6 +995,53 @@ dialog.modal-backdrop:not([open]) { display: none; }
 .confirm-dialog h2 { font-size: 15px; font-weight: 600; }
 .confirm-dialog .modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
 .confirm-warning { margin: 0; }
+
+/* Sheets: one focused job over the page. Only the body scrolls, so title and buttons stay put. */
+.sheet { width: min(500px, 100%); }
+.sheet-head { display: flex; align-items: center; gap: 10px; padding: 12px 12px 12px 18px; border-bottom: 1px solid var(--line); }
+.sheet-head h2 { font-size: 15px; }
+.sheet-head h2:focus { outline: none; } /* where reading starts, not a control */
+.modal-dialog .sheet-close { width: 28px; padding: 0; font-size: 16px; }
+.sheet-body { display: flex; flex-direction: column; gap: 14px; padding: 16px 18px; min-height: 0; overflow-y: auto; }
+.sheet-body > * { flex: none; }
+.sheet-foot { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--line); }
+.sheet > .modal-error { flex: none; margin: 0 18px 16px; }
+.sheet .circle-directions { grid-template-columns: 1fr; }
+.sheet .invite-preview { padding: 0; border: 0; background: none; }
+.stack { display: flex; flex-direction: column; gap: 12px; }
+.manage-list { display: flex; flex-direction: column; }
+.manage-list li { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.manage-list b { display: block; font-weight: 500; }
+
+/* The circle page: a slim head, then one panel at a time */
+.circle-head-card .card-head { flex-wrap: wrap; }
+.circle-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.circles .circle-actions .ghost { padding-inline: 10px; }
+.circles .subtabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line-2); }
+.circles .subtabs button {
+  min-height: 36px; padding: 0 12px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent; border-radius: 8px 8px 0 0;
+  background: none; color: var(--muted);
+}
+.circles .subtabs button:hover { color: var(--text); }
+.circles .subtabs button:active { transform: none; }
+.circles .subtabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--live); }
+.subtabs .count {
+  padding: 0 6px; min-width: 18px; height: 18px; border-radius: 99px; display: inline-grid; place-items: center;
+  background: var(--raise); color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.subtabs .count.warn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.subtabs .count.live { background: color-mix(in srgb, var(--live) 18%, transparent); color: var(--live); }
+.circle-panel { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.circle-panel[hidden] { display: none; }
+.circle-use { padding: 0 2px; }
+.circles button.link { display: inline; min-height: 0; height: auto; padding: 0; border: 0; background: none; color: var(--live); font: inherit; }
+.circles button.link:hover { text-decoration: underline; }
+.friend { display: flex; flex-direction: column; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line); min-width: 0; }
+.circle-friend-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; }
+.circle-friend-head > .grow { flex: 1 1 auto; } /* a long name wraps the pills, never runs under them */
+.friend-actions { display: flex; gap: 4px; margin-left: auto; }
+.friend-pending { border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+.friend-pending .circle-verify strong { font-size: 18px; }
 
 /* Onboarding Deck chrome */
 .onboard-top {
@@ -1152,6 +1179,10 @@ body.is-hidden .board .matrix i {
   .ws-list { grid-column: 1 / -1; grid-row: 2; }
   .ws-pause-btn { grid-column: 2; grid-row: 1; width: auto; height: 24px; padding: 0 9px; border-radius: 8px; font-size: 11.5px; }
   .ws-divider { display: none; }
+  .circle-head-card .circle-name { flex: 1 1 auto; }
+  .circle-actions { flex: 1 0 100%; margin-left: 0; }
+  .circles .circle-actions button { flex: none; white-space: nowrap; }
+  .circles .circle-actions > .main { flex: 1 0 auto; }
   .circle-summary-grid { gap: 6px; }
   .circle-kpi { padding: 8px 9px; }
   .circle-kpi b { font-size: 16px; }
@@ -1166,6 +1197,7 @@ body.is-hidden .board .matrix i {
 @media (max-width: 540px) {
   .mode-picker, .onboard-pillars, .onboard-safety-chips, .onboard-cmd-grid { grid-template-columns: 1fr; }
   .circle-friend-usage { grid-template-columns: 1fr; }
+  .circle-friend-head > .grow { flex-basis: 100%; }
   .onboard-step-btn:not(.on) .step-text { display: none; }
   .modal-dialog .onboard-step-btn { min-width: 30px; height: 30px; min-height: 30px; padding: 0 9px; justify-content: center; }
   .failover-diagram { grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 10px; }
@@ -1183,13 +1215,14 @@ body.is-hidden .board .matrix i {
   .cmd.block { flex-direction: column; align-items: stretch; padding-right: 7px; }
   .cmd.block .copy { align-self: flex-end; margin: 0; }
   .card-head > .sub { margin-left: 0; text-align: left; }
-  /* Invite, pause and stop fit one line. */
-  .circle-head-card > .row { gap: 6px; }
-  .circle-head-card > .row > button { padding: 0 10px; }
-  .circle-head-card > .row > .sub ~ button.push { padding: 0 4px; }
-  #circle-open-guide { margin-left: auto; }
-  .circle-friend-head > .grow, .circle-head-card > header > .circle-name { flex-basis: 100%; }
-  .circle-friend-head > .revoke { margin-left: auto; }
+  /* The head's buttons fit one line, so Guide is its icon. */
+  .circle-actions { gap: 6px; flex-wrap: wrap; }
+  .circles .circle-actions button, .circles .circle-actions .ghost { padding-inline: 8px; font-size: 12.5px; }
+  .guide-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .circles .subtabs button { padding: 0 9px; }
+  .sheet-body, .sheet-foot { padding-inline: 14px; }
+  .sheet > .modal-error { margin-inline: 14px; }
+  .sheet-head { padding-left: 14px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

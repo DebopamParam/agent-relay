@@ -445,12 +445,11 @@ test('Circles keep approval and prompt access separate from sharing', () => {
   const activePool = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: true, status: 'Ready · Direct' }} circleLimits=${{ five_hours: 2_000_000, week: 8_000_000, slots: 4 }} />`);
   assert.doesNotMatch(activePool.textContent, /harbor mango/);
   assert.match(activePool.textContent, /Ready · Direct/);
-  assert.match(activePool.textContent, /circle pool/);
-  assert.match(activePool.textContent, /Member settings/);
-  const activeCustom = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: true, custom_limits: true, status: 'Ready · Direct' }} />`);
-  assert.match(activeCustom.textContent, /custom cap/);
-  assert.match(activeCustom.textContent, /5-hour tokens/);
-  assert.match(activeCustom.textContent, /Weekly tokens/);
+  assert.match(activePool.textContent, /5-hour used.*Weekly used/);
+  // An approved friend is one quiet row; the switches wait behind Settings.
+  assert.equal(activePool.findAll((n) => n.tagName === 'input').length, 0);
+  assert.deepEqual(activePool.findAll((n) => n.tagName === 'button').map((b) => b.textContent.trim()), [
+    ...activePool.findAll((n) => n.className === 'email').map((b) => b.textContent), 'Settings', 'Revoke']);
   const noPerms = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: false, may_receive_prompts: false, status: 'Offline' }} />`);
   assert.match(noPerms.textContent, /neither direction is enabled yet/);
   const offeringBlocked = renderToDom(html`<${CircleFriend} peer=${{ ...peer, approved: true, may_consume: true, may_receive_prompts: false, offers: ['codex'], status: 'Ready · Direct' }} />`);
@@ -647,6 +646,7 @@ test('Circle multi-account sharing, stop-at sliders, diagnostics, and realtime l
   assert.match(sharingRoot.textContent, /Codex rate-limited \(429\) — retrying in 45s/);
   assert.match(sharingRoot.textContent, /stop at 85%/);
   assert.match(sharingRoot.textContent, /stop at 90%/);
+  assert.match(sharingRoot.textContent, /Limits · 5-hour 64% used · weekly 88% used · stops at 85%/);
   assert.match(sharingRoot.textContent, /1 account not shared/);
   assert.match(sharingRoot.textContent, /Add a folder…/);
 
@@ -664,9 +664,7 @@ test('Circle multi-account sharing, stop-at sliders, diagnostics, and realtime l
   assert.match(blockedFriend.textContent, /Codex rate-limited \(429\) — retrying in 45s/);
   assert.match(blockedFriend.textContent, /5-hour used/);
   assert.match(blockedFriend.textContent, /Weekly used/);
-  assert.match(blockedFriend.textContent, /tokens served to om this week/);
   assert.match(blockedFriend.textContent, /1 active/);
-  assert.match(blockedFriend.textContent, /their computer sees your prompts/);
 });
 
 function fireClick(el) {
@@ -731,7 +729,6 @@ test('CircleFriend displays role badges, remote_name fallback, revoked_by_remote
   const adminPeerRoot = renderToDom(html`<${CircleFriend} peer=${remoteNamedPeer} />`);
   assert.match(adminPeerRoot.textContent, /Alice-Mac/);
   assert.match(adminPeerRoot.textContent, /Admin/);
-  assert.match(adminPeerRoot.textContent, /tokens served to Alice-Mac this week/);
 
   const revokedPeer = {
     ...remoteNamedPeer,
@@ -740,11 +737,9 @@ test('CircleFriend displays role badges, remote_name fallback, revoked_by_remote
     revoked_by_remote: true,
     status: 'Offline',
   };
-  const revokedRoot = renderToDom(html`<${CircleFriend} peer=${revokedPeer} canManageAdmins=${true} />`);
+  const revokedRoot = renderToDom(html`<${CircleFriend} peer=${revokedPeer} />`);
   assert.match(revokedRoot.textContent, /Removed by peer/);
   assert.match(revokedRoot.textContent, /removed you from their circle on their side/);
-  assert.match(revokedRoot.textContent, /Make co-admin/);
-  assert.match(revokedRoot.textContent, /Transfer admin…/);
 });
 
 test('InvitePreviewCard renders verified admin, welcome note, recommended caps, and gates non-admin invites', () => {
@@ -1082,6 +1077,8 @@ test('member limits require confirmation for custom and inherited increases and 
     await settle(150);
   };
   await show(1);
+  assert.ok(!button('Apply caps'), 'one line until Review');
+  await fire(button('Review'));
   await fire(button('Apply caps'));
   assert.equal(actions.length, 0);
   const dialog = container.findAll((n) => n.getAttribute('role') === 'alertdialog')[0];
@@ -1093,8 +1090,10 @@ test('member limits require confirmation for custom and inherited increases and 
   assert.ok(!button('Apply higher caps'));
   await fire(button('Apply caps'));
   await fire(button('Apply higher caps'));
+  assert.ok(!button('Apply caps'), 'applying closes the pop-up');
   assert.deepEqual(actions.pop(), { op: 'policy_apply', circle_id: 'c1', epoch: 1, seq: 2, member: true, pool: false, expected_revision: 7 });
   await show(3, caps(0, 0));
+  await fire(button('Review'));
   await fire(button('Apply caps'));
   assert.equal(actions.pop().member, true);
 });
@@ -1108,18 +1107,24 @@ test('editor rejects drafts opened before a new policy including the first polic
       callApi=${async (_, { action }) => { actions.push(action); return cs; }} />`);
     await settle(150);
   };
+  const edit = async () => {
+    await fire(button('Manage'));
+    await fire(button('Edit policy'));
+    assert.ok(!button('Leave circle'), 'the editor replaces the circle settings');
+  };
   await show(null);
   for (const seq of [1, 2]) {
-    await fire(button('Edit welcome & recommendations'));
+    await edit();
     await show(seq);
     await fire(all('form').find((f) => f.getAttribute('id') === 'circle-policy-editor'), 'submit');
     assert.equal(actions.length, 0);
     assert.match(container.textContent, /reload/i);
-    await fire(button('Close'));
+    await fire(button('Cancel'));
+    assert.equal(all('dialog').length, 0);
   }
   for (const seq of [2, null]) {
     await show(seq);
-    await fire(button('Edit welcome & recommendations'));
+    await edit();
     await fire(all('form').find((f) => f.getAttribute('id') === 'circle-policy-editor'), 'submit');
     assert.deepEqual(actions.pop().expected_policy, seq ? { epoch: 1, seq } : null);
   }
@@ -1161,6 +1166,8 @@ test('roster can remove an unpaired co-admin by key', async (t) => {
   mount(html`<${CircleView} v=${rootView(cs)} circleId="c1"
     callApi=${async (_, { action }) => { actions.push(action); return cs; }} />`);
   await settle(140);
+  assert.ok(!button('Remove co-admin'));
+  await fire(button('Manage'));
   await fire(button('Remove co-admin'));
   assert.deepEqual(actions, [{ op: 'admin_remove', id: cs.admins[0].id, circle_id: 'c1' }]);
 });
@@ -1265,7 +1272,8 @@ test('member settings bind promotion, removal, transfer and the revoke warning t
   const show = (coAdmin) => mount(html`<${CircleFriend} peer=${alice} canManageAdmins coAdmin=${coAdmin}
     run=${async (action) => actions.push(action)} />`);
   show(false);
-  await fire(all('details').find((n) => n.className === 'login-options'), 'toggle', { open: true });
+  assert.ok(!button('Make co-admin'));
+  await fire(button('Settings'));
   await fire(button('Make co-admin'));
   show(true);
   await fire(button('Revoke'));
@@ -1275,7 +1283,8 @@ test('member settings bind promotion, removal, transfer and the revoke warning t
   show(false);
   await fire(button('Transfer admin…'));
   assert.equal(actions.length, 2);
-  assert.ok(all('dialog')[0].textContent.includes(alice.id));
+  assert.equal(all('dialog').length, 2, 'the confirmation sits on the settings');
+  assert.ok(all('dialog').find((d) => d.getAttribute('role') === 'alertdialog').textContent.includes(alice.id));
   await fire(button('Transfer admin'));
   assert.deepEqual(actions, [
     { op: 'admin_add', id: alice.id },
@@ -1305,12 +1314,14 @@ test('mixed cap changes identify the pool and invalidate consent when inherited 
     await settle(150);
   };
   await show(caps(2000, 9000));
+  await fire(button('Review'));
   await fire(button('Apply caps'));
-  const text = all('dialog')[0].textContent;
+  const confirms = () => all('dialog').filter((d) => d.getAttribute('role') === 'alertdialog');
+  const text = confirms()[0].textContent;
   assert.match(text, /Pool.*2000 → 5000.*9000 → 8000/s);
   assert.match(text, /Alice.*2000 → 5000.*9000 → 8000/s);
   await show(caps(2100, 9000));
-  assert.equal(all('dialog').length, 0);
+  assert.equal(confirms().length, 0);
 });
 
 test('ToastStack promotes to top layer above open dialogs when Popover API is available', async (t) => {
@@ -1391,7 +1402,8 @@ test('Round 2 polish: blurred activity emails, SVG failover arrow, deduplicated 
     <${CircleView} v=${rootView({ ...circle, admin: { id: prefixId, label: 'deadbeef1234', verified: 'anchored' } })} circleId="c1" />
   </div>`);
   await settle(140);
-  const ident = all('div').find((d) => d.className === 'circle-identity');
+  await fire(button('Manage'));
+  const ident = all('div').find((d) => d.className === 'circle-identity' && d.parentNode.className.includes('circle-admin-key'));
   assert.ok(ident);
   const bdis = ident.findAll((n) => n.tagName === 'bdi');
   assert.equal(bdis.filter((n) => n.textContent === 'deadbeef1234').length, 1, 'prefix should not appear twice');
@@ -1505,7 +1517,7 @@ test('each stop-at limit is one labelled slider on one track, with the stop mark
 });
 
 test('an admin with no friends sees three steps, one primary invite and the explanation behind a disclosure', async (t) => {
-  const { mount, all, container } = interactive(t);
+  const { mount, all, button, fire, container } = interactive(t);
   mount(html`<${CircleView} v=${rootView({ ...circle, role: 'admin', can: { invite: true, edit_policy: true }, peers: [] })} circleId="c1" />`);
   await settle(140);
   assert.match(container.textContent, /No friends paired yet/);
@@ -1514,6 +1526,7 @@ test('an admin with no friends sees three steps, one primary invite and the expl
   assert.match(steps.textContent, /four words/);
   const invites = all('button').filter((b) => /invite/i.test(b.textContent) && b.className.includes('main'));
   assert.deepEqual(invites.map((b) => b.textContent.trim()), ['Copy a new invite']);
+  await fire(button('Manage'));
   const how = all('details').find((d) => d.textContent.startsWith('How a circle works'));
   assert.equal(how?.className, 'login-options');
   assert.match(how.textContent, /no central server/);
@@ -1536,9 +1549,259 @@ test('friend direction switches expose role=switch and modal exit copy is never 
   assert.match(css, /dialog\.modal-backdrop:not\(\[open\]\)\s*\{\s*display:\s*none;\s*\}/);
   assert.doesNotMatch(css, /(?:^|\n)\.modal-backdrop:not\(\[open\]\)/);
 
-  const { mount, all } = interactive(t);
+  const { mount, all, button, fire } = interactive(t);
+  const switches = () => all('input').filter((i) => i.getAttribute('role') === 'switch');
+  mount(html`<${CircleFriend} peer=${{ ...alice, approved: false }} revision=${7} run=${async () => true} />`);
+  assert.equal(switches().length, 2, 'a pending friend shows both directions with the four words');
   mount(html`<${CircleFriend} peer=${alice} revision=${7} run=${async () => true} />`);
   await settle(140);
-  const switches = all('input').filter((i) => i.getAttribute('role') === 'switch');
-  assert.equal(switches.length, 2, 'Contribute to Pool and Use Pool must expose role=switch');
+  await fire(button('Settings'));
+  assert.equal(switches().length, 2, 'Contribute to Pool and Use Pool must expose role=switch');
+});
+
+const pendingBob = { id: 'b'.repeat(64), label: 'Bob', phrase: 'harbor mango velvet comet', approved: false, status: 'Verify phrase' };
+const studio = (extra = {}) => rootView({ ...circle, role: 'admin', can: { invite: true, edit_policy: true, manage_admins: true },
+  accounts: [{ id: 'codex', provider: 'codex', name: 'Codex', found: true, enabled: true, primary: true, state: 'sharing' }], ...extra });
+
+test('member settings keep the prompt disclosure, limits and served tokens next to the switches', async (t) => {
+  const { mount, all, button, fire, container } = interactive(t);
+  const show = (peer) => mount(html`<${CircleFriend} peer=${{ ...alice, may_consume: true, served_week: 5000, limits: caps(1000, 2000), ...peer }}
+    circleLimits=${caps(2_000_000, 8_000_000)} revision=${7} run=${async () => true} canManageAdmins />`);
+  show();
+  await fire(button('Settings'));
+  const sheet = () => all('dialog')[0].textContent;
+  assert.match(sheet(), /Member settings/);
+  assert.match(sheet(), /Your requests run on this friend’s accounts, so their computer sees your prompts and code and returns tool calls/);
+  assert.match(sheet(), /tokens served to Alice this week, limited by the circle pool cap/);
+  assert.match(sheet(), /Make co-admin.*Transfer admin…/);
+  assert.notEqual(button('Save member settings').getAttribute('disabled'), null, 'nothing to save yet');
+  show({ custom_limits: true });
+  await settle(140);
+  assert.match(sheet(), /limited by a custom cap/);
+  assert.match(sheet(), /5-hour tokens.*Weekly tokens/);
+  await fire(all('button').find((b) => b.getAttribute('aria-label') === 'Close'));
+  assert.equal(all('dialog').length, 0);
+  assert.doesNotMatch(container.textContent, /tool calls/);
+});
+
+test('an unsaved member draft survives closing the pop-up and a conflicting save elsewhere', async (t) => {
+  const { mount, all, button, fire, container } = interactive(t);
+  const actions = [];
+  const show = (revision, peer = {}) => mount(html`<${CircleFriend} peer=${{ ...alice, ...peer }} revision=${revision}
+    run=${async (action) => { actions.push(action); return true; }} />`);
+  const text = () => all('input').find((i) => i.getAttribute('type') === 'text');
+  const close = () => fire(all('button').find((b) => b.getAttribute('aria-label') === 'Close'));
+  show(7);
+  await fire(button('Settings'));
+  await fire(text(), 'input', { value: 'Ali' });
+  await close();
+  assert.match(container.textContent, /You have unsaved settings for this friend/);
+  show(8, { may_consume: true });
+  await settle(140);
+  assert.match(container.textContent, /changed while you were editing/);
+  await fire(button('Settings'));
+  assert.equal(text().getAttribute('value'), 'Ali');
+  assert.match(all('dialog')[0].textContent, /changed elsewhere while you were editing.*Contribute on/);
+  await fire(button('Overwrite saved permissions'));
+  assert.equal(actions[0].label, 'Ali');
+  assert.ok(!('expected_revision' in actions[0]), 'overwriting is an explicit choice');
+  assert.equal(all('dialog').length, 0, 'saving closes the pop-up');
+});
+
+test('circle sub-tabs show one panel, keep the others mounted, move by arrow keys and flag a pending friend', async (t) => {
+  const { mount, all, button, fire, container } = interactive(t);
+  const show = (extra) => mount(html`<${CircleView} v=${studio(extra)} circleId="c1" />`);
+  show();
+  await settle(140);
+  const tabs = () => all('button').filter((b) => b.getAttribute('role') === 'tab');
+  const shown = () => all('div').filter((d) => d.getAttribute('role') === 'tabpanel' && d.getAttribute('hidden') == null).map((d) => d.getAttribute('id'));
+  assert.deepEqual(tabs().map((b) => b.textContent.trim()), ['Friends1', 'Sharing1', 'Activity']);
+  assert.deepEqual(shown(), ['circle-panel-friends']);
+  assert.deepEqual(tabs().map((b) => b.getAttribute('tabIndex')), ['0', '-1', '-1'], 'one tab stop');
+  for (const b of tabs()) {
+    const panel = all('div').find((d) => d.getAttribute('id') === b.getAttribute('aria-controls'));
+    assert.equal(panel.getAttribute('aria-labelledby'), b.getAttribute('id'));
+  }
+  const list = all('div').find((d) => d.getAttribute('role') === 'tablist' && d.className === 'subtabs');
+  const key = async (k) => {
+    const [type, fn] = [...list._listeners].find(([name]) => name.toLowerCase() === 'keydown');
+    fn.call(list, { type, key: k, target: list, currentTarget: list, preventDefault() {} });
+    await settle();
+  };
+  for (const [k, id] of [['ArrowRight', 'sharing'], ['End', 'activity'], ['ArrowRight', 'friends'], ['ArrowLeft', 'activity'], ['Home', 'friends'], ['ArrowRight', 'sharing']]) {
+    await key(k);
+    assert.deepEqual(shown(), ['circle-panel-' + id], k);
+    assert.equal(tabs().find((b) => b.getAttribute('aria-selected') === 'true').getAttribute('id'), 'circle-tab-' + id);
+  }
+  // A draft typed in one panel is still there after a look at another.
+  const cap = all('input').find((i) => i.getAttribute('type') === 'number');
+  await fire(cap, 'input', { value: '777' });
+  await fire(tabs()[0]);
+  await fire(tabs()[1]);
+  assert.equal(all('input').find((i) => i.getAttribute('type') === 'number'), cap);
+  assert.equal(cap.value, '777');
+
+  show({ revision: 8, peers: [alice, pendingBob], in_flight: [{ id: 'r', peer_label: 'Alice', provider: 'codex', account_label: 'x', started_at: 1 }] });
+  await settle(140);
+  assert.deepEqual(tabs().map((b) => b.textContent.trim()), ['Friends1 to verify', 'Sharing1', 'Activity1 live']);
+  assert.ok(tabs()[0].findAll((n) => n.className.includes('count warn')).length);
+  assert.match(container.textContent, /Bob is waiting for you to compare the four words/);
+  await fire(button('Verify'));
+  assert.deepEqual(shown(), ['circle-panel-friends']);
+  const friends = all('div').find((d) => d.getAttribute('id') === 'circle-panel-friends');
+  assert.match(friends.childNodes.find((n) => n.nodeType === 1).textContent, /harbor mango velvet comet.*All four words match/s, 'the pending card comes first');
+  assert.ok(!button('Verify'));
+});
+
+test('pairing from inside a circle happens in a pop-up and its error outlives it', async (t) => {
+  const { mount, all, button, fire, container } = interactive(t);
+  const actions = [];
+  let fail = true;
+  mount(html`<${CircleView} v=${studio()} circleId="c1" callApi=${async (_, { action }) => {
+    actions.push(action);
+    if (action.op === 'invite_preview' && fail) throw Error('Invite expired');
+    return action.op === 'invite_preview' ? { name: 'Studio', already_joined: true } : { ...studio().circle_summary, revision: 9 };
+  }} />`);
+  await settle(140);
+  const send = async () => {
+    await fire(button('Have an invite code?'));
+    await fire(all('dialog')[0].findAll((n) => n.tagName === 'input')[0], 'input', { value: 'circle1_fixture' });
+    await fire(all('dialog')[0].findAll((n) => n.tagName === 'form')[0], 'submit');
+  };
+  await send();
+  assert.match(all('dialog')[0].textContent, /Invite expired/);
+  await fire(all('button').find((b) => b.getAttribute('aria-label') === 'Close'));
+  assert.equal(all('dialog').length, 0);
+  assert.match(all('div').find((d) => d.getAttribute('id') === 'circle-action-error').textContent, /Invite expired/);
+  await fire(button('Dismiss'));
+  fail = false;
+  await send();
+  assert.match(all('dialog')[0].textContent, /You stay in control — nothing is shared until you turn it on/);
+  await fire(button('Join circle'));
+  await settle(20);
+  assert.equal(actions.at(-1).op, 'join');
+  assert.equal(all('dialog').length, 0, container.textContent);
+});
+
+test('adding a login folder is a pop-up that stays open until the folder is accepted', async (t) => {
+  const { mount, all, button, fire } = interactive(t);
+  const sent = [];
+  let answer = null;
+  mount(html`<${CircleSharing} view=${studio().circle_summary} v=${{ skill: '/tmp/SKILL.md' }} busy=${false} run=${async () => true}
+    act=${async (...a) => { sent.push(a); return answer; }} />`);
+  assert.ok(!button('Add folder'));
+  await fire(button('Add a folder…'));
+  assert.ok(button('Copy prompt'));
+  await fire(all('input').find((i) => i.getAttribute('type') === 'text'), 'input', { value: '/work/.codex' });
+  await fire(all('form').find((f) => f.getAttribute('id') === 'circle-add-folder'), 'submit');
+  assert.deepEqual(sent, [['add_login', { provider: 'codex', path: '/work/.codex' }]]);
+  assert.equal(all('dialog').length, 1, 'a refused folder keeps the pop-up and the path');
+  answer = { ok: true };
+  await fire(all('form').find((f) => f.getAttribute('id') === 'circle-add-folder'), 'submit');
+  assert.equal(all('dialog').length, 0);
+});
+
+test('a policy draft survives Escape and a look elsewhere; Cancel drops it', async (t) => {
+  const { mount, all, button, fire } = interactive(t);
+  mount(html`<${CircleView} v=${studio({ policy: { epoch: 1, seq: 1, welcome: 'Hello' } })} circleId="c1" />`);
+  await settle(140);
+  const note = () => all('textarea')[0];
+  const edit = async () => { await fire(button('Manage')); await fire(button('Edit policy')); };
+  await edit();
+  assert.equal(note().getAttribute('value'), 'Hello');
+  await fire(note(), 'input', { value: 'Draft' });
+  await fire(all('button').find((b) => b.getAttribute('aria-label') === 'Close'));
+  assert.equal(all('dialog').length, 0);
+  await edit();
+  assert.equal(note().getAttribute('value'), 'Draft');
+  await fire(button('Cancel'));
+  await edit();
+  assert.equal(note().getAttribute('value'), 'Hello');
+});
+
+// The dialog, focus and selector parts of a DOM that useModal needs, on top of the shim.
+function withDialogs(container) {
+  const doc = globalThis.document;
+  const part = (el, sel) => {
+    const [, tag, rest] = sel.match(/^([a-z]*)(.*)$/);
+    if (tag && el.tagName !== tag) return false;
+    return [...rest.matchAll(/\.([\w-]+)|\[([\w-]+)(?:="([^"]*)")?\]|(:not\(:disabled\))|(:disabled)/g)].every(([, cls, attr, val, on, off]) =>
+      cls ? el.className.split(' ').includes(cls) : attr ? (val === undefined ? el.getAttribute(attr) != null : el.getAttribute(attr) === val)
+        : on ? el.getAttribute('disabled') == null : off ? el.getAttribute('disabled') != null : true);
+  };
+  const matches = (el, sel) => sel.split(',').some((one) => {
+    const parts = one.trim().split(/\s+(?![^[]*\])/);
+    if (!part(el, parts.pop())) return false;
+    for (let up = el.parentNode; parts.length && up; up = up.parentNode) if (part(up, parts.at(-1))) parts.pop();
+    return !parts.length;
+  });
+  const orig = doc.createElement;
+  const keys = [];
+  doc.createElement = (tag) => {
+    const el = orig(tag);
+    const inside = (root) => { for (let n = el; n; n = n.parentNode) if (n === root) return true; return false; };
+    Object.defineProperties(el, {
+      isConnected: { get: () => inside(container) },
+      disabled: { get: () => el.getAttribute('disabled') != null },
+      tabIndex: { get: () => Number(el.getAttribute('tabIndex') ?? (['button', 'input', 'select', 'textarea', 'summary'].includes(tag) ? 0 : -1)) },
+    });
+    Object.assign(el, {
+      inside, focus() { if (!el.disabled) doc.activeElement = el; }, matches: (sel) => matches(el, sel),
+      contains: (other) => !!other?.inside?.(el), getClientRects: () => (el.isConnected ? [{}] : []),
+      querySelectorAll: (sel) => el.findAll((n) => n !== el && matches(n, sel)), querySelector: (sel) => el.querySelectorAll(sel)[0] || null,
+    });
+    if (tag === 'dialog') Object.assign(el, { open: false, showModal() { el.open = true; }, close() { el.open = false; } });
+    return el;
+  };
+  doc.addEventListener = (type, fn) => { if (type === 'keydown') keys.push(fn); };
+  doc.removeEventListener = (type, fn) => { const i = keys.indexOf(fn); if (type === 'keydown' && i >= 0) keys.splice(i, 1); };
+  doc.querySelector = (sel) => container.findAll((n) => matches(n, sel))[0] || null;
+  return async (key, shiftKey = false) => {
+    for (const fn of [...keys]) fn({ key, shiftKey, target: doc.activeElement, preventDefault() {} });
+    await settle();
+  };
+}
+
+test('stacked pop-ups: Escape closes only the top one, Tab stays inside, focus returns to each opener', async (t) => {
+  const { mount, all, button, fire, container } = interactive(t);
+  const press = withDialogs(container);
+  const doc = globalThis.document;
+  mount(html`<${CircleView} v=${studio()} circleId="c1" />`);
+  await settle(140);
+  const open = async (label) => { button(label).focus(); await fire(button(label)); await settle(140); };
+  const focus = () => doc.activeElement?.textContent.trim();
+
+  await open('Manage');
+  assert.equal(focus(), 'Manage circle', 'reading starts at the title');
+  await open('Leave circle');
+  assert.equal(all('dialog').length, 2);
+  assert.equal(doc.activeElement.getAttribute('id'), 'cancel-leave-circle');
+  const top = all('dialog').find((d) => d.getAttribute('role') === 'alertdialog');
+  for (const back of [false, false, false, true, true]) {
+    await press('Tab', back);
+    assert.ok(top.contains(doc.activeElement), 'Tab stays in the top dialog');
+  }
+  await press('Escape');
+  assert.equal(all('dialog').length, 1);
+  assert.equal(focus(), 'Leave circle');
+  await press('Escape');
+  assert.equal(all('dialog').length, 0);
+  assert.equal(focus(), 'Manage');
+
+  // One pop-up replacing another still returns to the button on the page.
+  await open('Manage');
+  await open('Edit policy');
+  assert.equal(all('dialog').length, 1);
+  assert.equal(focus(), 'Edit welcome & recommendations');
+  await press('Escape');
+  assert.equal(focus(), 'Manage');
+
+  await open('Settings');
+  assert.equal(focus(), 'Member settings');
+  await press('Escape');
+  assert.equal(focus(), 'Settings');
+  await open('Have an invite code?');
+  assert.equal(doc.activeElement.tagName, 'input', 'a one-field pop-up starts in its field');
+  await press('Escape');
+  assert.equal(focus(), 'Have an invite code?');
 });
