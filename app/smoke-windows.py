@@ -298,7 +298,7 @@ def main():
             lambda: donor()["providers"]["claude"]["donation"]["5h"]["share"] == 15), donor()["providers"]["claude"]["donation"])
 
         click("#tab-account")
-        check("the relay account is ready", wait_for(lambda: text("#account-state") == "Ready"), text("#account-state"))
+        check("the relay account is ready", wait_for(lambda: (text("#account-state") or "").startswith("Connected")), text("#account-state"))
         local_key = json.loads((APP_HOME / "local.json").read_text())["local_key"]
         check("the local proxy answers whoami", wait_for(lambda: call(
             "GET", "/v1/whoami", headers={"Authorization": "Bearer " + local_key}, port=47800)[0] == 200))

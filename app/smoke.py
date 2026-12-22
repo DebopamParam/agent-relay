@@ -524,7 +524,7 @@ def main():
             "return getComputedStyle(document.querySelector('#account-claude .email span')).filter.startsWith('blur(')"))
 
         wd.click("#tab-account")
-        check("the relay account is ready", wait_for(lambda: wd.text("#account-state") == "Ready"), wd.text("#account-state"))
+        check("the relay account is ready", wait_for(lambda: (wd.text("#account-state") or "").startswith("Connected")), wd.text("#account-state"))
         check("the local proxy runs", wd.text("#proxy-state") == "Running")
         key = json.loads((app_home / "local.json").read_text())["local_key"]
         check("the local proxy answers whoami", wait_for(lambda: call(
@@ -673,7 +673,9 @@ def main():
               wd.text("main"))
         page = wd.text("main") or ""
         check("the screen names the version and how to update", "99.0.0" in page and (
-            "Update to" in page or "Check for updates" in page or f"127.0.0.1:{GW}/get/app" in page), page[:300])
+            "Update to" in page or "Check for updates" in page
+            or f"127.0.0.1:{GW}/get/app" in page
+            or "agent-relay.debopamchowdhury.com" in page), page[:300])
         wd.shot("9-update-required")
     except Exception as e:  # noqa: BLE001
         check("smoke run finished", False, repr(e))

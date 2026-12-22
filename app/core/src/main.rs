@@ -48,7 +48,7 @@ const HELP: &str = "relay: use or share Codex, Claude Code and Antigravity throu
   relay circle revoke <id>
   relay circle policy show | set | apply            the welcome and recommended caps of the admins
                        set (admins): [--welcome TEXT] [--pool-5h N --pool-week N]
-                         [--member-5h N --member-week N] [--providers codex,claude | none]
+                         [--member-5h N --member-week N] [--providers codex,claude,antigravity | none]
                          [--invites anyone|admins]
                        apply: [--pool] [--member] copies the caps into your own limits; add --yes
                          to raise one. It never turns sharing on.

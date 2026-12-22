@@ -19,11 +19,11 @@
 <a id="private-circles"></a>
 ## Option 1 · Private P2P circles
 
-For a quick start, set aside 30 seconds to pair once both apps are open and you’re on a call. Each computer can pair with up to ten friends. Start from the **Circles** tab on the join screen in the desktop app or `relay web`. Use a fresh app home for a circle, separate from any gateway membership.
+For a quick start, set aside 30 seconds to pair once both apps are open and you’re on a call. Each computer can pair with up to ten friends. Start from **+ New connection → Private Circle** in the desktop app or `relay web` (you can keep multiple saved circles and Team Gateways in one app home, with one workspace active at a time).
 
 1. **Alice creates a circle.** Enter a name, select **Create circle**, then **Copy a new invite**. Send it privately to Bob and keep the app running. The code works once and expires in ten minutes.
-2. **Bob joins.** Paste the code under **Have an invite?** and select **Pair with a friend**. Compare the four words in person or on a call. If any word differs, revoke the pairing.
-3. **Both approve.** Check **All four words match**, choose permissions independently and select **Approve friend**. To let Bob use Alice’s quota, Alice checks **Can use my quota** for Bob. Bob checks **Can receive my prompts** for Alice. Failover can send prompts to any friend with that permission.
+2. **Bob joins.** Paste the code under **Join a friend’s circle**, review the verified admin and recommendations preview, and select **Join circle**. Compare the four words in person or on a call. If any word differs, revoke the pairing.
+3. **Both approve.** Check **All four words match**, choose permissions independently and select **Approve friend**. To let Bob use Alice’s quota, Alice checks **Contribute to Pool** for Bob. Bob checks **Use Pool** for Alice. Failover can send prompts to any friend with that permission.
 4. **Alice turns on sharing.** Under **Shared accounts & limits**, toggle on one or more authorized accounts per agent (including extra login folders via **Add a folder…**), adjust per-account 5-hour and weekly stop-at ceilings, and optionally customize rolling circle-wide token caps under **Advanced pool caps**. Sharing starts off; when one account hits 429 or its stop-at ceiling, requests fail over to other shared accounts for that agent (or to another friend in the circle). **Live usage & activity** shows realtime requests, per-friend usage, and recent activity. Use one sharing device per provider account.
 
 Look for **Ready · Direct** or **Ready · Encrypted relay**. iroh’s public relays help peers meet and carry encrypted traffic when a direct connection fails. QUIC protects both paths end to end. The selected friend and provider see plaintext, peers may learn each other’s IP addresses, and public relay availability and capacity can vary.
@@ -71,7 +71,7 @@ and how to invite the first two people from the dashboard.
 1. **In the dashboard**, sign in at `https://relay.example.com/login` and select **Add person**. Add Alice’s computer with **Shares** and choose agents and five-hour and weekly caps. Add Bob’s with **Uses** and set hourly, daily and parallel budgets. A device can do both. Group each person’s computers under one name. The gateway excludes their own accounts when routing their requests.
 2. **Send each link privately.** A link works once and expires after seven days by default. The dashboard tracks it from creation through connection. Each participant can [download the app](https://agent-relay.debopamchowdhury.com) or use the installer on the gateway’s invite page if the operator has staged releases.
 3. **On Alice’s desktop**, open **This computer → Logins**. Turn **Share** on for each login you want to offer. Choose **Adjust shares** to change either window. Each starts at 70% or the admin’s cap, whichever is lower. **Pause sharing** stops new work. Closing the window keeps the tray app running.
-4. **On Bob’s desktop**, open **Relay account**. Check for **Ready**, then choose **Set up another app** or copy a terminal command. Open **Pool** to see capacity if the admin enabled **Settings → Show the pool in the apps**.
+4. **On Bob’s desktop**, open **Relay account**. Check for **Connected**, then choose **Set up another app** or copy a terminal command. Open **Pool** to see capacity if the admin enabled **Settings → Show the pool in the apps**.
 
 ![Gateway dashboard showing a selected donor, live traffic, share meters and recent activity](docs/images/dashboard.png)
 
@@ -90,7 +90,7 @@ Requests use the gateway’s address. A compromised gateway could copy the acces
 <a id="other-apps"></a>
 ## Use in other coding apps
 
-Keep Agent Relay running. On a gateway computer with **Uses**, open **Other apps**, select your editor and copy the setup prompt into a coding agent on that computer. It uses the app’s local setup skill. Review its proposed changes and run the account check. For a circle, use the [manual account steps](#manual-account-setup) with the circle running.
+Keep Agent Relay running. On a gateway computer with **Uses** or an active Private Circle, open **Other apps**, select your editor and copy the setup prompt into a coding agent on that computer. It uses the app’s local setup skill. Review its proposed changes and run the account check, or follow the [manual account steps](#manual-account-setup).
 
 | App | How the relay fits |
 | --- | --- |
