@@ -709,19 +709,20 @@ function enableUsePool(peer, revision) {
   };
 }
 
-export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec = Math.floor(Date.now() / 1000), canManageAdmins = false, coAdmin = false, error = '' }) {
-  const [share, setShare] = useState(!!peer.approved && !!peer.may_consume);
-  const [receive, setReceive] = useState(!!peer.may_receive_prompts);
-  const [customLimits, setCustomLimits] = useState(!!peer.custom_limits);
-  const [limits, setLimits] = useState(() => limitsToDraft(peer.limits));
+export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec = Math.floor(Date.now() / 1000), canManageAdmins = false, coAdmin = false, error = '', draftKey = '', draftStore = null }) {
+  const savedDraft = useRef(draftKey && draftStore ? (draftStore.get(draftKey) || null) : null);
+  const [share, setShare] = useState(() => (savedDraft.current ? savedDraft.current.share : (!!peer.approved && !!peer.may_consume)));
+  const [receive, setReceive] = useState(() => (savedDraft.current ? savedDraft.current.receive : !!peer.may_receive_prompts));
+  const [customLimits, setCustomLimits] = useState(() => (savedDraft.current ? savedDraft.current.customLimits : !!peer.custom_limits));
+  const [limits, setLimits] = useState(() => (savedDraft.current ? savedDraft.current.limits : limitsToDraft(peer.limits)));
   const [verified, setVerified] = useState(false);
-  const [label, setLabel] = useState(sanitizeUntrustedText(peer.label));
-  const [hasUserEdit, setHasUserEdit] = useState(false);
+  const [label, setLabel] = useState(() => (savedDraft.current ? savedDraft.current.label : sanitizeUntrustedText(peer.label)));
+  const [hasUserEdit, setHasUserEdit] = useState(() => Boolean(savedDraft.current));
   const [conflict, setConflict] = useState(false);
   const [confirmRevoke, setConfirmRevoke] = useState(false);
   const [confirmTransfer, setConfirmTransfer] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const lastRev = useRef(revision);
+  const lastRev = useRef(savedDraft.current ? savedDraft.current.lastRev : revision);
   const id = peer.id;
 
   const baseShare = !!peer.approved && !!peer.may_consume;
@@ -729,6 +730,11 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
   const baseCustom = !!peer.custom_limits;
   const baseLimits = limitsToDraft(peer.limits);
   const baseLabel = sanitizeUntrustedText(peer.label);
+  const revokedByRemote = !!peer.revoked_by_remote;
+  const peerRole = coAdmin ? 'co_admin' : peer.role && ['admin', 'co_admin', 'member'].includes(peer.role)
+    ? peer.role
+    : null;
+  const canSetRole = canManageAdmins && peerRole !== 'admin' && (peerRole || !peer.is_admin);
 
   const isDirty = hasUserEdit && (
     share !== baseShare ||
@@ -740,6 +746,18 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       String(limits.week ?? '').trim() !== baseLimits.week
     ))
   );
+
+  // Close stale dialogs immediately if the peer revokes remotely or admin authority lapses.
+  useEffect(() => {
+    if (!revokedByRemote) return;
+    setSettingsOpen(false);
+    setConfirmTransfer(false);
+    if (draftKey) draftStore?.delete(draftKey);
+  }, [revokedByRemote, draftKey]);
+
+  useEffect(() => {
+    if (!canSetRole) setConfirmTransfer(false);
+  }, [canSetRole]);
 
   // Keep untouched (or reverted) forms in sync with saved policy; warn instead of clobbering dirty edits.
   useEffect(() => {
@@ -753,12 +771,24 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       setHasUserEdit(false);
       setConflict(false);
       lastRev.current = revision;
+      if (draftKey) draftStore?.delete(draftKey);
     } else if (revChanged) {
       setConflict(true);
     }
   }, [revision, peer.approved, peer.may_consume, peer.may_receive_prompts, peer.custom_limits, peer.label, peer.limits?.five_hours, peer.limits?.week, peer.limits?.slots, isDirty]);
 
+  // Persist dirty member drafts synchronously across workspace/tab switches with their original conflict token.
+  useLayoutEffect(() => {
+    if (!draftKey || !draftStore) return;
+    if (isDirty && !revokedByRemote) {
+      draftStore.set(draftKey, { share, receive, customLimits, limits, label, lastRev: lastRev.current });
+    } else {
+      draftStore.delete(draftKey);
+    }
+  }, [draftKey, draftStore, isDirty, revokedByRemote, share, receive, customLimits, limits, label]);
+
   const reloadLatest = () => {
+    if (draftKey) draftStore?.delete(draftKey);
     setShare(baseShare);
     setReceive(baseReceive);
     setCustomLimits(baseCustom);
@@ -773,11 +803,8 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
     ? validateCircleLimits(limits)
     : { ok: true, errors: {}, limits: peer.limits };
   const displayName = peerDisplayName(peer);
-  const peerRole = coAdmin ? 'co_admin' : peer.role && ['admin', 'co_admin', 'member'].includes(peer.role)
-    ? peer.role
-    : null;
   const save = async (force = false) => {
-    if (!check.ok || !run) return;
+    if (!check.ok || !run || busy) return;
     const action = {
       op: 'approve',
       id,
@@ -791,6 +818,7 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
     if (!force && lastRev.current != null) action.expected_revision = lastRev.current;
     const ok = await run(action);
     if (ok) {
+      if (draftKey) draftStore?.delete(draftKey);
       setHasUserEdit(false);
       setConflict(false);
       lastRev.current = revision != null ? revision + 1 : null;
@@ -806,18 +834,17 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
   const effectiveLimits = peer.custom_limits ? peer.limits : (circleLimits || peer.limits);
   const byProv = Object.entries(peer.by_provider || {}).filter(([, st]) => (st?.week || 0) > 0);
   const myOffers = peer.my_offers || [];
-  const revokedByRemote = !!peer.revoked_by_remote;
 
   const incomingSummary = `${peer.may_consume ? 'Contribute on' : 'Contribute off'} · ${peer.may_receive_prompts ? 'Use Pool on' : 'Use Pool off'}${peer.custom_limits ? ` · 5h ${tokens(peer.limits?.five_hours || 0)} / week ${tokens(peer.limits?.week || 0)}` : ' · circle pool'}`;
 
   const directions = html`<div class="circle-directions">
     <label class="check"><span><b>Contribute to Pool</b><span class="sub">This friend can use the accounts you share, up to your limits.</span></span>
-      <input type="checkbox" role="switch" checked=${share} onChange=${(e) => { setShare(e.target.checked); setHasUserEdit(true); }} /></label>
+      <input type="checkbox" role="switch" disabled=${busy} checked=${share} onChange=${(e) => { if (busy) return; setShare(e.target.checked); setHasUserEdit(true); }} /></label>
     <label class="check"><span><b>Use Pool</b><span class="sub">Your requests run on this friend’s accounts, so their computer sees your prompts and code and returns tool calls.</span></span>
-      <input type="checkbox" role="switch" checked=${receive} onChange=${(e) => { setReceive(e.target.checked); setHasUserEdit(true); }} /></label>
+      <input type="checkbox" role="switch" disabled=${busy} checked=${receive} onChange=${(e) => { if (busy) return; setReceive(e.target.checked); setHasUserEdit(true); }} /></label>
   </div>`;
-  const nameField = html`<label class="field">Friend’s name on this computer<input type="text" maxLength="40" value=${label} placeholder=${sanitizeUntrustedText(peer.remote_name) || id.slice(0, 12)}
-    onInput=${(e) => { setLabel(e.target.value); setHasUserEdit(true); }} /></label>`;
+  const nameField = html`<label class="field">Friend’s name on this computer<input type="text" maxLength="40" disabled=${busy} value=${label} placeholder=${sanitizeUntrustedText(peer.remote_name) || id.slice(0, 12)}
+    onInput=${(e) => { if (busy) return; setLabel(e.target.value); setHasUserEdit(true); }} /></label>`;
   const conflictNotice = conflict && html`<div class="notice" role="alert">
     <div class="grow">
       <div>Saved settings for ${displayName} changed elsewhere while you were editing.</div>
@@ -834,7 +861,7 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
     ${activeSlots > 0 && html`<${Pill} tone="live">${activeSlots} active<//>`}
     <span class=${`pill ${statusTone}`}>${statusText}</span>
     <span class="friend-actions">
-      ${peer.approved && html`<button type="button" class="small" aria-haspopup="dialog" aria-label=${`Member settings for ${displayName}`} onClick=${() => setSettingsOpen(true)}>Settings</button>`}
+      ${peer.approved && !revokedByRemote && html`<button type="button" class="small" aria-haspopup="dialog" aria-label=${`Member settings for ${displayName}`} onClick=${() => setSettingsOpen(true)}>Settings</button>`}
       <button type="button" class="small ghost revoke" disabled=${busy} onClick=${() => setConfirmRevoke(true)}>Revoke</button>
     </span></header>`;
   const revokeDialog = html`<${ConfirmDialog}
@@ -848,7 +875,10 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
     onConfirm=${async () => {
       const ok = await run?.({ op: 'revoke', id });
       setConfirmRevoke(false);
-      if (ok) toast(`Revoked ${displayName}`, { tone: 'info' });
+      if (ok) {
+        if (draftKey) draftStore?.delete(draftKey);
+        toast(`Revoked ${displayName}`, { tone: 'info' });
+      }
     }} />`;
   const removedNotice = revokedByRemote && html`<div class="notice" role="status">
     <span class="grow"><b>${displayName}</b> removed you from their circle on their side. Revoke them here to clear this entry, or ask for a new invite.</span>
@@ -881,13 +911,12 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
     peer.may_consume && (myOffers.length ? `You share: ${myOffers.map((p) => NAMES[p]).join(' · ')}` : 'Not offering yet'),
     peer.last_active_at && `last used ${formatRelativeAge(peer.last_active_at, nowSec)}`,
   ].filter(Boolean).join(' · ');
-  const canSetRole = canManageAdmins && peerRole !== 'admin' && (peerRole || !peer.is_admin);
   return html`<article class="friend" aria-label=${displayName}>
     ${head}
     ${revokeDialog}
     ${removedNotice}
     <p class="note">${!peer.may_consume && !peer.may_receive_prompts ? 'Paired — neither direction is enabled yet. ' : ''}${facts}</p>
-    ${isDirty && html`<p class="note t-warn" role="status">${conflict ? 'Saved settings changed while you were editing — open Settings to resolve.' : 'You have unsaved settings for this friend.'}</p>`}
+    ${!revokedByRemote && isDirty && html`<p class="note t-warn" role="status">${conflict ? 'Saved settings changed while you were editing — open Settings to resolve.' : 'You have unsaved settings for this friend.'}</p>`}
     ${!revokedByRemote && peer.offers?.length > 0 && !peer.may_receive_prompts && html`
       <div class="notice" role="status">
         <span class="grow">${displayName} is offering ${peer.offers.map((p) => NAMES[p]).join(' · ')}, but <b>Use Pool</b> is off. Enabling it lets their computer receive prompts and code and return tool calls.</span>
@@ -904,21 +933,23 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       <${UsageBar} label="5-hour used" used=${served5h} limit=${effectiveLimits?.five_hours ?? 0} />
       <${UsageBar} label="Weekly used" used=${servedWeek} limit=${effectiveLimits?.week ?? 0} />
     </div>`}
-    <${Sheet} open=${settingsOpen} title="Member settings" busy=${busy} error=${error} onClose=${() => setSettingsOpen(false)}
+    <${Sheet} open=${settingsOpen && !revokedByRemote} title="Member settings" busy=${busy} error=${error} onClose=${() => setSettingsOpen(false)}
       foot=${html`
         ${isDirty && html`<button type="button" class="ghost" disabled=${busy} onClick=${reloadLatest}>Discard edits</button>`}
         <button type="button" class="main push" disabled=${busy || !check.ok || !(isDirty || conflict)} onClick=${() => save(conflict)}>
           ${conflict ? 'Overwrite saved permissions' : 'Save member settings'}</button>`}>
       <${Identity} person=${peer} />
       ${conflictNotice}
-      ${directions}
-      ${share && html`<div class="circle-custom-limits">
-        <label class="check-inline"><input type="checkbox" checked=${customLimits} onChange=${(e) => { setCustomLimits(e.target.checked); setHasUserEdit(true); }} /> Use custom token limits for ${displayName}</label>
-        ${customLimits
-          ? html`<${CircleLimits} idPrefix=${`peer-${id.slice(0, 8)}`} value=${limits} set=${(next) => { setLimits(next); setHasUserEdit(true); }} errors=${check.errors} />`
-          : html`<p class="note">Off: this friend shares the circle’s pool caps.</p>`}
-      </div>`}
-      ${nameField}
+      <fieldset class="sheet-fields" disabled=${busy}>
+        ${directions}
+        ${share && html`<div class="circle-custom-limits">
+          <label class="check-inline"><input type="checkbox" disabled=${busy} checked=${customLimits} onChange=${(e) => { if (busy) return; setCustomLimits(e.target.checked); setHasUserEdit(true); }} /> Use custom token limits for ${displayName}</label>
+          ${customLimits
+            ? html`<${CircleLimits} idPrefix=${`peer-${id.slice(0, 8)}`} value=${limits} set=${(next) => { if (busy) return; setLimits(next); setHasUserEdit(true); }} errors=${check.errors} />`
+            : html`<p class="note">Off: this friend shares the circle’s pool caps.</p>`}
+        </div>`}
+        ${nameField}
+      </fieldset>
       ${servedWeek > 0 && html`<p class="note"><b>${tokens(servedWeek)}</b> tokens served to ${displayName} this week${peer.served_requests_week ? ` (${peer.served_requests_week} req)` : ''}, limited by ${peer.custom_limits ? 'a custom cap' : 'the circle pool cap'}.${byProv.length > 0 ? ` ${byProv.map(([p, st]) => `${NAMES[p] || p}: ${tokens(st.week)}`).join(' · ')}` : ''}</p>`}
       ${canSetRole && html`<div class="circle-admin-actions">
         <span class="sub grow">Circle admin role</span>
@@ -935,7 +966,7 @@ export function CircleFriend({ peer, circleLimits, revision, run, busy, nowSec =
       </div>`}
     <//>
     <${ConfirmDialog}
-      open=${confirmTransfer}
+      open=${confirmTransfer && !revokedByRemote && canSetRole}
       title=${`Transfer admin to ${displayName}?`}
       body=${html`Hand over root admin control of this circle to this friend?<${Identity} person=${peer} />`}
       warning="This handoff is irreversible once confirmed. You will become a regular member after they publish the next grant."
@@ -1515,31 +1546,55 @@ function CirclePolicyBanner({ view, run, busy, error }) {
   </section>`;
 }
 
-function CirclePolicyEditor({ open, view, run, busy, error, dirtyRef, onClose, onDiscard }) {
+function CirclePolicyEditor({ open, view, run, busy, error, dirtyRef, draftKey = '', draftStore = null, onClose, onDiscard }) {
   const p = view?.policy || {};
-  const [expected] = useState(() => view.policy ? { epoch: p.epoch, seq: p.seq } : null);
+  const restored = useRef(draftKey && draftStore ? (draftStore.get(draftKey) || null) : null);
+  const [expected] = useState(() => (restored.current ? restored.current.expected : (view.policy ? { epoch: p.epoch, seq: p.seq } : null)));
   const stale = expected ? !view.policy || expected.epoch !== p.epoch || expected.seq !== p.seq : !!view.policy;
-  const [welcome, setWelcome] = useState(p.welcome || '');
-  const [usePool, setUsePool] = useState(!!p.pool);
-  const [poolDraft, setPoolDraft] = useState(() => limitsToDraft(p.pool || view?.limits || { five_hours: 1_000_000, week: 4_000_000 }));
-  const [useMember, setUseMember] = useState(!!p.member);
-  const [memberDraft, setMemberDraft] = useState(() => limitsToDraft(p.member || { five_hours: 250_000, week: 1_000_000 }));
-  const [invites, setInvites] = useState(p.invites === 'admins' ? 'admins' : 'anyone');
-  const [providers, setProviders] = useState(() => new Set(p.providers || []));
+  const [welcome, setWelcome] = useState(() => (restored.current ? restored.current.welcome : (p.welcome || '')));
+  const [usePool, setUsePool] = useState(() => (restored.current ? restored.current.usePool : !!p.pool));
+  const [poolDraft, setPoolDraft] = useState(() => (restored.current ? restored.current.poolDraft : limitsToDraft(p.pool || view?.limits || { five_hours: 1_000_000, week: 4_000_000 })));
+  const [useMember, setUseMember] = useState(() => (restored.current ? restored.current.useMember : !!p.member));
+  const [memberDraft, setMemberDraft] = useState(() => (restored.current ? restored.current.memberDraft : limitsToDraft(p.member || { five_hours: 250_000, week: 1_000_000 })));
+  const [invites, setInvites] = useState(() => (restored.current ? restored.current.invites : (p.invites === 'admins' ? 'admins' : 'anyone')));
+  const [providers, setProviders] = useState(() => new Set(restored.current ? restored.current.providers : (p.providers || [])));
 
   const poolCheck = usePool ? validateCircleLimits(poolDraft) : { ok: true, errors: {}, limits: null };
   const memberCheck = useMember ? validateCircleLimits(memberDraft) : { ok: true, errors: {}, limits: null };
   const canSave = !stale && poolCheck.ok && memberCheck.ok && welcome.length <= 280;
 
   const draft = JSON.stringify([welcome, usePool, poolDraft, useMember, memberDraft, invites, [...providers].sort()]);
-  const [saved] = useState(draft);
-  dirtyRef.current = draft !== saved;
+  const [saved] = useState(() => (restored.current ? restored.current.baseline : draft));
+  const isDirty = draft !== saved;
+  dirtyRef.current = isDirty;
 
-  const toggleProv = (k) => setProviders((prev) => {
-    const next = new Set(prev);
-    if (next.has(k)) next.delete(k); else next.add(k);
-    return next;
-  });
+  useLayoutEffect(() => {
+    if (!draftKey || !draftStore) return;
+    if (isDirty) {
+      draftStore.set(draftKey, {
+        expected,
+        baseline: saved,
+        welcome,
+        usePool,
+        poolDraft,
+        useMember,
+        memberDraft,
+        invites,
+        providers: [...providers],
+      });
+    } else {
+      draftStore.delete(draftKey);
+    }
+  }, [draftKey, draftStore, isDirty, expected, saved, welcome, usePool, poolDraft, useMember, memberDraft, invites, providers]);
+
+  const toggleProv = (k) => {
+    if (busy) return;
+    setProviders((prev) => {
+      const next = new Set(prev);
+      if (next.has(k)) next.delete(k); else next.add(k);
+      return next;
+    });
+  };
 
   const submit = async (e) => {
     e.preventDefault();
@@ -1555,6 +1610,7 @@ function CirclePolicyEditor({ open, view, run, busy, error, dirtyRef, onClose, o
     };
     const ok = await run(action);
     if (ok) {
+      if (draftKey) draftStore?.delete(draftKey);
       toast('Welcome & recommendations published', { tone: 'ok' });
       onDiscard();
     }
@@ -1565,39 +1621,41 @@ function CirclePolicyEditor({ open, view, run, busy, error, dirtyRef, onClose, o
     foot=${html`<button type="button" disabled=${busy} onClick=${onDiscard}>Cancel</button>
       <button type="submit" class="main" disabled=${busy || !canSave}>${busy ? 'Publishing…' : 'Publish recommendations'}</button>`}>
     ${stale && html`<div class="notice" role="alert"><span class="grow">The policy changed while you were editing. Reload to start from the latest version.</span>
-      <button type="button" class="small" onClick=${() => onDiscard(true)}>Reload latest</button></div>`}
+      <button type="button" class="small" disabled=${busy} onClick=${() => onDiscard(true)}>Reload latest</button></div>`}
     <p class="note">Members see this as advice. Their switches and caps stay theirs.</p>
-    <label class="field"><span class="field-top">Welcome note <em class="num">${welcome.length} / 280</em></span>
-      <textarea rows="2" maxLength="280" value=${welcome} placeholder="Welcome! Share idle quota when you can."
-        onInput=${(e) => setWelcome(e.target.value)} />
-    </label>
+    <fieldset class="sheet-fields" disabled=${busy}>
+      <label class="field"><span class="field-top">Welcome note <em class="num">${welcome.length} / 280</em></span>
+        <textarea rows="2" maxLength="280" disabled=${busy} value=${welcome} placeholder="Welcome! Share idle quota when you can."
+          onInput=${(e) => { if (busy) return; setWelcome(e.target.value); }} />
+      </label>
 
-    <div class="policy-section">
-      <label class="check-inline"><input type="checkbox" checked=${usePool} onChange=${(e) => setUsePool(e.target.checked)} /> Recommend whole-pool token caps</label>
-      ${usePool && html`<${CircleLimits} idPrefix="policy-pool" value=${poolDraft} set=${setPoolDraft} errors=${poolCheck.errors} />`}
-    </div>
-
-    <div class="policy-section">
-      <label class="check-inline"><input type="checkbox" checked=${useMember} onChange=${(e) => setUseMember(e.target.checked)} /> Recommend per-friend token caps</label>
-      ${useMember && html`<${CircleLimits} idPrefix="policy-member" value=${memberDraft} set=${setMemberDraft} errors=${memberCheck.errors} hint=${!usePool} />`}
-    </div>
-
-    <div class="policy-section">
-      <span class="sub">Recommended agents</span>
-      <div class="row">
-        ${Object.entries(NAMES).map(([k, label]) => html`<label class="check-inline" key=${k}>
-          <input type="checkbox" checked=${providers.has(k)} onChange=${() => toggleProv(k)} /> ${label}
-        </label>`)}
+      <div class="policy-section">
+        <label class="check-inline"><input type="checkbox" disabled=${busy} checked=${usePool} onChange=${(e) => { if (busy) return; setUsePool(e.target.checked); }} /> Recommend whole-pool token caps</label>
+        ${usePool && html`<${CircleLimits} idPrefix="policy-pool" value=${poolDraft} set=${(next) => { if (busy) return; setPoolDraft(next); }} errors=${poolCheck.errors} />`}
       </div>
-    </div>
 
-    <label class="field">Who should invite new friends?
-      <select value=${invites} onChange=${(e) => setInvites(e.target.value)}>
-        <option value="anyone">Anyone in the circle</option>
-        <option value="admins">Admins only</option>
-      </select>
-      <span class="sub">Older apps can still invite on their own links.</span>
-    </label>
+      <div class="policy-section">
+        <label class="check-inline"><input type="checkbox" disabled=${busy} checked=${useMember} onChange=${(e) => { if (busy) return; setUseMember(e.target.checked); }} /> Recommend per-friend token caps</label>
+        ${useMember && html`<${CircleLimits} idPrefix="policy-member" value=${memberDraft} set=${(next) => { if (busy) return; setMemberDraft(next); }} errors=${memberCheck.errors} hint=${!usePool} />`}
+      </div>
+
+      <div class="policy-section">
+        <span class="sub">Recommended agents</span>
+        <div class="row">
+          ${Object.entries(NAMES).map(([k, label]) => html`<label class="check-inline" key=${k}>
+            <input type="checkbox" disabled=${busy} checked=${providers.has(k)} onChange=${() => toggleProv(k)} /> ${label}
+          </label>`)}
+        </div>
+      </div>
+
+      <label class="field">Who should invite new friends?
+        <select disabled=${busy} value=${invites} onChange=${(e) => { if (busy) return; setInvites(e.target.value); }}>
+          <option value="anyone">Anyone in the circle</option>
+          <option value="admins">Admins only</option>
+        </select>
+        <span class="sub">Older apps can still invite on their own links.</span>
+      </label>
+    </fieldset>
   <//>`;
 }
 
@@ -1648,7 +1706,8 @@ export function CircleOnboardingModal({
     setStepState([clamped, clamped > step ? 1 : -1]);
   };
 
-  const dialogRef = useModal(open && !!view, busy, () => onClose?.('dismissed'), step, go);
+  const modalBusy = busy || cliBusy;
+  const dialogRef = useModal(open && !!view, modalBusy, () => onClose?.('dismissed'), step, go);
 
   if (!open || !view) return null;
 
@@ -1694,7 +1753,7 @@ export function CircleOnboardingModal({
 
   return html`<dialog class="modal-backdrop" tabIndex="-1" ref=${dialogRef} role="dialog" aria-modal="true"
     aria-labelledby="onboard-title" aria-describedby="onboard-desc" onClick=${(e) => {
-    if (e.target === e.currentTarget && !busy) onClose?.('dismissed');
+    if (e.target === e.currentTarget && !modalBusy) onClose?.('dismissed');
   }}>
     <div class="modal-dialog onboard-modal">
       <div class="onboard-top">
@@ -1706,7 +1765,7 @@ export function CircleOnboardingModal({
             <span>${num}</span><span class="step-text"> ${text}</span>
           </button>`)}
         </div>
-        <button type="button" class="small ghost" aria-label="Close onboarding guide" onClick=${() => onClose?.('dismissed')}>×</button>
+        <button type="button" class="small ghost" disabled=${modalBusy} aria-label="Close onboarding guide" onClick=${() => !modalBusy && onClose?.('dismissed')}>×</button>
       </div>
       <div class="onboard-rail" aria-hidden="true"><i style=${`--progress:${(step + 1) / 4}`}></i></div>
 
@@ -1794,7 +1853,7 @@ export function CircleOnboardingModal({
               <${Cmd} text="relay claude" toastLabel="Copied relay claude" />
               <${Cmd} text="relay agy" toastLabel="Copied relay agy" />
             </div>
-            ${onOpenApps && html`<button type="button" class="small ghost" onClick=${() => onOpenApps()}>Set up in T3 Code, Cursor, or Zed →</button>`}
+            ${onOpenApps && html`<button type="button" class="small ghost" disabled=${modalBusy} onClick=${() => !modalBusy && onOpenApps()}>Set up in T3 Code, Cursor, or Zed →</button>`}
           </div>`}
         </div>`}
 
@@ -1885,16 +1944,16 @@ export function CircleOnboardingModal({
       <div class="onboard-foot">
         <div class="row">
           ${step === 0
-            ? html`<button type="button" class="small ghost" onClick=${() => onClose?.('dismissed')}>Skip guide</button>`
+            ? html`<button type="button" class="small ghost" disabled=${modalBusy} onClick=${() => !modalBusy && onClose?.('dismissed')}>Skip guide</button>`
             : html`<button type="button" class="small" onClick=${() => go(step - 1)}>← Back</button>`}
-          ${step === 3 && onOpenApps && html`<button type="button" class="small" onClick=${() => onOpenApps()}>Open Other apps</button>`}
+          ${step === 3 && onOpenApps && html`<button type="button" class="small" disabled=${modalBusy} onClick=${() => !modalBusy && onOpenApps()}>Open Other apps</button>`}
         </div>
         <div class="row">
           ${step === 2 && enabledCount === 0 && html`<button type="button" class="small" onClick=${() => go(3)}>Skip for now — just use the pool</button>`}
           ${step === 0 && html`<button type="button" class="main" onClick=${() => go(1)}>Next: Use the Pool →</button>`}
           ${step === 1 && html`<button type="button" class="main" onClick=${() => go(2)}>Next: Contribute →</button>`}
           ${step === 2 && html`<button type="button" class="main" onClick=${() => go(3)}>Next: Ready →</button>`}
-          ${step === 3 && html`<button type="button" class="main" onClick=${() => onClose?.('completed')}>Finish & Open Circle</button>`}
+          ${step === 3 && html`<button type="button" class="main" disabled=${modalBusy} onClick=${() => !modalBusy && onClose?.('completed')}>Finish & Open Circle</button>`}
         </div>
       </div>
     </div>
@@ -1945,12 +2004,15 @@ export function CircleView({
   setTab,
   liftedInvite,
   setLiftedInvite,
+  drafts = null,
   autoOpenGuide = false,
   shellError,
   onGuideConsumed,
   callApi = call,
   pollMs = 1000,
 }) {
+  const localDraftsRef = useRef({ policy: new Map(), member: new Map() });
+  const draftMaps = drafts || localDraftsRef.current;
   const initialSummary = isNew
     ? null
     : (v.circle_summary?.circle_id === circleId ? v.circle_summary : null);
@@ -2287,13 +2349,16 @@ export function CircleView({
     : html`<${InvitePreviewCard} preview=${preview.data} busy=${busy} existing=${configured}
         onCancel=${cancelPreview}
         onConfirm=${(opts) => run({ op: 'join', code: preview.code, ...opts })} />`);
+  const policyKey = circleId || view?.circle_id || 'default';
+  const hasPolicyDraft = policyDirty.current || draftMaps.policy.has(policyKey);
   const openPolicy = () => {
-    // A draft survives closing the editor; without one it starts from what is published now.
-    if (!policyDirty.current) setPolicySession((n) => n + 1);
+    // A draft survives closing the editor and workspace switches; without one it starts from what is published now.
+    setPolicySession((n) => (n === 0 ? 1 : (!hasPolicyDraft ? n + 1 : n)));
     setManageOpen(false);
     setPolicyOpen(true);
   };
   const discardPolicy = (reload) => {
+    draftMaps.policy.delete(policyKey);
     policyDirty.current = false;
     setPolicySession((n) => n + 1);
     setPolicyOpen(reload === true);
@@ -2315,8 +2380,19 @@ export function CircleView({
     running && { id: 'activity', label: 'Activity', count: live ? `${live} live` : 0, tone: 'live' },
   ].filter(Boolean);
   const current = sections.some((t) => t.id === section) ? section : 'friends';
-  const panel = (id) => ({ class: 'circle-panel', role: 'tabpanel', id: `circle-panel-${id}`, 'aria-labelledby': `circle-tab-${id}`, hidden: current !== id });
+  const multiSection = sections.length > 1;
+  const panel = (id) => (multiSection
+    ? {
+        class: 'circle-panel',
+        role: 'tabpanel',
+        id: `circle-panel-${id}`,
+        'aria-labelledby': `circle-tab-${id}`,
+        tabIndex: id === 'activity' ? 0 : null,
+        hidden: current !== id,
+      }
+    : { class: 'circle-panel', hidden: current !== id });
   const friendCard = (peer) => html`<${CircleFriend} key=${peer.id + peer.phrase} peer=${peer} circleLimits=${view?.limits} revision=${view?.revision}
+    draftKey=${`${policyKey}:${peer.id}:${peer.phrase}`} draftStore=${draftMaps.member}
     run=${run} busy=${busy} error=${actionErr} nowSec=${tickNow} canManageAdmins=${caps.manage_admins} coAdmin=${admins.some((a) => a.id === peer.id)} />`;
   const [statusTone, statusLabel] = describeCircleStatus(view, v.active_circle === circleId ? v.ui_status : null);
 
@@ -2420,7 +2496,7 @@ export function CircleView({
 
       <p class="sr-only" role="status">${pending.length > 0 ? 'A friend joined. Compare the four words before you approve.' : ''}</p>
       ${pending.length > 0 && current !== 'friends' && html`<div class="notice" id="circle-verify-notice">
-        <span class="grow"><b>${pending.length === 1 ? peerDisplayName(pending[0]) : `${pending.length} friends`}</b> ${pending.length === 1 ? 'is' : 'are'} waiting for you to compare the four words.</span>
+        <span class="grow"><b>${pending.length === 1 ? html`<bdi>${peerDisplayName(pending[0])}</bdi>` : `${pending.length} friends`}</b> ${pending.length === 1 ? 'is' : 'are'} waiting for you to compare the four words.</span>
         <button type="button" class="small main" onClick=${() => { setSection('friends'); document.getElementById?.('circle-tab-friends')?.focus(); }}>Verify</button>
       </div>`}
 
@@ -2486,7 +2562,7 @@ export function CircleView({
           </div>`)}
         </div>`}
         <ul class="manage-list">
-          ${caps.edit_policy && html`<li><span class="grow"><b>Welcome & recommendations</b><span class="sub">The note and suggested caps new friends see.</span></span>
+          ${caps.edit_policy && html`<li><span class="grow"><b>Welcome & recommendations${hasPolicyDraft && html` <${Pill} tone="warn">Draft saved<//>`}</b><span class="sub">The note and suggested caps new friends see.</span></span>
             <button type="button" class="small" disabled=${busy} aria-haspopup="dialog" onClick=${openPolicy}>Edit policy</button></li>`}
           ${running && pendingInvites > 0 && html`<li><span class="grow"><b>Unused invites</b><span class="sub">${pendingInvites} not used yet.</span></span>
             <button type="button" class="small" disabled=${busy} onClick=${() => manage({ op: 'clear_invites' })}>Clear unused invites</button></li>`}
@@ -2506,7 +2582,7 @@ export function CircleView({
       <//>
 
       ${caps.edit_policy && policySession > 0 && html`<${CirclePolicyEditor} key=${policySession} open=${policyOpen} view=${view} run=${run} busy=${busy}
-        error=${actionErr} dirtyRef=${policyDirty} onClose=${() => setPolicyOpen(false)} onDiscard=${discardPolicy} />`}
+        error=${actionErr} dirtyRef=${policyDirty} draftKey=${policyKey} draftStore=${draftMaps.policy} onClose=${() => setPolicyOpen(false)} onDiscard=${discardPolicy} />`}
 
       <${ConfirmDialog}
         open=${confirmLeave}
@@ -3861,6 +3937,15 @@ export function Workspace({ v, pollErr, lastOkAt, onRetryPoll, callApi = call })
   const prevCircles = useRef(circles.map((c) => c.id));
   const prevPhaseKey = useRef(`${ws.kind}:${ws.id || ''}:${v.mode}:${v.phase}:${!!v.upgrade}`);
 
+  const circleDraftsRef = useRef({ policy: new Map(), member: new Map() });
+  const clearCircleDrafts = (cid) => {
+    if (!cid) return;
+    circleDraftsRef.current.policy.delete(cid);
+    const prefix = `${cid}:`;
+    for (const key of [...circleDraftsRef.current.member.keys()]) {
+      if (key.startsWith(prefix)) circleDraftsRef.current.member.delete(key);
+    }
+  };
   const setCircleInvite = (cid, valOrFn) => {
     if (!cid) return;
     setInvitesByCircle((prev) => {
@@ -3899,6 +3984,7 @@ export function Workspace({ v, pollErr, lastOkAt, onRetryPoll, callApi = call })
       else setWs({ kind: 'new_connection' });
     }
     if (ws.kind === 'circle' && prevCircles.current.includes(ws.id) && !cIds.includes(ws.id)) {
+      clearCircleDrafts(ws.id);
       if (cIds.length > 0) setWs({ kind: 'circle', id: cIds[0] });
       else if (gwIds.length > 0) setWs({ kind: 'gateway', id: gwIds[0] });
       else setWs({ kind: 'new_connection' });
@@ -4044,9 +4130,10 @@ export function Workspace({ v, pollErr, lastOkAt, onRetryPoll, callApi = call })
       ${tab === 'circle' && html`<${CircleView} callApi=${callApi} v=${v} act=${act} circleId=${ws.kind === 'circle' ? ws.id : null} isNew=${false}
         liftedInvite=${ws.kind === 'circle' ? (invitesByCircle[ws.id] || null) : null}
         setLiftedInvite=${setCircleInvite}
+        drafts=${circleDraftsRef.current}
         autoOpenGuide=${ws.kind === 'circle' && justJoinedCircleId === ws.id}
         onGuideConsumed=${() => setJustJoinedCircleId(null)}
-        onLeft=${(leftId) => { setCircleInvite(leftId, null); selectWorkspace(defaultWorkspaceFor(v)); }}
+        onLeft=${(leftId) => { setCircleInvite(leftId, null); clearCircleDrafts(leftId); selectWorkspace(defaultWorkspaceFor(v)); }}
         shellError=${err}
         setTab=${tabs.some(([key]) => key === 'apps') ? setTab : null} />`}
       ${tab === 'computer' && html`<${ThisComputer} v=${v} act=${act} setTab=${setTab} />`}

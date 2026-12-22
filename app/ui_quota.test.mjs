@@ -1805,3 +1805,102 @@ test('stacked pop-ups: Escape closes only the top one, Tab stays inside, focus r
   await press('Escape');
   assert.equal(focus(), 'Have an invite code?');
 });
+
+test('Pass 2 review fixes: remote revoke closes dialogs, drafts survive tab switches, busy locks onboarding & fields, tabpanel ARIA & bdi', async (t) => {
+  const { mount, all, button, fire, container } = interactive(t);
+
+  // 1. Remote revocation closes Member settings and Transfer admin immediately, while keeping Revoke.
+  const showFriend = (peer, canManageAdmins = true) => mount(html`<${CircleFriend}
+    peer=${peer} revision=${7} canManageAdmins=${canManageAdmins} run=${async () => true} />`);
+  showFriend(alice, true);
+  await settle(140);
+  await fire(button('Settings'));
+  await fire(button('Transfer admin…'));
+  assert.equal(all('dialog').length, 2);
+  showFriend(alice, false);
+  await settle(140);
+  assert.equal(all('dialog').length, 1, 'lapsed admin authority closes Transfer confirmation');
+  showFriend({ ...alice, revoked_by_remote: true }, true);
+  await settle(140);
+  assert.equal(all('dialog').length, 0, 'remote revocation closes Member settings');
+  assert.ok(!button('Settings'), 'removed peer hides Settings');
+  assert.ok(button('Revoke'), 'local Revoke remains available');
+
+  // 2. Dirty policy and member drafts survive workspace tab navigation and show Draft saved in Manage.
+  const v = studio({ policy: { epoch: 1, seq: 1, welcome: 'Initial' } });
+  mount(html`<${Workspace} v=${v} callApi=${async () => v.circle_summary} />`);
+  await settle(160);
+  if (button('Skip guide')) await fire(button('Skip guide'));
+  await fire(button('Manage'));
+  await fire(button('Edit policy'));
+  await fire(all('textarea')[0], 'input', { value: 'Unsaved policy note' });
+  await fire(all('button').find((b) => b.getAttribute('aria-label') === 'Close'));
+  const memberBtn = () => all('button').find((b) => b.getAttribute('aria-label') === 'Member settings for Alice');
+  await fire(memberBtn());
+  await fire(all('input').find((i) => i.getAttribute('type') === 'text'), 'input', { value: 'Alice Renamed' });
+  await fire(all('button').find((b) => b.getAttribute('aria-label') === 'Close'));
+  // Navigate to Settings tab and back to Circle tab.
+  await fire(all('button').find((b) => b.getAttribute('id') === 'tab-settings'));
+  await fire(all('button').find((b) => b.getAttribute('id') === 'tab-circle'));
+  await settle(140);
+  assert.match(container.textContent, /unsaved settings for this friend/i);
+  await fire(button('Manage'));
+  assert.match(container.textContent, /Draft saved/);
+  await fire(button('Edit policy'));
+  assert.equal(all('textarea')[0].getAttribute('value'), 'Unsaved policy note');
+  await fire(button('Cancel'));
+  await fire(memberBtn());
+  assert.equal(all('input').find((i) => i.getAttribute('type') === 'text').getAttribute('value'), 'Alice Renamed');
+
+  // 3. Busy onboarding blocks every exit control including Skip, Close, Other apps, and Finish.
+  let closed = 0;
+  let openedApps = 0;
+  mount(html`<${CircleOnboardingModal} open busy=${true} initialStep=${0} view=${v.circle_summary}
+    onClose=${() => { closed += 1; }} onOpenApps=${() => { openedApps += 1; }} />`);
+  await settle(140);
+  await fire(button('Skip guide'));
+  await fire(all('button').find((b) => b.getAttribute('aria-label') === 'Close onboarding guide'));
+  mount(html`<${CircleOnboardingModal} open busy=${true} initialStep=${3} view=${v.circle_summary}
+    onClose=${() => { closed += 1; }} onOpenApps=${() => { openedApps += 1; }} />`);
+  await settle(140);
+  await fire(button('Open Other apps'));
+  await fire(button('Finish & Open Circle'));
+  assert.equal(closed, 0, 'busy onboarding must ignore dismiss/finish clicks');
+  assert.equal(openedApps, 0, 'busy onboarding must ignore Open Other apps');
+
+  // 4. Async save locks Member settings fields so mid-flight edits cannot vanish.
+  let finishSave;
+  const sent = [];
+  const cs = studio();
+  mount(html`<${CircleView} v=${cs} circleId="c1"
+    callApi=${async (_, { action }) => { sent.push(action); return new Promise((resolve) => { finishSave = () => resolve(cs.circle_summary); }); }} />`);
+  await settle(140);
+  await fire(button('Settings'));
+  const nameInput = () => all('input').find((i) => i.getAttribute('type') === 'text');
+  await fire(nameInput(), 'input', { value: 'Submitted Name' });
+  const saving = fire(button('Save member settings'));
+  await settle(20);
+  assert.notEqual(nameInput().getAttribute('disabled'), null, 'fields lock while save is in flight');
+  await fire(nameInput(), 'input', { value: 'Dropped Edit' });
+  finishSave();
+  await saving;
+  await settle(40);
+  assert.equal(sent[0].label, 'Submitted Name');
+  assert.equal(all('dialog').length, 0);
+
+  // 5. Single-section view omits tabpanel semantics; multi-section Activity panel is keyboard-focusable; pending notice wraps name in <bdi>.
+  mount(null);
+  const stoppedOnly = rootView({ ...circle, circle_id: 'c-stopped', running: false, limits: null });
+  mount(html`<${CircleView} v=${stoppedOnly} circleId="c-stopped" callApi=${async () => stoppedOnly.circle_summary} />`);
+  await settle(140);
+  assert.equal(container.findAll((n) => n.getAttribute('role') === 'tabpanel').length, 0);
+
+  const pendingBob = { ...alice, id: 'b'.repeat(64), approved: false, label: 'BobRTL', phrase: 'one two three four' };
+  mount(html`<${CircleView} v=${studio({ peers: [pendingBob] })} circleId="c1" />`);
+  await settle(140);
+  const activityPanel = container.findAll((n) => n.getAttribute('id') === 'circle-panel-activity')[0];
+  assert.equal(activityPanel?.getAttribute('tabIndex'), '0');
+  await fire(all('button').find((b) => b.getAttribute('id') === 'circle-tab-activity'));
+  const notice = container.findAll((n) => n.getAttribute('id') === 'circle-verify-notice')[0];
+  assert.ok(notice?.findAll((n) => n.tagName === 'bdi' && n.textContent === 'BobRTL').length === 1);
+});
